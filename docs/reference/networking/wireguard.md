@@ -20,9 +20,12 @@ All OS-level WireGuard operations go through a `WGController` interface, enablin
 | `ListenPort`    | `int`    | `51820` | UDP listen port                      |
 | `MTU`           | `int`    | `0`     | Interface MTU. `0` sizes the interface to the uplink, a positive value pins it. See [MTU detection](#mtu-detection) |
 | `EdgePSK`       | `*bool`  | `nil` (enabled) | Fetch each edge's PSK and program it on the peer (`edge_psk`). See [Edge PSKs](#edge-psks) |
+| `AreaForwarding` | `*bool` | `nil` (enabled) | Let this host forward between its mesh peers as a border Node of its Area (`area_forwarding`). See [Declaring the features](#declaring-the-features) |
 | `PersistentKeepalive` | `*time.Duration` | `nil` (25s) | Keepalive interval written on every mesh peer (`persistent_keepalive`). See [Endpoint selection](#endpoint-selection) |
 
 `EdgePSK` is a pointer so that an omitted key stays apart from an explicit `false`. `EdgePSKEnabled()` returns the effective value: true unless the field is set to `false`. `ApplyDefaults` leaves the field alone, so a `false` survives it.
+
+`AreaForwarding` is a pointer for the same reason, and `AreaForwardingEnabled()` returns true unless the field is set to `false`. The Domain admin's border mark is then enough on a host nobody configured. With `false` plexd does not declare `area_forwarding`, so the control plane counts the host as no border Node, whatever its mark.
 
 `PersistentKeepalive` is a pointer for the same reason: an omitted key reads as the default, and an explicit `0s` turns the keepalive off. `KeepaliveInterval()` returns the effective value, `DefaultPersistentKeepalive` (25s) when the field is nil. The keepalive makes WireGuard send an empty packet to an idle mesh peer, which holds open the NAT mapping a node opened by dialing out, and which makes WireGuard start a handshake towards an endpoint newly programmed on an idle peer. [Endpoint selection](#endpoint-selection) depends on that handshake, so `0s` turns it off as well.
 
@@ -43,6 +46,7 @@ if err := cfg.Validate(); err != nil {
 | `ListenPort`    | Must be 1–65535             | `wireguard: config: ListenPort must be between 1 and 65535` |
 | `MTU`           | Must be >= 0                | `wireguard: config: MTU must not be negative`           |
 | `EdgePSK`       | Not validated; any value is accepted | none                                           |
+| `AreaForwarding` | Not validated; any value is accepted | none                                          |
 | `PersistentKeepalive` | Must be >= 0          | `wireguard: config: PersistentKeepalive must not be negative` |
 | `PersistentKeepalive` | Must be <= 65535s     | `wireguard: config: PersistentKeepalive must not exceed 65535s` |
 | `PersistentKeepalive` | Must be a whole number of seconds | `wireguard: config: PersistentKeepalive must be a whole number of seconds` |
@@ -471,7 +475,7 @@ func NewManager(ctrl WGController, cfg Config, logger *slog.Logger) *Manager
 ```
 
 - Applies config defaults via `cfg.ApplyDefaults()`
-- Creates an empty `PeerIndex`, an empty [dial state](#programmed-peers) map and an empty map of [shared subnets](#shared-subnets)
+- Creates an empty `PeerIndex`, an empty [dial state](#programmed-peers) map, an empty map of [shared subnets](#shared-subnets) and empty maps of [Area routes](#area-routes)
 - Sets a local-prefix function that returns no prefixes, until `SetLocalPrefixes` replaces it
 
 ### Methods
@@ -491,14 +495,15 @@ func NewManager(ctrl WGController, cfg Config, logger *slog.Logger) *Manager
 | `MeshPrefix`    | `() netip.Prefix`                                                            | The Domain mesh prefix the interface was set up with; see [Mesh prefix](#mesh-prefix) |
 | `MeshIP`        | `() netip.Addr`                                                              | The mesh IP the interface carries: the one `Setup` parsed from the identity, or the one `Readdress` last replaced it with; the zero address before `Setup` succeeds and when the identity's mesh IP does not parse |
 | `CanReaddress`  | `() bool`                                                                    | Whether `Readdress` can replace the mesh IP while plexd runs; see [Mesh address changes](#mesh-address-changes) |
+| `CanRouteAreas` | `() bool`                                                                    | Whether the manager can apply the Area routes of a pull: `Setup` succeeded, the mesh IP is IPv4, and `SetPeerRouter` set a router. `plexd up` declares `area_routes` only while it holds; see [Declaring the features](#declaring-the-features) |
 | `Readdress`     | `(addr netip.Addr) error`                                                    | Replaces the mesh IP on the live interface inside `MeshPrefix`, and moves the round-trip probe and the peer routes with it; see [Mesh address changes](#mesh-address-changes) |
 | `SetPeerPSK`    | `(peerNodeID, publicKey string, psk []byte) error`                           | Rewrites the stored peer of `peerNodeID` with `psk` when it was last written with `publicKey`; see [Installing a PSK](#installing-a-psk) |
 | `SetLocalPrefixes` | `(fn func() ([]netip.Prefix, error))`                                     | Sets the function the reconcile handler reads this host's interface prefixes from, to order a peer's on-link candidates first and to skip a routed subnet inside a local network. Endpoint selection reads it too, at most once per 30 s, to start a [direct retry](#direct-retry) when a local network makes a relayed peer's direct entry on-link. Call it before the handler and `RunEndpointSelection` run. See [Dial order](#dial-order) |
 | `SetPeerRouter` | `(r PeerRouter)`                                                             | Sets the router the reconcile handler programs the routes of the peers' routed subnets with. Call it before the handler runs. Without one the manager programs the routed subnets as allowed IPs and adds no route. See [Routed subnets](#routed-subnets) |
 | `SetRelayProbe` | `(send func(meshIP netip.Addr) error)`                                       | Sets the function endpoint selection sends the relay liveness probe with; `plexd up` passes `SendRelayProbe`. Call it before `RunEndpointSelection`. Without it no probe goes out. See [Relay liveness probe](#relay-liveness-probe) |
-| `SetFailureDetection` | `(detectAfter time.Duration) (time.Duration, bool)`                    | Sets the failure-detection time, how long a relayed peer may stay silent before endpoint selection dials the next relay of its set, and how long the path to the bridge that holds a [shared subnet](#shared-subnets) may stay dead before endpoint selection moves the subnet to the next bridge. Ignores a value of zero or less, clamps any other to `MinFailureDetection` (5 s) and `MaxFailureDetection` (180 s), and returns the value in force and whether it changed. See [Failure detection time](#failure-detection-time) |
+| `SetFailureDetection` | `(detectAfter time.Duration) (time.Duration, bool)`                    | Sets the failure-detection time, how long a relayed peer may stay silent before endpoint selection dials the next relay of its set, how long the path to the bridge that holds a [shared subnet](#shared-subnets) may stay dead before endpoint selection moves the subnet to the next bridge, and how long the path to the border Node that holds an [Area route](#area-routes) may stay dead before the route moves, or an earlier border Node must stay alive before it moves back. Ignores a value of zero or less, clamps any other to `MinFailureDetection` (5 s) and `MaxFailureDetection` (180 s), and returns the value in force and whether it changed. See [Failure detection time](#failure-detection-time) |
 | `FailureDetection` | `() (time.Duration, bool)`                                                | The failure-detection time held, and `0, false` while none is. See [Failure detection time](#failure-detection-time) |
-| `RunEndpointSelection` | `(ctx context.Context, interval time.Duration) error`                 | Tries each peer's dial order until a handshake completes, one pass per `interval`, or per pass of the [failure-detection time](#failure-detection-time) when that is shorter, until `ctx` is done. While a failure-detection time is held, each pass also watches the bridges of the [shared subnets](#the-bridge-watch) and moves a subnet off a dead bridge; see [Endpoint selection](#endpoint-selection) |
+| `RunEndpointSelection` | `(ctx context.Context, interval time.Duration) error`                 | Tries each peer's dial order until a handshake completes, one pass per `interval`, or per pass of the [failure-detection time](#failure-detection-time) when that is shorter, until `ctx` is done. While a failure-detection time is held, each pass also watches the bridges of the [shared subnets](#the-bridge-watch) and the via entries of the [Area routes](#the-walk-over-via), moves a subnet off a dead bridge, and moves an Area route off a dead border Node and back; see [Endpoint selection](#endpoint-selection) |
 | `SetPathMTUProbe` | `(probe func(context.Context) (int, error))`                              | Sets the function `Setup` and `RunMTUProbe` measure the uplink's path MTU with. Call it before `Setup`. See [MTU detection](#mtu-detection) |
 | `RunMTUProbe`   | `(ctx context.Context, interval time.Duration) error`                        | Measures the uplink again once per `interval` and lowers or raises the MTU to fit, and the [clamp of forwarded TCP](#forwarded-tcp) with it, until `ctx` is done; see [Probing again](#probing-again) |
 | `RunRTTProbe`   | `(ctx context.Context, interval time.Duration) error`                        | Measures the round-trip time to each connected peer once per `interval` and answers the peers' probes on UDP port 7911 of the mesh address, until `ctx` is done; `MeshPeerStats` reports the values, and the [bridge watch](#the-bridge-watch) writes its requests on the same socket. See [Round-trip probe](#round-trip-probe) |
@@ -507,7 +512,7 @@ The package function `ProgrammedEndpoint` (`handler.go`) returns the endpoint th
 
 ### Programmed peers
 
-The manager keeps a dial state per node ID: the last `api.Peer` it wrote, the position in the peer's dial order of the endpoint programmed on the device, when that endpoint was programmed, and whether a fresh handshake shows the peer connected. It also records whether the peer is [relayed](#the-trial), last seen connected over one of its relays, when a re-dial, of a relay or of a direct retry's entry, last replaced its device peer, the `LastHandshake` at the last pass that found it fresh, the session a [move back](#the-trial) was last written for, and the [relay liveness probe](#relay-liveness-probe)'s state: the device's `RxBytes` for the peer at the last pass, when the silence window started (the counter moved, the peer turned connected or came back on a relay, a pass followed a roam to another relay of its set, or a probe send failed), when the outstanding probe went out (zero when none is; under a [failure-detection time](#failure-detection-time), when the last probe was sent), and whether the last probe send failed. For the [bridge watch](#the-bridge-watch) it records when a pass last saw the path to the peer alive, the device's `RxBytes` for the peer at the last pass, and when the last stimulus went out. For the [direct retry](#direct-retry) it records the direct entries a running retry tries after the one programmed, in order, the relay the retry dials when no entry answers, which is set exactly while a retry runs, and the direct entries that left the peer's dial order or failed a retry, each with the time it was recorded, which the retry remembers for 10 min. While a retry runs, the peer is neither connected nor relayed, and the position is that of the entry tried. `SetPeerPSK` reads the stored peer, because it has to repeat a peer's allowed IPs to write its PSK, the [peer routes](#routed-subnets) follow the routed subnets of the stored peers, and [endpoint selection](#endpoint-selection) reads the rest. `AddPeer` and `UpdatePeer` store the state after a successful device write, `ConfigurePeers` replaces the whole map with the peers it wrote, and `RemovePeerByID` drops the entry after a successful removal. A failed device write in `AddPeer`, `UpdatePeer` or `SetPeerPSK` leaves the state as it was, so a peer whose first write failed has none. One mutex guards the map and serializes every mesh peer device write, since the reconcile handler, the edge PSK store and endpoint selection write the same peers from different call paths. The manager also holds the [failure-detection time](#failure-detection-time), zero while no pull carried one, and the [shared subnets](#shared-subnets) of the last pull with the holder of each, and the same mutex guards both.
+The manager keeps a dial state per node ID: the last `api.Peer` it wrote, the position in the peer's dial order of the endpoint programmed on the device, when that endpoint was programmed, and whether a fresh handshake shows the peer connected. It also records whether the peer is [relayed](#the-trial), last seen connected over one of its relays, when a re-dial, of a relay or of a direct retry's entry, last replaced its device peer, the `LastHandshake` at the last pass that found it fresh, the session a [move back](#the-trial) was last written for, and the [relay liveness probe](#relay-liveness-probe)'s state: the device's `RxBytes` for the peer at the last pass, when the silence window started (the counter moved, the peer turned connected or came back on a relay, a pass followed a roam to another relay of its set, or a probe send failed), when the outstanding probe went out (zero when none is; under a [failure-detection time](#failure-detection-time), when the last probe was sent), and whether the last probe send failed. For the [bridge watch](#the-bridge-watch) it records when a pass last saw the path to the peer alive, the device's `RxBytes` for the peer at the last pass, when the last stimulus went out, and when the current run of passes that found the path alive began, which the [walk over via](#the-walk-over-via) reads. For the [direct retry](#direct-retry) it records the direct entries a running retry tries after the one programmed, in order, the relay the retry dials when no entry answers, which is set exactly while a retry runs, and the direct entries that left the peer's dial order or failed a retry, each with the time it was recorded, which the retry remembers for 10 min. While a retry runs, the peer is neither connected nor relayed, and the position is that of the entry tried. `SetPeerPSK` reads the stored peer, because it has to repeat a peer's allowed IPs to write its PSK, the [peer routes](#routed-subnets) follow the routed subnets of the stored peers, and [endpoint selection](#endpoint-selection) reads the rest. `AddPeer` and `UpdatePeer` store the state after a successful device write, `ConfigurePeers` replaces the whole map with the peers it wrote, and `RemovePeerByID` drops the entry after a successful removal. A failed device write in `AddPeer`, `UpdatePeer` or `SetPeerPSK` leaves the state as it was, so a peer whose first write failed has none. One mutex guards the map and serializes every mesh peer device write, since the reconcile handler, the edge PSK store and endpoint selection write the same peers from different call paths. The manager also holds the [failure-detection time](#failure-detection-time), zero while no pull carried one, and the [shared subnets](#shared-subnets) and the [Area routes](#area-routes) of the last pull with the holder of each, and the same mutex guards them.
 
 ### Mesh prefix
 
@@ -536,7 +541,7 @@ var ErrPeerStatsUnsupported = errors.New("wireguard: controller cannot read peer
 - It returns the result sorted by `NodeID`, and an empty, non-nil slice when nothing maps.
 - `Endpoint` passes through unfiltered. The handshake reporter applies the wire rules.
 - `RTT` is the latest round-trip time the [round-trip probe](#round-trip-probe) measured to the peer, read from the probe's table, and zero when the peer holds no value. The handshake reporter sends it as `rtt_microseconds`; the tunnel metrics ignore it, and endpoint selection reads it only to tell whether a [watched bridge](#the-bridge-watch) answers the probe.
-- `SharedSubnets` are the [shared subnets](#shared-subnets) whose holder is the peer when the call reads them, sorted by address and then by prefix length, and nil when there are none. Each list is the caller's own. The call copies them under the manager's mutex and releases it before it takes the round-trip probe's mutex, so the two are never held together, and none of its callers holds the manager's mutex. The handshake reporter sends them as `shared_subnets`; the tunnel metrics ignore them.
+- `SharedSubnets` are the [shared subnets](#shared-subnets) whose holder is the peer when the call reads them, sorted by address and then by prefix length, and nil when there are none. Each list is the caller's own. The call copies them under the manager's mutex and releases it before it takes the round-trip probe's mutex, so the two are never held together, and none of its callers holds the manager's mutex. The handshake reporter sends them as `shared_subnets`; the tunnel metrics ignore them. They never list a prefix of an [Area route](#area-routes), whichever peer holds it.
 
 ### Endpoint selection
 
@@ -745,7 +750,7 @@ All lines carry `component=wireguard`.
 
 #### Failure detection time
 
-A Domain sets how long a relayed peer may stay silent before its nodes dial the next relay of the peer's set, and how long the path to the bridge that holds a [shared subnet](#shared-subnets) may stay dead before its nodes move the subnet to the next bridge. The [state pull](../core/api-endpoints.md#get-v1-nodes-node-id-state) carries that time as the `failure_detection` block. Its `detect_after_seconds` is a whole number of seconds from 5 to 180, and 15 for a Domain that never set it:
+A Domain sets how long a relayed peer may stay silent before its nodes dial the next relay of the peer's set, how long the path to the bridge that holds a [shared subnet](#shared-subnets) may stay dead before its nodes move the subnet to the next bridge, and how long the path to the border Node that holds an [Area route](#area-routes) may stay dead before its nodes move the route. The [state pull](../core/api-endpoints.md#get-v1-nodes-node-id-state) carries that time as the `failure_detection` block. Its `detect_after_seconds` is a whole number of seconds from 5 to 180, and 15 for a Domain that never set it:
 
 ```json
 "failure_detection": {
@@ -753,7 +758,7 @@ A Domain sets how long a relayed peer may stay silent before its nodes dial the 
 }
 ```
 
-A node that holds the value watches each relayed peer against it instead of the fixed windows of the [relay liveness probe](#relay-liveness-probe). Under the default of 15 s the node dials the next relay 14 to 15 s after the relay's last packet, where a node that holds no value takes 45 to 60 s. It also judges the path to every bridge of a shared subnet against the value (see [The bridge watch](#the-bridge-watch)), and a node that holds no value moves no shared subnet on its own. A change reaches the node with its next pull, at most one reconcile interval later (60 s by default). No event carries it.
+A node that holds the value watches each relayed peer against it instead of the fixed windows of the [relay liveness probe](#relay-liveness-probe). Under the default of 15 s the node dials the next relay 14 to 15 s after the relay's last packet, where a node that holds no value takes 45 to 60 s. It also judges the path to every bridge of a shared subnet and to every via entry of an Area route against the value (see [The bridge watch](#the-bridge-watch) and [The walk over via](#the-walk-over-via)), and a node that holds no value moves no shared subnet and no Area route on its own. A change reaches the node with its next pull, at most one reconcile interval later (60 s by default). No event carries it.
 
 ```go
 const (
@@ -778,9 +783,9 @@ func FailureDetectionDispatchHandler(mgr *Manager) reconcile.DispatchHandler
 - The out-of-range line is logged once per run of the same raw value. A value from 5 to 180 ends the run.
 - Every positive value, clamped or not, goes to `SetFailureDetection`.
 
-`SetFailureDetection` ignores a value of zero or less and clamps any other to `MinFailureDetection` and `MaxFailureDetection`. It returns the value in force and whether it changed. A change restarts the silence window of every relayed peer and clears its probe state, and restarts the window of every [watched bridge](#the-bridge-watch) and clears its stimulus, so no peer is judged against a window it did not start under. It logs `wireguard: failure detection time set` at Info with `detect_after`, `previous` (`0s` when none was held) and `pass`. A pull that repeats the value logs nothing. `FailureDetection` returns the value held, and `0, false` while none is. The ceiling is the stale-handshake age: once a relayed peer's handshake is 180 s old, the pass dials the next relay whatever the value says (see [The trial](#the-trial)), and a bridge whose handshake is that old no longer counts as connected, so its path is no longer alive.
+`SetFailureDetection` ignores a value of zero or less and clamps any other to `MinFailureDetection` and `MaxFailureDetection`. It returns the value in force and whether it changed. A change restarts the silence window of every relayed peer and clears its probe state, and restarts the window of every [watched](#the-bridge-watch) bridge and via entry and clears its stimulus, so no peer is judged against a window it did not start under. It logs `wireguard: failure detection time set` at Info with `detect_after`, `previous` (`0s` when none was held) and `pass`. A pull that repeats the value logs nothing. `FailureDetection` returns the value held, and `0, false` while none is. The ceiling is the stale-handshake age: once a relayed peer's handshake is 180 s old, the pass dials the next relay whatever the value says (see [The trial](#the-trial)), and a bridge whose handshake is that old no longer counts as connected, so its path is no longer alive.
 
-The manager holds the value in memory, and it has no config key or flag: the Domain owns it. The [state store](../core/reconciliation.md#stored-state) keeps the last block a pull carried in `<data_dir>/desired-state.json`, and a start that restores the stored state hands it to this handler before the first pull, so the restarted node watches its relayed peers and its shared subnets with the stored time until the first pull delivers the value again. A restarted plexd starts every peer at the first entry of its dial order anyway. A node that never received a value, such as one whose control plane sends no block, keeps `checkRelay` with its silence window of one trial (30 s with the default keepalive), its 15 s verdict and the pass every 5 s of `plexd up` (see [Relay liveness probe](#relay-liveness-probe)). It watches no bridge, so it keeps each shared subnet where the pulls put it (see [When a node moves no subnet on its own](#when-a-node-moves-no-subnet-on-its-own)).
+The manager holds the value in memory, and it has no config key or flag: the Domain owns it. The [state store](../core/reconciliation.md#stored-state) keeps the last block a pull carried in `<data_dir>/desired-state.json`, and a start that restores the stored state hands it to this handler before the first pull, so the restarted node watches its relayed peers and its shared subnets with the stored time until the first pull delivers the value again. A restarted plexd starts every peer at the first entry of its dial order anyway. A node that never received a value, such as one whose control plane sends no block, keeps `checkRelay` with its silence window of one trial (30 s with the default keepalive), its 15 s verdict and the pass every 5 s of `plexd up` (see [Relay liveness probe](#relay-liveness-probe)). It watches no bridge and no via entry, so it keeps each shared subnet where the pulls put it (see [When a node moves no subnet on its own](#when-a-node-moves-no-subnet-on-its-own)) and each Area route on its holder.
 
 The value held, `d`, sets two times (`dial.go`):
 
@@ -815,7 +820,7 @@ A value under 15 s holds only once every node of the Domain runs a release that 
 
 While a value is held, `RunEndpointSelection` runs its passes every `passInterval(interval)`, the shorter of `interval` and `detectPass(d)`. With no value held, `passInterval` returns `interval`. In `plexd up`, which passes `EndpointSelectionInterval`, a value gives a pass every `detectPass(d)`: 1 s at the default 15 s. The loop reads it again after every pass and resets its ticker when it changed, so a new value takes effect at most one pass of the old interval late. The trial, the relay hold, the direct retry's 10 s window and the 180 s stale-handshake age keep their lengths. They compare the clock against their windows and close on the first pass after their end, which comes sooner under a value.
 
-Endpoint selection never switches the endpoint of a peer connected over a direct path, under any value: WireGuard's roaming owns that path. The value governs the paths a node watches on its own: its relays, and the path to each bridge of a [shared subnet](#shared-subnets), direct or relayed. A dead path to a bridge moves the subnet to another bridge and leaves the bridge's endpoint as it is (see [The bridge watch](#the-bridge-watch)).
+Endpoint selection never switches the endpoint of a peer connected over a direct path, under any value: WireGuard's roaming owns that path. The value governs the paths a node watches on its own: its relays, and the path to each bridge of a [shared subnet](#shared-subnets) and to each via entry of an [Area route](#area-routes), direct or relayed. A dead path to a bridge moves the subnet to another bridge and leaves the bridge's endpoint as it is (see [The bridge watch](#the-bridge-watch)).
 
 A value adds one device read per pass, one probe per pass per relayed connected peer, and one datagram per pass per watched bridge; see [Cost](#cost).
 
@@ -859,10 +864,10 @@ const EndpointSelectionInterval = 5 * time.Second
 func (m *Manager) RunEndpointSelection(ctx context.Context, interval time.Duration) error
 ```
 
-- With `persistent_keepalive: 0s` it logs `wireguard: endpoint selection disabled, persistent_keepalive is 0s` and returns nil at once. Every peer keeps the first entry of its dial order, so no standby relay is ever dialed, no [direct retry](#direct-retry) runs, the local networks are never read, and no bridge is watched, so every shared subnet stays where the pulls put it.
+- With `persistent_keepalive: 0s` it logs `wireguard: endpoint selection disabled, persistent_keepalive is 0s` and returns nil at once. Every peer keeps the first entry of its dial order, so no standby relay is ever dialed, no [direct retry](#direct-retry) runs, the local networks are never read, and no bridge is watched, so every shared subnet stays where the pulls put it and every Area route on its holder.
 - Otherwise it logs `wireguard: endpoint selection started` with `interval`, the interval it was given, `timeout` (the trial) and `relay_probe`, true when `SetRelayProbe` set a sender, and runs a pass on every tick, the first one tick after it starts.
 - It ticks every `passInterval(interval)`: `interval` while no [failure-detection time](#failure-detection-time) is held, and the shorter of `interval` and `detectPass` of the value while one is. It reads that again after every pass and resets its ticker when it changed, so a new value takes effect at most one pass of the old interval late.
-- A pass that returns `ErrPeerStatsUnsupported` logs `wireguard: endpoint selection unavailable, the controller cannot read peer stats` and returns nil. Peers keep the entry they have, and every shared subnet stays where the pulls put it.
+- A pass that returns `ErrPeerStatsUnsupported` logs `wireguard: endpoint selection unavailable, the controller cannot read peer stats` and returns nil. Peers keep the entry they have, every shared subnet stays where the pulls put it, and every Area route stays on its holder.
 - Any other pass error logs `wireguard: endpoint selection pass failed` with `error`, and the next tick runs again.
 - It returns nil once `ctx` is done.
 
@@ -909,6 +914,8 @@ All carry `component=wireguard`.
 | `Debug` | `wireguard: bridge probe send failed` | `peer_id`, `error`. Logged by the bridge watch for a stimulus that did not leave |
 | `Warn` | `wireguard: endpoint switch failed` | `peer_id`, `endpoint` (the entry it tried to program, the relay it tried to dial for a failed relay re-dial, the entry it tried to write for a failed write of a direct retry), `error` |
 | `Warn` | `wireguard: endpoint selection pass failed` | `error` |
+
+The lines of the Area routes, those of the walk over `via` among them, are listed under [Area route log lines](#area-route-log-lines).
 
 ### MTU detection
 
@@ -1216,7 +1223,7 @@ Endpoint selection writes the lines in [Endpoint selection log lines](#endpoint-
 
 ## ReconcileHandler
 
-Factory function returning a `reconcile.ReconcileHandler` that applies peer changes from the `StateDiff`. Peer membership comes solely from the snapshot `peers` block, and the [shared subnets](#shared-subnets) from its `shared_subnets` block.
+Factory function returning a `reconcile.ReconcileHandler` that applies peer changes from the `StateDiff`. Peer membership comes solely from the snapshot `peers` block, the [shared subnets](#shared-subnets) from its `shared_subnets` block, and the [Area routes](#area-routes) from its `area` block.
 
 ```go
 func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandler
@@ -1233,15 +1240,16 @@ type EdgePSKLookup interface {
 ### Processing Order
 
 1. **Removes**: `diff.PeersToRemove` (node IDs) via `RemovePeerByID`; a node ID the peer index no longer holds is already gone and is skipped, because a failed cycle hands the same removal over again on the next tick
-2. **Shared subnets**: `setSharedSubnets` takes the pull's `shared_subnets` block and picks the holder of each shared subnet, so every peer the next two steps write carries the shared subnets it holds and none it does not (see [Shared subnets](#shared-subnets))
-3. **Updates**: `diff.PeersToUpdate` via `UpdatePeer`
-4. **Adds**: `diff.PeersToAdd` via `AddPeer`
-5. **Shared subnet writes**: `syncSharedSubnets` writes every peer on the device whose routed subnets the holders changed, since a pull can move a shared subnet without changing either peer entry (see [Writing the holders](#writing-the-holders))
-6. **Peer routes**: `syncPeerRoutes` routes the routed subnets of the peers now on the device through the mesh interface and removes the routes no peer lists any more (see [Routed subnets](#routed-subnets))
+2. **Shared subnets**: `setSharedSubnets` takes the pull's `shared_subnets` block and picks the holder of each shared subnet, so every peer the updates and adds write carries the shared subnets it holds and none it does not (see [Shared subnets](#shared-subnets))
+3. **Area routes**: `setAreaRoutes` takes the pull's `area` block and picks the holder of each Area route, after the shared subnets, whose accepted subnets it reads, so every peer the updates and adds write carries the prefixes of the Area routes it holds and none it does not. It writes nothing to the device, and a nil `area` releases every route (see [Area routes](#area-routes))
+4. **Updates**: `diff.PeersToUpdate` via `UpdatePeer`
+5. **Adds**: `diff.PeersToAdd` via `AddPeer`
+6. **Shared subnet writes**: `syncSharedSubnets` writes every peer on the device whose routed subnets the holders of the shared subnets and of the Area routes changed, since a pull can move a shared subnet or an Area route without changing either peer entry (see [Writing the holders](#writing-the-holders))
+7. **Peer routes**: `syncPeerRoutes` routes the routed subnets of the peers now on the device through the mesh interface, except those inside the mesh prefix, and removes the routes no peer lists any more (see [Routed subnets](#routed-subnets))
 
-Steps 2 and 5 run only with a desired snapshot. A call with a nil `desired`, as the handler tests make, skips both, and the manager keeps the shared subnets it holds.
+Steps 2, 3 and 6 run only with a desired snapshot. A call with a nil `desired`, as the handler tests make, skips the three, and the manager keeps the shared subnets and the Area routes it holds. A desired snapshot whose `area` is nil is no such call: step 3 releases every Area route.
 
-Adds and updates carry `api.SnapshotPeer` entries, converted to the WireGuard `api.Peer` by `peerFromSnapshot(p, order, fallbacks, psk, routed)`, where `order` is the peer's [dial order](#dial-order), `fallbacks` its last `relays` entries, the relays that end it, and `routed` the list `Manager.routedSubnets` gives the peer: the entries of its `routed_subnets` that are no shared subnet and that [`usableRoutedSubnets`](#routed-subnets) accepts, followed by the [shared subnets](#shared-subnets) it holds:
+Adds and updates carry `api.SnapshotPeer` entries, converted to the WireGuard `api.Peer` by `peerFromSnapshot(p, order, fallbacks, psk, routed)`, where `order` is the peer's [dial order](#dial-order), `fallbacks` its last `relays` entries, the relays that end it, and `routed` the list `Manager.routedSubnets` gives the peer: the entries of its `routed_subnets` that are no shared subnet and that [`usableRoutedSubnets`](#routed-subnets) accepts, followed by the [shared subnets](#shared-subnets) it holds and then by the prefixes of the [Area routes](#area-routes) it holds:
 
 - `AllowedIPs` is derived locally as `mesh_ip/32` followed by `routed`, in the list's order. The snapshot never sends allowed IPs. A `mesh_ip` that is not a bare IPv4 address fails the peer. `RoutedSubnets` carries `routed`, and is nil when it is empty.
 - `Endpoints` is the dial order and `Endpoint` its first entry, empty for an empty order. The manager programs the first entry and [endpoint selection](#endpoint-selection) moves along the order until a handshake completes. See [Dial order](#dial-order).
@@ -1311,7 +1319,7 @@ func usableRoutedSubnets(subnets []string, mesh netip.Prefix, local []netip.Pref
 
 A peer's `routed_subnets` lists the IPv4 networks the control plane routes through it: the networks behind the site-to-site tunnels of a peer that is a bridge, the union of their `allowed_subnets`, each prefix once. A subnet that tunnels on two or more bridges of the Project list, a shared site subnet, is on the entry of its carrier alone, and the pull's `shared_subnets` block names its bridges; plexd takes such a subnet from that block and not from `routed_subnets` (see [Shared subnets](#shared-subnets)). The control plane delivers the member only to the nodes of the bridge Resource's Project, and the registration response never carries it, so a node programs the subnets from its first pull. See [Site-to-Site VPN](../bridge/site-to-site-vpn.md) for the tunnels behind them.
 
-For each peer it adds or updates, the handler takes the entries of the list that are no shared subnet and splits them with `usableRoutedSubnets`, against the mesh prefix and the local prefixes it reads for the [dial order](#dial-order). The peer's allowed IPs are its mesh address as a `/32` followed by the accepted subnets, in the list's order and in canonical form, and then by the shared subnets the peer holds. The first rule that applies skips an entry:
+For each peer it adds or updates, the handler takes the entries of the list that are no shared subnet and splits them with `usableRoutedSubnets`, against the mesh prefix and the local prefixes it reads for the [dial order](#dial-order). The peer's allowed IPs are its mesh address as a `/32` followed by the accepted subnets, in the list's order and in canonical form, then by the shared subnets the peer holds, and then by the prefixes of the [Area routes](#area-routes) it holds. The first rule that applies skips an entry:
 
 | Reason | The entry |
 |---|---|
@@ -1326,7 +1334,7 @@ The first two would let the peer's key send from addresses past the networks beh
 wireguard: routed subnet not programmed  component=wireguard peer_id=<node id> subnet=10.20.0.1/16 reason=invalid
 ```
 
-The handler ends with `syncPeerRoutes`, which brings the routes on the mesh interface in line with the [programmed peers](#programmed-peers), the peers the manager last wrote. The wanted set is the union of their `RoutedSubnets`. It removes the route of every subnet it programmed that no such peer lists any more, then adds a route for every wanted subnet that has none, in subnet order, each through the `PeerRouter` on `OSInterfaceName()`, the name the operating system knows the mesh interface by (`utunN` on macOS). A subnet two peers list is routed once and keeps its route until the last of them drops it. A subnet the pull names in `shared_subnets` is on the allowed IPs of one peer at a time, its holder, whichever peers list it in `routed_subnets` (see [Shared subnets](#shared-subnets)). A subnet that two peers list without such an entry, which only a replica of a control plane that predates the block sends, for at most one rolling deploy, goes into the allowed IPs of both, and the device gives the equal prefix to the peer written last. A peer the handler removes, or whose update drops the member, loses its routes in the same run, and `SetPeerPSK` writes a peer's routed subnets again with its PSK, since every device write replaces the allowed IPs. A run that changed a route logs the change once at Info:
+The handler ends with `syncPeerRoutes`, which brings the routes on the mesh interface in line with the [programmed peers](#programmed-peers), the peers the manager last wrote. The wanted set is the union of their `RoutedSubnets`, less every subnet the mesh prefix contains, which only a prefix of an Area route can be (see [Routes on the mesh interface](#routes-on-the-mesh-interface)). It removes the route of every subnet it programmed that no such peer lists any more, then adds a route for every wanted subnet that has none, in subnet order, each through the `PeerRouter` on `OSInterfaceName()`, the name the operating system knows the mesh interface by (`utunN` on macOS). A subnet two peers list is routed once and keeps its route until the last of them drops it. A subnet the pull names in `shared_subnets` is on the allowed IPs of one peer at a time, its holder, whichever peers list it in `routed_subnets` (see [Shared subnets](#shared-subnets)). A subnet that two peers list without such an entry, which only a replica of a control plane that predates the block sends, for at most one rolling deploy, goes into the allowed IPs of both, and the device gives the equal prefix to the peer written last. A peer the handler removes, or whose update drops the member, loses its routes in the same run, and `SetPeerPSK` writes a peer's routed subnets again with its PSK, since every device write replaces the allowed IPs. A run that changed a route logs the change once at Info:
 
 ```
 wireguard: peer routes changed  component=wireguard added=[10.20.0.0/16] removed=[]
@@ -1380,7 +1388,7 @@ Each entry names a subnet in CIDR notation and at most 8 bridges, each the `node
 
 plexd decodes the block into `api.NodeStateSnapshot.SharedSubnets`, a slice of `api.NodeStateSharedSubnet`. An absent key, `null` and `[]` all mean no shared subnet: only a control plane that predates the block leaves the key out, and such a control plane has none. The member is typed, as `peers` is, so a value of another JSON type fails the pull's decode; the manager validates the entries. The differ compares the block in order, each entry's `bridges` included, because the order is the failover order, so a pull that changes only the block still runs the handler (see [ComputeDiff](../core/reconciliation.md#computediff)).
 
-plexd keeps each shared subnet on the allowed IPs of exactly one bridge peer and starts on the first bridge of its entry. [Endpoint selection](#the-bridge-watch) moves the subnet to the next live bridge once the path to its bridge has been dead for the Domain's [failure-detection time](#failure-detection-time), without a pull, and the [handshake report](../core/heartbeat-service.md#handshake-reporter) names the subnets the node routes through each peer. This section uses four terms. A **shared subnet** is a subnet an accepted entry names. Its **bridges** are the entry's node IDs that name a peer of the pull, in their order. The **holder** is the bridge whose allowed IPs carry the subnet; every other bridge of the entry is a standby. A **watched** peer is a bridge of at least one shared subnet.
+plexd keeps each shared subnet on the allowed IPs of exactly one bridge peer and starts on the first bridge of its entry. [Endpoint selection](#the-bridge-watch) moves the subnet to the next live bridge once the path to its bridge has been dead for the Domain's [failure-detection time](#failure-detection-time), without a pull, and the [handshake report](../core/heartbeat-service.md#handshake-reporter) names the subnets the node routes through each peer. This section uses four terms. A **shared subnet** is a subnet an accepted entry names. Its **bridges** are the entry's node IDs that name a peer of the pull, in their order. The **holder** is the bridge whose allowed IPs carry the subnet; every other bridge of the entry is a standby. A **watched** peer is a bridge of at least one shared subnet or a via entry of at least one [Area route](#area-routes).
 
 #### Accepting an entry
 
@@ -1410,11 +1418,11 @@ A subnet the manager did not hold logs `wireguard: shared subnet assigned` at In
 
 #### A peer's routed subnets
 
-`routedSubnets` returns a peer's effective list: the entries of its `routed_subnets` that are no shared subnet, as `usableRoutedSubnets` accepts them and in their order, followed by the shared subnets whose holder the peer is, sorted by address and then by prefix length. An entry is compared with the shared subnets parsed and in canonical form; one that does not parse goes on to `usableRoutedSubnets`, which skips it as `invalid`. `snapshotPeer` takes the peer's list from it, so `api.Peer.RoutedSubnets` and `AllowedIPs` carry the effective list, and every write the manager makes carries the holder's subnets: an update, an add, a [PSK write](#installing-a-psk) and the write of a rotated key. `syncPeerRoutes` routes the union of the lists. A move takes the subnet off one record and puts it on another, so it changes no route on the mesh interface while the old holder's record lists the subnet. After a failed handler run the holder's record can lack it, a bridge whose add failed has no record at all, and the next run of the handler, which the reconciler makes because the run failed, then routes the subnet.
+`routedSubnets` returns a peer's effective list: the entries of its `routed_subnets` that are no shared subnet, as `usableRoutedSubnets` accepts them and in their order, followed by the shared subnets whose holder the peer is, sorted by address and then by prefix length, and then by the prefixes of the [Area routes](#a-peer-s-area-prefixes) whose holder the peer is. An entry is compared with the shared subnets parsed and in canonical form; one that does not parse goes on to `usableRoutedSubnets`, which skips it as `invalid`. `snapshotPeer` takes the peer's list from it, so `api.Peer.RoutedSubnets` and `AllowedIPs` carry the effective list, and every write the manager makes carries the holder's subnets: an update, an add, a [PSK write](#installing-a-psk) and the write of a rotated key. `syncPeerRoutes` routes the union of the lists. A move takes the subnet off one record and puts it on another, so it changes no route on the mesh interface while the old holder's record lists the subnet. After a failed handler run the holder's record can lack it, a bridge whose add failed has no record at all, and the next run of the handler, which the reconciler makes because the run failed, then routes the subnet.
 
 #### Writing the holders
 
-A pull can change a holder without changing either peer entry, and then neither the update nor the add writes the two peers. `syncSharedSubnets` runs after the adds and before `syncPeerRoutes`, and holds the manager's mutex for the whole step, so no move of endpoint selection runs in between. The handler hands it the pull's peers without those whose update or add failed in the run: a failed write leaves a peer as it was, and the next run applies its whole entry.
+A pull can change a holder without changing either peer entry, and then neither the update nor the add writes the two peers. The step treats a prefix of an [Area route](#area-routes) exactly as it treats a shared subnet, with the route's holder as the prefix's holder, so "a shared subnet" below stands for both. `syncSharedSubnets` runs after the adds and before `syncPeerRoutes`, and holds the manager's mutex for the whole step, so no move of endpoint selection runs in between. The handler hands it the pull's peers without those whose update or add failed in the run: a failed write leaves a peer as it was, and the next run applies its whole entry.
 
 Each peer the manager tracks gets a target list. For a peer of the pull last written with the pull's public key it is the effective list. Any other tracked peer only loses subnets: its target is the list it was last written with, less the shared subnets another peer holds. Such a peer is one the pull no longer lists and whose removal failed, one whose key rotation failed, so that its device peer belongs to the old key, or one whose update or add failed in the run.
 
@@ -1431,7 +1439,7 @@ Each write is the one `SetPeerPSK` makes: the recorded peer with the new routed 
 
 #### The bridge watch
 
-Endpoint selection watches every bridge an entry lists, the holder and the standbys, on every pass, so a subnet moves only to a bridge that answered within its window. After its turn over the peers, each [pass](#the-trial) calls `watchBridges` under the manager's mutex and joins its error into its own. The watch does nothing while no failure-detection time is held or no shared subnet is. The pass reads the [round-trip probe](#round-trip-probe)'s socket handle under the probe's mutex right after its device read, before it takes the manager's mutex, and hands it to the watch as the echo socket. A failed device read, `ErrPeerStatsUnsupported` included, ends the pass before the watch, so the pass sends no stimulus and moves no subnet.
+Endpoint selection watches every bridge an entry lists, the holder and the standbys, on every pass, so a subnet moves only to a bridge that answered within its window. After its turn over the peers, each [pass](#the-trial) calls `watchBridges` under the manager's mutex and joins its error into its own. The watch does nothing while no failure-detection time is held, or while neither a shared subnet nor an Area route is. The pass reads the [round-trip probe](#round-trip-probe)'s socket handle under the probe's mutex right after its device read, before it takes the manager's mutex, and hands it to the watch as the echo socket. A failed device read, `ErrPeerStatsUnsupported` included, ends the pass before the watch, so the pass sends no stimulus and moves no subnet.
 
 For each watched peer with a dial state, in node ID order, with `d` the value held, a pass takes three steps:
 
@@ -1439,16 +1447,16 @@ For each watched peer with a dial state, in node ID order, with `d` the value he
 2. **Stimulus.** A connected peer whose mesh IP parses and lies inside the mesh prefix gets one datagram when none went out yet or the last one went out `detectPass(d)/2` or longer ago. A peer is proven when the pass holds an echo socket and `MeshPeerStat.RTT` is above zero. A proven peer gets one round-trip request, the 16-byte `PXRT` datagram of kind 1 with a fresh nonce, written on the echo socket to port 7911 of its mesh IP. Its plexd answers at once, and the probe's reader drops the answer, because its nonce matches no outstanding probe; the answer has moved `RxBytes` by then. Any other peer gets the [relay liveness probe](#relay-liveness-probe) through the sender `SetRelayProbe` set, unless it is relayed: `watchRelay` probed it in the same pass. A failed send logs `wireguard: bridge probe send failed` at Debug with `peer_id` and `error` and counts the path as seen alive at that pass, so no verdict follows a probe that never left. A connected peer that neither this step nor `watchRelay` can probe, for lack of a sender or of a usable mesh IP, counts as seen alive on every pass too: its path counts as dead only once its handshake is stale.
 3. **Window.** The window is `detectSilence(d)` for a proven peer and `detectSilence(max(d, bridgeProbeFloor))` for any other. A path is alive while the peer is connected and the time since the pass last saw it alive is below the window. It is dead for the time once that time reaches the window.
 
-A peer's window starts over, with the time of the pass as the time it was last seen alive and its stimulus cleared, when it joins the watched set, when a pull assigns or moves a subnet to it, and when `SetFailureDetection` changes the value, as it does for the relayed peers. A pass also sets a time that was never set to the time of the pass before it judges the peer, which covers a dial state that `AddPeer` or `UpdatePeer` created after the pull. No path is therefore judged against a window it did not start under, and a first bridge that never connects keeps the subnet for one window.
+A peer's window starts over, with the time of the pass as the time it was last seen alive and its stimulus cleared, when it joins the watched set, when a pull assigns or moves a subnet or an Area route to it, and when `SetFailureDetection` changes the value, as it does for the relayed peers. A pass also sets a time that was never set to the time of the pass before it judges the peer, which covers a dial state that `AddPeer` or `UpdatePeer` created after the pull. No path is therefore judged against a window it did not start under, and a first bridge that never connects keeps the subnet for one window.
 
 Then, for each shared subnet in the string order of the CIDRs whose holder's path is dead for the time, a holder without a dial state counted from when it became the holder:
 
 - The target is the first bridge after the holder, in the entry's order and after the last the first again, whose path is alive.
-- With a target, `moveSharedSubnet` writes the target with the subnet added to its recorded routed subnets and an empty endpoint, which moves the prefix on the device, and records it. The entries that are no shared subnet stay first and in their order, and the shared ones follow with the subnet among them, sorted as `routedSubnets` sorts them. It then writes the old holder, and any other tracked peer whose record still lists the subnet, without it and otherwise as recorded, and records each that way whatever the write returns, because the device no longer holds the prefix there. A move adds and removes this one subnet: a shared subnet another peer's record lists by mistake stays for `syncSharedSubnets`, which writes its holder first. The move logs `wireguard: shared subnet moved` at Info with `subnet`, `from`, `to`, `reason=bridge_dead`, `silent_for` and `window`.
+- With a target, `moveSharedSubnet` writes the target with the subnet added to its recorded routed subnets and an empty endpoint, which moves the prefix on the device, and records it. The entries that are neither a shared subnet nor a prefix of an Area route stay first and in their order, the shared ones follow with the subnet among them, sorted as `routedSubnets` sorts them, and the Area prefixes end the list. It then writes the old holder, and any other tracked peer whose record still lists the subnet, without it and otherwise as recorded, and records each that way whatever the write returns, because the device no longer holds the prefix there. A move adds and removes this one subnet: a shared subnet another peer's record lists by mistake stays for `syncSharedSubnets`, which writes its holder first. The move logs `wireguard: shared subnet moved` at Info with `subnet`, `from`, `to`, `reason=bridge_dead`, `silent_for` and `window`.
 - A failed write of the target logs `wireguard: shared subnet move failed` at Warn with `subnet`, `from`, `to` and `error`, changes nothing, and returns `wireguard: move shared subnet <subnet> to peer <node id>: <cause>`, which the pass joins into its error. The next pass tries again. A failed write of the old holder, or of another peer, logs the same line, and `moveSharedSubnet` returns nil, since the subnet is on the target.
 - Without a target the subnet stays where it is, and the pass logs `wireguard: shared subnet has no live bridge` at Warn with `subnet`, the holder as `bridge`, `silent_for` and `window`, once until the holder changes or its path is alive again.
 
-A move records the target as the holder, so the next pull keeps it by rule 1, and the old holder stays a standby when its path comes back. Only a dead path of the new holder, or a pull that no longer lists it, moves the subnet again. The routes on the mesh interface do not change while the old holder's record lists the subnet (see [A peer's routed subnets](#a-peer-s-routed-subnets)).
+A move records the target as the holder, so the next pull keeps it by rule 1, and the old holder stays a standby when its path comes back. Only a dead path of the new holder, or a pull that no longer lists it, moves the subnet again. After the shared subnets the pass walks the via list of every Area route with the paths it found (see [The walk over via](#the-walk-over-via)). The routes on the mesh interface do not change while the old holder's record lists the subnet (see [A peer's routed subnets](#a-peer-s-routed-subnets)).
 
 #### Watch windows
 
@@ -1505,6 +1513,208 @@ The watch costs one datagram and its answer per pass for each watched peer, and 
 
 `shared_test.go` drives the assignment, the validation and the watch on the fake clock and the fake probe of the endpoint selection tests, with an in-memory socket as the echo socket. `TestWatchBridges_ReturningBridgeStaysStandby` revives the old holder after a move and reads the subnet on the new holder after 60 more passes and after a pull that lists the old holder first. `TestSharedSubnetIntegration_DeadBridgeMovesTheSubnetToTheStandby` (`shared_integration_test.go`) runs a node N and two bridges A and B on wireguard-go in one process, over real UDP on `127.0.0.1`, with a failure-detection time of 5 s: it reads no move over 20 idle seconds and a packet for the subnet on A's tun, removes N from A's device, and reads the move to B and the next packet on B's tun. It runs in `Run unit tests` on Linux, macOS and Windows. The Docker suite's phase `12e` moves a subnet off a bridge that never answers to meshpeer, a kernel WireGuard peer, and reaches the site address behind it (see [Docker E2E Test](../development/docker-e2e-test.md#phase-8-cont-network-policy-over-a-wireguard-peer)).
 
+### Area routes
+
+```go
+func (m *Manager) setAreaRoutes(area *api.NodeStateArea, peers []api.SnapshotPeer, mesh netip.Prefix, local []netip.Prefix)
+func checkAreaPrefix(raw string, mesh netip.Prefix, local []netip.Prefix, hosts, taken map[netip.Prefix]struct{}) (netip.Prefix, string)
+func (m *Manager) walkAreaRoutes(paths map[string]bridgePath, now time.Time) error
+func (m *Manager) moveAreaRoute(areaID, to string, now time.Time) error
+func (m *Manager) CanRouteAreas() bool
+```
+
+A Domain admin can group the nodes of a Domain into Areas and mark the nodes that carry an Area's traffic out of it as border Nodes. The control plane then gives each node the peers of its own Area and, for each other Area, a route through border Nodes, as the "Areas" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. It does so only for a node whose latest heartbeat declared `area_routes` (see [Declaring the features](#declaring-the-features)). The [state pull](../core/api-endpoints.md#get-v1-nodes-node-id-state) carries the node's Area and its routes as the `area` block:
+
+```json
+"area": {
+  "id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a1a1",
+  "border": false,
+  "routes": [
+    {
+      "area_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a1a2",
+      "prefixes": ["10.60.0.0/16", "10.99.0.128/25"],
+      "via": [
+        "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+        "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b2"
+      ]
+    }
+  ]
+}
+```
+
+`id` is the node's Area, and `border` tells whether the node is an active border Node: a marked node whose agent declared both `area_routes` and `area_forwarding`. `routes` holds one entry per other Area that has an active border Node. A route's `prefixes` are that Area's address range when it has one, otherwise one host prefix per node of that Area that is no peer, and the site subnets the node reaches through that Area, which lie outside the Domain mesh CIDR. `via` names the border Nodes to send them through, each the `node_id` of a peer of the same pull: a node that is no border Node receives the border Nodes of its own Area, and a border Node those of the Area the route reaches.
+
+plexd decodes the block into `api.NodeStateSnapshot.Area`, an `*api.NodeStateArea` (see [API Types](../core/api-types.md#state)). A `null` block, and the key a control plane that predates Areas never writes, decode to nil: the Areas do not shape the node, and plexd behaves as it did before Areas. Unlike `hooks` and `signing_key`, `null` is a state here and not "keep what you hold": a pull with `"area": null` releases every Area route the node holds and stops its forwarding. The member is typed, as `peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds. The differ compares the block by presence, `id`, `border` and the routes in order, each route's `prefixes` and `via` in order, because the order of `via` is the order the node walks. A nil and an empty list compare equal, and a pull whose only change is the block runs the reconcile handlers (see [ComputeDiff](../core/reconciliation.md#computediff)).
+
+plexd keeps every prefix of a route on the allowed IPs of exactly one peer and routes each prefix outside the mesh prefix through the mesh interface, as it does for a routed subnet. It moves a route to another border Node once the path to its border Node has been dead for the Domain's [failure-detection time](#failure-detection-time), and back to an earlier one once that one's path has been alive for the same time. This section uses three terms. An **Area route** is an accepted entry of `routes`, keyed by its `area_id`. Its **via entries** are the entry's node IDs that name a peer of the pull, in their order. The **holder** is the via entry whose allowed IPs carry the route's prefixes; every other via entry is a standby. Every via entry is a [watched](#the-bridge-watch) peer, as a bridge of a shared subnet is.
+
+#### Accepting a route
+
+`setAreaRoutes` replaces the Area routes the manager holds with the accepted routes of a pull, under the manager's mutex. The [reconcile handler](#processing-order) calls it right after `setSharedSubnets` and before the updates, and it writes nothing to the device. It takes the routes in their order and skips a route by the first rule that applies, with the Warn `wireguard: area route not programmed` with `area_id` and `reason`:
+
+| Reason | The route |
+|---|---|
+| `duplicate` | An earlier route of the block, accepted or skipped, carries the same `area_id` |
+| `no_via` | No entry of `via` is left once the entries that are the `node_id` of no peer of the pull, and those that repeat an earlier one, are dropped. Of the entries left, the first 8, `api.MaxAreaRouteVia`, are kept; the cap counts after the drops, as for the bridges of a shared subnet |
+| `no_prefix` | [Accepting a prefix](#accepting-a-prefix) accepts no prefix of the route |
+
+A skipped route is no Area route, and the node holds none of its prefixes for it.
+
+#### Accepting a prefix
+
+The prefixes of a route that passed `duplicate` and `no_via` are checked in their order by `checkAreaPrefix`. A prefix is skipped by the first rule that applies, with the Warn `wireguard: area prefix not programmed` with `area_id`, `prefix`, as the pull carried it, and `reason`:
+
+| Reason | The prefix |
+|---|---|
+| `invalid` | Does not parse with `netip.ParsePrefix`, is not IPv4, or has host bits set, such as `""`, `fd00::/64` or `10.60.0.1/16` |
+| `wider_than_mesh` | Overlaps the [mesh prefix](#mesh-prefix) and is shorter than it, so it holds the whole mesh and more, such as `10.99.0.0/23` in the mesh `10.99.0.0/24`. `0.0.0.0/0` is wider than every mesh. With a zero mesh prefix the rule is not checked |
+| `inside_local_network` | Lies inside a local prefix, by the rule of [Routed subnets](#routed-subnets) |
+| `peer_address` | Is the host prefix of a peer of the pull. The device gives an equal prefix to the peer written last, and the contract keeps a peer's own address on that peer |
+| `duplicate` | Equals an accepted [shared subnet](#shared-subnets), an entry of a peer's `routed_subnets` that parses, or a prefix of the block accepted before it |
+
+A prefix inside the mesh prefix is accepted: the host prefix of a node of another Area and the address range of another Area are such prefixes. A range that holds a peer's address needs no rule, because the device matches the longest prefix and the peer's `/32` wins. A prefix enters the set the `duplicate` rule reads once it passes the rules, so an equal prefix of a later route is skipped, and a prefix skipped for any other reason leaves the set as it was. The manager keys each prefix by its canonical CIDR and keeps the accepted prefixes of a route sorted by address and then by prefix length.
+
+#### Picking the holder
+
+The holder of each accepted route is, by the first rule that applies:
+
+1. The holder the manager records for the `area_id`, when the route's via entries still list it.
+2. The first via entry whose peer is connected in its [dial state](#programmed-peers).
+3. The first via entry.
+
+Rule 1 keeps a holder at any position of `via`, so a pull that reorders `via` does not move the route. Only [the walk over via](#the-walk-over-via) moves it back to an earlier entry. A pull that no longer lists the holder moves the route at once, by rule 2 or 3.
+
+A route the manager did not hold logs `wireguard: area route assigned` at Info with `area_id`, the holder as `border`, `prefixes`, the number of accepted prefixes, and `via`, the number of via entries kept. A recorded holder that rule 2 or 3 replaces logs `wireguard: area route moved` at Info with `area_id`, `from`, `to` and `reason=pull`. A route the manager held that no accepted route names any more logs `wireguard: area route released` at Info with `area_id` and its last holder as `border`, after the routes and in `area_id` order. A kept holder logs nothing. A nil block and a block whose `routes` are empty release every route, and on a manager that holds none they log nothing.
+
+The call restarts the [watch window](#the-bridge-watch) of a via entry with a dial state that it makes a watched peer, one that was neither a bridge of a shared subnet nor a via entry before, and of the holder of a new route and the new holder of a moved one. A path is then judged against a window that started with the pull, and a first entry that never connects, picked while no entry was connected, keeps the route for one window.
+
+#### A peer's Area prefixes
+
+An Area prefix travels in `api.Peer.RoutedSubnets` of the peer that holds it, behind the shared subnets: every device write, the two rounds of [Writing the holders](#writing-the-holders) and the route sync already work on that list, and a second list per peer would repeat all three. [`routedSubnets`](#a-peer-s-routed-subnets) appends to a peer's own routed subnets and the shared subnets it holds the prefixes of every Area route it holds, sorted by address and then by prefix length as one group across the routes. A peer that holds a route therefore carries its mesh `/32`, its own routed subnets, its shared subnets and the route's prefixes, in that order, and every other via entry carries none of them.
+
+A pull that moves a holder, or moves a prefix from one route to another, writes the peer that gains the prefix before the peer that loses it, as for a shared subnet, so a failed write leaves the prefix on its old peer instead of on none. A peer whose write failed keeps its record and is written again on the next run, and a peer whose update or add failed is left out of the writes of that run. `MeshPeerStat.SharedSubnets` and with it the [handshake report](../core/heartbeat-service.md#handshake-reporter) name no Area prefix, so no report names the border Node a route is on: the log lines show it.
+
+#### The walk over via
+
+The [bridge watch](#the-bridge-watch) judges the path to every via entry with a dial state on each pass, with the evidence, the stimulus and the windows it applies to a bridge, and so with the [15-second floor](#the-15-second-floor) for an entry that holds no round-trip time. It also records how long each path has been alive without a break, `up`: a pass that finds the path alive starts the run when none runs, and a pass that does not ends it, as a restart of the entry's window does. So a peer that joins `via` again, or whose window a pull or a new failure-detection time restarted, takes a route back only once the passes after the restart found its path alive for the failure-detection time. After the shared subnets, `walkAreaRoutes` goes through the routes in `area_id` order. With `d` the failure-detection time held, `h` the holder and `i` its position in `via`, the first rule that applies decides:
+
+1. **Back.** An entry before `i` is alive with `up` of `d` or more: the route moves to the first such entry, with `reason=border_back`. The holder's own path does not matter.
+2. **Dead.** The path to `h` is dead for the time: its silence reached its window, and for a holder without a dial state the time since it became the holder reached `detectSilence(max(d, bridgeProbeFloor))`. The route moves to the first entry of `via` other than `h` whose path is alive, with `reason=border_dead`. When none is alive and `i` is above 0, it moves to the first entry, as the contract's "the first entry while none is" asks, also with `reason=border_dead`.
+3. **No live border Node.** None is alive and `i` is 0: the route stays, and the pass logs `wireguard: area route has no live border node` at Warn with `area_id`, the holder as `border`, `silent_for` and `window`, once until the holder changes or its path is alive again.
+
+A holder whose path is alive, and one that is not dead for the time yet, keeps the route unless rule 1 applies. The walk differs from the failover of a shared subnet in its pick: a route goes to the first live entry of `via` and back to an earlier entry once that one has been alive for `d`, where a shared subnet stays on its holder.
+
+`moveAreaRoute` moves a route. It first writes the target with the route's prefixes added to the routed subnets it was last written with, in the order of [A peer's Area prefixes](#a-peer-s-area-prefixes), and an empty endpoint. That write moves the prefixes on the device off whichever peer had them. It then writes every other peer the manager tracks whose record lists one of the prefixes without them, in node ID order, and records each that way whatever the write returns. A successful move logs `wireguard: area route moved` at Info with `area_id`, `from`, `to`, `reason`, `silent_for`, how long the old holder's path was silent, and `window`, the window it was judged against.
+
+- A failed write of the target logs `wireguard: area route move failed` at Warn with `area_id`, `from`, `to` and `error`, changes nothing, and returns `wireguard: move area route <area_id> to peer <node id>: <cause>`, which the pass joins into its error. The next pass tries again.
+- A failed write of another peer logs the same line, records the peer without the prefixes, because the first write took them off it on the device, and the move stands.
+- A target without a dial state, a first entry whose add failed, which rule 2 can pick while no entry is alive, becomes the holder without a write. The peer that carries the prefixes keeps them until the next run of the reconcile handler writes the target.
+
+The routes on the mesh interface do not change in a move while the old holder's record lists the prefixes, because the union of the routed subnets stays the same.
+
+At the default 15 s, with a pass every second, both windows are 14 s (see [Watch windows](#watch-windows)), so a node leaves a dead border Node 14 to 15 s after its last packet. A border Node that comes back takes its route back once its path has been alive for 15 s without a break. A node that holds no failure-detection time, or does not run endpoint selection (see [When a node moves no subnet on its own](#when-a-node-moves-no-subnet-on-its-own)), walks nothing and keeps each route on its holder until a pull moves it.
+
+#### Routes on the mesh interface
+
+`syncPeerRoutes` routes the union of the routed subnets of the peers last written through the mesh interface, less every subnet the mesh prefix contains (`wantedPeerRoutes`, see [Routed subnets](#routed-subnets)). The interface address carries the mesh prefix, so the operating system routes the whole mesh into the mesh interface already. A site subnet of an Area route lies outside the mesh and gets its route like a routed subnet. A host prefix or an Area range inside the mesh gets none: a Domain of some thousand nodes without Area ranges would otherwise add that many routes. No routed or shared subnet is affected, because none overlaps the mesh. A route is released with the last record that lists its prefix, so releasing an Area route removes the route of each of its site subnets in the same run.
+
+#### Forwarding on a border Node
+
+```go
+type TransitRules interface {
+    SetTransit(iface string, mode policy.TransitMode) error
+}
+
+func NewAreaForwarder(flag TransitFlag, rules TransitRules, iface, policyIface string, declared bool, logger *slog.Logger) *AreaForwarder
+func (f *AreaForwarder) Apply(area *api.NodeStateArea) error
+func (f *AreaForwarder) Close() error
+func AreaForwardingReconcileHandler(f *AreaForwarder) reconcile.ReconcileHandler
+```
+
+The contract asks an active border Node to forward what arrives on the mesh interface from one peer and leaves through it to another, with the source address unchanged and without applying its own compiled ruleset, and every other node that applies Areas to forward nothing between peers. `bridge.AreaForwarder` (`internal/bridge/area_forwarding.go`) does that on Linux from the `area` block of each pull. It drives two seams: the forwarding switch of the mesh interface, `bridge.TransitFlag`, which `NetlinkRouteController` implements (see [TransitFlag](../bridge/netlink-route-controller.md#transitflag)), and the transit rule of the policy backend through `Enforcer.SetTransit`, which the nftables backend renders (see [Transit Rules](./nftables-firewall.md#transit-rules)). The WireGuard manager learns nothing about forwarding.
+
+`Apply` brings the node into one of three states and makes no call in the state it is in already:
+
+| Pull | State | Calls, in order |
+|---|---|---|
+| `area` is nil | As before Areas: the compiled rules decide | `RestoreTransit(iface)`, then `SetTransit(policyIface, TransitUnset)` |
+| `border` is true and the forwarder was declared | Acting border Node | `SetTransit(policyIface, TransitForward)`, then `RaiseTransit(iface)` |
+| Any other block | Applies Areas, no border Node | `RestoreTransit(iface)`, then `SetTransit(policyIface, TransitBlock)` |
+
+A forwarder starts in the first state, so a node whose pulls carry no `area` block makes no call. On the way into the forward state the rule goes first, so the kernel never forwards under the compiled rules alone. `declared` is whether the heartbeat declares `area_forwarding`. A pull with `border: true` on a forwarder that was not declared makes no border Node: the forwarder takes the third state and logs `area forwarding requested but not declared` at Warn with `interface` and `area_id`, once per run of such pulls; a pull without `border: true` ends the run.
+
+A failed step is returned as `area forwarding: raise forwarding: <cause>`, `area forwarding: restore forwarding: <cause>` or `area forwarding: set transit rules: <cause>`, and the state is not recorded. The reconciler applies the snapshot again after a failed handler, so the next cycle makes the same calls. The steps that succeeded are not undone, so until an `Apply` succeeds, every `Apply` makes the calls of the state it asks for, also when a pull goes back to the state recorded before the failure, and such a repair logs no change of state. Each step is safe to repeat: `SetTransit` makes no call for the mode held, `RaiseTransit` writes only a switch at `0`, and `RestoreTransit` writes only after a raise of its own. A failed `SetTransit(TransitForward)` skips the raise. A failed `RestoreTransit` does not skip the rule after it: a node that cannot lower its switch still stops forwarding under the transit drop, or under its rules for a nil block, and the errors of both steps are joined.
+
+Entering the forward state logs `area forwarding enabled` at Info with `interface` and `area_id`, and leaving it logs `area forwarding disabled` at Info with `interface` and the `area_id` the forward state was entered with. The lines carry `component=area`. `Close` puts the switch back with `RestoreTransit` and closes the forwarder, so an `Apply` after it, from a cycle the reconciler runs while plexd shuts down, makes no call. It leaves the transit rules to `Enforcer.Teardown`, which removes the chains, and logs `area forwarding disabled` when it leaves the forward state. A failed restore is returned as `area forwarding: restore forwarding: <cause>`; the forwarder is closed all the same, and a second `Close` tries the restore again.
+
+`AreaForwardingReconcileHandler` hands the `area` block of the desired snapshot to `Apply` and returns its error; a nil snapshot does nothing. `plexd up` builds the forwarder on Linux when the WireGuard interface came up, over the route controller, which `newAreaForwardingFlag` returns, and the Enforcer. `iface` is the mesh interface whose switch the forwarder drives, and `policyIface` the interface the Enforcer builds its rules for, which on Linux is the same interface. macOS and Windows have no `TransitFlag`, so `newAreaForwardingFlag` returns nil there and no forwarder is built. `plexd up` registers the handler directly after the WireGuard reconcile handler, so the peers and their routes are written first, and calls `Close` in the shutdown sequence before the bridge manager's and the firewall's teardown, so the switch drops before the rules go. The [restore of the stored state](../core/reconciliation.md#the-restore-at-start) and the [withdrawal](../core/reconciliation.md#withdrawal) reach the handler through the reconciler: a restore applies the stored block, and a withdrawal applies a snapshot without one, which puts the node back into its state before Areas.
+
+On a border Node the switch and the transit accept forward a packet between two peers with its source unchanged, whatever its source and destination addresses are, also when one of them lies in a site subnet. The sender's ruleset applies on the way out and the destination's on the way in, so the destination judges the original sender. Measured on Linux 6.8 with kernel WireGuard in three network namespaces on 2026-11-28, `net.ipv4.conf.<interface>.forwarding=1` alone, with `net.ipv4.conf.all.forwarding=0`, forwards between two peers of one WireGuard interface with the source unchanged, and writing `0` stops it at once. The kernel then sends an ICMP redirect to both ends of every forwarded flow while `send_redirects` is 1 on `all` or on the interface, and the transit drop in the output chain stops them. Kernel WireGuard turns both off whenever the device comes up, so that takes a later write; the systemd e2e suite makes one to prove the drop. On a bridge, whose setup raised the switch for bridge mode already, the raise and the restore write nothing, so bridge mode keeps forwarding, and the transit drop keeps a bridge that is no border Node from forwarding between peers.
+
+#### Declaring the features
+
+The control plane shapes a node's peers by its Area only while the node's latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding`. `plexd up` computes the [heartbeat's](../core/heartbeat-service.md#request-payload) `features` once per run, after WireGuard setup, in this order:
+
+1. `mesh_readdress`, as before (see [Mesh address changes](#mesh-address-changes)).
+2. `area_routes`, when the WireGuard interface came up and `CanRouteAreas` holds: the mesh IP is IPv4 and the manager has a `PeerRouter`, which `plexd up` sets on Linux, macOS and Windows. The contract lets only an agent that routes the prefixes outside the mesh CIDR declare it. A node whose interface carries the host `/32` fallback declares it as well, although it declares no `mesh_readdress`.
+3. `area_forwarding`, when `area_routes` is declared, `wireguard.area_forwarding` is not `false`, the platform has a forwarding switch, and `ProbeTransit` of `wireguard.interface_name` returns nil: the sysctl file `/proc/sys/net/ipv4/conf/<interface>/forwarding` opens for writing.
+
+A Linux node that can do all three therefore sends `["mesh_readdress","area_routes","area_forwarding"]`. Two Info lines say why a Linux node does not declare `area_forwarding`: `area forwarding disabled by wireguard.area_forwarding`, when the key is `false`, and `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`, with `error`, when the probe fails, as in a container with `CAP_NET_ADMIN` and a read-only `/proc/sys`. macOS and Windows declare `area_routes` and no `area_forwarding`, and log nothing. The list stays fixed for the run, so a change of the key takes a restart.
+
+#### Cost of the Area routes
+
+- A pull that changes a holder writes each peer whose list changed once, and each write carries every prefix of that peer. An Area without an address range delivers one host prefix per node, so the write of a border Node's peer grows with the size of the other Areas.
+- A via entry is a watched peer and costs what a watched bridge costs: one datagram and its answer per pass (see [Cost of the watch](#cost-of-the-watch)). Every node of an Area watches the border Nodes of its routes, so a border Node receives the stimulus of each such node on every pass.
+- A prefix inside the mesh adds no route; a site subnet adds one.
+- Each flow a border Node forwards costs one connection tracking entry, as a flow a bridge forwards does.
+
+#### Limits of the Area routes
+
+- IPv4 only: a peer's mesh address must be IPv4, so an IPv6 prefix, a `/128` included, is skipped as `invalid`.
+- The holder lives in memory only. A restarted plexd starts every route on its first via entry again, since no peer is connected right after the start, and the walk moves it on from there.
+- The walk heals the loss of a border Node, which every peer of that node notices in the same window. A single dead tunnel to a border Node that other nodes still reach is not healed, because the two ends of a crossing would then pick different border Nodes.
+- Between Areas a site subnet follows the control plane's plan with the node's next pull, and no node walks an order of bridges across Areas.
+- A change of an Area, an assignment, a border mark or a declared feature reaches a node with its next pull, within one reconcile interval, and until both nodes of a pair have pulled, traffic between them can fail. No event announces it.
+- `GET /v1/peers`, `plexd peers` and the handshake report do not name the border Node a route is on. The log lines do.
+- No configuration key keeps a node from declaring `area_routes`: a node that does not follow its Area meshes with the whole Domain, which the control plane handles per node.
+- Only Linux forwards. macOS has one host-wide forwarding switch, and its pf cannot name the leaving interface on an inbound rule; whether Windows forwards a packet back out of the Wintun adapter it arrived on was not measured. A marked macOS or Windows Node follows its Area as an ordinary node and reads `inactive` in `plexctl node list`. Neither gets a transit rule, so what a macOS or Windows bridge forwards between peers stays with its compiled rules, as before Areas.
+- With `policy.enabled: false` plexd installs no rule, so the host's own firewall decides what a border Node forwards, and the ICMP redirects of its forwarded flows are not dropped.
+- A plexd that is killed leaves a raised switch on the mesh interface. The next run reads `1`, cannot tell it from a switch the host or bridge mode raised, never lowers it, and its rules decide what is forwarded.
+- The [clamp of forwarded TCP](#forwarded-tcp) covers both directions of the mesh interface, so a connection a border Node forwards between two peers is clamped as well.
+- A connection a border Node forwards is not logged, because no rule with `log: true` admits it: the transit accept passes it ahead of the rules (see [Connection logging](./network-policy.md#connection-logging)).
+- The drop counts of the [policy status report](./network-policy.md#policy-status-report) stay those of the default deny: they leave the transit drops out.
+
+#### Rollout and rollback
+
+Nothing has to be configured. A node that runs this release declares `area_routes` with its first heartbeat. In a Domain with Areas its next pull lists the nodes of its Area alone and carries the routes, so cross-Area traffic of a Domain that already has Areas moves onto the border Nodes as its nodes are upgraded. An Area whose marked border Nodes still run an earlier release has no active border Node, and a node of that Area that upgrades first loses the other Areas until one of its border Nodes follows. Upgrade the border Nodes first.
+
+Rolling plexd back to an earlier release restores the full mesh with the next pull after its first heartbeat, which declares no Area feature. A control plane that predates the heartbeat's `features` member refuses every heartbeat that carries it (see [Upgrade order](../core/heartbeat-service.md#upgrade-order)), and a node with the host `/32` fallback, which declared nothing before, declares `area_routes` now, so upgrade the control plane first.
+
+#### Area route log lines
+
+The lines of the WireGuard manager carry `component=wireguard`, and those of the forwarder `component=area`.
+
+| Level | Message | Keys |
+|-------|---------|------|
+| `Warn` | `wireguard: area route not programmed` | `area_id`, `reason` (`duplicate`, `no_via` or `no_prefix`). Logged by `setAreaRoutes` for each route it skips, whenever the reconcile handler runs. See [Accepting a route](#accepting-a-route) |
+| `Warn` | `wireguard: area prefix not programmed` | `area_id`, `prefix` (as the pull carried it), `reason` (`invalid`, `wider_than_mesh`, `inside_local_network`, `peer_address` or `duplicate`). See [Accepting a prefix](#accepting-a-prefix) |
+| `Info` | `wireguard: area route assigned` | `area_id`, `border` (the holder), `prefixes` (the number of accepted prefixes), `via` (the number of via entries kept). Logged by `setAreaRoutes` for a route it did not hold |
+| `Info` | `wireguard: area route moved` | `area_id`, `from` (the old holder), `to` (the new holder), `reason`: `pull` when a pull no longer listed the holder, logged by `setAreaRoutes`; `border_dead` or `border_back` when [the walk over via](#the-walk-over-via) moved the route, logged with `silent_for` (how long the old holder's path was silent, such as `14s`) and `window` (the window it was judged against, such as `14s`) |
+| `Info` | `wireguard: area route released` | `area_id`, `border` (the last holder). Logged by `setAreaRoutes` for a route no accepted route names any more, and for every route a nil block releases |
+| `Warn` | `wireguard: area route has no live border node` | `area_id`, `border` (the holder, the first via entry), `silent_for`, `window`. Logged by the walk once until the holder changes or its path is alive again |
+| `Warn` | `wireguard: area route move failed` | `area_id`, `from`, `to`, `error`. Logged by the walk when the write of the new holder, or of another peer after it, fails |
+| `Info` | `area forwarding enabled` | `interface`, `area_id`. Logged by the forwarder when the node becomes an acting border Node |
+| `Info` | `area forwarding disabled` | `interface`, `area_id` (the Area the forward state was entered with). Logged by the forwarder when the node stops being an acting border Node, by a pull or by `Close` |
+| `Warn` | `area forwarding requested but not declared` | `interface`, `area_id`. Logged by the forwarder once per run of pulls with `border: true` on a node that did not declare `area_forwarding` |
+| `Info` | `area forwarding disabled by wireguard.area_forwarding` | none. Logged by `plexd up` on Linux when the key is `false` |
+| `Info` | `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written` | `error`. Logged by `plexd up` on Linux when `ProbeTransit` fails |
+
+See [Traffic to another Area does not arrive](../../guide/troubleshooting.md#traffic-to-another-area-does-not-arrive) for what each line asks an operator to check.
+
+#### Tests of the Area routes
+
+`area_test.go` drives the assignment, the validation, the holder rules, the writes, the routes and the walk on the fake clock and the fake probe of the endpoint selection tests; `go test ./internal/wireguard/ -run 'Area'` runs them. `TestAreaRouteIntegration_DeadBorderMovesTheRouteAndBack` (`area_integration_test.go`) runs a node N and the two border Nodes A and B of its Area on wireguard-go in one process, as the shared subnet integration test builds them, with a failure-detection time of 5 s and one route, `10.61.0.0/16`, via A then B. It reads no move over 20 idle seconds and a packet to `10.61.0.9` on A's tun, removes N from A's device and reads the move to B with `reason=border_dead` and the next packet on B's tun, then adds N to A's device again and reads the move back to A with `reason=border_back` and the next packet on A's tun. It runs in `Run unit tests` on Linux, macOS and Windows. `area_forwarding_test.go` covers the calls of the forwarder over fakes, and `TestAreaForwarding_Real` the real kernel in the privileged Linux step of the [CI Workflow](../development/ci-workflow.md). The Docker suite's phase `12i` checks the routes against meshpeer, a kernel WireGuard peer (see [Docker E2E Test](../development/docker-e2e-test.md#phase-8-cont-area-routes)), and the systemd suite forwards between two peers of its bridge (see [Systemd E2E Test](../development/systemd-e2e-test.md#_19-forwarding-between-areas-on-a-border-node)).
+
 ### Registration
 
 ```go
@@ -1520,6 +1730,8 @@ r.RegisterHandler(wireguard.ReconcileHandler(mgr, psks))
 Without edge PSKs, pass a nil `EdgePSKLookup` interface value, as `plexd up` does. A nil `*EdgePSKs` stored in the interface is not nil to the handler, and its `Lookup` panics.
 
 `plexd up` calls `mgr.SetLocalPrefixes` in step 5a-2, before the handler first runs and before endpoint selection starts in step 17b, with a function that returns `nat.EligiblePrefixes` over `nat.SystemInterfaces()` and passes a read error through. Without that call the handler orders every candidate as off-link and skips no routed subnet as `inside_local_network`, and no change of the local networks starts a [direct retry](#direct-retry). It calls `mgr.SetPeerRouter` with the route controller before that, right after `Setup` (see [Routed subnets](#routed-subnets)).
+
+On Linux `plexd up` registers `bridge.AreaForwardingReconcileHandler` directly after this handler, on the same condition (see [Forwarding on a border Node](#forwarding-on-a-border-node)).
 
 The agent registers this handler **only when WireGuard `Setup` succeeded**. On hosts without a programmable WireGuard stack the interface fails to come up, the agent continues without WireGuard, and the peer reconcile handler is skipped — a handler that failed every cycle would hold the reconciler snapshot back and prevent convergence (for example, the policy fingerprint short-circuit could never hold).
 
@@ -1856,7 +2068,7 @@ endpoint on the device.
 
 ### Graceful Shutdown
 
-Call `Teardown()` on context cancellation to remove the [clamp of forwarded TCP](#forwarded-tcp) when one is programmed, then the peer routes and the WireGuard interface:
+Call `Teardown()` on context cancellation to remove the [clamp of forwarded TCP](#forwarded-tcp) when one is programmed, then the peer routes and the WireGuard interface. `plexd up` closes the [Area forwarder](#forwarding-on-a-border-node) earlier, before the bridge and the firewall teardowns:
 
 ```go
 <-ctx.Done()

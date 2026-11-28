@@ -154,13 +154,39 @@ type DropCounter interface {
 }
 ```
 
-`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install.
+`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, and a backend leaves the drops of its [transit rules](#transitcontroller) out, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install.
 
 | Platform | Backend | Counts |
 |---|---|---|
-| Linux | `NftablesController` | The counters of every rule ending in a drop verdict in the input, forward and output chain; see [DropCounts](./nftables-firewall.md#dropcounts) |
+| Linux | `NftablesController` | The counters of every rule ending in a drop verdict in the input, forward and output chain, the transit rules left out; see [DropCounts](./nftables-firewall.md#dropcounts) |
 | macOS | `PFController` | The packets and bytes `pfctl -a com.apple/plexd -sl` prints for the label `plexd-default-deny`, which every `block` line carries; see [Drop counters](./pf-wfp-firewall.md#drop-counters) |
 | Windows | `WFPController` | Does not implement `DropCounter`: WFP keeps no per-filter counters, and its drop events carry no byte count. A Windows node reports no drops; see [Drop counters on Windows](./pf-wfp-firewall.md#drop-counters-on-windows) |
+
+### TransitController
+
+A backend that can decide, ahead of the rules, what arrives on an interface and leaves through it also implements `TransitController`. On the mesh interface that is a packet one peer sends to another through this node, which a border Node of an Area forwards and every other node that applies Areas does not (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
+
+```go
+type TransitMode int
+
+const (
+    TransitUnset   TransitMode = iota // as before Areas: the rules decide
+    TransitForward                    // pass mesh to mesh ahead of the rules
+    TransitBlock                      // drop mesh to mesh ahead of the rules
+)
+
+type TransitController interface {
+    SetTransit(iface string, mode TransitMode) // takes effect with the next ApplyRules
+}
+```
+
+`SetTransit` only records the mode of an interface, and the chains change with the next `ApplyRules`, which [`Enforcer.SetTransit`](#settransit) runs right after. The zero value, `TransitUnset`, renders the chains as a plexd before Areas did.
+
+| Platform | Backend | Transit rules |
+|---|---|---|
+| Linux | `NftablesController` | The accept or the drop in the forward chain and the drop of ICMP redirects in the output chain, behind the guard; see [Transit Rules](./nftables-firewall.md#transit-rules) |
+| macOS | `PFController` | Does not implement `TransitController`; see [What the rules govern](./pf-wfp-firewall.md#what-the-rules-govern) |
+| Windows | `WFPController` | Does not implement `TransitController` either |
 
 ## PolicyEngine
 
@@ -226,6 +252,7 @@ func NewEnforcer(
 | `ApplyFirewallRules` | `(policy *api.PolicySnapshot, iface string) (bool, error)`   | Builds and applies rules; no-op when disabled or nil firewall. A `nil` policy yields the default-deny-only ruleset. The `bool` reports whether the ruleset actually reached the kernel. On success it records `policy` as the ruleset the backend holds |
 | `Sync`              | `(desired *api.PolicySnapshot, iface string)`                 | Brings the firewall to the policy block of a pull and records the outcome; see [Sync](#sync) |
 | `Withdraw`          | `(iface string) error`                                        | Installs the default deny alone and forgets every pull's block, for a node whose desired state passed its maximum age; see [Withdraw](#withdraw) |
+| `SetTransit`        | `(iface string, mode TransitMode) error`                      | Sets what the firewall does, ahead of the rules, with a packet that arrives on `iface` and leaves through it, and applies the installed ruleset again; see [SetTransit](#settransit) |
 | `Status`            | `() Status`                                                   | A deep copy of the Enforcer's record; the zero `Status` before the first `Sync`; see [Status and Changed](#status-and-changed) |
 | `Changed`           | `() <-chan struct{}`                                          | A channel of capacity 1 that `Sync` signals when the reported state moves |
 | `DropCounts`        | `() (packets, bytes uint64, ok bool)`                         | What the installed ruleset's default deny dropped since it was installed; see [DropCounts](#dropcounts) |
@@ -238,7 +265,7 @@ The `bool` exists so callers cannot log an enforcement that never happened: both
 
 Before the backend gets the rules, `ApplyFirewallRules` tags the logged ones and moves them ahead of the others; see [Log tags and rule order](#log-tags-and-rule-order).
 
-`Sync`, `Withdraw`, `ApplyFirewallRules`, `Teardown` and `DropCounts` hold one lock across their backend calls, so the record always describes what the backend holds, and `Status` reads it under the same lock.
+`Sync`, `Withdraw`, `ApplyFirewallRules`, `SetTransit`, `Teardown` and `DropCounts` hold one lock across their backend calls, so the record always describes what the backend holds, and `Status` reads it under the same lock.
 
 `AdmitsTCPDial` and `AdmitsUDPDial` enforce nothing: the kernel does. They answer from the rule list of the last apply the backend accepted, which `ApplyFirewallRules` keeps beside the policy it records, so a refused apply leaves the answer of the ruleset still in force, and a pull that `Sync` adopts without a kernel call carries the same fingerprint and so the same rules. `AdmitsTCPDial` returns `admitted` when one `allow` rule matches `ConnEvent{Src: src, Dst: dst.Addr(), Protocol: tcp, DstPort: dst.Port()}`, and `AdmitsUDPDial` when one matches the same event with `Protocol: udp`, as the connection logger matches an event. A `tcp` rule therefore admits no UDP dial and a `udp` rule no TCP dial, and a rule for every protocol, which a policy rule with protocol `any` compiles to, admits both. The default deny alone, which the startup baseline and a pull with `policy: null` install, admits nothing. `enforced` is false, and `admitted` true, while enforcement is disabled, no backend exists, no ruleset is installed, or the Enforcer is closed. The two share one unexported helper. The bridge's ingress manager asks `AdmitsTCPDial` after a dial to the target of a `tcp` ingress rule failed, and `AdmitsUDPDial` after a send to the target of a `udp` rule failed, to report the dial as `policy_denied` (see [Rule Entries](../bridge/public-ingress.md#rule-entries)).
 
@@ -283,6 +310,23 @@ func (e *Enforcer) Withdraw(iface string) error
 The reconciler calls `Withdraw` through its withdraw handler when the node's last successful pull grows older than the maximum age the control plane set with `state_freshness` (see [Withdrawal](../core/reconciliation.md#withdrawal)). It installs the default deny alone, as `ApplyFirewallRules(nil, iface)` does, then resets `Status` to the zero `Status`, the state before the first `Sync`, forgets the last failure it logged, so the next one logs at Error again, and logs `policy ruleset withdrawn` at Info. With enforcement disabled or no backend it calls no backend and resets `Status` all the same. A backend error is returned as `policy: withdraw: policy: enforce: ...` and leaves the ruleset and `Status` as they were; the reconciler keeps the withdrawal pending and calls `Withdraw` again on every cycle whose pull fails. A closed Enforcer returns nil and touches nothing.
 
 After a withdrawal `Synced` is false, so the status reporter sends nothing (see [When a report is sent](#when-a-report-is-sent)) and no report claims an applied ruleset, and `GET /v1/policies` answers as before the first pull. `Withdraw` signals no `Changed`. The next pull's `Sync` is a first one: it sets `Synced`, signals `Changed`, and applies the pull's block over the default deny. A pull with `policy: null` finds the default deny installed and is recorded as applied with no kernel call.
+
+The default deny that `Withdraw` installs keeps the transit rules of the mode the Enforcer holds (see [SetTransit](#settransit)), and the withdrawal then hands the reconcile handlers a snapshot without an `area` block, whose handler sets the mode back to `TransitUnset`.
+
+### SetTransit
+
+```go
+func (e *Enforcer) SetTransit(iface string, mode TransitMode) error
+```
+
+The [Area forwarder](./wireguard.md#forwarding-on-a-border-node) calls `SetTransit` to set what the firewall does, ahead of the rules, with a packet that arrives on `iface` and leaves through it: a packet one mesh peer sends to another through this node. `iface` is the interface the rules are built for, the one `Sync`, `ApplyFirewallRules` and `Withdraw` take.
+
+1. A closed Enforcer and the mode it already holds for `iface` return nil and touch nothing.
+2. With enforcement disabled (`policy.enabled: false`), without a firewall backend, or with a backend that is no [`TransitController`](#transitcontroller), it records the mode and returns nil without a backend call: plexd installs no rule there that could carry it.
+3. Otherwise it hands the mode to the backend's `SetTransit` and, when a ruleset is installed, applies that ruleset again, so the kernel holds the mode when `SetTransit` returns. Without an installed ruleset the next apply carries it.
+4. A failed apply hands the backend the old mode back, leaves the mode the Enforcer holds as it was and returns `policy: transit: <cause>`, so the next call with the new mode applies again. The chains stay as they were, because every backend replaces a chain whole or leaves it.
+
+The backend keeps the mode, so every later `Sync`, `ApplyFirewallRules` and `Withdraw` keeps the transit rules of the mode held. The apply `SetTransit` runs is an install like any other, which restarts the drop counts, and it changes nothing that `Status` reports.
 
 ### Status and Changed
 
@@ -330,6 +374,7 @@ The read holds the Enforcer's lock, so the counts always belong to the install i
 | `Preflight`         | `policy: preflight: `|
 | `ApplyFirewallRules`| `policy: enforce: `  |
 | `Withdraw`          | `policy: withdraw: ` |
+| `SetTransit`        | `policy: transit: `  |
 | `Teardown`          | `policy: teardown: ` |
 
 A ruleset the engine refuses to translate is additionally wrapped in the sentinel `ErrInvalidRuleset`, so callers can distinguish a permanently broken revision (`errors.Is(err, policy.ErrInvalidRuleset)`) from a transient netlink failure. The backend is never touched in that case — the previously installed chain stays in place. `Sync` records both kinds as a rejection and uses the sentinel only to choose its Error line.
@@ -414,6 +459,7 @@ dispatcher.Register(api.EventPolicyUpdated, policy.HandlePolicyUpdated(reconcile
 - Policy changes are signalled by the control plane via the `policy_updated` SSE event, which triggers a reconcile; the merged policy itself is pulled in the `NodeStateSnapshot` envelope.
 - Filtering operates at **L3/L4** (CIDR, port, protocol) on the mesh interface: an nftables input chain, forward chain and output chain on `plexd0` on Linux, pf rules on the kernel's `utunN` on macOS, WFP filters on the Wintun adapter on Windows.
 - On all three platforms the rules govern mesh traffic addressed to the node itself, the mesh traffic it forwards, and what the node's own sockets send over the mesh. A node therefore rejects unsolicited mesh traffic to its own addresses until a rule allows it, and it drops what it sends to a mesh address until a rule allows that too; see [What the rules govern](./pf-wfp-firewall.md#what-the-rules-govern). On Linux the replies to a connection the node, or a host behind it, opened pass through connection tracking without a rule of their own, and so do the replies the node sends to a connection the policy let in; see [Connection Tracking](./nftables-firewall.md#connection-tracking). On macOS only TCP keeps state: the node's own TCP connections keep their replies, and the replies to what a rule lets in leave through stateless mirror lines. On Windows those replies leave through the ALE flow the inbound accept authorized.
+- On Linux a border Node of an Area forwards a packet that arrives on the mesh interface from one peer and leaves through it to another ahead of its own ruleset, with the source unchanged: its [transit accept](./nftables-firewall.md#transit-rules) passes the packet before any policy rule or the default deny sees it. The sender's ruleset applies on the way out and the destination's on the way in, so the destination's ruleset judges the original sender, not the border Node. Every other Linux node that applies Areas drops such a packet ahead of its ruleset. The drop counts stay those of the default deny, because the transit drops are not counted. macOS and Windows render no transit rule (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
 - What the node forwards into the mesh is not filtered on its way out: traffic from a user-access client, a site-to-site peer or a host behind a bridge, and on Linux a container or Pod masqueraded onto the node's mesh address. On Linux the output chain also lets out unfiltered what leaves the mesh interface from a source that is not one of its addresses, such as a Pod's packet IPVS sends to a Service endpoint behind the mesh; see [Connection Tracking](./nftables-firewall.md#connection-tracking).
 - plexd's relay liveness probe, UDP to port 9 (`RelayProbePort`), leaves the mesh interface without a rule on every platform; see [Relay liveness probe](./wireguard.md#relay-liveness-probe). Its round-trip probe, UDP to port 7911 (`RTTProbePort`), passes the mesh interface without a rule in both directions on every platform, what the node sends and what arrives for it, but never what it forwards; see [Round-trip probe](./wireguard.md#round-trip-probe).
 - A rule with `log: true` makes plexd log each connection it allows, at a bounded rate, on Linux, macOS and Windows; Windows does not log the connections it forwards; see [Connection logging](#connection-logging).
@@ -594,7 +640,7 @@ An error that arrives once the reporter's context is done is the shutdown itself
 
 ### Drop counters
 
-Linux and macOS send `drops`. Windows never does: WFP keeps no per-filter counters and its drop events carry no byte count, so the contract's required `bytes` could not be filled. [DropCounter](#dropcounter) lists what each backend counts. On every platform `drops` is left out while enforcement is disabled or unavailable and while nothing is installed.
+Linux and macOS send `drops`. Windows never does: WFP keeps no per-filter counters and its drop events carry no byte count, so the contract's required `bytes` could not be filled. [DropCounter](#dropcounter) lists what each backend counts. `drops` is what the default deny dropped: the transit drops of a Linux node that applies Areas are left out, because neither belongs to the policy (see [Transit Rules](./nftables-firewall.md#transit-rules)). On every platform `drops` is left out while enforcement is disabled or unavailable and while nothing is installed.
 
 The counters start from 0 at every install, and the control plane reads a value below the previous one as a restart of the count. Within one install a failed read sends the counts read last; see [DropCounts](#dropcounts).
 

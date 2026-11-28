@@ -43,6 +43,11 @@ type HeartbeatRequest struct {
 }
 
 const FeatureMeshReaddress = "mesh_readdress"
+
+const (
+    FeatureAreaRoutes     = "area_routes"
+    FeatureAreaForwarding = "area_forwarding"
+)
 ```
 
 `NATSummary` is always a non-nil map so it marshals as a JSON object: `{}`
@@ -51,17 +56,37 @@ before NAT discovery has a result, otherwise `{"endpoint", "nat_type"}`. A
 
 `Features` lists the features the node declares. A nil or empty list leaves the
 member off, so a node that declares nothing sends the four members a control
-plane that predates `features` accepts. `plexd up`'s builder,
-`buildHeartbeatRequest(checksum, version, natInfo, features)`, declares
-`["mesh_readdress"]` (`api.FeatureMeshReaddress`) when the WireGuard interface
-came up and `wgMgr.CanReaddress()` is true, and nothing otherwise. The value is
-fixed for the run. The control plane moves a node to another mesh address only
-while its latest heartbeat declared `mesh_readdress`, and the node follows the
-`mesh_ip` of its next pull (see
-[Mesh address changes](../networking/wireguard.md#mesh-address-changes)). A
-node whose interface did not come up, whose controller cannot replace an
-address, or whose interface carries the host `/32` fallback declares nothing
-and is never moved.
+plane that predates `features` accepts. `plexd up` computes the list once per
+run, after WireGuard setup, and its builder,
+`buildHeartbeatRequest(checksum, version, natInfo, features)`, sends it on every
+heartbeat. The list holds, in this order:
+
+1. `mesh_readdress` (`api.FeatureMeshReaddress`), when the WireGuard interface
+   came up and `wgMgr.CanReaddress()` is true. The control plane moves a node
+   to another mesh address only while its latest heartbeat declared it, and the
+   node follows the `mesh_ip` of its next pull (see
+   [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). A
+   node whose interface did not come up, whose controller cannot replace an
+   address, or whose interface carries the host `/32` fallback does not declare
+   it and is never moved.
+2. `area_routes` (`api.FeatureAreaRoutes`), when the WireGuard interface came
+   up and `wgMgr.CanRouteAreas()` is true: the mesh IP is IPv4 and the manager
+   has the route controller as its peer router, on Linux, macOS and Windows. A
+   node with the host `/32` fallback declares it too. The control plane shapes
+   a node's peers by its Area only while its latest heartbeat declared it.
+3. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
+   `area_routes` is declared, `wireguard.area_forwarding` is not `false`, and
+   `ProbeTransit` finds the forwarding switch of the mesh interface writable.
+   The control plane counts a marked border Node active only while it declared
+   both. A Linux node that declares `area_routes` without it logs
+   `area forwarding disabled by wireguard.area_forwarding` or
+   `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`
+   at Info; macOS and Windows log nothing.
+
+A node that can do all three sends `["mesh_readdress","area_routes","area_forwarding"]`,
+and one whose WireGuard interface did not come up sends no `features` member.
+The list is fixed for the run. See
+[Declaring the features](../networking/wireguard.md#declaring-the-features).
 
 ## Response Handling
 
@@ -240,7 +265,7 @@ A pair measures each other only when both nodes run a plexd with the probe. A pe
 
 No plexd release through v0.38.0 sends `shared_subnets` either, and a control plane that predates the member refuses a report that carries it with `400 malformed_handshake_report`, as an unknown member, and records nothing of that report. The reporter has no fallback for it either, as it has none for `rtt_microseconds`, and needs none: it sends the member only for a subnet a pull named in `shared_subnets`, which such a control plane never does. During a rolling deploy of a control plane that gains the member, a report with the member can reach a replica that refuses it. The reporter logs `agent: handshake report: send failed` for that tick, and the next tick builds a fresh report. A node on v0.38.0 or older beside upgraded nodes reports no `shared_subnets` and routes each shared subnet through its carrier.
 
-The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares `mesh_readdress` with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates features](#a-control-plane-that-predates-features)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because it cannot follow a move, sends no `features` member and is not affected. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
+The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates features](#a-control-plane-that-predates-features)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member and is not affected. A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
 
 ### Logging
 

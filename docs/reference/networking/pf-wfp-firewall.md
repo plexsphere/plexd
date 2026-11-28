@@ -25,6 +25,8 @@ Every rule may name IPv4 or IPv6 prefixes. The default deny names no address and
 
 On Linux `NftablesController` installs the same rules in an input chain, a forward chain and an output chain, and connection tracking passes a packet in the reply direction of a tracked connection without a rule; see [nftables Firewall Controller](./nftables-firewall.md#connection-tracking).
 
+Neither `PFController` nor `WFPController` implements `TransitController`, so neither renders a [transit rule](./nftables-firewall.md#transit-rules). A macOS or Windows node declares `area_routes` and no `area_forwarding`, builds no Area forwarder, and gets no rule that decides ahead of its policy what arrives on the mesh interface and leaves through it: what a macOS or Windows bridge forwards between two peers stays with its compiled rules, as before Areas. A marked node there is no border Node for the control plane (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
+
 On macOS three lines precede the policy rules of every chain, once per interface the chain mentions, in order of first appearance:
 
 ```text
