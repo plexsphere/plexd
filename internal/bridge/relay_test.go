@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2013,6 +2015,166 @@ func TestRelayReconcileHandler_ConfiguresThePulledPeers(t *testing.T) {
 	block := &api.RelayConfig{Enabled: true, ListenPort: 51821}
 	if err := runHandler(t, h, relaySnapshot(block, snapshotPeers(a, b)...)); err != nil {
 		t.Fatalf("handler: %v", err)
+	}
+	handshake(t, r, a, b, 3, 2)
+}
+
+// relayPeerOf returns p as an entry of bridge.relay.relay_peers.
+func relayPeerOf(p *wgPeer) api.RelayPeer {
+	s := p.snapshot()
+	return api.RelayPeer{NodeID: s.NodeID, PublicKey: s.PublicKey}
+}
+
+// relayNodes returns the peers alone, as the same slice, for nil and for
+// empty relay peers; otherwise a new slice with the peers, then each relay
+// peer no peer and no earlier relay peer names.
+func TestRelayNodes(t *testing.T) {
+	peers := []api.SnapshotPeer{
+		{NodeID: "node-a", MeshIP: "100.64.0.2", PublicKey: "pk-a", Endpoint: "198.51.100.2:51820"},
+		{NodeID: "node-b", MeshIP: "100.64.0.3", PublicKey: "pk-b"},
+	}
+
+	for _, extra := range [][]api.RelayPeer{nil, {}} {
+		got := relayNodes(peers, extra)
+		if len(got) != len(peers) || &got[0] != &peers[0] {
+			t.Errorf("relayNodes(peers, %#v) = %+v, want the peers slice itself", extra, got)
+		}
+	}
+	if got := relayNodes(nil, nil); got != nil {
+		t.Errorf("relayNodes(nil, nil) = %+v, want nil", got)
+	}
+
+	tests := []struct {
+		name  string
+		extra []api.RelayPeer
+		want  []string // node IDs and keys, "id/key"
+	}{
+		{
+			name:  "a relay peer no peer names",
+			extra: []api.RelayPeer{{NodeID: "node-x", PublicKey: "pk-x"}},
+			want:  []string{"node-a/pk-a", "node-b/pk-b", "node-x/pk-x"},
+		},
+		{
+			name:  "a relay peer whose node ID a peer carries",
+			extra: []api.RelayPeer{{NodeID: "node-b", PublicKey: "pk-other"}, {NodeID: "node-x", PublicKey: "pk-x"}},
+			want:  []string{"node-a/pk-a", "node-b/pk-b", "node-x/pk-x"},
+		},
+		{
+			name:  "a relay peer whose node ID an earlier relay peer carries",
+			extra: []api.RelayPeer{{NodeID: "node-x", PublicKey: "pk-x"}, {NodeID: "node-y", PublicKey: "pk-y"}, {NodeID: "node-x", PublicKey: "pk-x2"}},
+			want:  []string{"node-a/pk-a", "node-b/pk-b", "node-x/pk-x", "node-y/pk-y"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := relayNodes(peers, tt.extra)
+			ids := make([]string, 0, len(got))
+			for _, p := range got {
+				ids = append(ids, p.NodeID+"/"+p.PublicKey)
+			}
+			if !slices.Equal(ids, tt.want) {
+				t.Errorf("relayNodes = %v, want %v", ids, tt.want)
+			}
+			if !reflect.DeepEqual(got[:len(peers)], peers) {
+				t.Errorf("relayNodes() = %+v, want the peers unchanged %+v first", got, peers)
+			}
+			if last := got[len(got)-1]; last.MeshIP != "" || last.Endpoint != "" {
+				t.Errorf("relay peer entry = %+v, want node ID and public key alone", last)
+			}
+			got[0].NodeID = "changed"
+			if peers[0].NodeID != "node-a" {
+				t.Error("relayNodes returned a slice that shares the peers' array")
+			}
+		})
+	}
+}
+
+// A relay configured through the handler from a pull with one peer and one
+// relay peer forwards a first contact between the two, both ways.
+func TestRelayReconcileHandler_ServesTheRelayPeers(t *testing.T) {
+	r, _, _ := testRelay(t)
+	a := newWGPeer(t, "node-a", 0x10)
+	b := newWGPeer(t, "node-b", 0x20)
+	h := RelayReconcileHandler(r, NewRelayStatusTracker(), discardLogger())
+	block := &api.RelayConfig{Enabled: true, ListenPort: 51821, RelayPeers: []api.RelayPeer{relayPeerOf(b)}}
+	if err := runHandler(t, h, relaySnapshot(block, a.snapshot())); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	handshake(t, r, a, b, 3, 2)
+	if n := pairCount(r); n != 1 {
+		t.Errorf("pairs after the handshake = %d, want 1", n)
+	}
+}
+
+// A Node that moves from peers to relay_peers, and back, keeps its entry and
+// the session the relay placed for it: transport by the session's indices
+// flows after each move without a new handshake.
+func TestRelayReconcileHandler_NodeMovingToRelayPeersKeepsItsSession(t *testing.T) {
+	r, logs, _ := testRelay(t)
+	a := newWGPeer(t, "node-a", 0x10)
+	b := newWGPeer(t, "node-b", 0x20)
+	h := RelayReconcileHandler(r, NewRelayStatusTracker(), discardLogger())
+	asPeers := relaySnapshot(&api.RelayConfig{Enabled: true, ListenPort: 51821}, a.snapshot(), b.snapshot())
+	asRelayPeer := relaySnapshot(&api.RelayConfig{Enabled: true, ListenPort: 51821, RelayPeers: []api.RelayPeer{relayPeerOf(b)}}, a.snapshot())
+
+	if err := runHandler(t, h, asPeers); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	handshake(t, r, a, b, 3, 2)
+
+	for i, step := range []struct {
+		name    string
+		desired *api.NodeStateSnapshot
+	}{
+		{"moved to relay_peers", asRelayPeer},
+		{"moved back to peers", asPeers},
+	} {
+		if err := runHandler(t, h, step.desired); err != nil {
+			t.Fatalf("%s: handler: %v", step.name, err)
+		}
+		counter := uint64(i + 1)
+		toB := transportTo(2, counter)
+		send(t, a.conn, r, toB)
+		if !receives(b.conn, toB, 2*time.Second) {
+			t.Fatalf("%s: B never read A's transport for its session:\n%s", step.name, logs.String())
+		}
+		toA := transportTo(3, counter)
+		send(t, b.conn, r, toA)
+		if !receives(a.conn, toA, 2*time.Second) {
+			t.Fatalf("%s: A never read B's transport for its session:\n%s", step.name, logs.String())
+		}
+		if n := pairCount(r); n != 1 {
+			t.Errorf("%s: pairs = %d, want the one pair kept", step.name, n)
+		}
+	}
+	if n := logs.count("reason=unknown_index"); n != 0 {
+		t.Errorf("%d datagrams dropped for an unknown index, want none:\n%s", n, logs.String())
+	}
+}
+
+// A relay peer with an invalid public key is skipped with the relay's Warn,
+// and the Nodes with valid keys are still served.
+func TestRelayReconcileHandler_SkipsARelayPeerWithAnInvalidKey(t *testing.T) {
+	r, logs, _ := testRelay(t)
+	a := newWGPeer(t, "node-a", 0x10)
+	b := newWGPeer(t, "node-b", 0x20)
+	h := RelayReconcileHandler(r, NewRelayStatusTracker(), discardLogger())
+	block := &api.RelayConfig{Enabled: true, ListenPort: 51821, RelayPeers: []api.RelayPeer{
+		{NodeID: "node-bad", PublicKey: "not-a-key"},
+		relayPeerOf(b),
+	}}
+	if err := runHandler(t, h, relaySnapshot(block, a.snapshot())); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	const want = `level=WARN msg="relay: skipping peer with invalid public key" component=bridge peer_id=node-bad`
+	if n := logs.count(want); n != 1 {
+		t.Errorf("%q logged %d times, want once:\n%s", want, n, logs.String())
+	}
+	r.mu.Lock()
+	n := len(r.peers)
+	r.mu.Unlock()
+	if n != 2 {
+		t.Errorf("relay serves %d Nodes, want 2: the peer and the valid relay peer", n)
 	}
 	handshake(t, r, a, b, 3, 2)
 }

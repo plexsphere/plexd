@@ -17,12 +17,19 @@ import (
 // A nil Bridge or Relay child, or Enabled false, stops a running relay and
 // records stopped, also when relay is nil or not running, so a relay whose
 // last bind failed reads stopped once the pull disables it. With Enabled true
-// the relay is configured on ListenPort with the snapshot's peers, so a bind
+// the relay is configured on ListenPort with the Nodes it serves, so a bind
 // failure fails the reconcile cycle and the next pull retries it. The status
 // then comes from Relay.Bound: running on the bound port while the relay runs,
 // bind_failed on ListenPort when Configure failed on a valid port, and stopped
 // otherwise. With Enabled true and no relay, the handler only warns and records
 // not_consented. A nil snapshot records nothing.
+//
+// The Nodes the relay serves are the snapshot's peers and the block's
+// RelayPeers that no peer names (see relayNodes): in a Domain with Areas the
+// peers are the bridge's own Area, and RelayPeers the Nodes of the other
+// Areas whose pairs the relay serves. A Node that moves between the two lists
+// keeps its entry and its sessions, because Configure keeps the entry of a
+// Node whose node ID and public key did not change.
 func RelayReconcileHandler(relay *Relay, status *RelayStatusTracker, logger *slog.Logger) reconcile.ReconcileHandler {
 	return func(_ context.Context, desired *api.NodeStateSnapshot, _ reconcile.StateDiff) error {
 		if desired == nil {
@@ -52,7 +59,7 @@ func RelayReconcileHandler(relay *Relay, status *RelayStatusTracker, logger *slo
 			return nil
 		}
 
-		err := relay.Configure(block.ListenPort, desired.Peers)
+		err := relay.Configure(block.ListenPort, relayNodes(desired.Peers, block.RelayPeers))
 		// Configure stops a relay on another port before it binds, so a bind
 		// failure leaves the relay stopped and it reads bind_failed on the
 		// pulled port. An out-of-range port fails before anything changes: a
@@ -70,6 +77,32 @@ func RelayReconcileHandler(relay *Relay, status *RelayStatusTracker, logger *slo
 		}
 		return err
 	}
+}
+
+// relayNodes returns the Nodes a relay serves: peers, followed by one entry
+// with NodeID and PublicKey for each relay peer whose node ID no peer and no
+// earlier relay peer carries. A nil or empty extra returns peers itself;
+// otherwise the result is a new slice and peers is left as it is. A relay
+// peer whose key is invalid or repeats an earlier one is kept here, and
+// Configure skips it with a Warn, as it skips such a peer.
+func relayNodes(peers []api.SnapshotPeer, extra []api.RelayPeer) []api.SnapshotPeer {
+	if len(extra) == 0 {
+		return peers
+	}
+	seen := make(map[string]struct{}, len(peers)+len(extra))
+	for _, p := range peers {
+		seen[p.NodeID] = struct{}{}
+	}
+	nodes := make([]api.SnapshotPeer, len(peers), len(peers)+len(extra))
+	copy(nodes, peers)
+	for _, rp := range extra {
+		if _, dup := seen[rp.NodeID]; dup {
+			continue
+		}
+		seen[rp.NodeID] = struct{}{}
+		nodes = append(nodes, api.SnapshotPeer{NodeID: rp.NodeID, PublicKey: rp.PublicKey})
+	}
+	return nodes
 }
 
 // IngressSecretInventoryHandler returns a reconcile.DispatchHandler that hands
