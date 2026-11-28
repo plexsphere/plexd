@@ -12,7 +12,7 @@ The macOS and Windows implementations are described in [macOS & Windows Route Co
 
 ## Architecture
 
-![Four managers call NetlinkRouteController: in bridge mode only, the Bridge Manager for the access routes, forwarding and NAT, the UserAccessManager for forwarding and the source rewrite, and the SiteToSiteManager for routes, forwarding and the source rewrite; on every node, wireguard.Manager for the peer routes. NetlinkRouteController programs routes through netlink, forwarding through sysctl, and NAT and the mesh source rewrite through nftables.](../../diagrams/bridge-netlink-route-controller.svg)
+![Five callers use NetlinkRouteController: in bridge mode only, the Bridge Manager for the access routes, forwarding and NAT, the UserAccessManager for forwarding and the source rewrite, and the SiteToSiteManager for routes, forwarding and the source rewrite; on every node, wireguard.Manager for the peer routes; and the AreaForwarder for the forwarding switch of a border Node. NetlinkRouteController programs routes through netlink, forwarding through sysctl, and NAT and the mesh source rewrite through nftables.](../../diagrams/bridge-netlink-route-controller.svg)
 
 `plexd up` builds one `NetlinkRouteController` on every Linux node and hands the same instance to every manager that calls it. Each subsystem (routing, forwarding, NAT) uses the appropriate Linux mechanism.
 

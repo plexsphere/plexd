@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1681" height="654" viewBox="0 0 1681 654" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Shutdown sequence of plexd up">
+<svg xmlns="http://www.w3.org/2000/svg" width="1511" height="654" viewBox="0 0 1511 654" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Shutdown sequence of plexd up">
 <title>Shutdown sequence of plexd up</title>
-<rect width="1681" height="654" fill="#F6F5F1"/>
+<rect width="1511" height="654" fill="#F6F5F1"/>
 <rect x="40" y="41.5" width="137" height="65" rx="4" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
 <text x="108.5" y="70.8" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">SIGTERM</text>
 <text x="108.5" y="91.95" font-size="17" fill="#55606E" text-anchor="middle">or SIGINT</text>
@@ -27,9 +27,9 @@
 <polygon points="1296,74 1283,80 1283,68" fill="#3A4452"/>
 <polyline points="177,74 228,74" fill="none" stroke="#3A4452" stroke-width="2.5"/>
 <polygon points="237,74 224,80 224,68" fill="#3A4452"/>
-<rect x="492.5" y="168" width="975" height="148.4" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
-<text x="508.5" y="201.2" font-size="22" font-weight="700" fill="#2B3440">Bridge teardown</text>
-<text x="734.5" y="199.45" font-size="17" fill="#55606E">bridge mode only</text>
+<rect x="224.5" y="168" width="1243" height="148.4" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<text x="240.5" y="201.2" font-size="22" font-weight="700" fill="#2B3440">Teardown</text>
+<text x="381.5" y="199.45" font-size="17" fill="#55606E">dashed: bridge mode only</text>
 <rect x="1323.5" y="228" width="120" height="64.4" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2" stroke-dasharray="6 4"/>
 <text x="1383.5" y="257" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Ingress</text>
 <text x="1383.5" y="278.15" font-size="17" fill="#55606E" text-anchor="middle">teardown</text>
@@ -48,39 +48,44 @@
 <text x="752" y="278.15" font-size="17" fill="#55606E" text-anchor="middle">teardown</text>
 <polyline points="870.5,260.2 819.5,260.2" fill="none" stroke="#3A4452" stroke-width="2.5"/>
 <polygon points="810.5,260.2 823.5,254.2 823.5,266.2" fill="#3A4452"/>
-<rect x="516.5" y="228" width="117" height="64.4" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="575" y="257" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Bridge</text>
-<text x="575" y="278.15" font-size="17" fill="#55606E" text-anchor="middle">teardown</text>
+<rect x="425.5" y="228" width="208" height="64.4" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="529.5" y="257" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Area forwarder</text>
+<text x="529.5" y="278.15" font-size="17" fill="#55606E" text-anchor="middle">close, Linux</text>
 <polyline points="693.5,260.2 642.5,260.2" fill="none" stroke="#3A4452" stroke-width="2.5"/>
 <polygon points="633.5,260.2 646.5,254.2 646.5,266.2" fill="#3A4452"/>
+<rect x="248.5" y="228" width="117" height="64.4" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="307" y="257" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Bridge</text>
+<text x="307" y="278.15" font-size="17" fill="#55606E" text-anchor="middle">teardown</text>
+<polyline points="425.5,260.2 374.5,260.2" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="365.5,260.2 378.5,254.2 378.5,266.2" fill="#3A4452"/>
 <polyline points="1383.5,108 1383.5,219" fill="none" stroke="#3A4452" stroke-width="2.5"/>
 <polygon points="1383.5,228 1377.5,215 1389.5,215" fill="#3A4452"/>
-<rect x="455" y="400.4" width="240" height="44" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
-<text x="575" y="429.4" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Firewall teardown</text>
-<polyline points="575,292.4 575,391.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="575,400.4 569,387.4 581,387.4" fill="#3A4452"/>
-<rect x="755" y="400.4" width="271" height="44" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
-<text x="890.5" y="429.4" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">WireGuard teardown</text>
-<polyline points="695,422.4 746,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="755,422.4 742,428.4 742,416.4" fill="#3A4452"/>
-<rect x="1086" y="389.9" width="257" height="65" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
-<text x="1214.5" y="419.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Wait for goroutines</text>
-<text x="1214.5" y="440.35" font-size="17" fill="#55606E" text-anchor="middle">at most 30 s</text>
-<polyline points="1026,422.4 1077,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="1086,422.4 1073,428.4 1073,416.4" fill="#3A4452"/>
-<rect x="1493" y="389.9" width="148" height="65" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
-<text x="1567" y="419.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Return nil</text>
-<text x="1567" y="440.35" font-size="17" fill="#55606E" text-anchor="middle">exit 0</text>
-<polyline points="1343,422.4 1484,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="1493,422.4 1480,428.4 1480,416.4" fill="#3A4452"/>
-<text x="1418" y="411.85" font-size="17" fill="#55606E" text-anchor="middle">all exited</text>
-<rect x="1085.5" y="534.9" width="258" height="79" rx="6" fill="#F8E8E9" stroke="#C6343C" stroke-width="2"/>
-<text x="1214.5" y="561.15" font-size="17" fill="#A3262E" text-anchor="middle">Warn:</text>
-<text x="1214.5" y="580.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#A3262E" text-anchor="middle">drain timeout exceeded,</text>
-<text x="1214.5" y="599.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#A3262E" text-anchor="middle">forcing exit</text>
-<polyline points="1214.5,454.9 1214.5,525.9" fill="none" stroke="#C6343C" stroke-width="2.5"/>
-<polygon points="1214.5,534.9 1208.5,521.9 1220.5,521.9" fill="#C6343C"/>
-<text x="1224.5" y="500.85" font-size="17" fill="#55606E">after 30 s</text>
-<polyline points="1343.5,574.4 1567,574.4 1567,463.9" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="1567,454.9 1573,467.9 1561,467.9" fill="#3A4452"/>
+<rect x="187" y="400.4" width="240" height="44" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="307" y="429.4" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Firewall teardown</text>
+<polyline points="307,292.4 307,391.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="307,400.4 301,387.4 313,387.4" fill="#3A4452"/>
+<rect x="487" y="400.4" width="271" height="44" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="622.5" y="429.4" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">WireGuard teardown</text>
+<polyline points="427,422.4 478,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="487,422.4 474,428.4 474,416.4" fill="#3A4452"/>
+<rect x="818" y="389.9" width="257" height="65" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="946.5" y="419.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Wait for goroutines</text>
+<text x="946.5" y="440.35" font-size="17" fill="#55606E" text-anchor="middle">at most 30 s</text>
+<polyline points="758,422.4 809,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="818,422.4 805,428.4 805,416.4" fill="#3A4452"/>
+<rect x="1225" y="389.9" width="148" height="65" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="1299" y="419.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Return nil</text>
+<text x="1299" y="440.35" font-size="17" fill="#55606E" text-anchor="middle">exit 0</text>
+<polyline points="1075,422.4 1216,422.4" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="1225,422.4 1212,428.4 1212,416.4" fill="#3A4452"/>
+<text x="1150" y="411.85" font-size="17" fill="#55606E" text-anchor="middle">all exited</text>
+<rect x="817.5" y="534.9" width="258" height="79" rx="6" fill="#F8E8E9" stroke="#C6343C" stroke-width="2"/>
+<text x="946.5" y="561.15" font-size="17" fill="#A3262E" text-anchor="middle">Warn:</text>
+<text x="946.5" y="580.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#A3262E" text-anchor="middle">drain timeout exceeded,</text>
+<text x="946.5" y="599.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#A3262E" text-anchor="middle">forcing exit</text>
+<polyline points="946.5,454.9 946.5,525.9" fill="none" stroke="#C6343C" stroke-width="2.5"/>
+<polygon points="946.5,534.9 940.5,521.9 952.5,521.9" fill="#C6343C"/>
+<text x="956.5" y="500.85" font-size="17" fill="#55606E">after 30 s</text>
+<polyline points="1075.5,574.4 1299,574.4 1299,463.9" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="1299,454.9 1305,467.9 1293,467.9" fill="#3A4452"/>
 </svg>

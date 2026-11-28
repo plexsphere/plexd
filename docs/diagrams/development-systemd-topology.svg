@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1170" height="736" viewBox="0 0 1170 736" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Containers of the systemd end-to-end test">
+<svg xmlns="http://www.w3.org/2000/svg" width="1170" height="777" viewBox="0 0 1170 777" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Containers of the systemd end-to-end test">
 <title>Containers of the systemd end-to-end test</title>
-<rect width="1170" height="736" fill="#F6F5F1"/>
-<rect x="40" y="40" width="1090" height="656" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<rect width="1170" height="777" fill="#F6F5F1"/>
+<rect x="40" y="40" width="1090" height="697" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
 <text x="56" y="73.2" font-size="22" font-weight="700" fill="#2B3440">plexd-systemd-e2e</text>
 <text x="311" y="71.45" font-size="17" fill="#55606E">Docker network</text>
 <rect x="70" y="181" width="200" height="102" rx="8" fill="#FDFCF9" stroke="#2457C5" stroke-width="2"/>
@@ -65,4 +65,13 @@
 <polygon points="670,300 683,294 683,306" fill="#2F8A57"/>
 <text x="791" y="575.1" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
 <text x="791" y="594.55" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">:51930 (wg-s2s-…)</text>
+<rect x="70" y="624" width="200" height="83" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="170" y="653.3" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">area node</text>
+<text x="170" y="673.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.2</text>
+<text x="170" y="692.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">10.62.0.1 :7301</text>
+<polyline points="391,300 344,300 344,665.5 279,665.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="270,665.5 283,659.5 283,671.5" fill="#2F8A57"/>
+<polygon points="400,300 387,306 387,294" fill="#2F8A57"/>
+<text x="334" y="575.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
+<text x="334" y="594.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">plexd0 :51820</text>
 </svg>

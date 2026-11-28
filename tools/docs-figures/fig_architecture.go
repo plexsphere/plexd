@@ -329,14 +329,20 @@ func architectureShutdownSequence() *Figure {
 	f.arrow(flow, sig.right(), top[0].left())
 	mesh := top[len(top)-1]
 
-	// The bridge teardown runs right to left, under the mesh server.
-	// f.frame places its title when it is called, so the frame's x and
-	// width come from the widths of the states before it is drawn.
+	// The teardown before the firewall runs right to left, under the
+	// mesh server: the bridge-mode parts, dashed, and the close of the
+	// Area forwarder, which runs on a Linux node in any mode, directly
+	// before the bridge teardown, so the forwarding switch drops before
+	// the bridge and the firewall rules go. f.frame places its title
+	// when it is called, so the frame's x and width come from the widths
+	// of the states before it is drawn.
+	const forwarder = 4
 	teardown := [][]Line{
 		{name("Ingress"), body("teardown")},
 		{name("User access"), body("teardown")},
 		{name("Site-to-site"), body("teardown")},
 		{name("ACME"), body("teardown")},
+		{name("Area forwarder"), body("close, Linux")},
 		{name("Bridge"), body("teardown")},
 	}
 	th := archStepHeight(teardown...)
@@ -352,11 +358,13 @@ func architectureShutdownSequence() *Figure {
 	}
 	fy := mesh.y + mesh.h + 60
 	fx := xs[len(xs)-1] - 24
-	fr := f.frame(roleNeutral, fx, fy, xs[0]+archStepWidth(teardown[0])+24-fx, th+84, "", "Bridge teardown", "bridge mode only")
+	fr := f.frame(roleNeutral, fx, fy, xs[0]+archStepWidth(teardown[0])+24-fx, th+84, "", "Teardown", "dashed: bridge mode only")
 	var bridge []*node
 	for i, l := range teardown {
 		n := f.state(stateNormal, spec{x: xs[i], y: fy + 60, h: th, lines: l})
-		n.dash = "3 2"
+		if i != forwarder {
+			n.dash = "3 2"
+		}
 		if i > 0 {
 			f.arrow(flow, bridge[i-1].left(), n.right())
 		}
