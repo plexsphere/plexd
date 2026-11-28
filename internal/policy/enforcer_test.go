@@ -694,3 +694,254 @@ func TestEnforcer_AdmitsUDPDialMatchesTheInstalledRules(t *testing.T) {
 		}
 	}
 }
+
+// transitFirewall is a mockFirewallController that implements
+// TransitController. It records every SetTransit call, keeps the modes as a
+// backend does, and records at each ApplyRules the modes it held then.
+type transitFirewall struct {
+	mockFirewallController
+	transitCalls []transitCall
+	modes        map[string]TransitMode
+	modesAtApply []map[string]TransitMode
+}
+
+// transitCall is one SetTransit call.
+type transitCall struct {
+	iface string
+	mode  TransitMode
+}
+
+func (f *transitFirewall) SetTransit(iface string, mode TransitMode) {
+	f.transitCalls = append(f.transitCalls, transitCall{iface, mode})
+	if f.modes == nil {
+		f.modes = make(map[string]TransitMode)
+	}
+	if mode == TransitUnset {
+		delete(f.modes, iface)
+		return
+	}
+	f.modes[iface] = mode
+}
+
+func (f *transitFirewall) ApplyRules(chain string, rules []FirewallRule) error {
+	modes := make(map[string]TransitMode, len(f.modes))
+	for iface, mode := range f.modes {
+		modes[iface] = mode
+	}
+	f.modesAtApply = append(f.modesAtApply, modes)
+	return f.mockFirewallController.ApplyRules(chain, rules)
+}
+
+// transitPolicy is a policy with one rule and a fingerprint.
+func transitPolicy(fingerprint string) *api.PolicySnapshot {
+	return &api.PolicySnapshot{
+		RevisionID:  "rev-" + fingerprint,
+		Fingerprint: fingerprint,
+		Rules: []api.PolicyRule{
+			{Protocol: "tcp", SourceCIDR: "10.99.0.0/24", DestinationCIDR: "10.99.0.1/32", Ports: &api.PortRange{From: 22, To: 22}},
+		},
+	}
+}
+
+// heldTransit returns the mode the Enforcer holds for iface.
+func heldTransit(e *Enforcer, iface string) TransitMode {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.transit[iface]
+}
+
+// The mode the Enforcer holds makes no backend call; a new one goes to the
+// backend and the installed ruleset is applied again, the same rules with
+// the new mode.
+func TestEnforcer_SetTransitAppliesTheInstalledRulesetAgain(t *testing.T) {
+	fw := &transitFirewall{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	before := e.Status()
+
+	if err := e.SetTransit("plexd0", TransitUnset); err != nil {
+		t.Fatalf("SetTransit(TransitUnset) error = %v", err)
+	}
+	if len(fw.transitCalls) != 0 || len(fw.applyRulesCalls) != 1 {
+		t.Fatalf("SetTransit of the held mode: %d SetTransit and %d ApplyRules calls, want none beyond the Sync's apply", len(fw.transitCalls), len(fw.applyRulesCalls))
+	}
+
+	if err := e.SetTransit("plexd0", TransitForward); err != nil {
+		t.Fatalf("SetTransit(TransitForward) error = %v", err)
+	}
+	if want := []transitCall{{"plexd0", TransitForward}}; !slices.Equal(fw.transitCalls, want) {
+		t.Errorf("SetTransit calls = %v, want %v", fw.transitCalls, want)
+	}
+	if len(fw.applyRulesCalls) != 2 {
+		t.Fatalf("ApplyRules called %d times, want 2: the Sync's and SetTransit's", len(fw.applyRulesCalls))
+	}
+	if got, want := fw.applyRulesCalls[1], fw.applyRulesCalls[0]; got.Chain != want.Chain || !slices.Equal(got.Rules, want.Rules) {
+		t.Errorf("SetTransit applied %+v, want the installed ruleset %+v", got, want)
+	}
+	if got := fw.modesAtApply[1]; len(got) != 1 || got["plexd0"] != TransitForward {
+		t.Errorf("the apply carried the modes %v, want plexd0 at TransitForward", got)
+	}
+	if got := heldTransit(e, "plexd0"); got != TransitForward {
+		t.Errorf("held mode = %d, want TransitForward", got)
+	}
+	if after := e.Status(); !after.sameReportedState(before) || after.Received.Fingerprint != "fp-1" {
+		t.Errorf("Status changed from %+v to %+v", before, after)
+	}
+
+	if err := e.SetTransit("plexd0", TransitForward); err != nil {
+		t.Fatalf("second SetTransit(TransitForward) error = %v", err)
+	}
+	if len(fw.transitCalls) != 1 || len(fw.applyRulesCalls) != 2 {
+		t.Errorf("SetTransit of the held mode: %d SetTransit and %d ApplyRules calls, want 1 and 2", len(fw.transitCalls), len(fw.applyRulesCalls))
+	}
+
+	t.Log("TransitUnset goes to the backend and applies the ruleset again as well")
+	if err := e.SetTransit("plexd0", TransitUnset); err != nil {
+		t.Fatalf("SetTransit(TransitUnset) error = %v", err)
+	}
+	if len(fw.applyRulesCalls) != 3 || len(fw.modesAtApply[2]) != 0 {
+		t.Errorf("after TransitUnset: %d ApplyRules calls, modes %v; want 3 and none", len(fw.applyRulesCalls), fw.modesAtApply[len(fw.modesAtApply)-1])
+	}
+}
+
+// Without an installed ruleset the backend learns the mode and the next
+// apply carries it.
+func TestEnforcer_SetTransitBeforeAnyApply(t *testing.T) {
+	fw := &transitFirewall{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+
+	if err := e.SetTransit("plexd0", TransitBlock); err != nil {
+		t.Fatalf("SetTransit(TransitBlock) error = %v", err)
+	}
+	if len(fw.transitCalls) != 1 || len(fw.applyRulesCalls) != 0 || len(fw.ensureChainCalls) != 0 {
+		t.Fatalf("SetTransit: %d SetTransit, %d EnsureChain and %d ApplyRules calls, want 1, 0 and 0", len(fw.transitCalls), len(fw.ensureChainCalls), len(fw.applyRulesCalls))
+	}
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	if got := fw.modesAtApply[0]; got["plexd0"] != TransitBlock {
+		t.Errorf("the first apply carried the modes %v, want plexd0 at TransitBlock", got)
+	}
+}
+
+// A failed apply hands the backend the old mode back, keeps the held mode
+// and returns the error behind "policy: transit:"; the next call with the
+// new mode applies again.
+func TestEnforcer_SetTransitFailedApplyKeepsTheOldMode(t *testing.T) {
+	fw := &transitFirewall{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+
+	fw.applyRulesErr = errors.New("netlink: busy")
+	err := e.SetTransit("plexd0", TransitForward)
+	if err == nil || !errors.Is(err, fw.applyRulesErr) {
+		t.Fatalf("SetTransit() error = %v, want one wrapping %v", err, fw.applyRulesErr)
+	}
+	if want := "policy: transit: policy: enforce: netlink: busy"; err.Error() != want {
+		t.Errorf("SetTransit() error = %q, want %q", err.Error(), want)
+	}
+	if want := []transitCall{{"plexd0", TransitForward}, {"plexd0", TransitUnset}}; !slices.Equal(fw.transitCalls, want) {
+		t.Errorf("SetTransit calls = %v, want %v: the new mode, then the old one back", fw.transitCalls, want)
+	}
+	if len(fw.modes) != 0 {
+		t.Errorf("the backend holds the modes %v, want none", fw.modes)
+	}
+	if got := heldTransit(e, "plexd0"); got != TransitUnset {
+		t.Errorf("held mode = %d, want TransitUnset", got)
+	}
+
+	fw.applyRulesErr = nil
+	if err := e.SetTransit("plexd0", TransitForward); err != nil {
+		t.Fatalf("SetTransit() after the failure error = %v", err)
+	}
+	if n := len(fw.applyRulesCalls); n != 3 || fw.modesAtApply[n-1]["plexd0"] != TransitForward {
+		t.Errorf("after the retry: %d ApplyRules calls, last modes %v; want 3 and plexd0 at TransitForward", n, fw.modesAtApply[n-1])
+	}
+	if got := heldTransit(e, "plexd0"); got != TransitForward {
+		t.Errorf("held mode = %d, want TransitForward", got)
+	}
+}
+
+// A closed Enforcer, one with enforcement disabled and one whose backend is
+// no TransitController return nil without a backend call; the latter two
+// and one without a backend record the mode.
+func TestEnforcer_SetTransitWithoutABackendCall(t *testing.T) {
+	closedFW := &transitFirewall{}
+	closed := NewEnforcer(NewPolicyEngine(testLogger()), closedFW, Config{}, testLogger())
+	if _, err := closed.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	if err := closed.Teardown(); err != nil {
+		t.Fatalf("Teardown() error = %v", err)
+	}
+	if err := closed.SetTransit("plexd0", TransitForward); err != nil {
+		t.Errorf("closed: SetTransit() error = %v, want nil", err)
+	}
+	if len(closedFW.transitCalls) != 0 || len(closedFW.applyRulesCalls) != 1 {
+		t.Errorf("closed: %d SetTransit and %d ApplyRules calls, want 0 and 1", len(closedFW.transitCalls), len(closedFW.applyRulesCalls))
+	}
+
+	disabledFW := &transitFirewall{}
+	disabled := NewEnforcer(NewPolicyEngine(testLogger()), disabledFW, Config{Enabled: boolPtr(false)}, testLogger())
+	plain := &mockFirewallController{}
+	noTransit := NewEnforcer(NewPolicyEngine(testLogger()), plain, Config{}, testLogger())
+	if _, err := noTransit.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	noBackend := NewEnforcer(NewPolicyEngine(testLogger()), nil, Config{}, testLogger())
+
+	for name, e := range map[string]*Enforcer{
+		"enforcement disabled": disabled,
+		"no TransitController": noTransit,
+		"no backend":           noBackend,
+	} {
+		if err := e.SetTransit("plexd0", TransitForward); err != nil {
+			t.Errorf("%s: SetTransit() error = %v, want nil", name, err)
+		}
+		if got := heldTransit(e, "plexd0"); got != TransitForward {
+			t.Errorf("%s: held mode = %d, want TransitForward", name, got)
+		}
+	}
+	if len(disabledFW.transitCalls) != 0 || len(disabledFW.ensureChainCalls) != 0 || len(disabledFW.applyRulesCalls) != 0 {
+		t.Errorf("enforcement disabled: %d SetTransit, %d EnsureChain and %d ApplyRules calls, want none", len(disabledFW.transitCalls), len(disabledFW.ensureChainCalls), len(disabledFW.applyRulesCalls))
+	}
+	if len(plain.ensureChainCalls) != 1 || len(plain.applyRulesCalls) != 1 {
+		t.Errorf("no TransitController: %d EnsureChain and %d ApplyRules calls, want only the first apply's", len(plain.ensureChainCalls), len(plain.applyRulesCalls))
+	}
+}
+
+// The backend keeps the mode, so Withdraw's apply and that of a later Sync
+// carry the transit rules of the mode held.
+func TestEnforcer_WithdrawAndSyncKeepTheTransitMode(t *testing.T) {
+	fw := &transitFirewall{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if err := e.SetTransit("plexd0", TransitForward); err != nil {
+		t.Fatalf("SetTransit() error = %v", err)
+	}
+
+	if err := e.Withdraw("plexd0"); err != nil {
+		t.Fatalf("Withdraw() error = %v", err)
+	}
+	e.Sync(transitPolicy("fp-2"), "plexd0")
+
+	if len(fw.applyRulesCalls) != 4 {
+		t.Fatalf("ApplyRules called %d times, want 4: Sync, SetTransit, Withdraw, Sync", len(fw.applyRulesCalls))
+	}
+	if rules := fw.applyRulesCalls[2].Rules; len(rules) != 1 || rules[0].Action != "deny" {
+		t.Errorf("Withdraw applied %+v, want the default deny alone", rules)
+	}
+	for i, name := range map[int]string{2: "Withdraw", 3: "the later Sync"} {
+		if got := fw.modesAtApply[i]; len(got) != 1 || got["plexd0"] != TransitForward {
+			t.Errorf("%s's apply carried the modes %v, want plexd0 at TransitForward", name, got)
+		}
+	}
+	if len(fw.transitCalls) != 1 {
+		t.Errorf("SetTransit called %d times on the backend, want once", len(fw.transitCalls))
+	}
+	if got := heldTransit(e, "plexd0"); got != TransitForward {
+		t.Errorf("held mode = %d, want TransitForward", got)
+	}
+}

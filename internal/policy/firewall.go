@@ -338,11 +338,36 @@ type ConnReporter interface {
 
 // DropCounter is implemented by a FirewallController that counts what the
 // deny rules of a chain dropped since the chain was last loaded. The engine's
-// only deny is the default deny, so the count is what the default deny
-// dropped. The Enforcer reports it to the control plane; a backend without it
-// reports no drops.
+// only deny is the default deny, and a backend leaves the drops of its
+// transit rules (TransitController) out, so the count is what the default
+// deny dropped. The Enforcer reports it to the control plane; a backend
+// without it reports no drops.
 type DropCounter interface {
 	DropCounts(chain string) (packets, bytes uint64, err error)
+}
+
+// TransitMode is what a backend does, ahead of the rules, with a packet that
+// arrives on an interface and leaves through the same interface: on the mesh
+// interface, a packet one peer sends to another through this node. A border
+// Node of an Area forwards such packets with the source unchanged, and every
+// other Node that applies Areas forwards none (plexsphere's agent contract,
+// section "Areas").
+type TransitMode int
+
+// The transit modes. The zero value is TransitUnset, which a backend renders
+// as it did before Areas.
+const (
+	TransitUnset   TransitMode = iota // as before Areas: the rules decide
+	TransitForward                    // pass mesh to mesh ahead of the rules
+	TransitBlock                      // drop mesh to mesh ahead of the rules
+)
+
+// TransitController is implemented by a FirewallController that can decide,
+// ahead of the rules, what arrives on an interface and leaves through it.
+// SetTransit only records the mode of iface; the chains change with the next
+// ApplyRules, which the Enforcer runs right after (Enforcer.SetTransit).
+type TransitController interface {
+	SetTransit(iface string, mode TransitMode) // takes effect with the next ApplyRules
 }
 
 // FirewallController abstracts OS-level iptables operations for testability.

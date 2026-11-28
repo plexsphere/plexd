@@ -26,9 +26,9 @@ type Enforcer struct {
 	logger   *slog.Logger
 	connLog  *ConnLogger
 
-	// mu guards every field below. Sync, ApplyFirewallRules, Teardown and
-	// DropCounts hold it across their backend calls, so the record always
-	// describes what the backend holds.
+	// mu guards every field below. Sync, ApplyFirewallRules, SetTransit,
+	// Teardown and DropCounts hold it across their backend calls, so the
+	// record always describes what the backend holds.
 	mu sync.Mutex
 
 	// generation counts the applies that got past the engine. It names an
@@ -52,6 +52,10 @@ type Enforcer struct {
 	// more, so a pull that the reconciler dispatches while plexd shuts down
 	// cannot install the chain Teardown removed.
 	closed bool
+
+	// transit holds the transit mode SetTransit set per interface. An
+	// interface without an entry is at TransitUnset.
+	transit map[string]TransitMode
 
 	// status is what Status returns; changed carries Sync's signal.
 	status  Status
@@ -186,6 +190,57 @@ func (e *Enforcer) applyLocked(policy *api.PolicySnapshot, iface string) (bool, 
 	e.installs++
 	e.logger.Info("applied firewall rules", "count", len(fwRules), "chain", e.cfg.ChainName)
 	return true, nil
+}
+
+// SetTransit sets what the firewall does, ahead of the rules, with a packet
+// that arrives on iface and leaves through it: a packet one mesh peer sends
+// to another through this node. iface is the interface the rules are built
+// for, the one Sync, ApplyFirewallRules and Withdraw take.
+//
+// It returns nil and touches nothing for a closed Enforcer and for the mode
+// it already holds for iface. With enforcement disabled (policy.enabled:
+// false), without a firewall backend, or with a backend that is no
+// TransitController, it records the mode and returns nil without a backend
+// call: plexd installs no rule there that could carry it.
+//
+// Otherwise it hands the mode to the backend's SetTransit and, when a
+// ruleset is installed, applies that ruleset again, so the kernel holds the
+// mode when SetTransit returns. Without an installed ruleset the next apply
+// carries it. A failed apply hands the backend the old mode back, leaves the
+// mode the Enforcer holds as it was and returns the error as "policy:
+// transit: %w", so the next call with the new mode applies again. The chain
+// stays as it was then, because every backend replaces a chain whole or
+// leaves it.
+//
+// The backend keeps the mode, so every later apply carries it: Sync,
+// ApplyFirewallRules and Withdraw keep the transit rules of the mode held.
+// The apply SetTransit runs is an install like any other, which restarts
+// the drop counts, and it changes nothing that Status reports.
+func (e *Enforcer) SetTransit(iface string, mode TransitMode) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	old := e.transit[iface]
+	if old == mode {
+		return nil
+	}
+
+	if backend, ok := e.firewall.(TransitController); ok && e.cfg.IsEnabled() {
+		backend.SetTransit(iface, mode)
+		if e.hasInstalled {
+			if _, err := e.applyLocked(e.installed, iface); err != nil {
+				backend.SetTransit(iface, old)
+				return fmt.Errorf("policy: transit: %w", err)
+			}
+		}
+	}
+	if e.transit == nil {
+		e.transit = make(map[string]TransitMode)
+	}
+	e.transit[iface] = mode
+	return nil
 }
 
 // AdmitsTCPDial reports whether the ruleset the backend holds lets a socket of

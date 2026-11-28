@@ -18,6 +18,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/google/nftables/userdata"
 	"github.com/mdlayher/netlink"
 	"github.com/mdlayher/netlink/nltest"
 	"golang.org/x/sys/unix"
@@ -864,7 +865,7 @@ func ruleEntries(t *testing.T, rules []FirewallRule, sets bool, hook chainHook) 
 	if err != nil {
 		t.Fatalf("segmentRules(sets %v) returned error: %v", sets, err)
 	}
-	got, err := chainRuleExprs(segments, hook)
+	got, err := chainRuleExprs(segments, hook, nil)
 	if err != nil {
 		t.Fatalf("chainRuleExprs(hook %d) returned error: %v", hook, err)
 	}
@@ -1584,8 +1585,9 @@ func TestChainNames(t *testing.T) {
 
 // sumDropCounters adds up the counters of the rules whose last expression is
 // a drop verdict. It skips the rules that accept, the log rules, which end in
-// their log expression, and a rule without expressions, and it returns 0, 0
-// for no rules at all.
+// their log expression, a rule without expressions, and the transit drop and
+// the redirect drop, which carry the transit comment; a drop with another
+// comment counts. It returns 0, 0 for no rules at all.
 func TestSumDropCounters(t *testing.T) {
 	counted := func(packets, octets uint64, verdict expr.VerdictKind) *nftables.Rule {
 		return &nftables.Rule{Exprs: []expr.Any{
@@ -1614,6 +1616,23 @@ func TestSumDropCounters(t *testing.T) {
 		&expr.Log{Key: 1 << unix.NFTA_LOG_GROUP, Group: nflogGroup},
 	}}
 
+	// The transit drop and the redirect drop as chainRuleExprs builds them,
+	// with their counters set and the user data writeChains gives them, as a
+	// dump returns them.
+	transitRule := func(exprs []expr.Any, packets, octets uint64, user []byte) *nftables.Rule {
+		for _, e := range exprs {
+			if c, ok := e.(*expr.Counter); ok {
+				c.Packets, c.Bytes = packets, octets
+			}
+		}
+		return &nftables.Rule{Exprs: exprs, UserData: user}
+	}
+	tag := entryUserData(chainEntry{transit: true})
+	transitDrop := transitRule(transitExprs("plexd0", TransitBlock, hookForward), 50, 5000, tag)
+	redirectDrop := transitRule(transitExprs("plexd0", TransitForward, hookOutput), 30, 3000, tag)
+	otherComment := transitRule(transitExprs("plexd0", TransitBlock, hookForward), 1, 40,
+		userdata.AppendString(nil, userdata.TypeComment, "another program"))
+
 	tests := []struct {
 		name        string
 		rules       []*nftables.Rule
@@ -1638,6 +1657,17 @@ func TestSumDropCounters(t *testing.T) {
 			},
 			wantPackets: 9,
 			wantBytes:   360,
+		},
+		{
+			name: "transit rules left out",
+			rules: []*nftables.Rule{
+				transitDrop,
+				redirectDrop,
+				{Exprs: defaultDeny},
+				otherComment,
+			},
+			wantPackets: 5,
+			wantBytes:   200,
 		},
 	}
 	for _, tt := range tests {
@@ -1821,6 +1851,326 @@ func TestChainRuleExprsUntaggedUnchanged(t *testing.T) {
 		if n := nftLogRuleCount(got); n != 0 {
 			t.Errorf("hook %d: %d log rules, want none", hook, n)
 		}
+	}
+}
+
+// pinnedTransitAccept is the transit accept of the forward list for iface,
+// written out by hand: meta nfproto ipv4 iifname "<iface>" oifname "<iface>"
+// counter accept. NFPROTO_IPV4 is 2.
+func pinnedTransitAccept(iface string) []expr.Any {
+	exprs := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{2}},
+	}
+	exprs = append(exprs, pinnedIfaceMatch(iface, expr.MetaKeyIIFNAME)...)
+	exprs = append(exprs, pinnedIfaceMatch(iface, expr.MetaKeyOIFNAME)...)
+	return append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictAccept})
+}
+
+// pinnedTransitDrop is the transit drop of the forward list for iface,
+// written out by hand: iifname "<iface>" oifname "<iface>" counter drop, for
+// both families.
+func pinnedTransitDrop(iface string) []expr.Any {
+	exprs := append(pinnedIfaceMatch(iface, expr.MetaKeyIIFNAME), pinnedIfaceMatch(iface, expr.MetaKeyOIFNAME)...)
+	return append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop})
+}
+
+// pinnedRedirectDrop is the redirect drop of the output list for iface,
+// written out by hand as nft encodes oifname "<iface>" icmp type redirect
+// counter drop in an inet table: the oifname match, meta nfproto ipv4 (2),
+// meta l4proto icmp (1), the byte at offset 0 of the transport header equal
+// to 5, ICMP_REDIRECT, a counter and drop.
+func pinnedRedirectDrop(iface string) []expr.Any {
+	return append(pinnedIfaceMatch(iface, expr.MetaKeyOIFNAME),
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{2}},
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{5}},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+}
+
+// transitEntries returns chainRuleExprs of rules for hook with transit, the
+// rules cut into segments without sets.
+func transitEntries(t *testing.T, rules []FirewallRule, hook chainHook, transit map[string]TransitMode) []chainEntry {
+	t.Helper()
+	segments, err := segmentRules(rules, false)
+	if err != nil {
+		t.Fatalf("segmentRules returned error: %v", err)
+	}
+	got, err := chainRuleExprs(segments, hook, transit)
+	if err != nil {
+		t.Fatalf("chainRuleExprs(hook %d, transit %v) returned error: %v", hook, transit, err)
+	}
+	return got
+}
+
+// assertTransitMarks checks that exactly the entries at the indexes want are
+// marked as transit rules.
+func assertTransitMarks(t *testing.T, hook chainHook, entries []chainEntry, want ...int) {
+	t.Helper()
+	for i, entry := range entries {
+		if wantMark := slices.Contains(want, i); entry.transit != wantMark {
+			t.Errorf("hook %d: entry %d transit = %v, want %v", hook, i, entry.transit, wantMark)
+		}
+	}
+}
+
+// assertSameEncoding checks that got and want hold the same entries and that
+// every expression of got encodes to the netlink attributes of its
+// counterpart in want, byte for byte.
+func assertSameEncoding(t *testing.T, got, want []chainEntry) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries differ\n got: %+v\nwant: %+v", got, want)
+	}
+	for i := range want {
+		for k := range want[i].exprs {
+			g, gErr := expr.Marshal(unix.NFPROTO_INET, got[i].exprs[k])
+			w, wErr := expr.Marshal(unix.NFPROTO_INET, want[i].exprs[k])
+			if gErr != nil || wErr != nil {
+				t.Fatalf("entry %d expression %d: marshal errors %v, %v", i, k, gErr, wErr)
+			}
+			if !bytes.Equal(g, w) {
+				t.Errorf("entry %d expression %d encodes to %x, want %x", i, k, g, w)
+			}
+		}
+	}
+}
+
+// TransitUnset, an empty map and a nil one render every list as plexd
+// rendered it before Areas: the same entries, none of them a transit rule,
+// and the same netlink encoding of every expression. The tests above pin the
+// lists of a nil map by hand.
+func TestChainRuleExprsTransitUnset(t *testing.T) {
+	rulesets := map[string][]FirewallRule{
+		"one interface": oneIfaceRules(),
+		"two interfaces": {
+			{Interface: "wg0", DstIP: "10.0.0.1/32", Protocol: "tcp", Port: 22, Action: "allow"},
+			{Interface: "wg1", DstIP: "fd00::1/128", Action: "allow"},
+			{Interface: "wg0", Action: "deny"},
+		},
+		"without interface": {
+			{Interface: "plexd0", DstIP: "10.0.0.1/32", Protocol: "tcp", Port: 22, Action: "allow"},
+			{Action: "deny"},
+		},
+		"sets":   setsRuleset(),
+		"logged": nftLoggedRules(),
+		"empty":  nil,
+	}
+	unset := map[string]TransitMode{"wg0": TransitUnset, "wg1": TransitUnset, "plexd0": TransitUnset}
+	for name, rules := range rulesets {
+		for _, sets := range []bool{true, false} {
+			segments, err := segmentRules(rules, sets)
+			if err != nil {
+				t.Fatalf("%s: segmentRules returned error: %v", name, err)
+			}
+			for _, hook := range []chainHook{hookInput, hookForward, hookOutput} {
+				want, err := chainRuleExprs(segments, hook, nil)
+				if err != nil {
+					t.Fatalf("%s: chainRuleExprs(nil) returned error: %v", name, err)
+				}
+				assertTransitMarks(t, hook, want)
+				for _, transit := range []map[string]TransitMode{{}, unset} {
+					got, err := chainRuleExprs(segments, hook, transit)
+					if err != nil {
+						t.Fatalf("%s: chainRuleExprs(%v) returned error: %v", name, transit, err)
+					}
+					assertSameEncoding(t, got, want)
+				}
+			}
+		}
+	}
+}
+
+// TransitForward puts the transit accept into the forward list directly
+// behind the guard and in front of the connection tracking pair, and the
+// redirect drop into the output list at the same place. Both name the
+// interface although the guard of one interface leaves every other rule
+// without a match. The input list stays as it is.
+func TestChainRuleExprsTransitForward(t *testing.T) {
+	rules := oneIfaceRules()
+	transit := map[string]TransitMode{"wg0": TransitForward}
+
+	forward := transitEntries(t, rules, hookForward, transit)
+	want := [][]expr.Any{pinnedGuard(expr.MetaKeyIIFNAME, "wg0"), pinnedTransitAccept("wg0")}
+	want = append(want, pinnedChainOpening(hookForward, "")...)
+	want = append(want, builtRules(t, rules, dirNone)...)
+	assertNftRuleLists(t, entryExprs(forward), want)
+	assertTransitMarks(t, hookForward, forward, 1)
+	assertNoIfaceMatch(t, entryExprs(forward)[2:])
+
+	output := transitEntries(t, rules, hookOutput, transit)
+	want = [][]expr.Any{pinnedGuard(expr.MetaKeyOIFNAME, "wg0"), pinnedRedirectDrop("wg0")}
+	want = append(want, pinnedChainOpening(hookOutput, "")...)
+	want = append(want, builtRules(t, rules, dirNone)...)
+	assertNftRuleLists(t, entryExprs(output), want)
+	assertTransitMarks(t, hookOutput, output, 1)
+	assertNoIfaceMatch(t, entryExprs(output)[2:])
+
+	assertSameEncoding(t, transitEntries(t, rules, hookInput, transit), transitEntries(t, rules, hookInput, nil))
+}
+
+// TransitBlock puts the transit drop into the forward list directly behind
+// the guard, naming the interface on both sides, and changes neither the
+// input nor the output list.
+func TestChainRuleExprsTransitBlock(t *testing.T) {
+	rules := oneIfaceRules()
+	transit := map[string]TransitMode{"wg0": TransitBlock}
+
+	forward := transitEntries(t, rules, hookForward, transit)
+	want := [][]expr.Any{pinnedGuard(expr.MetaKeyIIFNAME, "wg0"), pinnedTransitDrop("wg0")}
+	want = append(want, pinnedChainOpening(hookForward, "")...)
+	want = append(want, builtRules(t, rules, dirNone)...)
+	assertNftRuleLists(t, entryExprs(forward), want)
+	assertTransitMarks(t, hookForward, forward, 1)
+
+	for _, hook := range []chainHook{hookInput, hookOutput} {
+		assertSameEncoding(t, transitEntries(t, rules, hook, transit), transitEntries(t, rules, hook, nil))
+	}
+}
+
+// A list without a guard opens with the transit rules, one per interface in
+// sorted order, and keeps every other rule as it was.
+func TestChainRuleExprsTransitUnguarded(t *testing.T) {
+	rules := []FirewallRule{
+		{Interface: "plexd0", DstIP: "10.0.0.1/32", Protocol: "tcp", Port: 22, Action: "allow"},
+		{Action: "deny"},
+	}
+	transit := map[string]TransitMode{"wg1": TransitBlock, "plexd0": TransitForward}
+
+	forward := transitEntries(t, rules, hookForward, transit)
+	want := [][]expr.Any{pinnedTransitAccept("plexd0"), pinnedTransitDrop("wg1")}
+	want = append(want, pinnedChainOpening(hookForward, "plexd0")...)
+	want = append(want, pinnedChainOpening(hookForward, "")...)
+	want = append(want, builtRules(t, rules, dirIn)...)
+	assertNftRuleLists(t, entryExprs(forward), want)
+	assertTransitMarks(t, hookForward, forward, 0, 1)
+
+	output := transitEntries(t, rules, hookOutput, transit)
+	want = [][]expr.Any{pinnedRedirectDrop("plexd0")}
+	want = append(want, pinnedChainOpening(hookOutput, "plexd0")...)
+	want = append(want, pinnedChainOpening(hookOutput, "")...)
+	want = append(want, builtRules(t, rules, dirOut)...)
+	assertNftRuleLists(t, entryExprs(output), want)
+	assertTransitMarks(t, hookOutput, output, 0)
+
+	assertSameEncoding(t, transitEntries(t, rules, hookInput, transit), transitEntries(t, rules, hookInput, nil))
+}
+
+// A transit interface no rule names joins the guard of each list that holds
+// its transit rule, behind the interfaces of the rules, so its packets meet
+// the transit rule rather than leave at the guard. The guard then names two
+// interfaces, and every other rule keeps its interface match. A list that
+// holds no transit rule for it keeps its guard.
+func TestChainRuleExprsTransitOtherInterface(t *testing.T) {
+	rules := oneIfaceRules()
+
+	block := map[string]TransitMode{"wg9": TransitBlock}
+	forward := transitEntries(t, rules, hookForward, block)
+	want := [][]expr.Any{pinnedGuard(expr.MetaKeyIIFNAME, "wg0", "wg9"), pinnedTransitDrop("wg9")}
+	want = append(want, pinnedChainOpening(hookForward, "wg0")...)
+	want = append(want, builtRules(t, rules, dirIn)...)
+	assertNftRuleLists(t, entryExprs(forward), want)
+	assertTransitMarks(t, hookForward, forward, 1)
+	assertSameEncoding(t, transitEntries(t, rules, hookOutput, block), transitEntries(t, rules, hookOutput, nil))
+
+	output := transitEntries(t, rules, hookOutput, map[string]TransitMode{"wg9": TransitForward})
+	want = [][]expr.Any{pinnedGuard(expr.MetaKeyOIFNAME, "wg0", "wg9"), pinnedRedirectDrop("wg9")}
+	want = append(want, pinnedChainOpening(hookOutput, "wg0")...)
+	want = append(want, builtRules(t, rules, dirOut)...)
+	assertNftRuleLists(t, entryExprs(output), want)
+	assertTransitMarks(t, hookOutput, output, 1)
+}
+
+// An empty interface name gets no transit rule: its rule would match every
+// interface.
+func TestChainRuleExprsTransitEmptyInterface(t *testing.T) {
+	rules := oneIfaceRules()
+	transit := map[string]TransitMode{"": TransitBlock}
+	for _, hook := range []chainHook{hookInput, hookForward, hookOutput} {
+		assertSameEncoding(t, transitEntries(t, rules, hook, transit), transitEntries(t, rules, hook, nil))
+	}
+}
+
+// A transit rule's user data is the comment "plexd transit" in the encoding
+// nft reads; every other rule gets none.
+func TestEntryUserData(t *testing.T) {
+	got := entryUserData(chainEntry{transit: true})
+	if comment, ok := userdata.GetString(got, userdata.TypeComment); !ok || comment != "plexd transit" {
+		t.Errorf("entryUserData(transit) = %x, comment %q (%v), want the comment %q", got, comment, ok, "plexd transit")
+	}
+	if want := append([]byte{0, 14}, "plexd transit\x00"...); !bytes.Equal(got, want) {
+		t.Errorf("entryUserData(transit) = %x, want %x", got, want)
+	}
+	if got := entryUserData(chainEntry{}); got != nil {
+		t.Errorf("entryUserData(rule) = %x, want nil", got)
+	}
+}
+
+// listsWrite stands in for writeChains and keeps the lists of every write.
+type listsWrite struct {
+	lists [][3][]chainEntry
+}
+
+func (w *listsWrite) write(_ string, lists [3][]chainEntry) error {
+	w.lists = append(w.lists, lists)
+	return nil
+}
+
+// SetTransit hands its mode to every later ApplyRules, and TransitUnset
+// gives the lists of a controller that never held a mode.
+func TestNftablesController_SetTransitReachesTheLists(t *testing.T) {
+	w := &listsWrite{}
+	ctrl := NewNftablesController(discardLoggerNft())
+	ctrl.write = w.write
+	fresh := &listsWrite{}
+	plain := NewNftablesController(discardLoggerNft())
+	plain.write = fresh.write
+	if err := plain.ApplyRules("plexd-mesh", setsRuleset()); err != nil {
+		t.Fatalf("ApplyRules() error = %v", err)
+	}
+
+	apply := func(mode TransitMode) [3][]chainEntry {
+		t.Helper()
+		ctrl.SetTransit("plexd0", mode)
+		if err := ctrl.ApplyRules("plexd-mesh", setsRuleset()); err != nil {
+			t.Fatalf("ApplyRules() at mode %d error = %v", mode, err)
+		}
+		return w.lists[len(w.lists)-1]
+	}
+
+	lists := apply(TransitForward)
+	assertExprs(t, lists[1][1].exprs, pinnedTransitAccept("plexd0"))
+	assertExprs(t, lists[2][1].exprs, pinnedRedirectDrop("plexd0"))
+	for i, hook := range []chainHook{hookInput, hookForward, hookOutput} {
+		want := []int{1}
+		if hook == hookInput {
+			want = nil
+		}
+		assertTransitMarks(t, hook, lists[i], want...)
+	}
+	assertSameEncoding(t, lists[0], fresh.lists[0][0])
+
+	t.Log("a second apply carries the mode as well")
+	if err := ctrl.ApplyRules("plexd-mesh", setsRuleset()); err != nil {
+		t.Fatalf("ApplyRules() error = %v", err)
+	}
+	for i := range lists {
+		assertSameEncoding(t, w.lists[len(w.lists)-1][i], lists[i])
+	}
+
+	lists = apply(TransitBlock)
+	assertExprs(t, lists[1][1].exprs, pinnedTransitDrop("plexd0"))
+	assertTransitMarks(t, hookForward, lists[1], 1)
+	assertSameEncoding(t, lists[2], fresh.lists[0][2])
+
+	lists = apply(TransitUnset)
+	for i := range lists {
+		assertSameEncoding(t, lists[i], fresh.lists[0][i])
 	}
 }
 
