@@ -1,6 +1,8 @@
 package wireguard
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -103,8 +105,11 @@ type areaRoute struct {
 // The call restarts the bridge watch's window (see dialState.restartWatch) of
 // a via entry with a dial state that the call makes a watched peer, one that
 // was neither a bridge of a shared subnet nor a via entry of a route before
-// the call, and of the holder of a new route and the new holder of a moved
-// one, as setSharedSubnets does for the bridges of a shared subnet.
+// the call (see watchedLocked), and of the holder of a new route and the new
+// holder of a moved one, as setSharedSubnets does for the bridges of a
+// shared subnet. A path is then judged against a window that started with
+// the pull, and a first entry that never connects, picked while no entry was
+// connected, keeps the route for one window.
 func (m *Manager) setAreaRoutes(area *api.NodeStateArea, peers []api.SnapshotPeer, mesh netip.Prefix, local []netip.Prefix) {
 	known := make(map[string]struct{}, len(peers))
 	hosts := make(map[netip.Prefix]struct{}, len(peers))
@@ -140,11 +145,6 @@ func (m *Manager) setAreaRoutes(area *api.NodeStateArea, peers []api.SnapshotPee
 		}
 	}
 	watched := m.watchedLocked()
-	for _, r := range m.area {
-		for _, id := range r.via {
-			watched[id] = struct{}{}
-		}
-	}
 	next := make(map[string]*areaRoute, len(routes))
 	ids := make(map[string]struct{}, len(routes))
 	for _, e := range routes {
@@ -355,4 +355,191 @@ func (m *Manager) carrierLocked(subnet string) (string, bool) {
 		return m.area[id].holder, true
 	}
 	return "", false
+}
+
+// walkAreaRoutes walks the via list of every Area route m holds, in area_id
+// order, and keeps each route on the first entry whose path is alive, and on
+// the first entry while none is, as the "Areas" section of plexsphere's agent
+// contract asks. watchBridges calls it after the shared subnets, with paths,
+// what its pass found for each watched peer that has a dial state, and now,
+// the pass's time. Callers hold m.mu and hold a failure-detection time: a
+// node that never received one walks nothing, and keeps each route on its
+// holder.
+//
+// With d the failure-detection time, h the holder and i its position in via,
+// the first rule that applies decides:
+//  1. An entry before i whose path is alive with up of d or more: the route
+//     moves to the first such entry, with reason=border_back.
+//  2. The path to h is dead for the time, its silent at least its window; a
+//     holder without a dial state is dead for the time once its since is
+//     detectSilence(max(d, bridgeProbeFloor)) ago. The route moves to the
+//     first entry of via other than h whose path is alive, with
+//     reason=border_dead. When none is alive and i is above 0, it moves to
+//     the first entry, with reason=border_dead.
+//  3. None is alive and i is 0: the route stays, and the pass logs
+//     wireguard: area route has no live border node at Warn with the holder
+//     as border, how long its path was silent and its window, once until the
+//     holder changes or its path is alive again.
+//
+// A holder whose path is alive, and one that is not dead for the time yet,
+// keeps the route unless rule 1 applies. A move (see moveAreaRoute) that
+// succeeds logs wireguard: area route moved at Info with from, to, the
+// reason, and how long the holder's path was silent and its window. A failed
+// move is joined into the returned error, and the next pass tries again.
+//
+// DECISION: the walk over via runs inside the bridge watch of shared subnets
+// and judges a path with the same evidence and windows. It differs in the
+// pick: the first live entry of via, with a move back, where a shared subnet
+// stays on its holder.
+func (m *Manager) walkAreaRoutes(paths map[string]bridgePath, now time.Time) error {
+	d := m.detectAfter
+	if d == 0 {
+		return nil
+	}
+
+	var errs []error
+	for _, id := range slices.Sorted(maps.Keys(m.area)) {
+		r := m.area[id]
+		from := r.holder
+		i := max(slices.Index(r.via, from), 0)
+		path, ok := paths[from]
+		if !ok {
+			path = bridgePath{silent: now.Sub(r.since), window: detectSilence(max(d, bridgeProbeFloor))}
+		}
+
+		var to, reason string
+		for _, e := range r.via[:i] {
+			if p := paths[e]; p.alive && p.up >= d {
+				to, reason = e, "border_back"
+				break
+			}
+		}
+		if to == "" {
+			if path.alive {
+				r.stuck = false
+				continue
+			}
+			if path.silent < path.window {
+				continue
+			}
+			reason = "border_dead"
+			for _, e := range r.via {
+				if e != from && paths[e].alive {
+					to = e
+					break
+				}
+			}
+			if to == "" && i > 0 {
+				to = r.via[0]
+			}
+		}
+		if to == "" {
+			if !r.stuck {
+				m.logger.Warn("wireguard: area route has no live border node",
+					"component", "wireguard",
+					"area_id", id,
+					"border", from,
+					"silent_for", path.silent,
+					"window", path.window,
+				)
+				r.stuck = true
+			}
+			continue
+		}
+
+		if err := m.moveAreaRoute(id, to, now); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		m.logger.Info("wireguard: area route moved",
+			"component", "wireguard",
+			"area_id", id,
+			"from", from,
+			"to", to,
+			"reason", reason,
+			"silent_for", path.silent,
+			"window", path.window,
+		)
+	}
+	return errors.Join(errs...)
+}
+
+// moveAreaRoute moves the Area route of areaID to the via entry to. It first
+// writes to with the route's prefixes added to the routed subnets it was last
+// written with (see withHeldLocked): the entries that are no shared subnet
+// and no Area prefix first and in their order, then the shared subnets, then
+// the Area prefixes, each group sorted by address and then by prefix length.
+// That write moves the prefixes on the device off whichever peer had them. It
+// then writes every other peer m tracks whose record lists one of the
+// prefixes without them and otherwise as recorded, in node ID order. Each
+// write is the one writeRoutedSubnets makes. The routes on the mesh interface
+// do not change while the old holder's record lists the prefixes, because the
+// union of the routed subnets stays the same; the reconcile handler's next
+// run routes a prefix no record listed before (see syncPeerRoutes). Callers
+// hold m.mu and log the move.
+//
+// A failed first write logs wireguard: area route move failed at Warn,
+// changes nothing, and returns the error wrapped, so the next pass tries
+// again. After it, to is the holder since now, and the line that the route
+// has no live border node may be logged again. Every other peer is recorded
+// without the prefixes whatever its write returns, because the first write
+// took them off it on the device; a failed write there logs the same line,
+// and moveAreaRoute still returns nil, as moveSharedSubnet does.
+//
+// An entry to without a dial state, the first entry whose add failed, which
+// rule 2 of walkAreaRoutes can pick while no entry is alive, becomes the
+// holder without a write: the peer that carries the prefixes keeps them until
+// the reconcile handler's shared subnet writes write to, as they keep any
+// prefix whose holder is untracked.
+func (m *Manager) moveAreaRoute(areaID, to string, now time.Time) error {
+	r := m.area[areaID]
+	from := r.holder
+	target, tracked := m.dial[to]
+	if !tracked {
+		r.holder, r.since, r.stuck = to, now, false
+		return nil
+	}
+
+	if err := m.writeRoutedSubnets(target, m.withHeldLocked(target.peer.RoutedSubnets, r.prefixes...)); err != nil {
+		m.logAreaMoveFailed(areaID, from, to, err)
+		return fmt.Errorf("wireguard: move area route %s to peer %s: %w", areaID, to, err)
+	}
+	r.holder, r.since, r.stuck = to, now, false
+
+	moved := make(map[string]struct{}, len(r.prefixes))
+	for _, p := range r.prefixes {
+		moved[p] = struct{}{}
+	}
+	isMoved := func(s string) bool {
+		_, ok := moved[s]
+		return ok
+	}
+	for _, id := range slices.Sorted(maps.Keys(m.dial)) {
+		st := m.dial[id]
+		if id == to || !slices.ContainsFunc(st.peer.RoutedSubnets, isMoved) {
+			continue
+		}
+		routed := slices.DeleteFunc(slices.Clone(st.peer.RoutedSubnets), isMoved)
+		if len(routed) == 0 {
+			routed = nil
+		}
+		if err := m.writeRoutedSubnets(st, routed); err != nil {
+			m.logAreaMoveFailed(areaID, from, to, err)
+			st.peer.RoutedSubnets = routed
+			st.peer.AllowedIPs = slices.DeleteFunc(slices.Clone(st.peer.AllowedIPs), isMoved)
+		}
+	}
+	return nil
+}
+
+// logAreaMoveFailed logs a write of a move of the Area route of areaID from
+// from to to that failed with err.
+func (m *Manager) logAreaMoveFailed(areaID, from, to string, err error) {
+	m.logger.Warn("wireguard: area route move failed",
+		"component", "wireguard",
+		"area_id", areaID,
+		"from", from,
+		"to", to,
+		"error", err,
+	)
 }

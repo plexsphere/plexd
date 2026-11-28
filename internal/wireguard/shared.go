@@ -81,9 +81,10 @@ type sharedSubnet struct {
 // call updates in place.
 //
 // The bridge watch (see watchBridges) restarts the window of a bridge with a
-// dial state that the call makes a watched peer, one that was a bridge of no
-// shared subnet before, and of the holder of a new subnet and the new holder
-// of a moved one (see dialState.restartWatch). A path is then judged against
+// dial state that the call makes a watched peer, one that was neither a
+// bridge of a shared subnet nor a via entry of an Area route before (see
+// watchedLocked), and of the holder of a new subnet and the new holder of a
+// moved one (see dialState.restartWatch). A path is then judged against
 // a window that started with the pull, and a first bridge that never
 // connects keeps the subnet for one window.
 func (m *Manager) setSharedSubnets(entries []api.NodeStateSharedSubnet, peers []api.SnapshotPeer, mesh netip.Prefix, local []netip.Prefix) {
@@ -443,7 +444,8 @@ func (m *Manager) writeRoutedSubnets(st *dialState, routed []string) error {
 }
 
 // watchedLocked returns the watched peers, the bridges of every shared
-// subnet m holds, as a set of node IDs. Callers hold m.mu.
+// subnet m holds and the via entries of every Area route it holds, as a set
+// of node IDs. Callers hold m.mu.
 func (m *Manager) watchedLocked() map[string]struct{} {
 	watched := make(map[string]struct{})
 	for _, s := range m.shared {
@@ -451,39 +453,57 @@ func (m *Manager) watchedLocked() map[string]struct{} {
 			watched[id] = struct{}{}
 		}
 	}
+	for _, r := range m.area {
+		for _, id := range r.via {
+			watched[id] = struct{}{}
+		}
+	}
 	return watched
 }
 
 // restartWatch restarts the bridge watch's window of the peer at now: its
-// path counts as alive at now, and the next pass sends it a stimulus (see
-// Manager.watchBridges).
+// path counts as alive at now, the next pass sends it a stimulus, and the
+// run of passes that found the path alive starts again with the next pass
+// that does (see Manager.watchBridges). A run counted before the restart is
+// no evidence: the peer may not have been watched since, or a path the
+// restart counts as alive may be dead, so walkAreaRoutes moves a route back
+// to the peer only once passes after now found its path alive for the
+// failure-detection time.
 func (s *dialState) restartWatch(now time.Time) {
 	s.aliveAt = now
 	s.echoAt = time.Time{}
+	s.upSince = time.Time{}
 }
 
 // bridgePath is what one pass of the bridge watch found for the path to one
-// bridge: whether it is alive, how long ago a pass last saw it alive, and the
-// window it is judged against. It is dead for the time once silent reaches
-// window, and alive only while the peer is connected and silent is below it.
+// watched peer, a bridge of a shared subnet or a via entry of an Area route:
+// whether it is alive, how long ago a pass last saw it alive, the window it
+// is judged against, and how long it has been alive without a break. It is
+// dead for the time once silent reaches window, and alive only while the
+// peer is connected and silent is below it. up counts from the first pass of
+// the run of passes that found the path alive (see dialState.upSince), and
+// is zero when the path is not alive.
 type bridgePath struct {
 	alive  bool
 	silent time.Duration
 	window time.Duration
+	up     time.Duration
 }
 
-// watchBridges watches the paths to the bridges of the shared subnets
-// against the failure-detection time m holds, and moves a subnet off a
-// holder whose path has been dead for that time. selectEndpoints calls it
-// after its loop over the peers, so each dial state's connected and relayed
-// are this pass's, with stats, the pass's device read by node ID, and echo,
-// the round-trip probe's socket, nil while the probe holds none. It does
-// nothing while m holds no failure-detection time or no shared subnet.
-// Callers hold m.mu.
+// watchBridges watches the paths to the watched peers, the bridges of the
+// shared subnets and the via entries of the Area routes, against the
+// failure-detection time m holds, moves a subnet off a holder whose path has
+// been dead for that time, and then walks the via list of each Area route
+// (see walkAreaRoutes). selectEndpoints calls it after its loop over the
+// peers, so each dial state's connected and relayed are this pass's, with
+// stats, the pass's device read by node ID, and echo, the round-trip probe's
+// socket, nil while the probe holds none. It does nothing while m holds no
+// failure-detection time, or holds neither a shared subnet nor an Area
+// route. Callers hold m.mu.
 //
-// It watches every bridge of every shared subnet, the standbys included, in
-// node ID order. For each that has a dial state, with d the
-// failure-detection time:
+// It watches every watched peer, the standbys included, in node ID order, so
+// a via entry that is the bridge of no shared subnet is watched as a bridge
+// is. For each that has a dial state, with d the failure-detection time:
 //   - A zero aliveAt, of a dial state AddPeer or UpdatePeer made after the
 //     pull, becomes now, so no path is judged against a window it did not
 //     start under.
@@ -508,6 +528,9 @@ type bridgePath struct {
 //   - Window: detectSilence(d) for a proven peer, and
 //     detectSilence(max(d, bridgeProbeFloor)) for any other (see
 //     bridgePath).
+//   - Up: a pass that finds the path alive while its upSince is zero sets
+//     upSince to now, and a pass that does not find it alive clears it, as
+//     a restart of the window does (see dialState.restartWatch).
 //
 // A holder without a dial state is dead for the time once its since is
 // detectSilence(max(d, bridgeProbeFloor)) ago, and a bridge without one is
@@ -522,9 +545,12 @@ type bridgePath struct {
 // again. A subnet without such a bridge stays on its holder, and logs
 // wireguard: shared subnet has no live bridge at Warn with the holder as
 // bridge, once until the holder changes or its path is alive again.
+//
+// The walk over the Area routes follows the shared subnets and reads the
+// same paths; its error is joined into the returned one.
 func (m *Manager) watchBridges(stats map[string]MeshPeerStat, echo net.PacketConn, now time.Time) error {
 	d := m.detectAfter
-	if d == 0 || len(m.shared) == 0 {
+	if d == 0 || (len(m.shared) == 0 && len(m.area) == 0) {
 		return nil
 	}
 
@@ -580,6 +606,10 @@ func (m *Manager) watchBridges(stats map[string]MeshPeerStat, echo net.PacketCon
 			"window", path.window,
 		)
 	}
+
+	if err := m.walkAreaRoutes(paths, now); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -599,7 +629,8 @@ func nextLiveBridge(s *sharedSubnet, paths map[string]bridgePath) string {
 
 // watchBridge runs one pass of the bridge watch on st, the dial state of the
 // watched peer nodeID, whose device state is stat, by the rules watchBridges
-// lists, and returns what it found. Callers hold m.mu.
+// lists, and returns what it found. It keeps st.upSince, so up says how long
+// the path has been alive without a break. Callers hold m.mu.
 func (m *Manager) watchBridge(nodeID string, st *dialState, stat MeshPeerStat, echo net.PacketConn, now time.Time) bridgePath {
 	d := m.detectAfter
 	if st.aliveAt.IsZero() {
@@ -620,7 +651,17 @@ func (m *Manager) watchBridge(nodeID string, st *dialState, stat MeshPeerStat, e
 		window = detectSilence(d)
 	}
 	silent := now.Sub(st.aliveAt)
-	return bridgePath{alive: st.connected && silent < window, silent: silent, window: window}
+	path := bridgePath{alive: st.connected && silent < window, silent: silent, window: window}
+	switch {
+	case !path.alive:
+		st.upSince = time.Time{}
+	case st.upSince.IsZero():
+		st.upSince = now
+	}
+	if path.alive {
+		path.up = now.Sub(st.upSince)
+	}
+	return path
 }
 
 // stimulateBridge sends the connected watched peer nodeID its stimulus, by
