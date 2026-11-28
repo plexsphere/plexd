@@ -88,10 +88,19 @@ func (ca *CA) Server(t testing.TB, h http.Handler) *httptest.Server {
 	t.Helper()
 
 	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.leaf(t)}}
+	srv.TLS = ca.ServerTLSConfig(t)
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// ServerTLSConfig returns a server configuration that presents a fresh leaf
+// the CA signed for 127.0.0.1, ::1 and localhost, without the CA certificate.
+// It is for a TLS listener that is not an HTTP server.
+func (ca *CA) ServerTLSConfig(t testing.TB) *tls.Config {
+	t.Helper()
+
+	return &tls.Config{Certificates: []tls.Certificate{ca.leaf(t)}}
 }
 
 // leaf issues a fresh server certificate signed by the CA.
