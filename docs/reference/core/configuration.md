@@ -19,7 +19,7 @@ Because validation runs on the merged result, a required value may come from any
 
 **Precedence order** (highest to lowest):
 
-1. CLI flags (`--api`, `--mode`, `--log-level`)
+1. CLI flags (`--api`, `--api-proxy`, `--mode`, `--log-level`)
 2. `applyEnvOverrides()` — `PLEXD_*` environment variables (see [Environment Variables](environment-variables.md))
 3. Global env vars via `envOrDefault()` (`PLEXD_CONFIG`, `PLEXD_LOG_LEVEL`, `PLEXD_API`, `PLEXD_MODE`)
 4. Values in the YAML config file
@@ -80,7 +80,10 @@ Control plane HTTP client configuration.
 | `base_url` | string | — (required) | Control plane API base URL, e.g. `https://api.plexsphere.com`. Required in the merged configuration — the value may come from the file, `--api`, or `PLEXD_API`. |
 | `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. |
 | `tls_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. Only its certificates are used; other blocks are skipped. A relative path resolves against the working directory. `PLEXD_API_TLS_CA_FILE` overrides it. Mutually exclusive with `tls_insecure_skip_verify`. See [CA bundle](#ca-bundle). |
-| `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection |
+| `proxy_url` | string | — | HTTP proxy that every connection to the control plane goes through, as a CONNECT tunnel: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
+| `proxy_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots, and not for the control plane. `PLEXD_API_PROXY_CA_FILE` overrides it. See [HTTP proxy](#http-proxy). |
+| `proxy_password_file` | string | — | Path to a file whose content, without trailing line ends, replaces the password in `proxy_url`. The URL must name a user. `PLEXD_API_PROXY_PASSWORD_FILE` overrides it. See [HTTP proxy](#http-proxy). |
+| `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection, to the proxy when `proxy_url` is set |
 | `request_timeout` | duration | `30s` | Maximum time for a complete HTTP request/response cycle. On the SSE event stream it bounds only the setup: the wait for the response headers, and the problem body of a non-2xx answer. It does not cut an open stream. |
 | `sse_idle_timeout` | duration | `90s` | Maximum idle time on the SSE stream before reconnecting. It is the only bound on an open stream: any byte resets it, the control plane's keep-alive comments included. Must not be negative. |
 | `sse_reprobe_interval` | duration | `10m` | How often pull-only delivery re-probes the SSE endpoint after the control plane descoped it. Must be at least `1s` when set. |
@@ -124,7 +127,60 @@ plexd up: metrics.local_endpoint: tls_ca_file: read CA file: open /etc/plexd/met
 
 `plexd install --ca-file <path>` checks the file before it changes anything on the host: a file that cannot be read or holds no certificate fails the install and leaves the host as it was. It copies only the certificates, never a private key, with mode 0644. It writes `api.tls_ca_file` into `config.yaml` only when it generates a new one. An existing `config.yaml` is preserved: the bundle is still copied, the install warns `existing config preserved, api.tls_ca_file not written`, and the key has to be added by hand. `plexd uninstall --purge` removes the copy with the config directory, and a plain `plexd uninstall` keeps it. See [`plexd install`](cli.md#plexd-install).
 
-Source: `internal/api/config.go`, `internal/api/rootcas.go`
+### HTTP proxy
+
+`api.proxy_url` names an HTTP proxy. plexd then opens every connection of its control-plane client as a CONNECT tunnel through that proxy: registration, the heartbeat, the state pull, every report, the event stream, the WebSocket of each terminal session, and the upload of a large execution output, whose URL can name another host. The control plane's TLS session runs inside the tunnel and is verified as on a direct connection, so the proxy forwards ciphertext. [Reaching the Control Plane through an HTTP Proxy](../../how-to/http-proxy.md) shows the setup step by step.
+
+```yaml
+api:
+  base_url: https://api.example.com
+  proxy_url: https://node@proxy.example.com:3129
+  proxy_password_file: /etc/plexd/proxy-password
+  proxy_ca_file: /etc/plexd/proxy-ca.pem
+```
+
+- **Only this setting selects a proxy.** plexd does not read `HTTPS_PROXY` and `NO_PROXY` for the control plane, so an upgrade changes the path of no node. When `HTTPS_PROXY` or `https_proxy` is set and no proxy is configured, `plexd up` and `plexd join` log one Info line that starts with `HTTPS_PROXY is set but the control plane client does not read it`. Its key `variable` holds the name of the variable, and the line never holds its value. With a proxy set, plexd never falls back to a direct connection, and no destination bypasses the proxy.
+- **The proxy is an `http` or `https` URL.** Without a port, `http` uses 80 and `https` uses 443. With `http`, plexd sends the CONNECT and the proxy's credentials unencrypted. SOCKS is not supported.
+- **The credentials are sent as Basic authentication.** They are the URL's userinfo, where reserved characters have to be percent-encoded. A user name without a password is sent with an empty one. The content of `proxy_password_file` replaces the URL's password and is used as it is, without trailing line ends and without percent-decoding. No other scheme, such as Digest, NTLM or Negotiate, is supported.
+- **The proxy and the control plane are trusted separately.** The certificate of an `https` proxy is always verified, against the system roots plus `proxy_ca_file`. `tls_ca_file` and `tls_insecure_skip_verify` govern the control plane's certificate only, and a certificate in `proxy_ca_file` never vouches for the control plane. When one private CA signed both certificates, both keys can name the same file.
+- **plexd reads both files at startup and not again while it runs.** A changed file takes effect at the next restart. Under the shipped systemd unit, the places that are unreadable for a [CA bundle](#ca-bundle) are unreadable for these files too.
+- **A failing proxy is a transient error.** plexd retries a proxy that cannot be reached, and one that refuses the CONNECT with any status, under the same backoff as any network error. Registration stops retrying after `registration.max_retry_duration`. A refused CONNECT reads `api: proxy <proxy> refused CONNECT to <host:port>: <status>`, for example with `407 Proxy Authentication Required`. An unreachable proxy and a TLS handshake that the proxy fails read `proxyconnect tcp: …`. A proxy that accepts the connection and does not answer usually ends in a request timeout, which does not name the proxy. See [Agent fails to register](../../guide/troubleshooting.md#agent-fails-to-register).
+
+`connect_timeout` bounds the TCP connection to the proxy, and `request_timeout` the TLS handshake with an `https` proxy. A request, and the setup of the event stream, waits no longer than `request_timeout` in all, the tunnel included.
+
+Validation checks the merged configuration, opens no file, and returns the first error in this order. No error repeats `proxy_url`, which can hold a password; the scheme is the only part an error names:
+
+| Condition | Error |
+|-----------|-------|
+| `proxy_ca_file` without `proxy_url` | `api: config: proxy_ca_file needs proxy_url` |
+| `proxy_password_file` without `proxy_url` | `api: config: proxy_password_file needs proxy_url` |
+| `proxy_url` does not parse | `api: config: proxy_url is not a valid URL` |
+| A scheme other than `http` and `https` | `api: config: proxy_url: scheme "<scheme>" is not supported, want http or https` |
+| No host | `api: config: proxy_url has no host` |
+| A path other than `/`, a query or a fragment | `api: config: proxy_url must not carry a path, query or fragment` |
+| `base_url` is not `https` | `api: config: proxy_url needs an https base_url` |
+| `proxy_ca_file` with an `http` proxy | `api: config: proxy_ca_file needs an https proxy_url` |
+| `proxy_password_file` without a user name in `proxy_url` | `api: config: proxy_password_file needs a user name in proxy_url` |
+
+A proxy needs an `https` `base_url` because a proxy in front of a plain-HTTP control plane would get every request itself instead of a CONNECT, the node's bearer token included.
+
+A file that cannot be used stops `plexd up` and `plexd join` at startup, before they register, so it never spends a redemption of the bootstrap token:
+
+```text
+plexd up: create client: api: config: proxy_password_file: read password file: open /etc/plexd/proxy-password: no such file or directory
+plexd join: create client: api: config: proxy_password_file: /etc/plexd/proxy-password is empty
+plexd join: create client: api: config: proxy_ca_file: no certificate found in CA file /etc/plexd/proxy-ca.pem
+```
+
+At startup plexd logs `control plane reached through an HTTP proxy` at Info, with the URL as `proxy` and, when it is set, `proxy_ca_file`. The URL's password reads `xxxxx`, also when it comes from the password file. The line says which proxy plexd uses, not that the proxy answers.
+
+The `config.dump` action prints `proxy_url` with its password as `xxxxx`. Its rule for sensitive keys looks at the whole line, so it prints `proxy_url` as `[REDACTED]` when the URL contains `secret`, `token`, `key` or `password`, for example in a host name, and it prints every non-empty `proxy_password_file` that way.
+
+`--api-proxy` overrides `PLEXD_API_PROXY`, which overrides `api.proxy_url`. `PLEXD_API_PROXY_CA_FILE` and `PLEXD_API_PROXY_PASSWORD_FILE` override their keys, which have no flag. An empty flag or variable overrides nothing. All of them apply to `plexd up` and `plexd join`. `plexd install` has no option for the proxy, and it writes `config.yaml` with mode 0644, which every local user can read. Keep the password out of that file.
+
+A plexd release from before these keys ignores them and connects directly. After a rollback, a node whose only way out is the proxy no longer reaches the control plane.
+
+Source: `internal/api/config.go`, `internal/api/proxy.go`, `internal/api/rootcas.go`
 
 ---
 
@@ -669,6 +725,9 @@ api:
   base_url: https://api.plexsphere.com  # required
   tls_insecure_skip_verify: false
   # tls_ca_file: ""          # PEM bundle added to the system roots; empty = system roots only
+  # proxy_url: ""            # http or https proxy for the control plane; empty = direct connection
+  # proxy_ca_file: ""        # PEM bundle for an https proxy, added to the system roots
+  # proxy_password_file: ""  # file whose content replaces the password in proxy_url
   connect_timeout: 10s
   request_timeout: 30s
   sse_idle_timeout: 90s
