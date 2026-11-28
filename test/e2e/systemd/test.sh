@@ -84,6 +84,12 @@
 #     removed tunnel whose interface, route and key file go, and the opt-out
 #     with bridge.site_to_site_enabled: false, which serves no tunnel, keeps
 #     the keys, reports opted_out and names an ignored local key
+#   - Forwarding between Areas on a border Node: the heartbeat declares
+#     area_routes and area_forwarding, a border Node forwards a mesh node's
+#     connection to a node of another Area under a policy without a rule for
+#     it, with the source unchanged and no ICMP redirect reaching the mesh
+#     node, border false drops it, border true lets it through again, and a
+#     null area block leaves it to the policy, which drops it
 #   - Restart without the control plane: under a 180 s state_freshness the
 #     unit's plexd keeps its peers on plexd0 100 s into a paused mock and
 #     withdraws them by 200 s, a restart past the limit restores nothing, the
@@ -115,6 +121,8 @@ UA_MESHNODE_CONTAINER="plexd-e2e-meshnode"
 UA_DEVICE_CONTAINER="plexd-e2e-device"
 # The site-to-site phase's remote site, of the same image.
 S2S_SITE_CONTAINER="plexd-e2e-site"
+# The Area forwarding phase's node of another Area, of the same image.
+AREA_CONTAINER="plexd-e2e-area"
 TIMEOUT="${TIMEOUT:-60}"
 TEST_FAILED=1
 # Set while the mesh DNS phase holds the mock API container paused, so a
@@ -206,6 +214,8 @@ print_diagnostics() {
     docker exec "${UA_DEVICE_CONTAINER}" wg show 2>&1 || true
     echo "==> Site-to-site site wg show:"
     docker exec "${S2S_SITE_CONTAINER}" wg show 2>&1 || true
+    echo "==> Area node wg show:"
+    docker exec "${AREA_CONTAINER}" wg show 2>&1 || true
     echo "--- End diagnostics ---"
 }
 
@@ -239,6 +249,7 @@ cleanup() {
     docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
     docker network rm "${NETWORK_NAME}" 2>/dev/null || true
     rm -f "${REPO_ROOT}/plexd-linux-amd64"
 }
@@ -261,6 +272,7 @@ docker rm -f "${PEBBLE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
+docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
 docker network rm "${NETWORK_NAME}" 2>/dev/null || true
 
 # --- Build images ---
@@ -5192,6 +5204,548 @@ if journal_has "${S2S_JOURNAL}" 'msg="site-to-site status: send failed"'; then
 fi
 echo "  PASS: plexd logged no 'site-to-site status: send failed'"
 echo "=== Site-to-site through a bridge PASSED ==="
+
+# --- Forwarding between Areas on a border Node ---
+# The bridge of the site-to-site phase, opted out of site-to-site and still in
+# bridge mode, becomes a border Node of its Area. A fourth container of the
+# meshpeer image, plexd-e2e-area, becomes the fixture's peer ...a0b1 at
+# 10.99.0.2 with a key of its own, wired to the bridge as the mesh node is,
+# and holds 10.62.0.1, an address of another Area, on its loopback, where it
+# listens on TCP 7301 and logs each peer's address without looking up a
+# name. The area block names one route, 10.62.0.0/16 through ...a0b1. Neither
+# container runs plexd, so the section routes by hand: the mesh node, the
+# fixture's peer ...a0b2 at 10.99.0.3, allows 10.62.0.0/16 from its peer, the
+# bridge, and routes it into wg0, and plexd-e2e-area allows 10.99.0.3/32 from
+# the bridge. The mesh node's connection to 10.62.0.1:7301 enters plexd0 from
+# one peer and leaves through it to the other, and the policy the
+# site-to-site phase left holds no rule for it, so only the transit rule of a
+# border Node lets it through:
+#
+#   1. one splice makes ...a0b1 plexd-e2e-area and serves the block with
+#      border true: plexd logs "area forwarding enabled" and "wireguard: area
+#      route assigned" for ...a0b1, and routes 10.62.0.0/16 through plexd0
+#   2. the heartbeat declares exactly
+#      ["mesh_readdress","area_routes","area_forwarding"]
+#   3. the mesh node's probe connects, the listener names 10.99.0.3 as the
+#      peer, the transit accept of chain plexd-mesh-forward in table inet
+#      plexd counts it, and a counter for ICMP redirects in the input hook of
+#      the mesh node and of plexd-e2e-area stays 0, while the redirect drop of
+#      chain plexd-mesh-output counts the redirects the kernel sent under the
+#      send_redirects 1 the section sets on plexd0
+#   4. border false: "area forwarding disabled", the chain holds the transit
+#      drop and no transit accept, and the probe fails at the drop
+#   5. border true again: "area forwarding enabled", and the probe connects
+#   6. "area": null: "area forwarding disabled" and "wireguard: area route
+#      released", neither transit rule is left, and the probe fails
+#   7. the saved peers are served again, plexd-e2e-area goes, the mesh node
+#      drops what the section added, and plexd0's send_redirects goes back
+#
+# plexd runs in bridge mode, whose Setup set plexd0's forwarding switch to 1,
+# so the switch reads 1 throughout: the raise finds it at 1 and records
+# nothing, and the restore writes nothing. TestAreaForwarding_Real proves the
+# raise and the restore.
+#
+# Kernel WireGuard turns send_redirects off on its device and on all each
+# time the device comes up (wg_open), so plexd0 forwards without sending a
+# redirect, and the mesh node's counter would stay 0 with or without the
+# redirect drop. The section sets send_redirects to 1 on plexd0 alone, which
+# the kernel ORs with all, the way an operator could, so the border Node's
+# kernel sends a redirect for the flow it forwards and step 3 proves that the
+# redirect drop stops it.
+echo "=== Testing forwarding between Areas on a border Node ==="
+AREA_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a8"
+AREA_ROUTE_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a9"
+AREA_PEER_B1="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1"
+AREA_PREFIX="10.62.0.0/16"
+AREA_TARGET="10.62.0.1"
+AREA_PORT=7301
+AREA_REDIRECT_TABLE="e2e-area-redirect"
+AREA_FORWARD_CHAIN="plexd-mesh-forward"
+AREA_OUTPUT_CHAIN="plexd-mesh-output"
+AREA_TRANSIT_COMMENT='comment "plexd transit"'
+
+# area_journal leaves the plexd unit's journal in AREA_JOURNAL.
+area_journal() {
+    AREA_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager 2>&1) \
+        || fail "journalctl -u plexd failed: ${AREA_JOURNAL}"
+}
+
+# area_wait_journal <tag> <timeout-s> <baseline> <needle>... waits until more
+# than baseline lines of the plexd journal carry every needle.
+area_wait_journal() {
+    local tag=$1 timeout=$2 base=$3 start=${SECONDS} n
+    shift 3
+    while :; do
+        area_journal
+        n=$(journal_count "${AREA_JOURNAL}" "$@")
+        if [ "${n}" -gt "${base}" ]; then
+            echo "  PASS: [${tag}] plexd logged $* $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, ${n} line(s) of the plexd journal carry $*, want more than ${base}"
+        fi
+        sleep 2
+    done
+}
+
+# area_splice <tag> <jq-filter> <value-json> applies the filter, which reads
+# the value as $v, to the live snapshot, serves the result and nudges plexd
+# into a pull, as configure_site_to_site does, with an event id of its own on
+# every call.
+AREA_NUDGES=0
+area_splice() {
+    local tag=$1 filter=$2 value=$3 snapshot spliced status
+    snapshot=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+    if [ -z "${snapshot}" ]; then
+        fail "[${tag}] could not read the live node state snapshot"
+    fi
+    spliced=$(printf '%s' "${snapshot}" | jq --argjson v "${value}" "${filter}") \
+        || fail "[${tag}] could not splice ${value} into the live snapshot with '${filter}'"
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "${spliced}" \
+        "http://localhost:18080/test/configure-state" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] configure-state returned status ${status}, want 204"
+    fi
+    AREA_NUDGES=$((AREA_NUDGES + 1))
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "{\"id\": \"evt-e2e-area-nudge-${tag}-${AREA_NUDGES}\", \"type\": \"node_state_updated\", \"scope\": \"node\", \"payload\": {\"node_id\": \"e2e-systemd-node\"}}" \
+        "http://localhost:18080/test/inject-event" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] area nudge injection returned status ${status}, want 204"
+    fi
+}
+
+# area_chain <chain> leaves the listing of chain <chain> of table inet plexd,
+# read with nft in the systemd container's network namespace, in AREA_CHAIN.
+area_chain() {
+    AREA_CHAIN=$(bridge_netns nft list chain inet plexd "$1" 2>&1) \
+        || fail "nft list chain inet plexd $1 failed: ${AREA_CHAIN}"
+}
+
+# area_rule <verdict> <needle>... leaves the last line of AREA_CHAIN that
+# carries the transit comment, ends its rule with the verdict (accept or
+# drop) before the comment, and carries every needle, in AREA_RULE, and the
+# packets of its counter in AREA_RULE_PACKETS. It returns 1 when no line does.
+area_rule() {
+    local verdict=$1 line needle rest
+    shift
+    AREA_RULE=""
+    AREA_RULE_PACKETS=""
+    while IFS= read -r line; do
+        case "${line}" in
+            *" ${verdict} ${AREA_TRANSIT_COMMENT}"*) ;;
+            *) continue ;;
+        esac
+        for needle in "$@"; do
+            case "${line}" in
+                *"${needle}"*) ;;
+                *) continue 2 ;;
+            esac
+        done
+        AREA_RULE=${line}
+    done <<< "${AREA_CHAIN}"
+    if [ -z "${AREA_RULE}" ]; then
+        return 1
+    fi
+    rest=${AREA_RULE#*counter packets }
+    AREA_RULE_PACKETS=${rest%% *}
+    case "${AREA_RULE_PACKETS}" in
+        *[!0-9]* | '') fail "the transit rule '${AREA_RULE}' carries no counter packets <n>" ;;
+    esac
+}
+
+# area_no_transit <tag> fails when AREA_CHAIN holds a line with the transit
+# comment.
+area_no_transit() {
+    local line
+    while IFS= read -r line; do
+        case "${line}" in
+            *"${AREA_TRANSIT_COMMENT}"*) fail "[$1] the chain holds the transit rule '${line}', want none: ${AREA_CHAIN}" ;;
+        esac
+    done <<< "${AREA_CHAIN}"
+}
+
+# area_probe succeeds when the mesh node opens a TCP connection to port 7301
+# of 10.62.0.1 through the bridge.
+area_probe() {
+    docker exec "${UA_MESHNODE_CONTAINER}" nc -n -z -w 3 "${AREA_TARGET}" "${AREA_PORT}" 2>/dev/null
+}
+
+# area_wait_probe <tag> waits up to 30 s for the probe to succeed.
+area_wait_probe() {
+    local tag=$1 start=${SECONDS}
+    until area_probe; do
+        if [ $((SECONDS - start)) -ge 30 ]; then
+            fail "[${tag}] the mesh node reached no listener at ${AREA_TARGET}:${AREA_PORT} through the bridge within 30s; mesh node wg0: $(docker exec "${UA_MESHNODE_CONTAINER}" wg show wg0 2>&1); area node wg0: $(docker exec "${AREA_CONTAINER}" wg show wg0 2>&1)"
+        fi
+        sleep 2
+    done
+    echo "  PASS: [${tag}] the mesh node reaches ${AREA_TARGET}:${AREA_PORT} through the bridge"
+}
+
+# area_connections leaves in AREA_CONNS how many connections from 10.99.0.3
+# the listener of plexd-e2e-area logged, and the log in AREA_LISTEN.
+area_connections() {
+    AREA_LISTEN=$(docker exec "${AREA_CONTAINER}" cat /tmp/listen.log 2>&1) \
+        || fail "reading the listener log of ${AREA_CONTAINER} failed: ${AREA_LISTEN}"
+    AREA_CONNS=$(journal_count "${AREA_LISTEN}" "Connection received on 10.99.0.3 ")
+}
+
+# area_probe_fails <tag> <why> runs the probe once, wants it to fail, and wants
+# the listener to log no new connection from 10.99.0.3.
+area_probe_fails() {
+    local tag=$1 why=$2 before
+    area_connections
+    before=${AREA_CONNS}
+    if area_probe; then
+        fail "[${tag}] the mesh node reached ${AREA_TARGET}:${AREA_PORT} through the bridge, want the connection to fail: ${why}"
+    fi
+    area_connections
+    if [ "${AREA_CONNS}" -ne "${before}" ]; then
+        fail "[${tag}] the probe failed, but the listener of ${AREA_CONTAINER} logged a new connection from 10.99.0.3: '${AREA_LISTEN}'"
+    fi
+    echo "  PASS: [${tag}] the mesh node does not reach ${AREA_TARGET}:${AREA_PORT}: ${why}"
+}
+
+# area_redirects <container> leaves the packets the ICMP redirect counter in
+# the input hook of the container counted in AREA_REDIRECTS.
+area_redirects() {
+    local out rest
+    out=$(docker exec "$1" nft list chain ip "${AREA_REDIRECT_TABLE}" input 2>&1) \
+        || fail "nft list chain ip ${AREA_REDIRECT_TABLE} input in $1 failed: ${out}"
+    case "${out}" in
+        *"icmp type redirect counter packets "*) ;;
+        *) fail "the redirect counter of $1 lists as '${out}', want icmp type redirect counter packets <n>" ;;
+    esac
+    rest=${out#*icmp type redirect counter packets }
+    AREA_REDIRECTS=${rest%% *}
+    case "${AREA_REDIRECTS}" in
+        *[!0-9]* | '') fail "the redirect counter of $1 lists as '${out}', want a packet count" ;;
+    esac
+}
+
+# area_switch <tag> wants plexd0's forwarding switch to read 1.
+area_switch() {
+    local value
+    value=$(docker exec "${SYSTEMD_CONTAINER}" cat "/proc/sys/net/ipv4/conf/${MESH_IFACE}/forwarding" 2>&1) \
+        || fail "[$1] reading the forwarding switch of ${MESH_IFACE} failed: ${value}"
+    if [ "${value}" != "1" ]; then
+        fail "[$1] the forwarding switch of ${MESH_IFACE} reads '${value}', want 1: bridge mode set it, and neither the raise nor the restore of a border Node may change it"
+    fi
+    echo "  PASS: [$1] the forwarding switch of ${MESH_IFACE} reads 1"
+}
+
+# What the section starts from: bridge mode's switch, the policy, and the
+# peers step 7 serves again. The policy must hold no rule that admits tcp
+# from 10.99.0.3 to 10.62.0.1:7301; the jq function holds tells whether an
+# IPv4 CIDR holds an address.
+area_switch "start"
+AREA_SNAPSHOT=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+if [ -z "${AREA_SNAPSHOT}" ]; then
+    fail "could not read the live node state snapshot"
+fi
+AREA_SAVED_PEERS=$(printf '%s' "${AREA_SNAPSHOT}" | jq -c '.peers' 2>&1) \
+    || fail "jq could not read the peers of the live snapshot: ${AREA_SAVED_PEERS}"
+AREA_SAVED_B1_KEY=$(printf '%s' "${AREA_SNAPSHOT}" | jq -r --arg id "${AREA_PEER_B1}" '.peers[]? | select(.node_id == $id) | .public_key' 2>&1) \
+    || fail "jq could not read the public key of peer ${AREA_PEER_B1}: ${AREA_SAVED_B1_KEY}"
+if [ "${#AREA_SAVED_B1_KEY}" -ne 44 ]; then
+    fail "the live snapshot serves '${AREA_SAVED_B1_KEY}' as the public key of peer ${AREA_PEER_B1}, want 44 characters of base64"
+fi
+AREA_CHECK=$(printf '%s' "${AREA_SNAPSHOT}" | jq -r '
+    def ip4: split(".") | map(tonumber) | .[0] * 16777216 + .[1] * 65536 + .[2] * 256 + .[3];
+    def holds($a): split("/") as [$net, $len]
+        | if ($net | test(":")) then false
+          else pow(2; 32 - ($len | tonumber)) as $size
+            | (($net | ip4) / $size | floor) == (($a | ip4) / $size | floor) end;
+    .area == null and (any(.policy.rules[]?;
+        (.protocol == "any" or .protocol == "tcp")
+        and (.source_cidr | holds("10.99.0.3")) and (.destination_cidr | holds("10.62.0.1"))
+        and (.ports == null or (.ports.from <= 7301 and .ports.to >= 7301))) | not)' 2>&1) \
+    || fail "jq could not check the live snapshot: ${AREA_CHECK}"
+if [ "${AREA_CHECK}" != true ]; then
+    fail "the live snapshot serves area $(printf '%s' "${AREA_SNAPSHOT}" | jq -c '.area') and the policy $(printf '%s' "${AREA_SNAPSHOT}" | jq -c '.policy'), want no area block and no rule that admits tcp from 10.99.0.3 to ${AREA_TARGET}:${AREA_PORT}"
+fi
+echo "  PASS: the live snapshot serves no area block, and its policy holds no rule for tcp from 10.99.0.3 to ${AREA_TARGET}:${AREA_PORT}"
+AREA_HB_BASE=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
+case "${AREA_HB_BASE}" in
+    *[!0-9]* | '') fail "could not read heartbeat_count from ${ASSERT_URL} (got '${AREA_HB_BASE}')" ;;
+esac
+
+# plexd-e2e-area: wg0 as the mesh node's, with the edge PSK of peer ...a0b1,
+# 10.99.0.2/24 and the bridge as its one peer, which may send it 10.99.0.3
+# too; 10.62.0.1 on its loopback; and the listener on 7301. The mesh node and
+# plexd-e2e-area count the ICMP redirects that reach them, and the mesh node
+# allows and routes 10.62.0.0/16 through the bridge.
+docker run -d --name "${AREA_CONTAINER}" --network "${NETWORK_NAME}" --cap-add NET_ADMIN --init \
+    "${INGRESS_TARGET_IMAGE}" >/dev/null
+AREA_IP=$(container_ip "${AREA_CONTAINER}")
+if [ -z "${AREA_IP}" ]; then
+    fail "could not read the address of ${AREA_CONTAINER}"
+fi
+AREA_OUT=$(docker exec "${AREA_CONTAINER}" sh -euc "${UA_MESH_SETUP}" sh \
+    "${UA_PLEXD_PUBKEY}" "${AREA_PEER_B1}" 10.99.0.1 10.99.0.2 "${BRIDGE_IP}:51820" 2>&1) \
+    || fail "setting up wg0 in ${AREA_CONTAINER} failed: ${AREA_OUT}"
+AREA_PUBKEY=${AREA_OUT##*$'\n'}
+if [ "${#AREA_PUBKEY}" -ne 44 ]; then
+    fail "the area node's wg0 setup printed '${AREA_OUT}', want its 44-character public key on the last line"
+fi
+AREA_REDIRECT_SETUP='
+nft add table ip "$1"
+nft add chain ip "$1" input "{ type filter hook input priority 0; policy accept; }"
+nft add rule ip "$1" input icmp type redirect counter
+'
+AREA_OUT=$(docker exec "${AREA_CONTAINER}" sh -euc '
+wg set wg0 peer "$1" allowed-ips 10.99.0.1/32,10.99.0.3/32
+ip address add "$2/32" dev lo
+' sh "${UA_PLEXD_PUBKEY}" "${AREA_TARGET}" 2>&1) \
+    || fail "allowing 10.99.0.3/32 and adding ${AREA_TARGET} in ${AREA_CONTAINER} failed: ${AREA_OUT}"
+for AREA_NODE in "${AREA_CONTAINER}" "${UA_MESHNODE_CONTAINER}"; do
+    AREA_OUT=$(docker exec "${AREA_NODE}" sh -euc "${AREA_REDIRECT_SETUP}" sh "${AREA_REDIRECT_TABLE}" 2>&1) \
+        || fail "adding the ICMP redirect counter in ${AREA_NODE} failed: ${AREA_OUT}"
+done
+docker exec -d "${AREA_CONTAINER}" sh -c "nc -l -k -v -n ${AREA_PORT} >> /tmp/listen.log 2>&1"
+AREA_START=${SECONDS}
+until AREA_LISTENING=$(docker exec "${AREA_CONTAINER}" ss -ltn 2>&1) \
+    && case "${AREA_LISTENING}" in *"0.0.0.0:${AREA_PORT} "*) ;; *) false ;; esac; do
+    if [ $((SECONDS - AREA_START)) -ge 10 ]; then
+        fail "the area node did not listen on ${AREA_PORT} within 10s: ${AREA_LISTENING}"
+    fi
+    sleep 1
+done
+AREA_OUT=$(docker exec "${UA_MESHNODE_CONTAINER}" sh -euc '
+wg set wg0 peer "$1" allowed-ips 10.99.0.1/32,10.40.0.0/16,"$2"
+ip route add "$2" dev wg0
+' sh "${UA_PLEXD_PUBKEY}" "${AREA_PREFIX}" 2>&1) \
+    || fail "routing ${AREA_PREFIX} to the bridge in ${UA_MESHNODE_CONTAINER} failed: ${AREA_OUT}"
+echo "  the area node at ${AREA_IP} holds 10.99.0.2 on wg0 and ${AREA_TARGET}, listens on ${AREA_PORT}, and the mesh node routes ${AREA_PREFIX} to the bridge"
+AREA_SEND_IF_BEFORE=$(docker exec "${SYSTEMD_CONTAINER}" cat "/proc/sys/net/ipv4/conf/${MESH_IFACE}/send_redirects" 2>&1) \
+    || fail "reading net.ipv4.conf.${MESH_IFACE}.send_redirects failed: ${AREA_SEND_IF_BEFORE}"
+case "${AREA_SEND_IF_BEFORE}" in
+    0 | 1) ;;
+    *) fail "net.ipv4.conf.${MESH_IFACE}.send_redirects reads '${AREA_SEND_IF_BEFORE}', want 0 or 1" ;;
+esac
+docker exec "${SYSTEMD_CONTAINER}" sh -c "echo 1 > /proc/sys/net/ipv4/conf/${MESH_IFACE}/send_redirects" \
+    || fail "could not set net.ipv4.conf.${MESH_IFACE}.send_redirects to 1"
+echo "  net.ipv4.conf.${MESH_IFACE}.send_redirects is 1, was ${AREA_SEND_IF_BEFORE}"
+
+# 1. The splice, the forward state, the route, and the area node's handshake.
+area_journal
+AREA_ENABLED_KEYS=('msg="area forwarding enabled"' "component=area" "interface=${MESH_IFACE}" "area_id=${AREA_ID}")
+AREA_DISABLED_KEYS=('msg="area forwarding disabled"' "component=area" "interface=${MESH_IFACE}" "area_id=${AREA_ID}")
+AREA_ENABLED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_ENABLED_KEYS[@]}")
+AREA_ASSIGNED_KEYS=('msg="wireguard: area route assigned"' "area_id=${AREA_ROUTE_ID}" "border=${AREA_PEER_B1}" "prefixes=1" "via=1")
+AREA_ASSIGNED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_ASSIGNED_KEYS[@]}")
+AREA_BLOCK=$(jq -cn --arg id "${AREA_ID}" --arg route "${AREA_ROUTE_ID}" --arg prefix "${AREA_PREFIX}" --arg b1 "${AREA_PEER_B1}" \
+    '{id: $id, border: true, routes: [{area_id: $route, prefixes: [$prefix], via: [$b1]}]}')
+area_splice border-true \
+    '.peers |= map(if .node_id == $v.id then .public_key = $v.key | .endpoint = $v.endpoint else . end) | .area = $v.area' \
+    "$(jq -cn --arg id "${AREA_PEER_B1}" --arg key "${AREA_PUBKEY}" --arg endpoint "${AREA_IP}:51820" --argjson area "${AREA_BLOCK}" \
+        '{id: $id, key: $key, endpoint: $endpoint, area: $area}')"
+area_wait_journal border-true 60 "${AREA_ENABLED_BASE}" "${AREA_ENABLED_KEYS[@]}"
+area_wait_journal border-true 30 "${AREA_ASSIGNED_BASE}" "${AREA_ASSIGNED_KEYS[@]}"
+AREA_ROUTE=$(bridge_netns ip -4 route show "${AREA_PREFIX}" 2>&1) || fail "ip route show ${AREA_PREFIX} failed: ${AREA_ROUTE}"
+case "${AREA_ROUTE}" in
+    *"${AREA_PREFIX} dev ${MESH_IFACE} "*) echo "  PASS: [border-true] the route for ${AREA_PREFIX} names ${MESH_IFACE}" ;;
+    *) fail "[border-true] ip route show ${AREA_PREFIX} printed '${AREA_ROUTE}', want a route through ${MESH_IFACE}" ;;
+esac
+AREA_START=${SECONDS}
+while :; do
+    AREA_HS=$(docker exec "${AREA_CONTAINER}" wg show wg0 latest-handshakes 2>&1) \
+        || fail "wg show wg0 latest-handshakes in ${AREA_CONTAINER} failed: ${AREA_HS}"
+    AREA_HS_TIME=${AREA_HS##*[[:space:]]}
+    case "${AREA_HS_TIME}" in
+        *[!0-9]* | '') AREA_HS_TIME=0 ;;
+    esac
+    if [ "${AREA_HS_TIME}" -gt 0 ]; then
+        break
+    fi
+    if [ $((SECONDS - AREA_START)) -ge 60 ]; then
+        fail "the area node completed no handshake with plexd0 within 60s; wg show wg0: $(docker exec "${AREA_CONTAINER}" wg show wg0 2>&1)"
+    fi
+    sleep 2
+done
+echo "  PASS: the area node at 10.99.0.2 completed a handshake with the bridge's plexd0"
+AREA_ALLOWED=$(bridge_netns wg show "${MESH_IFACE}" allowed-ips 2>&1) || fail "wg show ${MESH_IFACE} allowed-ips failed: ${AREA_ALLOWED}"
+AREA_HOLDER=no
+while IFS=$'\t' read -r AREA_KEY AREA_IPS; do
+    if [ "${AREA_KEY}" = "${AREA_PUBKEY}" ] && has_word "${AREA_IPS}" "${AREA_PREFIX}"; then
+        AREA_HOLDER=yes
+    elif has_word "${AREA_IPS}" "${AREA_PREFIX}"; then
+        fail "[border-true] wg show ${MESH_IFACE} allowed-ips lists ${AREA_PREFIX} on ${AREA_KEY}, want it on the area node's key alone: ${AREA_ALLOWED}"
+    fi
+done <<< "${AREA_ALLOWED}"
+if [ "${AREA_HOLDER}" != yes ]; then
+    fail "[border-true] wg show ${MESH_IFACE} allowed-ips lists no ${AREA_PREFIX} on the area node's key ${AREA_PUBKEY}: ${AREA_ALLOWED}"
+fi
+echo "  PASS: [border-true] ${MESH_IFACE} lists ${AREA_PREFIX} on the area node's key alone"
+area_switch "border-true"
+
+# 2. The features plexd declares: the heartbeat the mock accepted after the
+# section started, read from the body captured last.
+AREA_START=${SECONDS}
+while :; do
+    AREA_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
+    case "${AREA_HB}" in
+        *[!0-9]* | '') ;;
+        *) if [ "${AREA_HB}" -gt "${AREA_HB_BASE}" ]; then break; fi ;;
+    esac
+    if [ $((SECONDS - AREA_START)) -ge 45 ]; then
+        fail "[heartbeat] heartbeat_count is '${AREA_HB}' 45s on, want more than ${AREA_HB_BASE}"
+    fi
+    sleep 2
+done
+AREA_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
+    || fail "[heartbeat] reading the last heartbeat body failed: ${AREA_HB_BODY}"
+AREA_FEATURES=$(printf '%s' "${AREA_HB_BODY}" | jq -c '.features' 2>&1) \
+    || fail "[heartbeat] jq could not read the last heartbeat body '${AREA_HB_BODY}': ${AREA_FEATURES}"
+if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes","area_forwarding"]' ]; then
+    fail "[heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"area_forwarding\"]: the unit's plexd can write the forwarding switch of ${MESH_IFACE} (body: ${AREA_HB_BODY})"
+fi
+echo "  PASS: [heartbeat] the last heartbeat body carries features ${AREA_FEATURES}"
+
+# 3. The border Node forwards the probe with its source unchanged, and the
+# transit accept counts it. No ICMP redirect reaches either end; the kernel
+# sends one for the forwarded flow under the send_redirects 1 on plexd0, and
+# the redirect drop counts it.
+area_wait_probe border-true
+area_connections
+case "${AREA_LISTEN}" in
+    *"Connection received on 10.99.0.3 "*) echo "  PASS: [border-true] the area node's listener names the mesh node's address 10.99.0.3 as the peer" ;;
+    *) fail "[border-true] the area node's listener logged '${AREA_LISTEN}', want a connection from 10.99.0.3" ;;
+esac
+case "${AREA_LISTEN}" in
+    *"Connection received on 10.99.0.1 "*) fail "[border-true] the area node's listener logged '${AREA_LISTEN}', which names the bridge's mesh address" ;;
+esac
+area_chain "${AREA_FORWARD_CHAIN}"
+if ! area_rule accept "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\""; then
+    fail "[border-true] chain ${AREA_FORWARD_CHAIN} holds no transit accept for ${MESH_IFACE}: ${AREA_CHAIN}"
+fi
+if [ "${AREA_RULE_PACKETS}" -le 0 ]; then
+    fail "[border-true] the transit accept '${AREA_RULE}' counted no packet after the probe connected"
+fi
+echo "  PASS: [border-true] chain ${AREA_FORWARD_CHAIN} holds the transit accept, which counted ${AREA_RULE_PACKETS} packet(s): '${AREA_RULE}'"
+if area_rule drop "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\""; then
+    fail "[border-true] chain ${AREA_FORWARD_CHAIN} holds the transit drop '${AREA_RULE}' beside the accept"
+fi
+for AREA_NODE in "${UA_MESHNODE_CONTAINER}" "${AREA_CONTAINER}"; do
+    area_redirects "${AREA_NODE}"
+    if [ "${AREA_REDIRECTS}" -ne 0 ]; then
+        fail "[border-true] ${AREA_REDIRECTS} ICMP redirect(s) reached ${AREA_NODE}, want none: the border Node drops the redirects of what it forwards"
+    fi
+done
+echo "  PASS: [border-true] no ICMP redirect reached the mesh node or the area node"
+# The output list holds one transit rule, the drop of the ICMP redirects that
+# leave through plexd0; its match on the redirect type is left to the listing.
+area_chain "${AREA_OUTPUT_CHAIN}"
+if ! area_rule drop "oifname \"${MESH_IFACE}\""; then
+    fail "[border-true] chain ${AREA_OUTPUT_CHAIN} holds no transit drop of ICMP redirects through ${MESH_IFACE}: ${AREA_CHAIN}"
+fi
+AREA_SEND_ALL=$(docker exec "${SYSTEMD_CONTAINER}" cat /proc/sys/net/ipv4/conf/all/send_redirects 2>&1) \
+    || fail "reading net.ipv4.conf.all.send_redirects failed: ${AREA_SEND_ALL}"
+AREA_SEND_IF=$(docker exec "${SYSTEMD_CONTAINER}" cat "/proc/sys/net/ipv4/conf/${MESH_IFACE}/send_redirects" 2>&1) \
+    || fail "reading net.ipv4.conf.${MESH_IFACE}.send_redirects failed: ${AREA_SEND_IF}"
+if [ "${AREA_SEND_IF}" != "1" ]; then
+    fail "[border-true] send_redirects reads ${AREA_SEND_ALL} on all and ${AREA_SEND_IF} on ${MESH_IFACE}, want the 1 the section set on ${MESH_IFACE}: without it the kernel sends no redirect, and the counters of the two ends prove nothing"
+fi
+if [ "${AREA_RULE_PACKETS}" -le 0 ]; then
+    fail "[border-true] send_redirects reads ${AREA_SEND_ALL} on all and ${AREA_SEND_IF} on ${MESH_IFACE}, so the kernel sent a redirect for the forwarded flow, but the redirect drop '${AREA_RULE}' counted none"
+fi
+echo "  PASS: [border-true] chain ${AREA_OUTPUT_CHAIN} dropped ${AREA_RULE_PACKETS} ICMP redirect(s) under send_redirects ${AREA_SEND_ALL} on all and ${AREA_SEND_IF} on ${MESH_IFACE}: '${AREA_RULE}'"
+
+# 4. border false: the bridge applies Areas and is no acting border Node, so
+# the transit drop stops what it would forward between peers.
+area_journal
+AREA_DISABLED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_DISABLED_KEYS[@]}")
+area_splice border-false '.area.border = $v' 'false'
+area_wait_journal border-false 60 "${AREA_DISABLED_BASE}" "${AREA_DISABLED_KEYS[@]}"
+area_chain "${AREA_FORWARD_CHAIN}"
+if ! area_rule drop "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\""; then
+    fail "[border-false] chain ${AREA_FORWARD_CHAIN} holds no transit drop for ${MESH_IFACE}: ${AREA_CHAIN}"
+fi
+AREA_DROP_BEFORE=${AREA_RULE_PACKETS}
+if area_rule accept "iifname \"${MESH_IFACE}\""; then
+    fail "[border-false] chain ${AREA_FORWARD_CHAIN} still holds the transit accept '${AREA_RULE}'"
+fi
+area_probe_fails border-false "the bridge is no acting border Node, and the transit drop stops what it forwards between peers"
+area_chain "${AREA_FORWARD_CHAIN}"
+area_rule drop "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\"" \
+    || fail "[border-false] chain ${AREA_FORWARD_CHAIN} lost the transit drop after the probe: ${AREA_CHAIN}"
+if [ "${AREA_RULE_PACKETS}" -le "${AREA_DROP_BEFORE}" ]; then
+    fail "[border-false] the transit drop '${AREA_RULE}' counted ${AREA_RULE_PACKETS} packet(s), ${AREA_DROP_BEFORE} before the probe, want more: the probe must fail at the drop"
+fi
+echo "  PASS: [border-false] the transit drop counted the probe: '${AREA_RULE}'"
+area_switch "border-false"
+
+# 5. border true again.
+area_journal
+AREA_ENABLED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_ENABLED_KEYS[@]}")
+area_splice border-true-again '.area.border = $v' 'true'
+area_wait_journal border-true-again 60 "${AREA_ENABLED_BASE}" "${AREA_ENABLED_KEYS[@]}"
+area_connections
+AREA_CONNS_BEFORE=${AREA_CONNS}
+area_wait_probe border-true-again
+area_connections
+if [ "${AREA_CONNS}" -le "${AREA_CONNS_BEFORE}" ]; then
+    fail "[border-true-again] the probe connected, but the listener of ${AREA_CONTAINER} logged no new connection from 10.99.0.3: '${AREA_LISTEN}'"
+fi
+area_chain "${AREA_FORWARD_CHAIN}"
+if ! area_rule accept "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\""; then
+    fail "[border-true-again] chain ${AREA_FORWARD_CHAIN} holds no transit accept for ${MESH_IFACE}: ${AREA_CHAIN}"
+fi
+if area_rule drop "iifname \"${MESH_IFACE}\""; then
+    fail "[border-true-again] chain ${AREA_FORWARD_CHAIN} still holds the transit drop '${AREA_RULE}'"
+fi
+echo "  PASS: [border-true-again] chain ${AREA_FORWARD_CHAIN} holds the transit accept again and no transit drop"
+
+# 6. A null area block: the Areas no longer shape the bridge, its policy
+# decides again, and it holds no rule for the flow. The route goes with the
+# release, so what the mesh node sends to 10.62.0.1 matches no route through
+# plexd0 either.
+area_journal
+AREA_DISABLED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_DISABLED_KEYS[@]}")
+AREA_RELEASED_KEYS=('msg="wireguard: area route released"' "area_id=${AREA_ROUTE_ID}" "border=${AREA_PEER_B1}")
+AREA_RELEASED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_RELEASED_KEYS[@]}")
+area_splice area-null '.area = $v' 'null'
+area_wait_journal area-null 60 "${AREA_DISABLED_BASE}" "${AREA_DISABLED_KEYS[@]}"
+area_wait_journal area-null 30 "${AREA_RELEASED_BASE}" "${AREA_RELEASED_KEYS[@]}"
+area_chain "${AREA_FORWARD_CHAIN}"
+area_no_transit area-null
+area_chain "${AREA_OUTPUT_CHAIN}"
+area_no_transit area-null
+echo "  PASS: [area-null] neither ${AREA_FORWARD_CHAIN} nor ${AREA_OUTPUT_CHAIN} holds a transit rule"
+area_probe_fails area-null "the Areas no longer shape the bridge, and its policy holds no rule for the flow"
+area_switch "area-null"
+
+# 7. The saved peers are served again, which gives ...a0b1 back its fixture
+# key, the area node goes, the mesh node drops the network, its route and the
+# redirect counter, and plexd0's send_redirects reads what it read before.
+area_splice restore '.peers = $v | .area = null' "${AREA_SAVED_PEERS}"
+AREA_START=${SECONDS}
+while :; do
+    AREA_PEERS=$(bridge_netns wg show "${MESH_IFACE}" peers 2>&1) || fail "[restore] wg show ${MESH_IFACE} peers failed: ${AREA_PEERS}"
+    if has_word "${AREA_PEERS}" "${AREA_SAVED_B1_KEY}" && ! has_word "${AREA_PEERS}" "${AREA_PUBKEY}"; then
+        break
+    fi
+    if [ $((SECONDS - AREA_START)) -ge 30 ]; then
+        fail "[restore] 30s after the saved peers were served, wg show ${MESH_IFACE} peers lists '${AREA_PEERS}', want peer ${AREA_PEER_B1} with its fixture key ${AREA_SAVED_B1_KEY} and not the area node's ${AREA_PUBKEY}"
+    fi
+    sleep 2
+done
+echo "  PASS: [restore] ${MESH_IFACE} lists peer ${AREA_PEER_B1} with its fixture key again"
+docker rm -f "${AREA_CONTAINER}" >/dev/null 2>&1 || fail "could not remove ${AREA_CONTAINER}"
+AREA_OUT=$(docker exec "${UA_MESHNODE_CONTAINER}" sh -euc '
+wg set wg0 peer "$1" allowed-ips 10.99.0.1/32,10.40.0.0/16
+ip route del "$2" dev wg0
+nft delete table ip "$3"
+' sh "${UA_PLEXD_PUBKEY}" "${AREA_PREFIX}" "${AREA_REDIRECT_TABLE}" 2>&1) \
+    || fail "dropping ${AREA_PREFIX}, its route and the redirect counter in ${UA_MESHNODE_CONTAINER} failed: ${AREA_OUT}"
+docker exec "${SYSTEMD_CONTAINER}" sh -c "echo ${AREA_SEND_IF_BEFORE} > /proc/sys/net/ipv4/conf/${MESH_IFACE}/send_redirects" \
+    || fail "could not set net.ipv4.conf.${MESH_IFACE}.send_redirects back to ${AREA_SEND_IF_BEFORE}"
+echo "=== Forwarding between Areas on a border Node PASSED ==="
 
 # --- Restart without the control plane ---
 # plexd keeps the desired state of its last successful pull in
