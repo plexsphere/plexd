@@ -43,6 +43,7 @@ func runJoin(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("plexd join: %w", err)
 	}
 
+	noteIgnoredProxyEnv(cfg.API, logger)
 	client, err := api.NewControlPlane(cfg.API, buildVersion, logger)
 	if err != nil {
 		return fmt.Errorf("plexd join: create client: %w", err)
