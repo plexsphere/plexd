@@ -95,6 +95,12 @@
 #     withdraws them by 200 s, a restart past the limit restores nothing, the
 #     next pull brings the peers back, and without a limit a restart with the
 #     mock paused restores the stored peer with its preshared key
+#   - Control plane through an HTTP proxy: the unit's plexd heartbeats, pulls,
+#     streams events and opens an ssh session's connection through the mock's
+#     TLS proxy, set in /etc/plexd/environment, and connects directly again
+#     once that file is restored. plexd join is refused without a proxy, with
+#     a plain-HTTP base URL, without the proxy's credentials, password file or
+#     CA, and registers through the plain and the TLS proxy
 #   - Custom CA for the control plane: plexd join against the mock's TLS
 #     listener, refused without api.tls_ca_file, stopped before any request
 #     by a missing CA file and by the file beside the skip-verify option,
@@ -299,14 +305,19 @@ docker network create "${NETWORK_NAME}"
 # to. The image runs as uid 65534, and Docker sets
 # net.ipv4.ip_unprivileged_port_start to 0 in the container, so port 53 binds.
 # -api-tls-addr :8444 serves the control plane API over TLS too, with the leaf
-# the mock's CA signed. Only the custom CA phase joins through it.
+# the mock's CA signed. The custom CA phase joins through it directly, and the
+# proxy phase through the CONNECT proxies on 8445 and, over TLS, 8446. They
+# admit a tunnel to mock-api:8444 alone, with the credentials
+# e2e:proxy-secret.
 echo "=== Starting mock-api container ==="
 docker run -d \
     --name "${MOCKAPI_CONTAINER}" \
     --network "${NETWORK_NAME}" \
     -p 18080:8080 \
     "${MOCKAPI_IMAGE}" \
-    -addr :8080 -dns-addr :53 -api-tls-addr :8444
+    -addr :8080 -dns-addr :53 -api-tls-addr :8444 \
+    -proxy-addr :8445 -proxy-tls-addr :8446 \
+    -proxy-target mock-api:8444 -proxy-credentials e2e:proxy-secret
 
 # Wait for mock-api to be ready (probe via published port).
 echo "=== Waiting for mock-api readiness ==="
@@ -372,8 +383,9 @@ docker exec "${SYSTEMD_CONTAINER}" bash -c \
     'cp /opt/plexd-binary /usr/local/bin/plexd && chmod +x /usr/local/bin/plexd && cp /opt/plexd.service /opt/plexd-session-helper.socket /opt/plexd-session-helper@.service /etc/systemd/system/'
 
 # The mock's TLS listeners present a leaf its own CA signed, and that CA is in
-# no trust store of the container. plexd trusts it through tls_ca_file: the
-# local endpoints of the config below and the custom CA phase's joins.
+# no trust store of the container. plexd trusts it through tls_ca_file, for
+# the local endpoints of the config below and in the proxy and custom CA
+# phases, and through proxy_ca_file in the proxy phase.
 MOCK_CA_PEM=$(curl -sf "http://localhost:18080/test/tls-ca") \
     || fail "could not fetch the mock's CA from http://localhost:18080/test/tls-ca"
 if [ -z "${MOCK_CA_PEM}" ]; then
@@ -431,8 +443,8 @@ EOF"
 
 # Write the bootstrap token file before the service starts: the unit can only
 # grant write access to a path that exists when systemd sets up its namespace.
-# The service empties the file once it registered, so the custom CA phase
-# writes its copies of the token from this variable.
+# The service empties the file once it registered, so ca_join writes its
+# copies of the token from this variable.
 BOOTSTRAP_TOKEN="psb_test_e2eproject_node_e2ee2ee2ee2ee2ee2ee2e22"
 docker exec "${SYSTEMD_CONTAINER}" bash -c 'printf %s "$1" > /etc/plexd/bootstrap-token && chmod 600 /etc/plexd/bootstrap-token' bash "${BOOTSTRAP_TOKEN}"
 
@@ -5992,20 +6004,243 @@ fi
 echo "  PASS: [null] the mock serves state_freshness null again"
 echo "=== Restart without the control plane PASSED ==="
 
-# --- Custom CA for the control plane ---
-# plexd join runs four times as root through docker exec against the mock's
-# TLS listener on 8444, whose leaf the CA in /etc/plexd/mock-ca.pem signed.
-# Each run has a data directory and a token copy of its own, because a join
-# that registers spends the token file it read. Without tls_ca_file the
-# handshake fails, which proves the CA is trusted through the file alone, and
-# max_retry_duration ends that run's retries after 5s. A missing CA file and
-# the file beside the skip-verify option stop join before any request, and
-# the file alone registers. The phase comes last because a successful
-# registration replaces the public key the mock compares key rotations
-# against, which the earlier phases must not see.
-echo "=== Testing a custom CA for the control plane ==="
+# --- Control plane through an HTTP proxy ---
+# The mock's two CONNECT proxies, a plain one on 8445 and a TLS one on 8446,
+# lead to its TLS listener. They ask for the credentials e2e:proxy-secret and
+# admit a tunnel to mock-api:8444 alone. The mock's leaf is valid for mock-api
+# and this network does not resolve the name, so nothing reaches
+# https://mock-api:8444 except through a proxy. The phase checks that first.
+#
+# Part one runs the unit's plexd through the TLS proxy, set in
+# /etc/plexd/environment, and then on its direct path again. Part two runs
+# plexd join through docker exec, as the custom CA phase after it does. Part
+# one comes first: a join that registers replaces the public key the mock
+# compares key rotations against, which the unit must not see.
+echo "=== Testing the control plane through an HTTP proxy ==="
+PX_BASE_URL=https://mock-api:8444
+PX_PLAIN=${MOCKAPI_CONTAINER}:8445
+PX_TLS=${MOCKAPI_CONTAINER}:8446
+PX_SECRET=proxy-secret
+PX_PASSWORD_FILE=/etc/plexd/proxy-password
+PX_ENV=/etc/plexd/environment
+PX_ENV_COPY=/etc/plexd/environment.before-proxy
+PX_INFO='msg="control plane reached through an HTTP proxy"'
+
+# px_stats <tag> leaves the body of GET /test/proxy in PX_STATS. It refuses a
+# body without every counter, because jq reads a missing one as null, and null
+# would pass for a counter that did not move.
+px_stats() {
+    PX_STATS=$(curl -sf "http://localhost:18080/test/proxy" 2>/dev/null) || fail "[$1] could not read GET /test/proxy"
+    jq -e 'all(.plain, .tls | .tunnels, .refused_auth, .refused_target, .other_requests; type == "number")' \
+        >/dev/null <<< "${PX_STATS}" || fail "[$1] GET /test/proxy answered '${PX_STATS}', want four counters for each proxy"
+}
+
+# px_check_stats <tag> <what> <filter> fails unless the jq filter holds for
+# PX_STATS, with $before bound to PX_STATS_BEFORE. <what> says it in words.
+px_check_stats() {
+    local tag=$1 what=$2 filter=$3
+    jq -e --argjson before "${PX_STATS_BEFORE}" "${filter}" >/dev/null <<< "${PX_STATS}" \
+        || fail "[${tag}] GET /test/proxy went from '${PX_STATS_BEFORE}' to '${PX_STATS}', want ${what}"
+    echo "  PASS: [${tag}] ${what}"
+}
+
+# px_counters <tag> reads the assertion counters the phase compares. Like
+# px_stats it refuses a response that lacks one.
+px_counters() {
+    local response values
+    response=$(curl -sf "${ASSERT_URL}" 2>/dev/null) || fail "[$1] could not read ${ASSERT_URL}"
+    values=$(jq -er '[.heartbeat_count, .state_count, .events_request_count, .registration_count,
+        .session_connection_count, .session_activity_count]
+        | if all(type == "number") then join(" ") else error("a counter is missing") end' <<< "${response}" 2>&1) \
+        || fail "[$1] ${ASSERT_URL} answered '${response}', want every counter the phase reads (${values})"
+    read -r PX_HEARTBEATS PX_STATES PX_EVENTS PX_REGISTRATIONS PX_CONNECTIONS PX_ACTIVITY <<< "${values}"
+}
+
+# px_restart <tag> restarts the unit. It stops the unit and starts it again
+# instead of calling restart, and reads PX_STATS and the counters in between:
+# read before a restart, they would miss what the old process still sent. The
+# 2 s let the mock finish requests it already has, and keep the old process's
+# lines out of the journal since PX_SINCE, whose precision is one second. It
+# leaves the new process's PID in PX_PID and the start time in PX_START.
+px_restart() {
+    docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[$1] systemctl stop plexd failed"
+    sleep 2
+    px_stats "$1"
+    PX_STATS_BEFORE=${PX_STATS}
+    px_counters "$1"
+    PX_SINCE=$(docker exec "${SYSTEMD_CONTAINER}" date '+%Y-%m-%d %H:%M:%S') || fail "[$1] date failed in ${SYSTEMD_CONTAINER}"
+    PX_START=${SECONDS}
+    docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd || fail "[$1] systemctl start plexd failed"
+    rs_main_pid
+    PX_PID=${RS_PID}
+}
+
+# px_journal <tag> leaves the unit's journal since PX_SINCE in PX_JOURNAL. It
+# also checks that the process px_restart started still runs, because the unit
+# type is simple: systemctl start succeeds even when plexd then exits.
+px_journal() {
+    PX_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager --since "${PX_SINCE}" 2>&1) \
+        || fail "[$1] journalctl -u plexd failed: ${PX_JOURNAL}"
+    if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="starting plexd"'; then
+        fail "[$1] the journal since ${PX_SINCE} lacks the start of plexd[${PX_PID}]: ${PX_JOURNAL}"
+    fi
+    rs_main_pid
+    if [ "${RS_PID}" != "${PX_PID}" ]; then
+        fail "[$1] the plexd unit's MainPID went from ${PX_PID} to ${RS_PID}, want the process to keep running"
+    fi
+}
+
+# Part one, step 1: the control. Without a proxy nothing here resolves the
+# control plane's name. getent exits 2 for a name it does not find, and any
+# other status, such as one of docker exec, shows nothing about the name.
+PX_RC=0
+PX_RESOLVED=$(docker exec "${SYSTEMD_CONTAINER}" getent hosts mock-api) || PX_RC=$?
+if [ "${PX_RC}" -ne 2 ]; then
+    fail "[control] getent hosts mock-api exited ${PX_RC} and printed '${PX_RESOLVED}' in ${SYSTEMD_CONTAINER}, want 2 for a name it does not find"
+fi
+echo "  PASS: [control] mock-api does not resolve in ${SYSTEMD_CONTAINER}"
+
+# Step 2: the unit's plexd reaches the control plane through the TLS proxy.
+# The password comes from a file, so it is in neither the environment nor the
+# URL. The ingress phase wrote /etc/plexd/environment, so the lines are
+# appended to it, and step 5 restores the copy.
+if docker exec "${SYSTEMD_CONTAINER}" test -e "${PX_ENV}"; then
+    docker exec "${SYSTEMD_CONTAINER}" cp -p "${PX_ENV}" "${PX_ENV_COPY}" || fail "[unit] could not copy ${PX_ENV}"
+    PX_ENV_EXISTED=1
+else
+    PX_ENV_EXISTED=0
+fi
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && cat > "$1"' sh "${PX_PASSWORD_FILE}" <<< "${PX_SECRET}" \
+    || fail "[unit] could not write ${PX_PASSWORD_FILE}"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> "$1"' sh "${PX_ENV}" <<PXENVEOF || fail "[unit] could not append to ${PX_ENV}"
+PLEXD_API=${PX_BASE_URL}
+PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem
+PLEXD_API_PROXY=https://e2e@${PX_TLS}
+PLEXD_API_PROXY_CA_FILE=/etc/plexd/mock-ca.pem
+PLEXD_API_PROXY_PASSWORD_FILE=${PX_PASSWORD_FILE}
+PXENVEOF
+px_restart "unit"
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+PX_EVENTS_BEFORE=${PX_EVENTS}
+PX_REGISTRATIONS_BEFORE=${PX_REGISTRATIONS}
+rs_wait_journal "unit" 60 "plexd[${PX_PID}]:" "${PX_INFO}" "proxy=https://e2e:xxxxx@${PX_TLS}"
+echo "  PASS: [unit] plexd[${PX_PID}] logged ${PX_INFO} with proxy=https://e2e:xxxxx@${PX_TLS}"
+
+# Step 3: the heartbeat, the pull and the event stream arrive. This comes
+# before configure_sessions, which reads the state itself and so raises
+# state_count.
+while :; do
+    px_counters "unit"
+    if [ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt "${PX_STATES_BEFORE}" ] \
+        && [ "${PX_EVENTS}" -gt "${PX_EVENTS_BEFORE}" ]; then
+        break
+    fi
+    if [ $((SECONDS - PX_START)) -ge 90 ]; then
+        fail "[unit] 90s after the restart heartbeat_count went from ${PX_HEARTBEATS_BEFORE} to ${PX_HEARTBEATS}, state_count from ${PX_STATES_BEFORE} to ${PX_STATES} and events_request_count from ${PX_EVENTS_BEFORE} to ${PX_EVENTS}, want all three to grow"
+    fi
+    sleep 2
+done
+echo "  PASS: [unit] heartbeat_count, state_count and events_request_count grew within $((SECONDS - PX_START))s of the restart"
+if [ "${PX_REGISTRATIONS}" -ne "${PX_REGISTRATIONS_BEFORE}" ]; then
+    fail "[unit] registration_count went from ${PX_REGISTRATIONS_BEFORE} to ${PX_REGISTRATIONS}, want it unchanged"
+fi
+echo "  PASS: [unit] registration_count stayed at ${PX_REGISTRATIONS_BEFORE}"
+
+# Step 4: one mediated ssh login. plexd opens the session's WebSocket only
+# after the mock publishes session_connect, so the login also proves that the
+# event stream delivers through the proxy. The session is this phase's own:
+# the entries of the mediated ssh session phase have expired by now, and that
+# phase removed SSH_ERR.
+SSH_ERR=$(mktemp)
+PX_SESSION=sess-e2e-proxy
+PX_EXPIRES_AT=$(date -u -d "+10 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+10M +%Y-%m-%dT%H:%M:%SZ)
+PX_ACTIVITY_BEFORE=${PX_ACTIVITY}
+configure_sessions "proxy" "[$(ssh_session_entry "${PX_SESSION}" root "${PX_EXPIRES_AT}")]"
+
+# px_wait_session <phase> waits until a session activity row arrived since
+# PX_ACTIVITY_BEFORE and the newest one says <phase>.
+px_wait_session() {
+    local want=$1 start=${SECONDS} body
+    while :; do
+        px_counters "session"
+        body=$(last_session_activity)
+        if [ "${PX_ACTIVITY}" -gt "${PX_ACTIVITY_BEFORE}" ] \
+            && [ "$(jq -r '.ssh.phase // empty' <<< "${body}" 2>/dev/null)" = "${want}" ]; then
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge 60 ]; then
+            fail "[session] 60s on, session_activity_count went from ${PX_ACTIVITY_BEFORE} to ${PX_ACTIVITY} and the newest row is '${body}', want a new ${want} row"
+        fi
+        sleep 2
+    done
+}
+
+px_wait_session session_started
+PX_CONNECTIONS_BEFORE=${PX_CONNECTIONS}
+PX_TOKEN=$(mint_session_token "${PX_SESSION}" root)
+SSH_RC=0
+SSH_OUT=$(ssh_in_node "${PX_TOKEN}" "${PX_SESSION}" root 'id -un') || SSH_RC=$?
+if [ "${SSH_RC}" -ne 0 ] || [ "${SSH_OUT}" != "root" ]; then
+    cat "${SSH_ERR}"
+    fail "[session] ssh 'id -un' through the proxy exited ${SSH_RC} and printed '${SSH_OUT}', want 0 and 'root'"
+fi
+px_counters "session"
+if [ "${PX_CONNECTIONS}" -ne $((PX_CONNECTIONS_BEFORE + 1)) ]; then
+    fail "[session] session_connection_count went from ${PX_CONNECTIONS_BEFORE} to ${PX_CONNECTIONS}, want $((PX_CONNECTIONS_BEFORE + 1))"
+fi
+echo "  PASS: [session] ssh 'id -un' printed root, and session_connection_count grew by 1"
+
+px_stats "unit"
+px_check_stats "unit" "new tunnels of the TLS proxy, to mock-api:8444 alone and with no refused credentials, and none of the plain one" \
+    '.tls.tunnels > $before.tls.tunnels and .tls.targets == ["mock-api:8444"] and .tls.refused_auth == 0
+     and .plain.tunnels == $before.plain.tunnels'
+px_journal "unit"
+if journal_has "${PX_JOURNAL}" "${PX_SECRET}"; then
+    fail "[unit] the journal since the restart holds the proxy's password"
+fi
+echo "  PASS: [unit] no journal line since the restart holds the proxy's password"
+
+# The session goes before the next restart, which would start it again.
+PX_ACTIVITY_BEFORE=${PX_ACTIVITY}
+configure_sessions "proxy-drain" "[]"
+px_wait_session session_ended
+rm -f "${SSH_ERR}"
+
+# Step 5: with the environment file as it was, the unit takes its direct path
+# again. The heartbeat is awaited first: before it, the missing line could also
+# mean that plexd has not got that far.
+if [ "${PX_ENV_EXISTED}" -eq 1 ]; then
+    docker exec "${SYSTEMD_CONTAINER}" mv "${PX_ENV_COPY}" "${PX_ENV}" || fail "[direct unit] could not restore ${PX_ENV}"
+else
+    docker exec "${SYSTEMD_CONTAINER}" rm "${PX_ENV}" || fail "[direct unit] could not remove ${PX_ENV}"
+fi
+docker exec "${SYSTEMD_CONTAINER}" rm "${PX_PASSWORD_FILE}" || fail "[direct unit] could not remove ${PX_PASSWORD_FILE}"
+px_restart "direct unit"
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+while [ "${PX_HEARTBEATS}" -le "${PX_HEARTBEATS_BEFORE}" ]; do
+    if [ $((SECONDS - PX_START)) -ge 90 ]; then
+        fail "[direct unit] heartbeat_count stayed at ${PX_HEARTBEATS_BEFORE} for 90s after the restart, want it to grow"
+    fi
+    sleep 2
+    px_counters "direct unit"
+done
+echo "  PASS: [direct unit] heartbeat_count grew from ${PX_HEARTBEATS_BEFORE} to ${PX_HEARTBEATS}"
+px_journal "direct unit"
+if journal_has "${PX_JOURNAL}" "${PX_INFO}"; then
+    fail "[direct unit] plexd logged ${PX_INFO} after ${PX_ENV} was restored"
+fi
+echo "  PASS: [direct unit] no journal line since the restart says ${PX_INFO}"
+px_stats "direct unit"
+px_check_stats "direct unit" "both proxies' counters unchanged" '. == $before'
+
+# Part two: plexd join outside the unit, with helpers the custom CA phase also
+# uses.
 CA_JOIN_DIR=/tmp/plexd-ca-join
 CA_JOIN_TMP=$(mktemp -d)
+CA_JOIN_DEFAULT_BASE_URL=https://${MOCKAPI_CONTAINER}:8444
+CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
+CA_JOIN_ENV=()
 
 # ca_join_count <case> leaves registration_count from the assertion endpoint
 # in CA_JOIN_COUNT. It sets a variable instead of printing the count, so that
@@ -6025,7 +6260,9 @@ ca_join_count() {
 # status in CA_JOIN_RC, stdout and stderr in CA_JOIN_OUT and CA_JOIN_ERR, and
 # registration_count before and after the run in CA_JOIN_BEFORE and
 # CA_JOIN_AFTER. stdout and stderr go to files of their own, so the status is
-# the join's and the two streams stay apart.
+# the join's and the two streams stay apart. CA_JOIN_BASE_URL is the base_url,
+# and CA_JOIN_ENV holds extra arguments of the docker exec, such as -e and a
+# variable.
 ca_join() {
     local name=$1 dir="${CA_JOIN_DIR}/$1" api_lines="" line config
     shift
@@ -6035,7 +6272,7 @@ ca_join() {
     done
     config="data_dir: ${dir}/data
 api:
-  base_url: https://${MOCKAPI_CONTAINER}:8444
+  base_url: ${CA_JOIN_BASE_URL}
 ${api_lines}registration:
   project_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0
   resource_handle: e2e-systemd-ca-join
@@ -6046,7 +6283,7 @@ ${api_lines}registration:
     ca_join_count "${name}"
     CA_JOIN_BEFORE=${CA_JOIN_COUNT}
     CA_JOIN_RC=0
-    docker exec "${SYSTEMD_CONTAINER}" /usr/local/bin/plexd join --config "${dir}/config.yaml" --token-file "${dir}/bootstrap-token" \
+    docker exec ${CA_JOIN_ENV[@]+"${CA_JOIN_ENV[@]}"} "${SYSTEMD_CONTAINER}" /usr/local/bin/plexd join --config "${dir}/config.yaml" --token-file "${dir}/bootstrap-token" \
         > "${CA_JOIN_TMP}/${name}.out" 2> "${CA_JOIN_TMP}/${name}.err" || CA_JOIN_RC=$?
     CA_JOIN_OUT=$(< "${CA_JOIN_TMP}/${name}.out")
     CA_JOIN_ERR=$(< "${CA_JOIN_TMP}/${name}.err")
@@ -6063,6 +6300,118 @@ stderr of plexd join:
 ${CA_JOIN_ERR}"
 }
 
+# px_join <case> [api line]... runs ca_join with the mock's CA as tls_ca_file
+# and the given lines, and leaves what the proxies counted before and after it
+# in PX_STATS_BEFORE and PX_STATS.
+px_join() {
+    local name=$1
+    shift
+    px_stats "${name}"
+    PX_STATS_BEFORE=${PX_STATS}
+    ca_join "${name}" "tls_ca_file: /etc/plexd/mock-ca.pem" "$@"
+    px_stats "${name}"
+}
+
+# px_join_refused <needle>... checks that the last join failed and registered
+# nothing, and that one line of its stderr carries every needle.
+px_join_refused() {
+    if [ "${CA_JOIN_RC}" -eq 0 ]; then
+        ca_join_fail "plexd join exited 0, want non-zero"
+    fi
+    if ! journal_has "${CA_JOIN_ERR}" "$@"; then
+        ca_join_fail "stderr has no line that carries: $*"
+    fi
+    if [ "${CA_JOIN_AFTER}" -ne "${CA_JOIN_BEFORE}" ]; then
+        ca_join_fail "registration_count went from ${CA_JOIN_BEFORE} to ${CA_JOIN_AFTER}, want it unchanged"
+    fi
+    echo "  PASS: [${CA_JOIN_CASE}] plexd join exited ${CA_JOIN_RC} without registering, and stderr says: $*"
+}
+
+# px_join_registered checks that the last join registered, once.
+px_join_registered() {
+    if [ "${CA_JOIN_RC}" -ne 0 ]; then
+        ca_join_fail "plexd join exited ${CA_JOIN_RC}, want 0"
+    fi
+    if ! journal_has "${CA_JOIN_OUT}" "node_id:"; then
+        ca_join_fail "stdout does not contain 'node_id:'"
+    fi
+    if [ "${CA_JOIN_AFTER}" -ne $((CA_JOIN_BEFORE + 1)) ]; then
+        ca_join_fail "registration_count went from ${CA_JOIN_BEFORE} to ${CA_JOIN_AFTER}, want $((CA_JOIN_BEFORE + 1))"
+    fi
+    echo "  PASS: [${CA_JOIN_CASE}] plexd join exited 0 and registration_count grew from ${CA_JOIN_BEFORE} to ${CA_JOIN_AFTER}"
+}
+
+# px_join_hides_secret checks that stderr of the last join lacks the password.
+px_join_hides_secret() {
+    if journal_has "${CA_JOIN_ERR}" "${PX_SECRET}"; then
+        ca_join_fail "stderr holds the proxy's password"
+    fi
+    echo "  PASS: [${CA_JOIN_CASE}] stderr does not hold the proxy's password"
+}
+
+# 1. Without a proxy, join dials the control plane itself and cannot resolve
+# its name. HTTPS_PROXY names the plain proxy, which join does not use.
+CA_JOIN_BASE_URL=${PX_BASE_URL}
+CA_JOIN_ENV=(-e "HTTPS_PROXY=http://${PX_PLAIN}")
+px_join direct
+CA_JOIN_ENV=()
+px_join_refused "lookup mock-api"
+px_join_refused "HTTPS_PROXY is set but the control plane client does not read it"
+px_check_stats direct "both proxies' counters unchanged" '. == $before'
+
+# 2. A proxy in front of a plain-HTTP control plane would read every request.
+CA_JOIN_BASE_URL=http://${MOCKAPI_CONTAINER}:8080
+px_join http-base-url "proxy_url: http://${PX_PLAIN}"
+CA_JOIN_BASE_URL=${PX_BASE_URL}
+px_join_refused "api: config: proxy_url needs an https base_url"
+px_check_stats http-base-url "both proxies' counters unchanged" '. == $before'
+
+# 3. The proxy asks for credentials the URL does not carry.
+px_join no-credentials "proxy_url: http://${PX_PLAIN}"
+px_join_refused "refused CONNECT to mock-api:8444: 407 Proxy Authentication Required"
+px_check_stats no-credentials "refused credentials counted by the plain proxy" \
+    '.plain.refused_auth > $before.plain.refused_auth'
+
+# 4. A password file that does not exist stops join when it builds its client.
+px_join missing-password-file "proxy_url: http://e2e@${PX_PLAIN}" \
+    "proxy_password_file: /etc/plexd/missing-proxy-password"
+px_join_refused "plexd join: create client: api: config: proxy_password_file:" "/etc/plexd/missing-proxy-password"
+px_check_stats missing-password-file "both proxies' counters unchanged" '. == $before'
+
+# 5. tls_ca_file holds the CA that signed the TLS proxy's leaf, and it does not
+# vouch for the proxy.
+px_join tls-proxy-without-ca "proxy_url: https://e2e:${PX_SECRET}@${PX_TLS}"
+px_join_refused "proxyconnect" "x509: certificate signed by unknown authority"
+px_join_hides_secret
+px_check_stats tls-proxy-without-ca "no new tunnel of the TLS proxy" '.tls.tunnels == $before.tls.tunnels'
+
+# 6. The plain proxy with its credentials.
+px_join plain-proxy "proxy_url: http://e2e:${PX_SECRET}@${PX_PLAIN}"
+px_join_registered
+px_join_hides_secret
+px_check_stats plain-proxy "a new tunnel of the plain proxy" '.plain.tunnels > $before.plain.tunnels'
+
+# 7. The TLS proxy of case 5, now with its CA.
+px_join tls-proxy "proxy_url: https://e2e:${PX_SECRET}@${PX_TLS}" "proxy_ca_file: /etc/plexd/mock-ca.pem"
+px_join_registered
+px_check_stats tls-proxy "a new tunnel of the TLS proxy" '.tls.tunnels > $before.tls.tunnels'
+
+CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
+echo "=== Control plane through an HTTP proxy PASSED ==="
+
+# --- Custom CA for the control plane ---
+# plexd join runs four times as root through docker exec against the mock's
+# TLS listener on 8444, whose leaf the CA in /etc/plexd/mock-ca.pem signed.
+# Each run has a data directory and a token copy of its own, because a join
+# that registers spends the token file it read. Without tls_ca_file the
+# handshake fails, which proves the CA is trusted through the file alone, and
+# max_retry_duration ends that run's retries after 5s. A missing CA file and
+# the file beside the skip-verify option stop join before any request, and
+# the file alone registers. Like the joins of the proxy phase, which defines
+# ca_join, a successful registration replaces the public key the mock compares
+# key rotations against, so both phases' joins come after every phase that
+# runs the unit.
+echo "=== Testing a custom CA for the control plane ==="
 # 1. Without tls_ca_file the system roots alone decide, and they do not hold
 # the mock's CA.
 ca_join control
