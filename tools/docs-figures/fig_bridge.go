@@ -119,19 +119,26 @@ const brgCallerH = 100.0
 // bridgeNetlinkRouteController draws the Linux route controller, the
 // managers that call it and the three kernel interfaces it programs,
 // for docs/reference/bridge/netlink-route-controller.md. plexd up
-// builds one controller on every node and hands it to all four: the
+// builds one controller on every node and hands it to all five: the
 // three bridge managers run in bridge mode only, the WireGuard manager
-// adds the peer routes on every node.
+// adds the peer routes on every node, and the Area forwarder raises
+// and restores the forwarding switch of the mesh interface on every
+// node whose WireGuard interface came up.
 func bridgeNetlinkRouteController() *Figure {
 	f := &Figure{Name: "bridge-netlink-route-controller", Title: "The Linux route controller and what it programs"}
-	const w, gap, mgrW, mgrGap = 300.0, 60.0, 240.0, 20.0
-	center := (3*w + 2*gap) / 2
+	const w, gap, mgrW, mgrGap = 300.0, 60.0, 220.0, 20.0
 	callers := [][]Line{
 		{name("Bridge Manager"), body("access routes,"), body("forwarding, NAT")},
 		{codeName("UserAccessManager"), body("forwarding,"), body("source rewrite")},
 		{codeName("SiteToSiteManager"), body("routes, forwarding,"), body("source rewrite")},
 		{codeName("wireguard.Manager"), body("peer routes,"), body("on every node")},
+		{codeName("AreaForwarder"), body("forwarding switch"), body("of a border Node")},
 	}
+	// The callers are wider than the kernel interfaces, so both rows
+	// centre on the callers' row.
+	callersW := float64(len(callers))*mgrW + float64(len(callers)-1)*mgrGap
+	center := callersW / 2
+	subsX := center - (3*w+2*gap)/2
 	ctrl := f.filled(roleAgent, spec{x: center - 200, y: brgCallerH + 110, w: 400, h: 64, lines: []Line{codeName("NetlinkRouteController")}})
 	callBus := brgCallerH + 55
 	for i, lines := range callers {
@@ -148,7 +155,7 @@ func bridgeNetlinkRouteController() *Figure {
 		{name("nftables"), body("NAT, mesh source rewrite")},
 	}
 	for i, l := range subs {
-		n := f.box(roleSubstrate, spec{x: float64(i) * (w + gap), y: busY + 50, w: w, h: 80, lines: l})
+		n := f.box(roleSubstrate, spec{x: subsX + float64(i)*(w+gap), y: busY + 50, w: w, h: 80, lines: l})
 		f.arrow(call, vhv(ctrl.bottom(), n.top(), busY)...)
 	}
 	return f

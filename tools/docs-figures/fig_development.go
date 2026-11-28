@@ -145,7 +145,21 @@ func developmentSystemdTopology() *Figure {
 	f.arrow(both, plexd.rightAt(s2s), pt{inner, s2s}, pt{inner, site.cy()}, site.left())
 	f.labelLeft(pt{inner, (meshNode.y + meshNode.h + site.cy()) / 2}, body("WireGuard"), code(":51930 (wg-s2s-…)"))
 
+	// The Area phase: the area node is the fixture's peer ...a0b1 on
+	// plexd0, behind the bridge as a border Node, and holds the address
+	// of another Area. Its tunnel leaves plexd.service below the
+	// device's and turns down a lane inside the device's, so the two
+	// never cross.
+	// Its label sits in the gap between the device and the area node,
+	// left of the lane.
+	area := f.box(roleSubstrate, spec{x: mock.x, y: device.y + device.h + 90, w: mock.w, lines: []Line{
+		name("area node"), code("wg0 10.99.0.2"), code("10.62.0.1 :7301"),
+	}})
+	areaWG, areaLane := wg+8, left+24
+	f.arrow(both, plexd.leftAt(areaWG), pt{areaLane, areaWG}, pt{areaLane, area.cy()}, area.right())
+	f.labelLeft(pt{areaLane, (device.y + device.h + area.y) / 2}, body("WireGuard"), code("plexd0 :51820"))
+
 	net.w = target.x + target.w + 30
-	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h) + 30
+	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h, area.y+area.h) + 30
 	return f
 }
