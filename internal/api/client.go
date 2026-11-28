@@ -36,8 +36,9 @@ type ControlPlane struct {
 	version    string
 	logger     *slog.Logger
 
-	// dialer makes the transport's connections and falls back to the last
-	// address of the control plane's name when the name stops resolving.
+	// dialer makes the transport's connections, to the HTTP proxy when one is
+	// configured and to the control plane otherwise, and falls back to the last
+	// address of that name when it stops resolving.
 	dialer *fallbackDialer
 
 	mu        sync.RWMutex
@@ -59,9 +60,15 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		return nil, fmt.Errorf("api: config: tls_ca_file: %w", err)
 	}
 
+	// With a proxy the client dials the proxy, and the proxy resolves the
+	// control plane's name.
+	dialed := "control plane"
+	if cfg.ProxyURL != "" {
+		dialed = "proxy"
+	}
 	dialer := newFallbackDialer((&net.Dialer{
 		Timeout: cfg.ConnectTimeout,
-	}).DialContext, "control plane", logger)
+	}).DialContext, dialed, logger)
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
@@ -70,6 +77,11 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		},
 		DialContext:        dialer.DialContext,
 		DisableCompression: true,
+	}
+	if cfg.ProxyURL != "" {
+		if err := useProxy(transport, cfg, logger); err != nil {
+			return nil, err
+		}
 	}
 
 	httpClient := &http.Client{
