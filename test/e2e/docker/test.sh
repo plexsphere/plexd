@@ -73,6 +73,12 @@
 #     completes a handshake and the policy probes answer as before; once the
 #     mock answers, the first pull changes no peer and applies no ruleset
 #     again (phase 12h)
+#   - Area routes: plexd declares area_routes and, unable to write /proc/sys,
+#     no area_forwarding; the prefixes of an Area route whose first via entry
+#     never connects start there and move to meshpeer once its window passed,
+#     sit on meshpeer's allowed IPs alone, are routed through the mesh
+#     interface only outside the mesh, carry traffic, appear on no handshake
+#     report entry, and go with a null area block (phase 12i)
 #   - Key rotation completes end to end via RotateKeys flag
 #   - Deeper body validation (metrics, audit, logs, capabilities fields)
 #   - Capability manifest kept current: a hook added, changed, touched, reloaded
@@ -7106,7 +7112,8 @@ echo "=== Phase 12f PASSED: failure-detection time from the state pull ==="
 #       sessions the mock serves
 #   (b) meshpeer's wg0 comes back as in Phase 12e, whose step (i) deleted it,
 #       and peer ...a0b2 becomes meshpeer again
-#   (c) the last heartbeat body carries features ["mesh_readdress"]
+#   (c) the last heartbeat body carries features
+#       ["mesh_readdress","area_routes"]
 #   (d) a tcp session opened before the move listens on 10.99.0.1
 #   (e) after POST /test/readdress to 10.99.0.9 and a node_state_updated
 #       event, plexd logs "mesh address changed from state pull"
@@ -7441,9 +7448,12 @@ echo "  PASS: [readdress peer] meshpeer completed a handshake with plexd $((SECO
 
 # (c) plexd declares mesh_readdress on every heartbeat, since its interface
 # came up with the Domain's mesh prefix and its controller replaces an address
-# in place. The mock captures a heartbeat body before it checks it, so the step
-# waits for a heartbeat the mock accepted after (a), one 30 s interval and
-# 15 s to spare, and reads the body captured last.
+# in place, and area_routes, since that mesh address is IPv4 and plexd routes
+# prefixes through the interface. It declares no area_forwarding: its
+# container cannot write /proc/sys, which holds the forwarding switch of the
+# mesh interface (Phase 12i). The mock captures a heartbeat body before it
+# checks it, so the step waits for a heartbeat the mock accepted after (a),
+# one 30 s interval and 15 s to spare, and reads the body captured last.
 READDR_HB_START=${SECONDS}
 while :; do
     READDR_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
@@ -7460,8 +7470,8 @@ READDR_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2
     || fail "[readdress heartbeat] reading the last heartbeat body failed: ${READDR_HB_BODY}"
 READDR_FEATURES=$(printf '%s' "${READDR_HB_BODY}" | jq -c '.features' 2>&1) \
     || fail "[readdress heartbeat] jq could not read the last heartbeat body '${READDR_HB_BODY}': ${READDR_FEATURES}"
-if [ "${READDR_FEATURES}" != '["mesh_readdress"]' ]; then
-    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\"] (body: ${READDR_HB_BODY})"
+if [ "${READDR_FEATURES}" != '["mesh_readdress","area_routes"]' ]; then
+    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\",\"area_routes\"] (body: ${READDR_HB_BODY})"
 fi
 echo "  PASS: [readdress heartbeat] the last heartbeat body carries features ${READDR_FEATURES}"
 
@@ -7887,6 +7897,415 @@ splice_state "restart-offline-restore" '.peers = $v.peers | .policy = $v.policy'
 expect_policy_applied "restart offline restore fixture" "${FIXTURE_POLICY_REVISION}" "${OFFLINE_SAVED_RULES}" "${OFFLINE_FIXTURE_APPLIED}"
 
 echo "=== Phase 12h PASSED: a restart without the control plane ==="
+
+# ===================================================================
+# Phase 12i: Area routes
+# ===================================================================
+# The area block of the state pull names the node's Area and one route per
+# other Area: its prefixes and via, the border Nodes to send them through,
+# each a peer of the same pull. plexd keeps every prefix of a route on the
+# allowed IPs of one via entry, the first whose path is alive and the first
+# while none is, moves the prefixes off a holder whose path stays dead for the
+# window, routes each prefix outside the mesh prefix through the mesh
+# interface, and names no Area prefix on the handshake report. The phase
+# serves one route with the prefixes 10.61.0.0/16, a network outside the
+# mesh, and 10.99.0.9/32, an address inside the mesh 10.99.0.0/24 that no
+# peer holds and plexd has held only during Phase 12g, with via ...a0b1, which
+# never connects, then ...a0b2, meshpeer:
+#
+#   (a) the mock serves the fixture's policy, no area block and 15 s; plexd
+#       holds 10.99.0.1/24 on wg-plexd and no peer has 10.99.0.9 as its mesh
+#       IP; the phase saves the peers and the policy for (i)
+#   (b) meshpeer's wg0 comes back as in Phase 12h step (b), and meshpeer
+#       holds 10.61.0.1 and 10.99.0.9 on its loopback
+#   (c) one splice makes peer ...a0b2 meshpeer and serves a failure-detection
+#       time of 5 s and the area block. When the WireGuard handler takes the
+#       block, no via entry is connected: ...a0b1 never is, and ...a0b2
+#       still carries the key Phase 12h served, which no node holds. So plexd
+#       logs "wireguard: area route assigned" with border=...a0b1, routes
+#       10.61.0.0/16 alone through wg-plexd, and logs "wireguard: area route
+#       moved" with reason=border_dead to ...a0b2 once the 14 s window of a
+#       path without a round-trip time, detectSilence of max(5 s, 15 s), has
+#       passed with meshpeer's path alive
+#   (d) wg show wg-plexd allowed-ips lists both prefixes on meshpeer's key
+#       alone, beside its mesh /32, and the kernel routes 10.61.0.0/16
+#       through wg-plexd and holds no route for 10.99.0.9 beyond the mesh's
+#       own on-link route
+#   (e) plexd's container connects to meshpeer at 10.61.0.1:443 and at
+#       10.99.0.9:443
+#   (f) the next handshake report names neither prefix in shared_subnets
+#   (g) the heartbeat declares exactly ["mesh_readdress","area_routes"], and
+#       plexd logged "area forwarding unavailable": its container cannot
+#       write /proc/sys, so the forwarding switch of wg-plexd cannot be
+#       written and plexd does not declare area_forwarding
+#   (h) a pull with "area": null logs "wireguard: area route released" with
+#       border=...a0b2, takes both prefixes off meshpeer's key and the route
+#       of 10.61.0.0/16 away, and 10.99.0.9:443 no longer connects
+#   (i) meshpeer's wg0 and its two addresses go, and the saved peers and
+#       policy are served again with 15 s and no area block
+#
+# The route has to arrive in the pull that makes ...a0b2 meshpeer: once
+# ...a0b2 is connected, a new route would be assigned to it at once, the
+# first via entry whose dial state is connected, and no move would follow.
+# The fixture's policy, which Phase 12h served again, admits both probes from
+# plexd's mesh IP, rule 0 to 10.99.0.0/24 and rule 1 to port 443 anywhere, so
+# the phase serves no policy of its own. plexd's container has no wg, so the
+# phase runs wg from meshpeer's image in plexd's network namespace. Every
+# step that waits for a pull runs with the heartbeat's reconcile hint off, as
+# Phase 12g's moves do, so the splice's nudge brings the pull, and (i)
+# switches it on again. Like Phase 12e it needs kernel WireGuard and fails
+# without it.
+echo "=== Testing Area routes ==="
+
+if [ "${WG_CONFIGURED}" -eq 0 ]; then
+    fail "[area] WireGuard did not come up in the plexd container: the phase needs meshpeer's tunnel to plexd"
+fi
+
+AREA_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a8"
+AREA_ROUTE_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a9"
+AREA_SUBNET="10.61.0.0/16"
+AREA_SUBNET_IP="10.61.0.1"
+AREA_HOST="10.99.0.9/32"
+AREA_HOST_IP="10.99.0.9"
+AREA_MSG_ASSIGNED="wireguard: area route assigned"
+AREA_MSG_MOVED="wireguard: area route moved"
+AREA_MSG_RELEASED="wireguard: area route released"
+AREA_FD_SET_MSG='msg="wireguard: failure detection time set"'
+AREA_UNAVAILABLE_MSG='msg="area forwarding unavailable'
+
+# area_skipped_count <log> prints how many "wireguard: area route not
+# programmed" and "wireguard: area prefix not programmed" lines of log name
+# the phase's route.
+area_skipped_count() {
+    local route prefix
+    route=$(count_log_lines "$1" 'msg="wireguard: area route not programmed"' "area_id=${AREA_ROUTE_ID}")
+    prefix=$(count_log_lines "$1" 'msg="wireguard: area prefix not programmed"' "area_id=${AREA_ROUTE_ID}")
+    echo $((route + prefix))
+}
+
+# area_log_lines <log> prints the lines of log that carry a "wireguard: area",
+# an "area forwarding" or a "wireguard: failure detection" message, joined by
+# " | ", or "none", for a failure message.
+area_log_lines() {
+    local line out=
+    while IFS= read -r line; do
+        case "${line}" in
+            *'msg="wireguard: area'* | *'msg="area forwarding'* | *'msg="wireguard: failure detection'*) out="${out:+${out} | }${line}" ;;
+        esac
+    done <<< "$1"
+    printf '%s' "${out:-none}"
+}
+
+# area_wait_line <tag> <since> <timeout-s> <msg> <baseline> <key=value>...
+# reads the plexd log every 2 s until it holds more than baseline lines that
+# carry msg="<msg>" and every key=value, and leaves the last log it read in
+# AREA_LOG. It fails <timeout-s> seconds after AREA_START, which the step sets
+# at the event that since names.
+area_wait_line() {
+    local tag=$1 since=$2 timeout=$3 msg=$4 base=$5 n
+    shift 5
+    while :; do
+        AREA_LOG=$(dc logs plexd 2>&1) || fail "[${tag}] dc logs plexd failed: ${AREA_LOG}"
+        n=$(count_log_lines "${AREA_LOG}" "msg=\"${msg}\"" "$@")
+        if [ "${n}" -gt "${base}" ]; then
+            echo "  PASS: [${tag}] plexd logged '${msg}' with $* $((SECONDS - AREA_START))s after ${since}"
+            return 0
+        fi
+        if [ $((SECONDS - AREA_START)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s after ${since}, the plexd log holds ${n} '${msg}' line(s) with $*, want more than ${base}; its Area and failure detection lines: $(area_log_lines "${AREA_LOG}")"
+        fi
+        sleep 2
+    done
+}
+
+# area_allowed_ips reads the allowed IPs of plexd's mesh device with wg show
+# <iface> allowed-ips, run from meshpeer's image in plexd's network namespace.
+# It leaves what wg printed in AREA_WG_OUT and its exit status in AREA_WG_RC,
+# the allowed IPs of meshpeer's key, sorted and joined by blanks, in
+# AREA_WG_MESHPEER, and the keys other than meshpeer's that list either Area
+# prefix in AREA_WG_OTHERS. wg prints one line per peer, the key and its
+# allowed IPs separated by a tab, and the IPs separated by blanks. read -a
+# splits them without globbing.
+area_allowed_ips() {
+    local key ips ip
+    local -a words
+    AREA_WG_MESHPEER=""
+    AREA_WG_OTHERS=""
+    AREA_WG_RC=0
+    AREA_WG_OUT=$(docker run --rm --network "container:${AREA_PLEXD_CID}" --cap-add NET_ADMIN \
+        "${AREA_MESHPEER_IMAGE}" wg show "${MESH_IFACE}" allowed-ips 2>&1) || AREA_WG_RC=$?
+    if [ "${AREA_WG_RC}" -ne 0 ]; then
+        return 0
+    fi
+    while IFS=$'\t' read -r key ips; do
+        [ -n "${key}" ] || continue
+        read -r -a words <<< "${ips}"
+        if [ "${key}" = "${AREA_MESHPEER_PUBKEY}" ]; then
+            AREA_WG_MESHPEER=$(printf '%s\n' "${words[@]}" | LC_ALL=C sort | tr '\n' ' ')
+            AREA_WG_MESHPEER=${AREA_WG_MESHPEER% }
+            continue
+        fi
+        for ip in "${words[@]}"; do
+            case "${ip}" in
+                "${AREA_SUBNET}" | "${AREA_HOST}") AREA_WG_OTHERS="${AREA_WG_OTHERS:+${AREA_WG_OTHERS} }${key}=${ip}" ;;
+            esac
+        done
+    done <<< "${AREA_WG_OUT}"
+}
+
+# area_allowed_ips_are <want> runs area_allowed_ips and succeeds when wg
+# succeeded, meshpeer's key lists exactly want, blank-separated and sorted,
+# and no other key lists either Area prefix.
+area_allowed_ips_are() {
+    area_allowed_ips
+    [ "${AREA_WG_RC}" -eq 0 ] && [ "${AREA_WG_MESHPEER}" = "$1" ] && [ -z "${AREA_WG_OTHERS}" ]
+}
+
+# area_host_routes reads the routes of plexd's container's main table with
+# busybox ip into AREA_ROUTES_OUT and succeeds when one of them is the mesh's
+# on-link route 10.99.0.0/24 through wg-plexd and none has 10.99.0.9 or
+# 10.99.0.9/32 as its destination. ip prints one route per line, its
+# destination first and the device right after it: "10.99.0.0/24 dev wg-plexd
+# scope link  src 10.99.0.1".
+area_host_routes() {
+    local line dst on_link=no
+    AREA_ROUTES_OUT=$(dc exec -T plexd /bin/busybox ip route show 2>&1) \
+        || fail "[area routes] ip route show in the plexd container failed: ${AREA_ROUTES_OUT}"
+    while IFS= read -r line; do
+        dst=${line%% *}
+        case "${dst}" in
+            "${AREA_HOST_IP}" | "${AREA_HOST}") return 1 ;;
+        esac
+        case "${line} " in
+            "10.99.0.0/24 dev ${MESH_IFACE} "*) on_link=yes ;;
+        esac
+    done <<< "${AREA_ROUTES_OUT}"
+    [ "${on_link}" = yes ]
+}
+
+# (a) What the phase starts from, and what (i) serves again.
+AREA_STATE=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3/state" 2>&1) \
+    || fail "[area] reading the live node state snapshot failed: ${AREA_STATE}"
+AREA_SAVED=$(printf '%s' "${AREA_STATE}" | jq -c '{peers: .peers, policy: .policy}' 2>&1) \
+    || fail "[area] jq could not read the live node state snapshot: ${AREA_SAVED}"
+AREA_CHECK=$(printf '%s' "${AREA_STATE}" | jq -r --arg rev "${FIXTURE_POLICY_REVISION}" --arg id "${FIXTURE_PEER_B2}" --arg host "${AREA_HOST_IP}" \
+    '.policy.revision_id == $rev and .area == null and .shared_subnets == [] and .failure_detection == {detect_after_seconds: 15} and ([.peers[]? | select(.node_id == $id)] | length) == 1 and ([.peers[]? | select(.mesh_ip == $host)] | length) == 0' 2>&1) \
+    || fail "[area] jq could not check the live node state snapshot: ${AREA_CHECK}"
+if [ "${AREA_CHECK}" != true ]; then
+    fail "[area] the mock serves '${AREA_STATE}', want the fixture's policy revision ${FIXTURE_POLICY_REVISION}, area null, shared_subnets [], failure_detection 15s, one peer ${FIXTURE_PEER_B2} and no peer at ${AREA_HOST_IP} after Phase 12h"
+fi
+if [ "${MESH_NODE_IP}" != "10.99.0.1" ] || ! readdr_inet_is "10.99.0.1/24"; then
+    fail "[area] plexd holds MESH_NODE_IP '${MESH_NODE_IP}' and ${MESH_IFACE} lists the IPv4 addresses '${READDR_INET}', want 10.99.0.1/24 alone, so that ${AREA_HOST} lies inside the mesh 10.99.0.0/24 and is no address of plexd"
+fi
+AREA_HB_BASE=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
+case "${AREA_HB_BASE}" in
+    *[!0-9]* | '') fail "[area] could not read heartbeat_count from ${ASSERT_URL} (got '${AREA_HB_BASE}')" ;;
+esac
+AREA_PLEXD_CID=$(dc ps -q plexd 2>&1) || fail "[area] dc ps -q plexd failed: ${AREA_PLEXD_CID}"
+AREA_MESHPEER_CID=$(dc ps -q meshpeer 2>&1) || fail "[area] dc ps -q meshpeer failed: ${AREA_MESHPEER_CID}"
+AREA_MESHPEER_IMAGE=$(docker inspect -f '{{.Image}}' "${AREA_MESHPEER_CID}" 2>&1) \
+    || fail "[area] docker inspect of the meshpeer container '${AREA_MESHPEER_CID}' failed: ${AREA_MESHPEER_IMAGE}"
+echo "  saved the peers and policy revision ${FIXTURE_POLICY_REVISION}; plexd holds 10.99.0.1/24, and no peer is at ${AREA_HOST_IP}"
+
+# (b) meshpeer's wg0, as Phase 12h step (b) sets it up, and the two addresses
+# of the route on its loopback. Its wg0 takes what arrives from plexd's mesh
+# IP for any of its own addresses, and its answers leave from them.
+AREA_SETUP_OUT=$(dc exec -T meshpeer sh -euc "${MESH_SETUP}" sh "${PLEXD_PUBKEY}" "${FIXTURE_PEER_B2}" "${MESH_NODE_IP}" "${MESH_PEER_IP}" 2>&1) \
+    || fail "[area] setting up wg0 in meshpeer failed: ${AREA_SETUP_OUT}"
+AREA_MESHPEER_PUBKEY=${AREA_SETUP_OUT##*$'\n'}
+case "${AREA_MESHPEER_PUBKEY}" in
+    *[!A-Za-z0-9+/=]* | '') fail "[area] meshpeer's wg0 setup printed '${AREA_SETUP_OUT}', want its public key on the last line" ;;
+esac
+if [ "${#AREA_MESHPEER_PUBKEY}" -ne 44 ]; then
+    fail "[area] meshpeer's wg0 setup printed '${AREA_SETUP_OUT}', want its 44-character public key on the last line"
+fi
+for AREA_ADDR in "${AREA_SUBNET_IP}" "${AREA_HOST_IP}"; do
+    AREA_OUT=$(dc exec -T meshpeer ip address add "${AREA_ADDR}/32" dev lo 2>&1) \
+        || fail "[area] adding ${AREA_ADDR}/32 to meshpeer's loopback failed: ${AREA_OUT}"
+done
+echo "  meshpeer's wg0 is up with public key ${AREA_MESHPEER_PUBKEY}, and its loopback holds ${AREA_SUBNET_IP} and ${AREA_HOST_IP}"
+readdr_heartbeat_hint "area" false
+
+# (c) The splice, the assignment to ...a0b1 and the move to meshpeer.
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area] dc logs plexd failed: ${AREA_LOG}"
+AREA_ASSIGNED_KEYS=("area_id=${AREA_ROUTE_ID}" "border=${FIXTURE_PEER_B1}" prefixes=2 via=2)
+AREA_MOVED_KEYS=("area_id=${AREA_ROUTE_ID}" "from=${FIXTURE_PEER_B1}" "to=${FIXTURE_PEER_B2}" reason=border_dead window=14s)
+AREA_ASSIGNED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_ASSIGNED}\"" "${AREA_ASSIGNED_KEYS[@]}")
+AREA_MOVED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_MOVED}\"" "${AREA_MOVED_KEYS[@]}")
+AREA_MOVED_ANY_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_MOVED}\"" "area_id=${AREA_ROUTE_ID}")
+AREA_SKIPPED_BASE=$(area_skipped_count "${AREA_LOG}")
+AREA_FD_BASE=$(count_log_lines "${AREA_LOG}" "${AREA_FD_SET_MSG}" detect_after=5s previous=15s)
+AREA_ADDED_BASE=$(count_log_lines "${AREA_LOG}" "${MESH_ROUTES_MSG}" "added=[${AREA_SUBNET}]")
+AREA_BLOCK=$(jq -cn --arg id "${AREA_ID}" --arg route "${AREA_ROUTE_ID}" --arg subnet "${AREA_SUBNET}" --arg host "${AREA_HOST}" \
+    --arg b1 "${FIXTURE_PEER_B1}" --arg b2 "${FIXTURE_PEER_B2}" \
+    '{id: $id, border: false, routes: [{area_id: $route, prefixes: [$subnet, $host], via: [$b1, $b2]}]}') \
+    || fail "[area] could not build the area block"
+splice_state "area-routes" \
+    '.peers |= map(if .node_id == $v.id then .public_key = $v.key | .endpoint = $v.endpoint else . end) | .failure_detection = $v.fd | .area = $v.area' \
+    "$(jq -cn --arg id "${FIXTURE_PEER_B2}" --arg key "${AREA_MESHPEER_PUBKEY}" --arg endpoint "${MESHPEER_IP}:51820" --argjson area "${AREA_BLOCK}" \
+        '{id: $id, key: $key, endpoint: $endpoint, fd: {detect_after_seconds: 5}, area: $area}')"
+AREA_START=${SECONDS}
+AREA_SPLICE_AT=${SECONDS}
+area_wait_line "area" "the splice" 30 "${AREA_MSG_ASSIGNED}" "${AREA_ASSIGNED_BASE}" "${AREA_ASSIGNED_KEYS[@]}"
+AREA_ASSIGNED_AT=${SECONDS}
+area_wait_line "area" "the splice" 30 "wireguard: failure detection time set" "${AREA_FD_BASE}" detect_after=5s previous=15s
+AREA_SKIPPED=$(area_skipped_count "${AREA_LOG}")
+if [ "${AREA_SKIPPED}" -gt "${AREA_SKIPPED_BASE}" ]; then
+    fail "[area] plexd logged $((AREA_SKIPPED - AREA_SKIPPED_BASE)) 'wireguard: area route not programmed' or 'wireguard: area prefix not programmed' line(s) for route ${AREA_ROUTE_ID}, want none: both prefixes and both via entries are usable; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+echo "  PASS: [area] plexd skipped neither prefix of the route nor the route itself"
+wait_peer_route_line "area" "added=[${AREA_SUBNET}]" "${AREA_ADDED_BASE}"
+while :; do
+    AREA_HS=$(dc exec -T meshpeer wg show wg0 latest-handshakes 2>&1) \
+        || fail "[area] wg show wg0 latest-handshakes in meshpeer failed: ${AREA_HS}"
+    AREA_HS_TIME=${AREA_HS##*[[:space:]]}
+    case "${AREA_HS_TIME}" in
+        *[!0-9]* | '') AREA_HS_TIME=0 ;;
+    esac
+    if [ "${AREA_HS_TIME}" -gt 0 ]; then
+        break
+    fi
+    if [ $((SECONDS - AREA_SPLICE_AT)) -ge 60 ]; then
+        fail "[area] meshpeer completed no handshake with plexd within 60s of the splice; wg show wg0: $(dc exec -T meshpeer wg show wg0 2>&1)"
+    fi
+    sleep 2
+done
+echo "  PASS: [area] meshpeer completed a handshake with plexd, seen $((SECONDS - AREA_SPLICE_AT))s after the splice"
+AREA_START=${AREA_ASSIGNED_AT}
+area_wait_line "area" "the step saw the assignment" 30 "${AREA_MSG_MOVED}" "${AREA_MOVED_BASE}" "${AREA_MOVED_KEYS[@]}"
+AREA_MOVED_ANY=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_MOVED}\"" "area_id=${AREA_ROUTE_ID}")
+if [ "${AREA_MOVED_ANY}" -ne $((AREA_MOVED_ANY_BASE + 1)) ]; then
+    fail "[area] the plexd log holds $((AREA_MOVED_ANY - AREA_MOVED_ANY_BASE)) '${AREA_MSG_MOVED}' line(s) for route ${AREA_ROUTE_ID} since the splice, want the one move to ${FIXTURE_PEER_B2}; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+
+# (d) The device and the kernel's routes.
+area_allowed_ips
+AREA_WG_WANT="${AREA_SUBNET} ${MESH_PEER_IP}/32 ${AREA_HOST}"
+if [ "${AREA_WG_RC}" -ne 0 ] || [ "${AREA_WG_MESHPEER}" != "${AREA_WG_WANT}" ] || [ -n "${AREA_WG_OTHERS}" ]; then
+    fail "[area device] wg show ${MESH_IFACE} allowed-ips in plexd's network namespace exited ${AREA_WG_RC} and lists '${AREA_WG_MESHPEER}' on meshpeer's key and '${AREA_WG_OTHERS:-nothing}' of the Area prefixes on other keys, want exactly '${AREA_WG_WANT}' on meshpeer's key and neither prefix on another (output: ${AREA_WG_OUT})"
+fi
+echo "  PASS: [area device] ${MESH_IFACE} lists ${AREA_SUBNET} and ${AREA_HOST} on meshpeer's key alone, beside ${MESH_PEER_IP}/32"
+if ! mesh_route_names "${AREA_SUBNET}"; then
+    fail "[area routes] ip route show ${AREA_SUBNET} in the plexd container prints '${MESH_ROUTE_OUT}', want a route through ${MESH_IFACE}: the prefix lies outside the mesh"
+fi
+if mesh_route_names "${AREA_HOST}" || [ -n "${MESH_ROUTE_OUT}" ]; then
+    fail "[area routes] ip route show ${AREA_HOST} in the plexd container prints '${MESH_ROUTE_OUT}', want nothing: the prefix lies inside the mesh, which the on-link route of ${MESH_IFACE} carries"
+fi
+if ! area_host_routes; then
+    fail "[area routes] ip route show in the plexd container prints '${AREA_ROUTES_OUT}', want the on-link route 10.99.0.0/24 through ${MESH_IFACE} and no route to ${AREA_HOST_IP}"
+fi
+echo "  PASS: [area routes] plexd's container routes ${AREA_SUBNET} through ${MESH_IFACE} and reaches ${AREA_HOST_IP} through the mesh's on-link route alone"
+
+# (e) Traffic to both prefixes reaches meshpeer, which answers from them, and
+# plexd's WireGuard lets the answers in only because both are meshpeer's
+# allowed IPs.
+probe_meshpeer_port "area traffic" 443 open "${AREA_SUBNET_IP}"
+probe_meshpeer_port "area traffic" 443 open "${AREA_HOST_IP}"
+
+# (f) The handshake report names no Area prefix. The step reads the last report
+# every 2 s for up to 45 s after the move, one report interval and 15 s for a
+# slow send, until the mock accepted one since the move that lists meshpeer.
+mock_counter handshake_report_count \
+    || fail "[area report] could not read handshake_report_count from ${ASSERT_URL} (got '${MESH_SHARED_COUNT}')"
+AREA_REPORT_BASE=${MESH_SHARED_COUNT}
+AREA_REPORT_START=${SECONDS}
+MESH_HS_RC="not read"
+MESH_HS_BODY=""
+while :; do
+    MESH_HS_ENTRY=""
+    if mock_counter handshake_report_count && [ "${MESH_SHARED_COUNT}" -gt "${AREA_REPORT_BASE}" ]; then
+        mesh_handshake_entry "area report"
+    fi
+    if [ -n "${MESH_HS_ENTRY}" ]; then
+        break
+    fi
+    if [ $((SECONDS - AREA_REPORT_START)) -ge 45 ]; then
+        fail "[area report] 45s after the move, no handshake report the mock accepted since (handshake_report_count ${AREA_REPORT_BASE} to ${MESH_SHARED_COUNT}) lists peer ...a0b2 (curl exited ${MESH_HS_RC}; body: ${MESH_HS_BODY:-none})"
+    fi
+    sleep 2
+done
+AREA_REPORT_OK=$(printf '%s' "${MESH_HS_BODY}" | jq -r --arg id "${FIXTURE_PEER_B2}" --arg subnet "${AREA_SUBNET}" --arg host "${AREA_HOST}" \
+    '([.peers[]? | select(.peer_node_id == $id and has("shared_subnets"))] | length) == 0 and ([.peers[]? | (.shared_subnets // [])[] | select(. == $subnet or . == $host)] | length) == 0' 2>&1) \
+    || fail "[area report] jq could not read the last handshake report the mock captured: ${AREA_REPORT_OK} (body: ${MESH_HS_BODY})"
+if [ "${AREA_REPORT_OK}" != true ]; then
+    fail "[area report] the first handshake report after the move carries shared_subnets on peer ...a0b2's entry or names ${AREA_SUBNET} or ${AREA_HOST} on an entry, want neither: the report names no Area prefix (body: ${MESH_HS_BODY})"
+fi
+echo "  PASS: [area report] the first handshake report after the move names neither Area prefix, and peer ...a0b2's entry carries no shared_subnets"
+
+# (g) The features plexd declares. As in Phase 12g step (c), the step waits for
+# a heartbeat the mock accepted since (a) and reads the body captured last.
+AREA_HB_START=${SECONDS}
+while :; do
+    AREA_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
+    case "${AREA_HB}" in
+        *[!0-9]* | '') ;;
+        *) if [ "${AREA_HB}" -gt "${AREA_HB_BASE}" ]; then break; fi ;;
+    esac
+    if [ $((SECONDS - AREA_HB_START)) -ge 45 ]; then
+        fail "[area heartbeat] heartbeat_count is '${AREA_HB}' 45s on, want more than ${AREA_HB_BASE}"
+    fi
+    sleep 2
+done
+AREA_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
+    || fail "[area heartbeat] reading the last heartbeat body failed: ${AREA_HB_BODY}"
+AREA_FEATURES=$(printf '%s' "${AREA_HB_BODY}" | jq -c '.features' 2>&1) \
+    || fail "[area heartbeat] jq could not read the last heartbeat body '${AREA_HB_BODY}': ${AREA_FEATURES}"
+if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes"]' ]; then
+    fail "[area heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\"] and no area_forwarding, since plexd's container cannot write /proc/sys (body: ${AREA_HB_BODY})"
+fi
+echo "  PASS: [area heartbeat] the last heartbeat body carries features ${AREA_FEATURES}, without area_forwarding"
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area heartbeat] dc logs plexd failed: ${AREA_LOG}"
+AREA_UNAVAILABLE=$(count_log_lines "${AREA_LOG}" "${AREA_UNAVAILABLE_MSG}" "error=")
+if [ "${AREA_UNAVAILABLE}" -lt 1 ]; then
+    fail "[area heartbeat] the plexd log holds no 'area forwarding unavailable' line with an error, want one from each start: the forwarding switch of ${MESH_IFACE} lies on the read-only /proc/sys of plexd's container; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+echo "  PASS: [area heartbeat] plexd logged 'area forwarding unavailable' with its error ${AREA_UNAVAILABLE} time(s)"
+
+# (h) A null area block releases the route. plexd logs the release before it
+# writes meshpeer without the prefixes, so the step reads the device every
+# second for up to 10 s.
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area release] dc logs plexd failed: ${AREA_LOG}"
+AREA_RELEASED_KEYS=("area_id=${AREA_ROUTE_ID}" "border=${FIXTURE_PEER_B2}")
+AREA_RELEASED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_RELEASED}\"" "${AREA_RELEASED_KEYS[@]}")
+AREA_REMOVED_BASE=$(count_log_lines "${AREA_LOG}" "${MESH_ROUTES_MSG}" "removed=[${AREA_SUBNET}]")
+splice_state "area-release" '.area = $v' 'null'
+AREA_START=${SECONDS}
+area_wait_line "area release" "the splice" 30 "${AREA_MSG_RELEASED}" "${AREA_RELEASED_BASE}" "${AREA_RELEASED_KEYS[@]}"
+wait_peer_route_line "area release" "removed=[${AREA_SUBNET}]" "${AREA_REMOVED_BASE}"
+if ! readdr_until 10 area_allowed_ips_are "${MESH_PEER_IP}/32"; then
+    fail "[area release] 10s after plexd released the route, wg show ${MESH_IFACE} allowed-ips exited ${AREA_WG_RC} and lists '${AREA_WG_MESHPEER}' on meshpeer's key and '${AREA_WG_OTHERS:-nothing}' of the Area prefixes on other keys, want ${MESH_PEER_IP}/32 alone on meshpeer's key and neither prefix on another (output: ${AREA_WG_OUT})"
+fi
+echo "  PASS: [area release] ${MESH_IFACE} lists ${MESH_PEER_IP}/32 alone on meshpeer's key and neither Area prefix on another"
+if mesh_route_names "${AREA_SUBNET}"; then
+    fail "[area release] plexd logged the route to ${AREA_SUBNET} as removed, but ip route show ${AREA_SUBNET} in the plexd container still prints '${MESH_ROUTE_OUT}'"
+fi
+echo "  PASS: [area release] plexd's container no longer routes ${AREA_SUBNET}"
+probe_meshpeer_port "area release" 443 closed "${AREA_HOST_IP}" \
+    "${AREA_HOST} is no allowed IP of any peer on plexd's mesh device any more, so plexd's WireGuard has no peer to send the connection to"
+
+# (i) meshpeer's wg0 and its two addresses go, and the saved peers and policy
+# are served again with 15 s and no area block. The policy is the one (a)
+# saved, so plexd applies no ruleset; the failure-detection time logs its set
+# line.
+AREA_OUT=$(dc exec -T meshpeer ip link del wg0 2>&1) || fail "[area restore] deleting wg0 in meshpeer failed: ${AREA_OUT}"
+for AREA_ADDR in "${AREA_SUBNET_IP}" "${AREA_HOST_IP}"; do
+    AREA_OUT=$(dc exec -T meshpeer ip address del "${AREA_ADDR}/32" dev lo 2>&1) \
+        || fail "[area restore] removing ${AREA_ADDR}/32 from meshpeer's loopback failed: ${AREA_OUT}"
+done
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area restore] dc logs plexd failed: ${AREA_LOG}"
+AREA_FD_BASE=$(count_log_lines "${AREA_LOG}" "${AREA_FD_SET_MSG}" detect_after=15s previous=5s)
+splice_state "area-restore" '.peers = $v.peers | .policy = $v.policy | .failure_detection = {detect_after_seconds: 15} | .area = null' "${AREA_SAVED}"
+AREA_START=${SECONDS}
+area_wait_line "area restore" "the splice of 15s" 15 "wireguard: failure detection time set" "${AREA_FD_BASE}" detect_after=15s previous=5s
+readdr_heartbeat_hint "area restore" true
+AREA_SERVED=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3/state" 2>/dev/null \
+    | jq -c '{peers: .peers, policy: .policy, area: .area, failure_detection: .failure_detection}' 2>/dev/null || true)
+if [ "$(jq -n --argjson a "${AREA_SERVED:-null}" --argjson b "${AREA_SAVED}" '$a == ($b + {area: null, failure_detection: {detect_after_seconds: 15}})' 2>&1)" != "true" ]; then
+    fail "[area restore] the mock serves '${AREA_SERVED}' after the restore, want the saved '${AREA_SAVED}' with area null and failure_detection 15s"
+fi
+echo "  PASS: [area restore] the mock serves the saved peers and policy again, with area null and 15s"
+
+echo "=== Phase 12i PASSED: Area routes ==="
 
 # ===================================================================
 # Phase 13: Converge cycle (full envelope mutation)
