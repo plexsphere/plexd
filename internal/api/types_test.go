@@ -554,6 +554,7 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 				Enabled:     true,
 				ListenPort:  51821,
 				Assignments: []RelayAssignment{{PeerNodeID: "n-002", FallbackEndpoint: "1.2.3.4", FallbackEndpointPort: 51820}},
+				RelayPeers:  []RelayPeer{{NodeID: "n-004", PublicKey: "pubkey-4"}},
 			},
 		},
 		State: &NodeStateBlock{
@@ -610,18 +611,25 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 		SharedSubnets: []NodeStateSharedSubnet{
 			{Subnet: "10.20.0.0/16", Bridges: []string{"n-002", "n-003"}},
 		},
+		Area: &NodeStateArea{
+			ID:     "area-1",
+			Border: true,
+			Routes: []NodeStateAreaRoute{
+				{AreaID: "area-2", Prefixes: []string{"10.42.8.0/22", "10.61.0.0/16"}, Via: []string{"n-002", "n-003"}},
+			},
+		},
 		StateFreshness: json.RawMessage(`{"max_age_seconds":86400}`),
 	}
 	data, got := roundTrip(t, orig)
 	requireEqual(t, orig, got)
 
-	// Exactly the sixteen contract keys must appear.
+	// Exactly the seventeen contract keys must appear.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 16 {
-		t.Errorf("expected exactly 16 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 17 {
+		t.Errorf("expected exactly 17 JSON keys, got %d: %v", len(raw), raw)
 	}
 	if got := string(raw["mesh_ip"]); got != `"10.42.0.9"` {
 		t.Errorf("mesh_ip = %s, want \"10.42.0.9\"", got)
@@ -635,7 +643,10 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 	if got := string(raw["state_freshness"]); got != `{"max_age_seconds":86400}` {
 		t.Errorf("state_freshness = %s, want the block byte for byte", got)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "state_freshness"} {
+	if got, want := string(raw["area"]), `{"id":"area-1","border":true,"routes":[{"area_id":"area-2","prefixes":["10.42.8.0/22","10.61.0.0/16"],"via":["n-002","n-003"]}]}`; got != want {
+		t.Errorf("area = %s, want %s", got, want)
+	}
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("expected JSON key %q", key)
 		}
@@ -678,7 +689,8 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 		t.Error("policy:{} should decode to a non-nil pointer, distinct from null")
 	}
 
-	// Marshalling nil blocks emits literal null with all sixteen keys PRESENT.
+	// Marshalling nil blocks emits literal null with all seventeen keys
+	// PRESENT, area among them.
 	out, err := json.Marshal(NodeStateSnapshot{})
 	if err != nil {
 		t.Fatalf("marshal zero value: %v", err)
@@ -687,10 +699,10 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 16 {
-		t.Errorf("expected exactly 16 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 17 {
+		t.Errorf("expected exactly 17 JSON keys, got %d: %v", len(raw), raw)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "state_freshness"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness"} {
 		v, ok := raw[key]
 		if !ok {
 			t.Errorf("key %q absent, want present with null value", key)
@@ -775,6 +787,56 @@ func TestNodeStateSnapshot_SharedSubnetsBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNodeStateSnapshot_AreaBlock pins the shapes the area block arrives in.
+// null and an absent key both decode to a nil block, which the node reads as
+// "the Areas do not shape this node". A block with an empty routes list
+// decodes to an empty, non-nil Routes. The member is typed, so a value of
+// another JSON type fails the decode, as a malformed peers does.
+func TestNodeStateSnapshot_AreaBlock(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"absent", `{"peers":[]}`},
+		{"null", `{"peers":[],"area":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var snap NodeStateSnapshot
+			if err := json.Unmarshal([]byte(tc.body), &snap); err != nil {
+				t.Fatalf("unmarshal %s: %v, want nil", tc.body, err)
+			}
+			if snap.Area != nil {
+				t.Errorf("Area = %+v, want nil", snap.Area)
+			}
+		})
+	}
+
+	t.Run("empty routes", func(t *testing.T) {
+		var snap NodeStateSnapshot
+		if err := json.Unmarshal([]byte(`{"peers":[],"area":{"id":"a","border":true,"routes":[]}}`), &snap); err != nil {
+			t.Fatalf("unmarshal: %v, want nil", err)
+		}
+		if snap.Area == nil {
+			t.Fatal("Area = nil, want a block")
+		}
+		if snap.Area.ID != "a" || !snap.Area.Border {
+			t.Errorf("Area = %+v, want id a and border true", snap.Area)
+		}
+		if snap.Area.Routes == nil || len(snap.Area.Routes) != 0 {
+			t.Errorf("Routes = %#v, want an empty, non-nil list", snap.Area.Routes)
+		}
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		var snap NodeStateSnapshot
+		err := json.Unmarshal([]byte(`{"peers":[],"area":"x"}`), &snap)
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			t.Fatalf("unmarshal a string area = %v, want a *json.UnmarshalTypeError", err)
+		}
+		if typeErr.Field != "area" {
+			t.Errorf("UnmarshalTypeError.Field = %q, want %q", typeErr.Field, "area")
+		}
+	})
 }
 
 // TestNodeStateSnapshot_SigningKeyBlock pins the shapes the signing_key block
@@ -2137,7 +2199,7 @@ func TestTypesBridgeInfo(t *testing.T) {
 // list, and a null block is no relay at all.
 func TestRelayConfig_JSONRoundTrip(t *testing.T) {
 	t.Run("populated block", func(t *testing.T) {
-		const block = `{"enabled":true,"listen_port":51821,"assignments":[{"peer_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1","fallback_endpoint":"203.0.113.50","fallback_endpoint_port":51821}]}`
+		const block = `{"enabled":true,"listen_port":51821,"assignments":[{"peer_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1","fallback_endpoint":"203.0.113.50","fallback_endpoint_port":51821}],"relay_peers":[{"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1","public_key":"pubkey-c1"}]}`
 		var got RelayConfig
 		if err := json.Unmarshal([]byte(block), &got); err != nil {
 			t.Fatalf("unmarshal: %v", err)
@@ -2148,8 +2210,11 @@ func TestRelayConfig_JSONRoundTrip(t *testing.T) {
 			Assignments: []RelayAssignment{
 				{PeerNodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1", FallbackEndpoint: "203.0.113.50", FallbackEndpointPort: 51821},
 			},
+			RelayPeers: []RelayPeer{
+				{NodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", PublicKey: "pubkey-c1"},
+			},
 		}
-		if got.Enabled != want.Enabled || got.ListenPort != want.ListenPort || !slices.Equal(got.Assignments, want.Assignments) {
+		if got.Enabled != want.Enabled || got.ListenPort != want.ListenPort || !slices.Equal(got.Assignments, want.Assignments) || !slices.Equal(got.RelayPeers, want.RelayPeers) {
 			t.Errorf("decoded = %#v, want %#v", got, want)
 		}
 
@@ -2175,6 +2240,25 @@ func TestRelayConfig_JSONRoundTrip(t *testing.T) {
 		}
 		if got.Assignments == nil || len(got.Assignments) != 0 {
 			t.Errorf("Assignments = %#v, want empty non-nil slice", got.Assignments)
+		}
+	})
+
+	// A control plane that predates relay_peers leaves the key out, which
+	// decodes to a nil list; one that serves no relay peer sends [].
+	t.Run("relay peers absent and empty", func(t *testing.T) {
+		var absent RelayConfig
+		if err := json.Unmarshal([]byte(`{"enabled":true,"listen_port":51821,"assignments":[]}`), &absent); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if absent.RelayPeers != nil {
+			t.Errorf("RelayPeers without the key = %#v, want nil", absent.RelayPeers)
+		}
+		var empty RelayConfig
+		if err := json.Unmarshal([]byte(`{"enabled":true,"listen_port":51821,"assignments":[],"relay_peers":[]}`), &empty); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if empty.RelayPeers == nil || len(empty.RelayPeers) != 0 {
+			t.Errorf("RelayPeers from [] = %#v, want an empty, non-nil list", empty.RelayPeers)
 		}
 	})
 

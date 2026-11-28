@@ -68,9 +68,12 @@ type Peer struct {
 	PSK        string   `json:"psk"`
 	// RoutedSubnets are the subnets of the peer's routed_subnets this node
 	// accepted that are no shared subnet, in the list's order, followed by
-	// the shared subnets the peer holds, sorted by address and then by
-	// prefix length, and nil when there are none. The WireGuard manager
-	// routes each of them through the mesh interface.
+	// the shared subnets the peer holds, then by the prefixes of the Area
+	// routes the peer holds, each of the two groups sorted by address and
+	// then by prefix length, and nil when there are none. The WireGuard
+	// manager routes each of them through the mesh interface, except an Area
+	// prefix inside the mesh prefix, which the interface address already
+	// routes there.
 	RoutedSubnets []string `json:"routed_subnets,omitempty"`
 }
 
@@ -83,6 +86,18 @@ type Peer struct {
 // while it runs. The control plane moves a node to another mesh address only
 // while the node's latest heartbeat declared it.
 const FeatureMeshReaddress = "mesh_readdress"
+
+// FeatureAreaRoutes and FeatureAreaForwarding are the features of the "Areas"
+// section of plexsphere's agent contract (docs/reference/api/plexd-agent-contract.md).
+// A node declares FeatureAreaRoutes when it applies NodeStateSnapshot.Area,
+// and FeatureAreaForwarding when it also forwards as a border Node. The
+// control plane shapes a node's peers by its Area only while the node's
+// latest heartbeat declared FeatureAreaRoutes, and counts a marked border
+// Node active only while it also declared FeatureAreaForwarding.
+const (
+	FeatureAreaRoutes     = "area_routes"
+	FeatureAreaForwarding = "area_forwarding"
+)
 
 type HeartbeatRequest struct {
 	ClientNow      time.Time      `json:"client_now"`
@@ -110,7 +125,7 @@ type HeartbeatResponse struct {
 // GET /v1/nodes/{node_id}/state. Every block key is always present on the wire:
 // a null value means "block not populated", never "field absent". The differ
 // therefore distinguishes a nil pointer from a populated block, so none of the
-// sixteen fields carry omitempty.
+// seventeen fields carry omitempty.
 type NodeStateSnapshot struct {
 	// MeshIP is the mesh address the node must use, read from the Node row on
 	// every pull. A control plane that predates the member leaves the key out,
@@ -171,6 +186,18 @@ type NodeStateSnapshot struct {
 	// Peers is, so a value of another JSON type fails the pull's decode; the
 	// WireGuard manager validates the entries.
 	SharedSubnets []NodeStateSharedSubnet `json:"shared_subnets"`
+	// Area is the node's Area and its routes to the other Areas. A nil value,
+	// the wire's null or a key a control plane predating Areas never wrote,
+	// means the Areas do not shape the node: it holds no Area route and
+	// forwards nothing between peers. Unlike Hooks and SigningKey, null is a
+	// state here, not "keep what you hold". The member is typed, as Peers
+	// is, so a value of another JSON type fails the pull's decode and the
+	// node keeps what it holds.
+	//
+	// DECISION: the member is typed rather than raw. A lenient decode would
+	// have to choose between "null" and "keep" for a malformed block, and
+	// null is a state of its own here.
+	Area *NodeStateArea `json:"area"`
 	// StateFreshness is how long the node may act on this desired state
 	// without a successful pull, a NodeStateFreshness. It is carried raw, as
 	// FailureDetection is, so the reconciler decodes it leniently and a
@@ -185,7 +212,8 @@ type NodeStateSnapshot struct {
 // MaxAgeSeconds is the longest time, in whole seconds counted from the node's
 // last successful pull, the node acts on the desired state it holds: a node
 // whose last pull is older withdraws its peers, its policy and its bridge
-// block, and does not restore a stored state that old at start. A nil
+// block, releases its Area routes and stops forwarding between peers, and
+// does not restore a stored state that old at start. A nil
 // MaxAgeSeconds, a block without the member or with null, removes the limit.
 // It is a pointer so that removal stays distinguishable from 0, which is out
 // of range, and int64 so a value out of range decodes on 32-bit builds too.
@@ -206,6 +234,36 @@ const MaxSharedSubnetBridges = 8
 type NodeStateSharedSubnet struct {
 	Subnet  string   `json:"subnet"`
 	Bridges []string `json:"bridges"`
+}
+
+// MaxAreaRouteVia is the most entries of one Area route's via list a node
+// keeps, counted after it drops the entries that name no peer of the pull
+// and those that repeat an earlier one.
+const MaxAreaRouteVia = 8
+
+// NodeStateArea is the area block of the state pull, as the "Areas" section
+// of plexsphere's agent contract (docs/reference/api/plexd-agent-contract.md)
+// describes it. ID is the node's Area. Border is whether the node is an
+// active border Node: a marked node whose agent declared both
+// FeatureAreaRoutes and FeatureAreaForwarding. Routes holds one entry per
+// other Area that has an active border Node.
+type NodeStateArea struct {
+	ID     string               `json:"id"`
+	Border bool                 `json:"border"`
+	Routes []NodeStateAreaRoute `json:"routes"`
+}
+
+// NodeStateAreaRoute is one entry of NodeStateArea.Routes. AreaID is the Area
+// the route reaches. Prefixes are CIDRs: the Area's address range or one host
+// prefix per node of that Area that is no peer, and the site subnets the
+// node reaches through that Area. Via are the border Nodes to send them
+// through, each the node_id of a peer of the same pull, in the order the
+// node walks: the node keeps every prefix on the first entry whose path is
+// alive, and on the first entry while none is.
+type NodeStateAreaRoute struct {
+	AreaID   string   `json:"area_id"`
+	Prefixes []string `json:"prefixes"`
+	Via      []string `json:"via"`
 }
 
 // NodeStateFailureDetection is the failure_detection block of the state pull,
@@ -2052,12 +2110,24 @@ type BridgeInfo struct {
 // RelayConfig is the bridge.relay block of the state pull, the control
 // plane's NodeStateBridgeRelay. When Enabled is true and local consent
 // (bridge.relay_enabled) allows it, the bridge relays WireGuard on UDP
-// ListenPort among the peers the same pull lists. Assignments is carried as
-// the control plane sends it, and the relay does not read it.
+// ListenPort among the peers the same pull lists and the Nodes RelayPeers
+// lists: in a Domain with Areas the pull's peers are the bridge's own Area,
+// and RelayPeers the Nodes of the other Areas whose pairs the relay serves.
+// Assignments is carried as the control plane sends it, and the relay does
+// not read it.
 type RelayConfig struct {
 	Enabled     bool              `json:"enabled"`
 	ListenPort  int               `json:"listen_port"`
 	Assignments []RelayAssignment `json:"assignments"`
+	// RelayPeers is nil for a control plane that predates the member.
+	RelayPeers []RelayPeer `json:"relay_peers"`
+}
+
+// RelayPeer is one entry of RelayConfig.RelayPeers: a Node the relay serves
+// that is no peer of the pull.
+type RelayPeer struct {
+	NodeID    string `json:"node_id"`
+	PublicKey string `json:"public_key"`
 }
 
 // RelayAssignment is one entry of RelayConfig.Assignments: a peer whose
