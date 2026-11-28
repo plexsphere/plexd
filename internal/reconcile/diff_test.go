@@ -368,6 +368,12 @@ func TestComputeDiff_BridgeTransitions(t *testing.T) {
 	assignments := []api.RelayAssignment{{PeerNodeID: "p1", FallbackEndpoint: "203.0.113.1", FallbackEndpointPort: 51820}}
 	populated := &api.BridgeSnapshot{Relay: &api.RelayConfig{Enabled: true, ListenPort: 51820, Assignments: assignments}}
 	changed := &api.BridgeSnapshot{Relay: &api.RelayConfig{Enabled: true, ListenPort: 51821, Assignments: assignments}}
+	// A change of relay_peers is bridge drift, so the relay's reconcile
+	// handler sees it.
+	withRelayPeers := &api.BridgeSnapshot{Relay: &api.RelayConfig{
+		Enabled: true, ListenPort: 51820, Assignments: assignments,
+		RelayPeers: []api.RelayPeer{{NodeID: "n-other-area", PublicKey: "pk-other"}},
+	}}
 
 	tests := []struct {
 		name    string
@@ -380,6 +386,8 @@ func TestComputeDiff_BridgeTransitions(t *testing.T) {
 		{"populated to nil", nil, populated, true},
 		{"populated deep change", changed, populated, true},
 		{"populated no change", populated, populated, false},
+		{"relay peer added", withRelayPeers, populated, true},
+		{"relay peers no change", withRelayPeers, withRelayPeers, false},
 	}
 
 	for _, tt := range tests {
@@ -556,6 +564,80 @@ func TestComputeDiff_SharedSubnetsTransitions(t *testing.T) {
 	}
 }
 
+// TestComputeDiff_AreaTransitions proves the differ's Acceptance Criterion
+// for the area block: ComputeDiff sets AreaChanged for nil against a block,
+// for a changed Border, a changed prefix and a reordered via, and not for two
+// nil blocks or for nil against empty Routes lists of two otherwise equal
+// blocks, and Summary prints area.
+func TestComputeDiff_AreaTransitions(t *testing.T) {
+	// served returns a fresh block on every call, as every pull decodes one,
+	// so an unchanged block compares by value and not by identity.
+	served := func() *api.NodeStateArea {
+		return &api.NodeStateArea{
+			ID:     "area-a",
+			Border: false,
+			Routes: []api.NodeStateAreaRoute{
+				{AreaID: "area-b", Prefixes: []string{"10.61.0.0/16", "10.99.0.9/32"}, Via: []string{"border-1", "border-2"}},
+				{AreaID: "area-c", Prefixes: []string{"10.62.0.0/16"}, Via: []string{"border-2"}},
+			},
+		}
+	}
+	with := func(change func(a *api.NodeStateArea)) *api.NodeStateArea {
+		a := served()
+		change(a)
+		return a
+	}
+
+	tests := []struct {
+		name             string
+		desired, current *api.NodeStateArea
+		want             bool
+	}{
+		{"nil to nil", nil, nil, false},
+		{"nil to populated", served(), nil, true},
+		{"populated to nil", nil, served(), true},
+		{"nil to a block without routes", &api.NodeStateArea{ID: "area-a", Routes: []api.NodeStateAreaRoute{}}, nil, true},
+		{"populated no change", served(), served(), false},
+		{
+			"nil and empty routes",
+			&api.NodeStateArea{ID: "area-a", Border: true, Routes: []api.NodeStateAreaRoute{}},
+			&api.NodeStateArea{ID: "area-a", Border: true},
+			false,
+		},
+		{
+			"nil and empty prefixes and via",
+			&api.NodeStateArea{ID: "area-a", Routes: []api.NodeStateAreaRoute{{AreaID: "area-b", Prefixes: []string{}, Via: []string{}}}},
+			&api.NodeStateArea{ID: "area-a", Routes: []api.NodeStateAreaRoute{{AreaID: "area-b"}}},
+			false,
+		},
+		{"id changed", with(func(a *api.NodeStateArea) { a.ID = "area-z" }), served(), true},
+		{"border changed", with(func(a *api.NodeStateArea) { a.Border = true }), served(), true},
+		{"area id changed", with(func(a *api.NodeStateArea) { a.Routes[1].AreaID = "area-d" }), served(), true},
+		{"prefix changed", with(func(a *api.NodeStateArea) { a.Routes[0].Prefixes[1] = "10.99.0.10/32" }), served(), true},
+		{"prefix added", with(func(a *api.NodeStateArea) { a.Routes[1].Prefixes = append(a.Routes[1].Prefixes, "172.16.0.0/16") }), served(), true},
+		{"via reordered", with(func(a *api.NodeStateArea) { a.Routes[0].Via = []string{"border-2", "border-1"} }), served(), true},
+		{"via entry dropped", with(func(a *api.NodeStateArea) { a.Routes[0].Via = a.Routes[0].Via[:1] }), served(), true},
+		{"routes reordered", with(func(a *api.NodeStateArea) { a.Routes[0], a.Routes[1] = a.Routes[1], a.Routes[0] }), served(), true},
+		{"route dropped", with(func(a *api.NodeStateArea) { a.Routes = a.Routes[:1] }), served(), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			diff := ComputeDiff(&api.NodeStateSnapshot{Area: tt.desired}, &api.NodeStateSnapshot{Area: tt.current})
+			if diff.AreaChanged != tt.want {
+				t.Errorf("AreaChanged = %v, want %v", diff.AreaChanged, tt.want)
+			}
+			if tt.want {
+				if got := diff.Summary(); got != "area" {
+					t.Errorf("Summary = %q, want %q", got, "area")
+				}
+			} else if !diff.IsEmpty() {
+				t.Errorf("diff = %s, want none", diff.Summary())
+			}
+		})
+	}
+}
+
 // TestComputeDiff_SecretsNotDiffed proves the secret inventory never counts as
 // drift: the node API's dispatch handler consumes it on every pull, so a pull
 // whose only change is the secrets block reports an empty diff.
@@ -584,6 +666,7 @@ func TestComputeDiff_NilCurrent(t *testing.T) {
 		Bridge:  &api.BridgeSnapshot{},
 		State:   &api.NodeStateBlock{},
 		Reports: &api.NodeStateBlock{},
+		Area:    &api.NodeStateArea{},
 	}
 
 	diff := ComputeDiff(desired, nil)
@@ -591,7 +674,7 @@ func TestComputeDiff_NilCurrent(t *testing.T) {
 	if len(diff.PeersToAdd) != 1 {
 		t.Errorf("expected 1 peer to add against nil current, got %d", len(diff.PeersToAdd))
 	}
-	if !diff.PolicyChanged || !diff.BridgeChanged || !diff.StateChanged || !diff.ReportsChanged {
+	if !diff.PolicyChanged || !diff.BridgeChanged || !diff.StateChanged || !diff.ReportsChanged || !diff.AreaChanged {
 		t.Errorf("all populated blocks should be changed against nil current: %+v", diff)
 	}
 }
@@ -615,11 +698,15 @@ func TestStateDiff_Summary(t *testing.T) {
 		StateChanged:         true,
 		ReportsChanged:       true,
 		SharedSubnetsChanged: true,
+		AreaChanged:          true,
 	}
 	if diff.IsEmpty() {
 		t.Fatal("populated StateDiff should not be empty")
 	}
-	want := "peers+1-0~2 policy bridge state reports shared_subnets"
+	if (StateDiff{AreaChanged: true}).IsEmpty() {
+		t.Error("a StateDiff with AreaChanged alone reads as empty")
+	}
+	want := "peers+1-0~2 policy bridge state reports shared_subnets area"
 	if got := diff.Summary(); got != want {
 		t.Errorf("Summary = %q, want %q", got, want)
 	}

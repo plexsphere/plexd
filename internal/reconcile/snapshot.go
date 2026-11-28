@@ -8,8 +8,8 @@ import (
 )
 
 // stateSnapshot holds the last-known desired state received from the control
-// plane: the peers, policy, bridge, state, reports and shared_subnets blocks,
-// the ones ComputeDiff compares. No other block is stored. All access is
+// plane: the peers, policy, bridge, state, reports, shared_subnets and area
+// blocks, which ComputeDiff compares. No other block is stored. All access is
 // protected by a sync.RWMutex so concurrent goroutines can safely read while
 // the reconcile loop writes. Reachability is the node's own health projection,
 // not desired state, so it is never stored. Neither is the signing key: a
@@ -30,6 +30,7 @@ type stateSnapshot struct {
 	state         *api.NodeStateBlock
 	reports       *api.NodeStateBlock
 	sharedSubnets []api.NodeStateSharedSubnet
+	area          *api.NodeStateArea
 }
 
 // NewStateSnapshot returns a new, empty snapshot.
@@ -38,9 +39,9 @@ func NewStateSnapshot() *stateSnapshot {
 }
 
 // Get returns a deep copy of the current snapshot as an api.NodeStateSnapshot.
-// It carries the stored Peers, Policy, Bridge, State, Reports and
-// SharedSubnets; every other block is not stored, so it is always nil, and
-// MeshIP is always empty.
+// It carries the stored Peers, Policy, Bridge, State, Reports, SharedSubnets
+// and Area; every other block is not stored, so it is always nil, and MeshIP
+// is always empty.
 func (s *stateSnapshot) Get() api.NodeStateSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -52,6 +53,7 @@ func (s *stateSnapshot) Get() api.NodeStateSnapshot {
 		State:         copyBlock(s.state),
 		Reports:       copyBlock(s.reports),
 		SharedSubnets: copySharedSubnets(s.sharedSubnets),
+		Area:          copyArea(s.area),
 	}
 }
 
@@ -68,6 +70,7 @@ func (s *stateSnapshot) Update(desired *api.NodeStateSnapshot) {
 	s.state = copyBlock(desired.State)
 	s.reports = copyBlock(desired.Reports)
 	s.sharedSubnets = copySharedSubnets(desired.SharedSubnets)
+	s.area = copyArea(desired.Area)
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +95,22 @@ func copySharedSubnets(src []api.NodeStateSharedSubnet) []api.NodeStateSharedSub
 	return dst
 }
 
+// copyArea returns a deep copy of src: the routes and each route's Prefixes
+// and Via. slices.Clone keeps a nil list nil and an empty one empty, so the
+// copy reads as the block it was taken from.
+func copyArea(src *api.NodeStateArea) *api.NodeStateArea {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Routes = slices.Clone(src.Routes)
+	for i := range cp.Routes {
+		cp.Routes[i].Prefixes = slices.Clone(src.Routes[i].Prefixes)
+		cp.Routes[i].Via = slices.Clone(src.Routes[i].Via)
+	}
+	return &cp
+}
+
 func copyPolicy(src *api.PolicySnapshot) *api.PolicySnapshot {
 	return src.Clone()
 }
@@ -114,6 +133,7 @@ func copyRelay(src *api.RelayConfig) *api.RelayConfig {
 	}
 	cp := *src
 	cp.Assignments = slices.Clone(src.Assignments)
+	cp.RelayPeers = slices.Clone(src.RelayPeers)
 	return &cp
 }
 

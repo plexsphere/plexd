@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -640,6 +641,55 @@ func TestWithdraw_PassedLimitWithdrawsTheState(t *testing.T) {
 	done := rig.logs.last(t, "desired state withdrawn")
 	if done.attrs["handler_failed"].Bool() {
 		t.Error("handler_failed = true, want false")
+	}
+}
+
+// A withdrawal hands the reconcile handlers a snapshot without the area
+// block, so a node that held one releases its Area routes and stops
+// forwarding: the diff names area. A node that held none sees no area change.
+func TestWithdraw_ReleasesTheArea(t *testing.T) {
+	withArea := func() *api.NodeStateSnapshot {
+		p := limitedPull()
+		p.Area = &api.NodeStateArea{
+			ID:     "area-a",
+			Border: true,
+			Routes: []api.NodeStateAreaRoute{{AreaID: "area-b", Prefixes: []string{"10.61.0.0/16"}, Via: []string{"peer-a", "peer-b"}}},
+		}
+		return p
+	}
+	tests := []struct {
+		name string
+		pull func() *api.NodeStateSnapshot
+		want bool
+	}{
+		{"held an area", withArea, true},
+		{"held none", limitedPull, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rig := newWithdrawalRig(t, map[int32]func() *api.NodeStateSnapshot{0: tt.pull}, nil)
+			rig.start()
+			defer rig.stop(t)
+
+			waitFor(t, "the first pull's handler call", func() bool { return len(rig.handler.recorded()) == 1 })
+			if first := rig.handler.recorded()[0]; first.diff.AreaChanged != tt.want {
+				t.Errorf("first pull AreaChanged = %v, want %v", first.diff.AreaChanged, tt.want)
+			}
+			rig.phase.Store(1)
+			rig.expire()
+			waitFor(t, "the withdrawal's handler call", func() bool { return len(rig.handler.recorded()) == 2 })
+
+			got := rig.handler.recorded()[1]
+			if got.desired.Area != nil {
+				t.Errorf("withdrawn Area = %+v, want nil", got.desired.Area)
+			}
+			if got.diff.AreaChanged != tt.want {
+				t.Errorf("withdrawal AreaChanged = %v, want %v", got.diff.AreaChanged, tt.want)
+			}
+			if summary := got.diff.Summary(); strings.HasSuffix(summary, " area") != tt.want {
+				t.Errorf("withdrawal Summary = %q, want area named: %v", summary, tt.want)
+			}
+		})
 	}
 }
 

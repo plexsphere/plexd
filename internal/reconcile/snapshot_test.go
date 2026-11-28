@@ -78,6 +78,9 @@ func TestStateSnapshot_InitiallyEmpty(t *testing.T) {
 	if got.Reports != nil {
 		t.Errorf("expected nil Reports, got %v", got.Reports)
 	}
+	if got.Area != nil {
+		t.Errorf("expected nil Area, got %+v", got.Area)
+	}
 	// Reachability is never stored.
 	if got.Reachability != nil {
 		t.Errorf("expected nil Reachability, got %v", got.Reachability)
@@ -360,6 +363,112 @@ func TestStateSnapshot_CopiesRelayAssignments(t *testing.T) {
 	}
 	if diff := ComputeDiff(empty, &got); diff.BridgeChanged {
 		t.Error("an unchanged relay block with no assignments reads as bridge drift")
+	}
+}
+
+// TestStateSnapshot_CopiesRelayPeers proves copyRelay clones the relay peers
+// on both Update and Get, so a caller can change the RelayPeers of a copy
+// without changing the stored state, and keeps an empty list empty: a nil
+// copy of the [] a pull decodes would make ComputeDiff report bridge drift on
+// every pull.
+func TestStateSnapshot_CopiesRelayPeers(t *testing.T) {
+	served := func() []api.RelayPeer {
+		return []api.RelayPeer{
+			{NodeID: "node-b1", PublicKey: "pk-b1"},
+			{NodeID: "node-c1", PublicKey: "pk-c1"},
+		}
+	}
+	snap := NewStateSnapshot()
+	desired := &api.NodeStateSnapshot{
+		Bridge: &api.BridgeSnapshot{
+			Relay: &api.RelayConfig{Enabled: true, ListenPort: 51821, Assignments: []api.RelayAssignment{}, RelayPeers: served()},
+		},
+	}
+	snap.Update(desired)
+
+	got := snap.Get()
+	if diff := ComputeDiff(desired, &got); diff.BridgeChanged {
+		t.Fatalf("stored relay = %+v, want %+v", got.Bridge.Relay, desired.Bridge.Relay)
+	}
+
+	// Mutate the source after Update: the snapshot must be unaffected.
+	desired.Bridge.Relay.RelayPeers[0].PublicKey = "mutated"
+	if got2 := snap.Get(); !reflect.DeepEqual(got2.Bridge.Relay.RelayPeers, served()) {
+		t.Errorf("stored relay peers = %+v after mutating the source, want %+v", got2.Bridge.Relay.RelayPeers, served())
+	}
+
+	// Mutate the returned value: the snapshot must be unaffected.
+	got.Bridge.Relay.RelayPeers[1].NodeID = "mutated"
+	if got3 := snap.Get(); !reflect.DeepEqual(got3.Bridge.Relay.RelayPeers, served()) {
+		t.Errorf("stored relay peers = %+v after mutating a copy, want %+v", got3.Bridge.Relay.RelayPeers, served())
+	}
+
+	empty := &api.NodeStateSnapshot{
+		Bridge: &api.BridgeSnapshot{
+			Relay: &api.RelayConfig{ListenPort: 51821, Assignments: []api.RelayAssignment{}, RelayPeers: []api.RelayPeer{}},
+		},
+	}
+	snap.Update(empty)
+	got = snap.Get()
+	if got.Bridge.Relay.RelayPeers == nil {
+		t.Error("empty relay peers were copied to nil, want an empty non-nil slice")
+	}
+	if diff := ComputeDiff(empty, &got); diff.BridgeChanged {
+		t.Error("an unchanged relay block with no relay peers reads as bridge drift")
+	}
+}
+
+// TestStateSnapshot_CopiesArea proves copyArea clones the area block, its
+// routes and each route's Prefixes and Via on both Update and Get, so a caller
+// can change the Area of a copy without changing the stored state.
+func TestStateSnapshot_CopiesArea(t *testing.T) {
+	served := func() *api.NodeStateArea {
+		return &api.NodeStateArea{
+			ID:     "area-a",
+			Border: true,
+			Routes: []api.NodeStateAreaRoute{
+				{AreaID: "area-b", Prefixes: []string{"10.61.0.0/16", "10.99.0.9/32"}, Via: []string{"border-1", "border-2"}},
+				{AreaID: "area-c", Prefixes: []string{"10.62.0.0/16"}, Via: []string{"border-2"}},
+			},
+		}
+	}
+	snap := NewStateSnapshot()
+	desired := &api.NodeStateSnapshot{Area: served()}
+	snap.Update(desired)
+
+	got := snap.Get()
+	if !reflect.DeepEqual(got.Area, served()) {
+		t.Fatalf("stored area = %+v, want %+v", got.Area, served())
+	}
+	if diff := ComputeDiff(desired, &got); !diff.IsEmpty() {
+		t.Fatalf("diff against the stored area = %s, want none", diff.Summary())
+	}
+
+	// Mutate the source after Update: the snapshot must be unaffected.
+	desired.Area.ID = "mutated"
+	desired.Area.Routes[0].Prefixes[0] = "mutated"
+	desired.Area.Routes[1].Via[0] = "mutated"
+	if got2 := snap.Get(); !reflect.DeepEqual(got2.Area, served()) {
+		t.Errorf("stored area = %+v after mutating the source, want %+v", got2.Area, served())
+	}
+
+	// Mutate the returned value: the snapshot must be unaffected.
+	got.Area.Border = false
+	got.Area.Routes[0].AreaID = "mutated"
+	got.Area.Routes[0].Prefixes[1] = "mutated"
+	got.Area.Routes[0].Via[1] = "mutated"
+	got.Area.Routes[1].Prefixes = append(got.Area.Routes[1].Prefixes, "mutated")
+	if got3 := snap.Get(); !reflect.DeepEqual(got3.Area, served()) {
+		t.Errorf("stored area = %+v after mutating a copy, want %+v", got3.Area, served())
+	}
+	if got4 := snap.Get(); got4.Area == got.Area {
+		t.Error("two results of Get share the Area pointer")
+	}
+
+	// A pull with a nil block replaces the stored one: null is a state.
+	snap.Update(&api.NodeStateSnapshot{})
+	if got5 := snap.Get(); got5.Area != nil {
+		t.Errorf("stored area after a pull without one = %+v, want nil", got5.Area)
 	}
 }
 
