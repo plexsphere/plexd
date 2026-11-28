@@ -315,6 +315,29 @@ func (m *Manager) CanReaddress() bool {
 	return m.meshPrefix.IsValid() && m.meshPrefix.Bits() < 32 && m.MeshIP().Is4()
 }
 
+// CanRouteAreas reports whether the manager can apply the Area routes of a
+// pull: Setup succeeded, the mesh IP is IPv4, and a PeerRouter is set (see
+// SetPeerRouter). Setup leaves meshPrefix zero until it succeeds. plexd up
+// declares the area_routes feature only while it holds.
+//
+// The "Areas" section of plexsphere's agent contract
+// (docs/reference/api/plexd-agent-contract.md) lets only an agent that keeps
+// every prefix of a route on the allowed IPs of the route's current via peer,
+// and routes each prefix outside the Domain mesh CIDR through the mesh
+// interface, declare area_routes. A site subnet of a route lies outside the
+// mesh CIDR, and only the router programs its route. An interface that
+// carries the host /32 fallback of interfaceAddress routes areas as well:
+// its address routes no other address into the mesh interface, and
+// syncPeerRoutes routes the prefixes of a route like routed subnets.
+func (m *Manager) CanRouteAreas() bool {
+	if !m.meshPrefix.IsValid() || !m.MeshIP().Is4() {
+		return false
+	}
+	m.routeMu.Lock()
+	defer m.routeMu.Unlock()
+	return m.router != nil
+}
+
 // Readdress replaces the mesh IP the interface carries with addr, in place:
 // the interface, its peers and their tunnels stay up. In order:
 //  1. It returns an error wrapping ErrReaddressUnsupported while CanReaddress

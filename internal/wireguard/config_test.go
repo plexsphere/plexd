@@ -105,6 +105,51 @@ func TestConfig_EdgePSKYAML(t *testing.T) {
 	}
 }
 
+// TestConfig_AreaForwardingEnabled proves that AreaForwardingEnabled is true
+// for an unset key and for true, and false only for an explicit false.
+func TestConfig_AreaForwardingEnabled(t *testing.T) {
+	enabled, disabled := true, false
+	tests := []struct {
+		name string
+		cfg  Config
+		want bool
+	}{
+		{"unset", Config{}, true},
+		{"true", Config{AreaForwarding: &enabled}, true},
+		{"false", Config{AreaForwarding: &disabled}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.ApplyDefaults()
+			if got := tt.cfg.AreaForwardingEnabled(); got != tt.want {
+				t.Errorf("AreaForwardingEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfig_AreaForwardingYAML proves that the key area_forwarding parses
+// from YAML: false opts the host out, and true and an absent key leave it on.
+func TestConfig_AreaForwardingYAML(t *testing.T) {
+	for _, tt := range []struct {
+		doc  string
+		want bool
+	}{
+		{"area_forwarding: false\n", false},
+		{"area_forwarding: true\n", true},
+		{"edge_psk: false\n", true},
+	} {
+		var cfg Config
+		if err := yaml.Unmarshal([]byte(tt.doc), &cfg); err != nil {
+			t.Fatalf("yaml.Unmarshal(%q): %v", tt.doc, err)
+		}
+		cfg.ApplyDefaults()
+		if got := cfg.AreaForwardingEnabled(); got != tt.want {
+			t.Errorf("AreaForwardingEnabled() for %q = %v, want %v", tt.doc, got, tt.want)
+		}
+	}
+}
+
 func TestConfig_KeepaliveInterval(t *testing.T) {
 	zero := time.Duration(0)
 	tests := []struct {

@@ -1393,6 +1393,61 @@ func TestManager_CanReaddress(t *testing.T) {
 	}
 }
 
+// TestManager_CanRouteAreas proves that CanRouteAreas holds only once Setup
+// succeeded with an IPv4 mesh IP and a PeerRouter is set: not before Setup,
+// not after a Setup without a router, and after a Setup with one, also on an
+// interface that carries the host /32 fallback.
+func TestManager_CanRouteAreas(t *testing.T) {
+	ctrl := &mockController{}
+	mgr := NewManager(ctrl, Config{}, discardLogger())
+	if mgr.CanRouteAreas() {
+		t.Error("CanRouteAreas() before Setup = true, want false")
+	}
+	mgr.SetPeerRouter(&mockRouter{ctrl: ctrl})
+	if mgr.CanRouteAreas() {
+		t.Error("CanRouteAreas() with a router before Setup = true, want false")
+	}
+
+	unrouted := setupMeshManager(t, &mockController{}, discardLogger())
+	if unrouted.CanRouteAreas() {
+		t.Error("CanRouteAreas() after Setup without a router = true, want false")
+	}
+	unrouted.SetPeerRouter(&mockRouter{ctrl: ctrl})
+	if !unrouted.CanRouteAreas() {
+		t.Error("CanRouteAreas() after Setup with a router = false, want true")
+	}
+
+	host := NewManager(&mockController{}, Config{}, discardLogger())
+	if err := host.Setup(context.Background(), testIdentity()); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if got := host.MeshPrefix(); got != netip.MustParsePrefix("10.0.0.1/32") {
+		t.Fatalf("MeshPrefix() = %v, want the host /32", got)
+	}
+	host.SetPeerRouter(&mockRouter{ctrl: ctrl})
+	if !host.CanRouteAreas() {
+		t.Error("CanRouteAreas() on a host /32 fallback interface with a router = false, want true")
+	}
+}
+
+// TestManager_CanRouteAreas_NotIPv4 proves that CanRouteAreas is false for a
+// mesh IP that is not IPv4, even with a router and a prefix Setup accepted.
+func TestManager_CanRouteAreas_NotIPv4(t *testing.T) {
+	mgr := NewManager(&mockController{}, Config{}, discardLogger())
+	identity := testIdentity()
+	identity.MeshIP = "fd00::1"
+	if err := mgr.Setup(context.Background(), identity); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if !mgr.MeshPrefix().IsValid() {
+		t.Fatalf("MeshPrefix() = %v, want the valid host prefix of the IPv6 mesh IP", mgr.MeshPrefix())
+	}
+	mgr.SetPeerRouter(&mockRouter{ctrl: &mockController{}})
+	if mgr.CanRouteAreas() {
+		t.Error("CanRouteAreas() with an IPv6 mesh IP = true, want false")
+	}
+}
+
 func TestManager_Readdress_ReplaceFails(t *testing.T) {
 	cause := errors.New("netlink: device busy")
 	ctrl := &mockController{replaceAddressErr: cause}

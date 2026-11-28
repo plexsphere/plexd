@@ -29,6 +29,16 @@ type Config struct {
 	// Default: true (nil reads as enabled).
 	EdgePSK *bool `yaml:"edge_psk"`
 
+	// AreaForwarding controls whether this host may forward between its mesh
+	// peers as a border Node of its Area: plexd declares the area_forwarding
+	// feature only while it is on. A pointer, so an unset key stays
+	// distinguishable from an explicit false: the Domain admin's border mark
+	// is enough on a host nobody configured, and an operator sets
+	// `area_forwarding: false` to keep the host from forwarding other nodes'
+	// traffic, which makes it no border Node for the control plane.
+	// Default: true (nil reads as enabled).
+	AreaForwarding *bool `yaml:"area_forwarding"`
+
 	// PersistentKeepalive is the interval at which WireGuard sends an empty
 	// packet to an idle mesh peer. It holds open the NAT mapping a node opened
 	// by dialing out, and it makes WireGuard start a handshake towards a newly
@@ -43,6 +53,12 @@ type Config struct {
 // set to false.
 func (c *Config) EdgePSKEnabled() bool {
 	return c.EdgePSK == nil || *c.EdgePSK
+}
+
+// AreaForwardingEnabled returns the effective AreaForwarding setting: true
+// unless explicitly set to false.
+func (c *Config) AreaForwardingEnabled() bool {
+	return c.AreaForwarding == nil || *c.AreaForwarding
 }
 
 // DefaultPersistentKeepalive is the keepalive interval for an unset
