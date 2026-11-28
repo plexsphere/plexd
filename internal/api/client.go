@@ -61,7 +61,7 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 
 	dialer := newFallbackDialer((&net.Dialer{
 		Timeout: cfg.ConnectTimeout,
-	}).DialContext, logger)
+	}).DialContext, "control plane", logger)
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,

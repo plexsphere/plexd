@@ -12,24 +12,28 @@ import (
 // dialFunc dials a network address, as net.Dialer.DialContext does.
 type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-// fallbackDialer dials the control plane and remembers, for each host name,
-// the IP address its last successful dial reached. When a later dial fails
-// because the name does not resolve, it dials that address with the port of
-// the request instead.
+// fallbackDialer dials the control plane, or the HTTP proxy in front of it, and
+// remembers, for each host name, the IP address its last successful dial
+// reached. When a later dial fails because the name does not resolve, it dials
+// that address with the port of the request instead.
 //
 // The fallback keeps plexd reaching its control plane while the Node's own
 // resolver cannot answer the name, as with a mesh DNS catch-all whose
 // resolvers are down. The pull that corrects the setting then still arrives.
-// The transport takes the TLS server name from the request URL, not from the
-// dialed address, so the certificate is still verified against the name.
+// The TLS server name is the host of the request URL, and for an HTTPS proxy
+// the host of the proxy's URL, never the dialed address, so each certificate
+// is still verified against its name.
 //
 // The stored addresses live in memory only and one address is kept per host.
 // An address with an IP literal as its host stores nothing.
 type fallbackDialer struct {
 	// dial makes every connection, the ordinary one and the fallback. A test
 	// in the package replaces it before the first request.
-	dial   dialFunc
-	logger *slog.Logger
+	dial dialFunc
+	// subject names what the dialer dials in its two log lines: "control
+	// plane", or "proxy" when an HTTP proxy is the first hop.
+	subject string
+	logger  *slog.Logger
 
 	mu sync.Mutex
 	// last maps a host name to the remote IP of its last successful ordinary
@@ -41,10 +45,11 @@ type fallbackDialer struct {
 }
 
 // newFallbackDialer returns a fallbackDialer that dials through dial and logs
-// to logger.
-func newFallbackDialer(dial dialFunc, logger *slog.Logger) *fallbackDialer {
+// to logger, with subject as the first words of its lines.
+func newFallbackDialer(dial dialFunc, subject string, logger *slog.Logger) *fallbackDialer {
 	return &fallbackDialer{
 		dial:        dial,
+		subject:     subject,
 		logger:      logger,
 		last:        make(map[string]netip.Addr),
 		fallingBack: make(map[string]bool),
@@ -87,7 +92,7 @@ func (d *fallbackDialer) DialContext(ctx context.Context, network, address strin
 	}
 	target := net.JoinHostPort(stored.String(), port)
 	if first {
-		d.logger.Warn("control plane name does not resolve, dialing its last address",
+		d.logger.Warn(d.subject+" name does not resolve, dialing its last address",
 			"host", host, "address", target, "error", err)
 	}
 	return d.dial(ctx, network, target)
@@ -107,7 +112,7 @@ func (d *fallbackDialer) remember(host string, conn net.Conn) {
 	d.mu.Unlock()
 
 	if resolvesAgain {
-		d.logger.Info("control plane name resolves again", "host", host)
+		d.logger.Info(d.subject+" name resolves again", "host", host)
 	}
 }
 

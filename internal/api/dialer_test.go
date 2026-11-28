@@ -142,7 +142,7 @@ func (s *scriptedDial) dialed() []string {
 func newScriptedFallbackDialer() (*fallbackDialer, *scriptedDial, *logCapture) {
 	sd := &scriptedDial{answers: make(map[string]dialResult)}
 	logs := &logCapture{}
-	return newFallbackDialer(sd.dial, slog.New(logs)), sd, logs
+	return newFallbackDialer(sd.dial, "control plane", slog.New(logs)), sd, logs
 }
 
 // storedAddr returns the address d holds for host.
@@ -371,6 +371,44 @@ func TestFallbackDialer_ReturnsOtherErrorsUnchanged(t *testing.T) {
 				t.Errorf("logged %d lines, want none", n)
 			}
 		})
+	}
+}
+
+// With an HTTP proxy the name the dialer resolves is the proxy's, and both of
+// its lines say so.
+func TestFallbackDialer_ProxySubject(t *testing.T) {
+	sd := &scriptedDial{answers: make(map[string]dialResult)}
+	logs := &logCapture{}
+	d := newFallbackDialer(sd.dial, "proxy", slog.New(logs))
+	ctx := context.Background()
+	dial := func() {
+		t.Helper()
+		if _, err := d.DialContext(ctx, "tcp", "proxy.example.com:3128"); err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+	}
+
+	resolved := connFrom("192.0.2.10:3128")
+	sd.set("proxy.example.com:3128", resolved, nil)
+	sd.set("192.0.2.10:3128", connFrom("192.0.2.10:3128"), nil)
+	dial()
+	sd.set("proxy.example.com:3128", nil, notResolving("proxy.example.com"))
+	dial()
+	sd.set("proxy.example.com:3128", resolved, nil)
+	dial()
+
+	const (
+		proxyWarn = "proxy name does not resolve, dialing its last address"
+		proxyInfo = "proxy name resolves again"
+	)
+	if warns := logs.find(proxyWarn); len(warns) != 1 || warns[0].level != slog.LevelWarn {
+		t.Errorf("lines %q = %v, want one at Warn", proxyWarn, warns)
+	}
+	if infos := logs.find(proxyInfo); len(infos) != 1 || infos[0].level != slog.LevelInfo {
+		t.Errorf("lines %q = %v, want one at Info", proxyInfo, infos)
+	}
+	if n := logs.count(); n != 2 {
+		t.Errorf("logged %d lines, want the 2 above", n)
 	}
 }
 
