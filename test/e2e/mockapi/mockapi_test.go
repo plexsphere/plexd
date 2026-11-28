@@ -39,6 +39,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/nodeapi"
+	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/test/e2e/mockapi"
 )
@@ -12306,6 +12307,75 @@ func TestTLSCARoute(t *testing.T) {
 	if !bytes.Equal(body, caPEM) {
 		t.Errorf("body = %q, want the PEM passed to SetTLSCA %q", body, caPEM)
 	}
+}
+
+// TestServer_ProxyStats pins GET /test/proxy. Sent without an Authorization
+// header, it reads zero counts for both proxies before SetProxies and for one
+// that does not run, and the counts of a proxy that does.
+func TestServer_ProxyStats(t *testing.T) {
+	// srv.Handler() directly, for the reason TestTLSCARoute gives.
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	type proxies struct {
+		Plain *proxytest.Stats `json:"plain"`
+		TLS   *proxytest.Stats `json:"tls"`
+	}
+	want := func(when string, plain, tls proxytest.Stats) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/test/proxy")
+		if err != nil {
+			t.Fatalf("%s: GET /test/proxy: %v", when, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", when, resp.StatusCode)
+		}
+		// Pointers, so a member the response lacks is not read as zero counts.
+		var got proxies
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("%s: decode: %v", when, err)
+		}
+		if want := (proxies{Plain: &plain, TLS: &tls}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: plain = %+v, tls = %+v; want %+v, %+v", when, got.Plain, got.TLS, plain, tls)
+		}
+	}
+	want("before SetProxies", proxytest.Stats{}, proxytest.Stats{})
+
+	proxy, err := proxytest.Listen("127.0.0.1:0", proxytest.Options{})
+	if err != nil {
+		t.Fatalf("proxytest.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- proxy.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("proxy: %v", err)
+		}
+	})
+	srv.SetProxies(nil, proxy)
+
+	target := ts.Listener.Addr().String()
+	conn, err := net.Dial("tcp", proxy.Addr().String())
+	if err != nil {
+		t.Fatalf("dial the proxy: %v", err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatalf("send the CONNECT: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read the answer to the CONNECT: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+	want("after a tunnel", proxytest.Stats{}, proxytest.Stats{Tunnels: 1, Targets: []string{target}})
 }
 
 func TestHandleSecrets_ReturnsDecryptableResponse(t *testing.T) {

@@ -45,6 +45,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/proxytest"
 )
 
 // AssertionCounters holds call counters for each tracked endpoint.
@@ -290,6 +291,13 @@ type Server struct {
 	// sets it once, while a test may set it with the handler already serving.
 	tlsCAMu sync.RWMutex
 	tlsCA   []byte
+
+	// plainProxy and tlsProxy are the CONNECT proxies GET /test/proxy reports
+	// on (issue #260), nil for one that does not run. Guarded by proxiesMu, as
+	// tlsCA is by tlsCAMu.
+	proxiesMu  sync.RWMutex
+	plainProxy *proxytest.Proxy
+	tlsProxy   *proxytest.Proxy
 
 	mux *http.ServeMux
 }
@@ -776,6 +784,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /test/last-request/{endpoint}", s.handleLastRequest)
 	s.mux.HandleFunc("GET /test/bearer", s.handleBearer)
 	s.mux.HandleFunc("GET /test/tls-ca", s.handleTLSCA)
+	s.mux.HandleFunc("GET /test/proxy", s.handleProxyStats)
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
@@ -6031,6 +6040,35 @@ func (s *Server) handleTLSCA(w http.ResponseWriter, _ *http.Request) {
 	if _, err := w.Write(ca); err != nil {
 		slog.Error("handleTLSCA: write failed", "error", err)
 	}
+}
+
+// SetProxies sets the CONNECT proxies GET /test/proxy reports on, the plain
+// one and the TLS one. One that does not run is nil.
+func (s *Server) SetProxies(plain, tls *proxytest.Proxy) {
+	s.proxiesMu.Lock()
+	s.plainProxy, s.tlsProxy = plain, tls
+	s.proxiesMu.Unlock()
+}
+
+// handleProxyStats serves GET /test/proxy, what each CONNECT proxy counted
+// since the mock started. A proxy that does not run reads as zero counts. Like
+// every /test/ route it needs no credential.
+func (s *Server) handleProxyStats(w http.ResponseWriter, _ *http.Request) {
+	s.proxiesMu.RLock()
+	plain, tls := s.plainProxy, s.tlsProxy
+	s.proxiesMu.RUnlock()
+
+	var stats struct {
+		Plain proxytest.Stats `json:"plain"`
+		TLS   proxytest.Stats `json:"tls"`
+	}
+	if plain != nil {
+		stats.Plain = plain.Stats()
+	}
+	if tls != nil {
+		stats.TLS = tls.Stats()
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 // validateLocalAuth checks the Authorization header for the expected bearer token.

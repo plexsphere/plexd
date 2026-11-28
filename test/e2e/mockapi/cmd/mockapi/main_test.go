@@ -70,3 +70,41 @@ func TestStartDNSStub_FailsOnATakenAddress(t *testing.T) {
 		t.Errorf("logs = %q, want no start line after a failed bind", logs.String())
 	}
 }
+
+// TestStartProxies_EmptyAddrsRunNoProxy pins that mockapi without -proxy-addr
+// and -proxy-tls-addr binds no proxy and logs nothing, with and without an API
+// TLS listener.
+func TestStartProxies_EmptyAddrsRunNoProxy(t *testing.T) {
+	for _, apiTLS := range []net.Addr{nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8444}} {
+		var logs bytes.Buffer
+		plain, tlsProxy, err := startProxies(proxyFlags{}, apiTLS, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		if plain != nil || tlsProxy != nil || err != nil {
+			t.Errorf("startProxies without addresses = %v, %v, %v; want nil, nil, nil", plain, tlsProxy, err)
+		}
+		if logs.Len() != 0 {
+			t.Errorf("startProxies without addresses logged %q, want nothing", logs.String())
+		}
+	}
+}
+
+// TestStartProxies_NeedTheAPITLSListener pins that each proxy needs the
+// listener its tunnels lead to, which main turns into exit status 1.
+func TestStartProxies_NeedTheAPITLSListener(t *testing.T) {
+	for _, flags := range []proxyFlags{{addr: "127.0.0.1:0"}, {tlsAddr: "127.0.0.1:0"}} {
+		plain, tlsProxy, err := startProxies(flags, nil, nil, slog.New(slog.DiscardHandler))
+		if err == nil || plain != nil || tlsProxy != nil {
+			t.Errorf("startProxies(%+v) without an API TLS listener = %v, %v, %v; want nil, nil and an error", flags, plain, tlsProxy, err)
+		}
+	}
+}
+
+// TestStartProxies_RefusesCredentialsWithoutAColon pins that credentials
+// without a colon are an error rather than a proxy that asks for none.
+func TestStartProxies_RefusesCredentialsWithoutAColon(t *testing.T) {
+	apiTLS := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8444}
+	flags := proxyFlags{addr: "127.0.0.1:0", credentials: "e2e"}
+	plain, tlsProxy, err := startProxies(flags, apiTLS, nil, slog.New(slog.DiscardHandler))
+	if err == nil || plain != nil || tlsProxy != nil {
+		t.Errorf("startProxies with the credentials e2e = %v, %v, %v; want nil, nil and an error", plain, tlsProxy, err)
+	}
+}
