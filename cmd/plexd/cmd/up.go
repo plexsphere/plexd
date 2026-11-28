@@ -222,6 +222,7 @@ func runAgent(ctx context.Context) error {
 	}
 
 	// 3. Create control plane client.
+	noteIgnoredProxyEnv(cfg.API, logger)
 	client, err := api.NewControlPlane(cfg.API, buildVersion, logger)
 	if err != nil {
 		return fmt.Errorf("plexd up: create client: %w", err)
@@ -3171,7 +3172,8 @@ func loadMergedConfig(path string) (*agent.AgentConfig, bool, error) {
 
 // applyEnvOverrides applies PLEXD_* environment variable overrides to the config.
 // Environment variables take precedence over the config file but not CLI flags
-// (CLI flags are applied separately and may have already overridden values).
+// (CLI flags are applied separately and may have already overridden values,
+// except --api-proxy, which applyAPIEnvOverrides resolves).
 func applyEnvOverrides(cfg *agent.AgentConfig) {
 	applyAPIEnvOverrides(&cfg.API)
 	if v := os.Getenv("PLEXD_BOOTSTRAP_TOKEN_FILE"); v != "" {

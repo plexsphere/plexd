@@ -94,6 +94,31 @@ func TestJoinCommand_CAFileFromEnvMissing(t *testing.T) {
 	}
 }
 
+// TestJoinCommand_ProxyFromEnvIsValidated pins that plexd join reads
+// PLEXD_API_PROXY and validates the merged configuration: a plain-HTTP base URL
+// cannot be combined with a proxy. The error lacks the "create client" of a
+// constructor's error, so the command stopped before it built one.
+func TestJoinCommand_ProxyFromEnvIsValidated(t *testing.T) {
+	oldCfgFile := cfgFile
+	oldAPIURL := apiURL
+	t.Cleanup(func() {
+		cfgFile = oldCfgFile
+		apiURL = oldAPIURL
+	})
+
+	t.Setenv("PLEXD_API_PROXY", "http://proxy.example:3128")
+
+	_, err := executeCmd(t, "join", "--config", "/nonexistent/path/config.yaml", "--api=http://cp.example")
+
+	rootCmd.SetOut(nil)
+	rootCmd.SetErr(nil)
+
+	const want = "plexd join: api: config: proxy_url needs an https base_url"
+	if err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
 // TestJoinCommand_MalformedConfig pins that an unparsable config file stays a
 // hard error at command level and names the offending path.
 func TestJoinCommand_MalformedConfig(t *testing.T) {

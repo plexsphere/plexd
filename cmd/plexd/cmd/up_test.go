@@ -1425,6 +1425,92 @@ func TestLoadMergedConfig_TLSCAFileFromEnv(t *testing.T) {
 	}
 }
 
+// TestLoadMergedConfig_ProxyURLPrecedence covers the order of the three places
+// that name the proxy: --api-proxy, PLEXD_API_PROXY and the config file. An
+// empty one is no setting at all and leaves the next.
+func TestLoadMergedConfig_ProxyURLPrecedence(t *testing.T) {
+	const (
+		fileURL = "http://file.example:3128"
+		envURL  = "http://env.example:3128"
+		flagURL = "http://flag.example:3128"
+	)
+	oldAPIProxy := apiProxy
+	t.Cleanup(func() { apiProxy = oldAPIProxy })
+
+	tests := []struct {
+		name            string
+		env, flag, want string
+	}{
+		{name: "file alone", want: fileURL},
+		{name: "variable over the file", env: envURL, want: envURL},
+		{name: "flag over the file", flag: flagURL, want: flagURL},
+		{name: "flag over the variable and the file", env: envURL, flag: flagURL, want: flagURL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_API_PROXY", tt.env)
+			if err := rootCmd.PersistentFlags().Set("api-proxy", tt.flag); err != nil {
+				t.Fatalf("set --api-proxy: %v", err)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			file := "api:\n  base_url: https://cp.example.com\n  proxy_url: " + fileURL + "\n"
+			if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, _, err := loadMergedConfig(path)
+			if err != nil {
+				t.Fatalf("loadMergedConfig: %v", err)
+			}
+			if got := cfg.API.ProxyURL; got != tt.want {
+				t.Errorf("API.ProxyURL with PLEXD_API_PROXY=%q and --api-proxy %q = %q, want %q", tt.env, tt.flag, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadMergedConfig_ProxyFilesFromEnv covers the proxy's CA file and
+// password file from the environment, each merged over the path the config
+// file names.
+func TestLoadMergedConfig_ProxyFilesFromEnv(t *testing.T) {
+	const (
+		fileCA       = "/etc/plexd/file-proxy-ca.pem"
+		filePassword = "/etc/plexd/file-proxy-password"
+	)
+	tests := []struct {
+		name                     string
+		caEnv, passwordEnv       string
+		wantCAFile, wantPassFile string
+	}{
+		{"both variables", "/env/ca.pem", "/env/password", "/env/ca.pem", "/env/password"},
+		{"CA file variable alone", "/env/ca.pem", "", "/env/ca.pem", filePassword},
+		{"password file variable alone", "", "/env/password", fileCA, "/env/password"},
+		{"both variables empty", "", "", fileCA, filePassword},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_API_PROXY_CA_FILE", tt.caEnv)
+			t.Setenv("PLEXD_API_PROXY_PASSWORD_FILE", tt.passwordEnv)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			file := "api:\n  proxy_ca_file: " + fileCA + "\n  proxy_password_file: " + filePassword + "\n"
+			if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, _, err := loadMergedConfig(path)
+			if err != nil {
+				t.Fatalf("loadMergedConfig: %v", err)
+			}
+			if got := cfg.API.ProxyCAFile; got != tt.wantCAFile {
+				t.Errorf("API.ProxyCAFile = %q, want %q", got, tt.wantCAFile)
+			}
+			if got := cfg.API.ProxyPasswordFile; got != tt.wantPassFile {
+				t.Errorf("API.ProxyPasswordFile = %q, want %q", got, tt.wantPassFile)
+			}
+		})
+	}
+}
+
 // failingFirewallController fails its pre-flight probe. Every other method
 // panics: a failed pre-flight must abort startup before anything reaches the
 // firewall, and a node running with enforcement disabled must not touch it
@@ -1497,16 +1583,20 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 	t.Helper()
 
 	// The blocks this helper pins in the file are also reachable from the
-	// environment, so an ambient PLEXD_POLICY_ENABLED, PLEXD_HEALTH_* or
-	// PLEXD_API_TLS_CA_FILE would override what the config says and quietly
-	// change what the test exercises; the last would stop every runUp test at
-	// client creation, before the step it is about. A caller that wants one of
+	// environment, so an ambient PLEXD_POLICY_ENABLED, PLEXD_HEALTH_*,
+	// PLEXD_API_TLS_CA_FILE or PLEXD_API_PROXY* would override what the config
+	// says and quietly change what the test exercises; the API ones would stop
+	// every runUp test at validation or client creation, before the step it is
+	// about. A caller that wants one of
 	// them sets it after this call: t.Setenv cleanup is LIFO, so the later
 	// value wins and both are still restored.
 	t.Setenv("PLEXD_POLICY_ENABLED", "")
 	t.Setenv("PLEXD_HEALTH_ENABLED", "")
 	t.Setenv("PLEXD_HEALTH_LISTEN", "")
 	t.Setenv("PLEXD_API_TLS_CA_FILE", "")
+	t.Setenv("PLEXD_API_PROXY", "")
+	t.Setenv("PLEXD_API_PROXY_CA_FILE", "")
+	t.Setenv("PLEXD_API_PROXY_PASSWORD_FILE", "")
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -1527,13 +1617,13 @@ health:
 		t.Fatalf("write config: %v", err)
 	}
 
-	oldCfgFile, oldAPIURL, oldMode, oldLogLevel := cfgFile, apiURL, mode, logLevel
+	oldCfgFile, oldAPIURL, oldAPIProxy, oldMode, oldLogLevel := cfgFile, apiURL, apiProxy, mode, logLevel
 	oldProject, oldHandle, oldResourceID := projectID, resourceHandle, requestedResourceID
 	t.Cleanup(func() {
-		cfgFile, apiURL, mode, logLevel = oldCfgFile, oldAPIURL, oldMode, oldLogLevel
+		cfgFile, apiURL, apiProxy, mode, logLevel = oldCfgFile, oldAPIURL, oldAPIProxy, oldMode, oldLogLevel
 		projectID, resourceHandle, requestedResourceID = oldProject, oldHandle, oldResourceID
 	})
-	cfgFile, apiURL, mode, logLevel = path, "", "", ""
+	cfgFile, apiURL, apiProxy, mode, logLevel = path, "", "", "", ""
 	projectID, resourceHandle, requestedResourceID = "", "", ""
 	return dir
 }

@@ -3,11 +3,15 @@ package cmd
 import (
 	"bytes"
 	"io"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/paths"
 )
 
@@ -78,6 +82,94 @@ func TestRootCommand_RegistrationFlags(t *testing.T) {
 		if !strings.Contains(output, flag) {
 			t.Errorf("help output should contain %q, got: %s", flag, output)
 		}
+	}
+}
+
+// TestRootCommand_HelpDoesNotPrintTheProxyVariable pins that --help does not
+// print PLEXD_API_PROXY, whose value can hold a password. cobra prints a
+// flag's default, and init fixes the defaults when the process starts, so a
+// t.Setenv here would come too late to show a leak. The test runs --help in a
+// copy of itself that starts with the variable set.
+func TestRootCommand_HelpDoesNotPrintTheProxyVariable(t *testing.T) {
+	const child = "PLEXD_TEST_HELP_CHILD"
+	if os.Getenv(child) != "" {
+		rootCmd.SetOut(os.Stdout)
+		rootCmd.SetArgs([]string{"--help"})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), child+"=1", "PLEXD_API_PROXY=http://u:hunter2@proxy.example:3128")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("plexd --help: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "--api-proxy") {
+		t.Errorf("help lacks --api-proxy:\n%s", output)
+	}
+	if strings.Contains(string(output), "hunter2") {
+		t.Errorf("help prints the password of PLEXD_API_PROXY:\n%s", output)
+	}
+}
+
+// TestNoteIgnoredProxyEnv pins when plexd says that its control plane client
+// does not follow the host's proxy variable, and that it never logs the value.
+func TestNoteIgnoredProxyEnv(t *testing.T) {
+	const (
+		message = "HTTPS_PROXY is set but the control plane client does not read it, " +
+			"set api.proxy_url, --api-proxy or PLEXD_API_PROXY to use a proxy"
+		value = "http://u:hunter2@proxy.example:3128"
+	)
+	// Environment names ignore case on Windows, so the lower-case variable is
+	// found under the upper-case name there.
+	lowerCase := "https_proxy"
+	if runtime.GOOS == "windows" {
+		lowerCase = "HTTPS_PROXY"
+	}
+
+	tests := []struct {
+		name     string
+		set      []string
+		proxyURL string
+		want     string // the variable the line names, or empty for no line
+	}{
+		{name: "HTTPS_PROXY", set: []string{"HTTPS_PROXY"}, want: "HTTPS_PROXY"},
+		{name: "https_proxy", set: []string{"https_proxy"}, want: lowerCase},
+		{name: "both", set: []string{"HTTPS_PROXY", "https_proxy"}, want: "HTTPS_PROXY"},
+		{name: "neither"},
+		{name: "a proxy is configured", set: []string{"HTTPS_PROXY", "https_proxy"}, proxyURL: "http://proxy.example"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Both are emptied before either is set: on Windows they are one
+			// variable, and emptying the second would erase the first.
+			t.Setenv("HTTPS_PROXY", "")
+			t.Setenv("https_proxy", "")
+			for _, variable := range tt.set {
+				t.Setenv(variable, value)
+			}
+
+			var logs bytes.Buffer
+			noteIgnoredProxyEnv(api.Config{ProxyURL: tt.proxyURL}, slog.New(slog.NewTextHandler(&logs, nil)))
+
+			got := logs.String()
+			if tt.want == "" {
+				if got != "" {
+					t.Errorf("logged %q, want nothing", got)
+				}
+				return
+			}
+			want := `level=INFO msg="` + message + `" variable=` + tt.want + "\n"
+			if strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, want) {
+				t.Errorf("logged %q, want one line that ends in %q", got, want)
+			}
+			if strings.Contains(got, "hunter2") {
+				t.Errorf("logged %q, want it without the variable's value", got)
+			}
+		})
 	}
 }
 

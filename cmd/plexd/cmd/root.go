@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,14 +43,36 @@ func envOrDefault(key, defaultVal string) string {
 }
 
 // applyAPIEnvOverrides applies the environment overrides of the control plane
-// client's settings. plexd up and plexd join both build that client, and both
-// call this before they validate, so the variable outranks the file's key in
-// either command and the rule against combining a CA file with
-// tls_insecure_skip_verify sees the merged value. A non-empty
-// PLEXD_API_TLS_CA_FILE sets TLSCAFile; an empty or unset one leaves it alone.
+// client's settings, and --api-proxy. plexd up and plexd join both build that
+// client, and both call this before they validate, so each variable outranks
+// the file's key in either command and the validation rules see the merged
+// values. An empty or unset variable leaves the file's value alone.
+//
+// --api-proxy outranks PLEXD_API_PROXY. It is resolved here and does not take
+// its default from the variable as --api does: cobra prints a flag's default
+// in --help, which would print a password the variable holds.
 func applyAPIEnvOverrides(cfg *api.Config) {
-	if v := os.Getenv("PLEXD_API_TLS_CA_FILE"); v != "" {
-		cfg.TLSCAFile = v
+	cfg.TLSCAFile = envOrDefault("PLEXD_API_TLS_CA_FILE", cfg.TLSCAFile)
+	cfg.ProxyURL = cmp.Or(apiProxy, os.Getenv("PLEXD_API_PROXY"), cfg.ProxyURL)
+	cfg.ProxyCAFile = envOrDefault("PLEXD_API_PROXY_CA_FILE", cfg.ProxyCAFile)
+	cfg.ProxyPasswordFile = envOrDefault("PLEXD_API_PROXY_PASSWORD_FILE", cfg.ProxyPasswordFile)
+}
+
+// noteIgnoredProxyEnv logs one line when HTTPS_PROXY or https_proxy is set and
+// no proxy is configured. Other programs on the host follow the variable and
+// the control plane client does not, which a failed dial would not explain.
+// The line names the variable and never its value, which can hold a password.
+func noteIgnoredProxyEnv(cfg api.Config, logger *slog.Logger) {
+	if cfg.ProxyURL != "" {
+		return
+	}
+	for _, variable := range []string{"HTTPS_PROXY", "https_proxy"} {
+		if os.Getenv(variable) != "" {
+			logger.Info("HTTPS_PROXY is set but the control plane client does not read it, "+
+				"set api.proxy_url, --api-proxy or PLEXD_API_PROXY to use a proxy",
+				"variable", variable)
+			return
+		}
 	}
 }
 
@@ -57,6 +80,7 @@ var (
 	cfgFile  string
 	logLevel string
 	apiURL   string
+	apiProxy string
 	mode     string
 
 	projectID           string
@@ -93,6 +117,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", envOrDefault("PLEXD_CONFIG", paths.ConfigFile()), "config file path")
 	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", envOrDefault("PLEXD_LOG_LEVEL", "info"), "log level (debug, info, warn, error)")
 	rootCmd.PersistentFlags().StringVar(&apiURL, "api", os.Getenv("PLEXD_API"), "control plane API URL (overrides config)")
+	rootCmd.PersistentFlags().StringVar(&apiProxy, "api-proxy", "", "HTTP proxy URL for the control plane (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&mode, "mode", envOrDefault("PLEXD_MODE", ""), "operating mode: node or bridge (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&projectID, "project-id", envOrDefault("PLEXD_PROJECT_ID", ""), "platform project UUID for registration (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&resourceHandle, "resource-handle", envOrDefault("PLEXD_RESOURCE_HANDLE", ""), "platform resource handle for registration (overrides config)")
