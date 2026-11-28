@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -499,5 +500,65 @@ func TestRestoreStoredState_HandsTheSecretInventoryOverFirst(t *testing.T) {
 
 	if want := []string{"policy", "ingress", "site-to-site", "reconcile"}; !slices.Equal(order, want) {
 		t.Errorf("restore order = %v, want %v", order, want)
+	}
+}
+
+// The restore hands the stored area block to the reconcile handlers, so a
+// node that restarts without the control plane programs its Area routes and
+// forwards again before its first pull. A file without the member restores
+// no Area.
+func TestRestoreStoredState_HandsTheStoredAreaToTheReconcileHandlers(t *testing.T) {
+	stored := func() *api.NodeStateArea {
+		return &api.NodeStateArea{
+			ID:     "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+			Border: true,
+			Routes: []api.NodeStateAreaRoute{{
+				AreaID:   "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c2",
+				Prefixes: []string{"10.61.0.0/16", "100.64.9.9/32"},
+				Via:      []string{upPSKPeerID},
+			}},
+		}
+	}
+	tests := []struct {
+		name string
+		area *api.NodeStateArea
+	}{
+		{"stored area", stored()},
+		{"no area member", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			f := storedFile(t, time.Now().Add(-time.Minute), 0)
+			f.Area = tt.area
+			seedStoredState(t, dataDir, f)
+
+			logger := slog.New(slog.DiscardHandler)
+			r := reconcile.NewReconciler(nil, reconcile.Config{}, logger)
+			calls := 0
+			r.RegisterHandler(func(_ context.Context, desired *api.NodeStateSnapshot, diff reconcile.StateDiff) error {
+				calls++
+				if tt.area == nil {
+					if desired.Area != nil || diff.AreaChanged {
+						t.Errorf("the reconcile handler got area %+v (changed %v), want none", desired.Area, diff.AreaChanged)
+					}
+					return nil
+				}
+				if !diff.AreaChanged || !reflect.DeepEqual(desired.Area, stored()) {
+					t.Errorf("the reconcile handler got area %+v (changed %v), want the stored %+v", desired.Area, diff.AreaChanged, stored())
+				}
+				return nil
+			})
+			restoreStoredState(context.Background(), storedStateDeps{
+				store:      statestore.New(dataDir, upTestNodeID, logger),
+				reconciler: r,
+				policy:     func(context.Context, *api.NodeStateSnapshot) {},
+				logger:     logger,
+			})
+
+			if calls != 1 {
+				t.Errorf("the reconcile handler ran %d times, want once", calls)
+			}
+		})
 	}
 }

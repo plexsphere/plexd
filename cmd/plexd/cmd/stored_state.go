@@ -40,15 +40,15 @@ type storedStateDeps struct {
 // restoreStoredState applies the desired state of the last successful pull,
 // which the state store kept in the data directory, before the reconciler's
 // first pull, so a node that restarts while the control plane is unreachable
-// comes back with the peers, the PSKs and the policy it last applied. It is
-// a pull's apply without the pull: the failure-detection, policy and secret
-// inventory dispatch handlers and then the reconcile handlers get the stored
-// blocks, and the first successful pull diffs against them. The bridge
-// managers take the stored inventory, names and versions, before the stored
-// bridge block, so a part whose Secret the control plane serves fetches it
-// and comes up at the restore; without the control plane it stays down with
-// its reason until a pull. It runs on the goroutine that then runs the
-// reconciler.
+// comes back with the peers, the PSKs, the policy and the Area routes it last
+// applied. It is a pull's apply without the pull: the failure-detection,
+// policy and secret inventory dispatch handlers and then the reconcile
+// handlers get the stored blocks, and the first successful pull diffs against
+// them. The bridge managers take the stored inventory, names and versions,
+// before the stored bridge block, so a part whose Secret the control plane
+// serves fetches it and comes up at the restore; without the control plane it
+// stays down with its reason until a pull. It runs on the goroutine that then
+// runs the reconciler.
 //
 // A state that is missing, unreadable, another node's, older than the
 // maximum age stored with it, or saved further ahead of the clock than
@@ -112,6 +112,7 @@ func restoreStoredState(ctx context.Context, d storedStateDeps) {
 		Secrets:          file.Secrets,
 		SharedSubnets:    file.SharedSubnets,
 		FailureDetection: file.FailureDetection,
+		Area:             file.Area,
 	}
 	if d.failureDetection != nil {
 		d.failureDetection(ctx, snapshot)

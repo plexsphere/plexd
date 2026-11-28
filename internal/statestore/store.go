@@ -6,8 +6,8 @@
 // the peers, the edge-PSK envelopes as the control plane served them (sealed
 // under the node secret key), the compiled policy, the bridge block with the
 // secret inventory its parts take their Secrets' versions from (names and
-// versions, never a value), and the shared_subnets and failure_detection
-// blocks peers are programmed from. The dns block, the delivery queues
+// versions, never a value), and the shared_subnets, failure_detection and
+// area blocks peers are programmed from. The dns block, the delivery queues
 // (executions, sessions, hooks) and the state and reports blocks, which the
 // node API cache persists on its own, are not stored.
 package statestore
@@ -79,6 +79,11 @@ type File struct {
 	SharedSubnets    []api.NodeStateSharedSubnet `json:"shared_subnets"`
 	FailureDetection json.RawMessage             `json:"failure_detection,omitempty"`
 	EdgePSKs         []wireguard.SealedEdgePSK   `json:"edge_psks,omitempty"`
+	// Area is the pull's area block. Null is a state here, not "keep what
+	// you hold": a pull with a nil block writes no member, and nothing
+	// carries an earlier block over. A file without the member, such as one
+	// an earlier release wrote, restores no Area route.
+	Area *api.NodeStateArea `json:"area,omitempty"`
 }
 
 // Store reads and writes the stored state of one node. Load, BeginRestore and
@@ -184,6 +189,8 @@ func (s *Store) EndRestore() error {
 // whose failure_detection is absent or null carries the stored block over,
 // as the WireGuard manager keeps the value it holds, and so does a pull whose
 // secrets block is null, as the bridge managers keep the inventory they hold.
+// The area block is stored as the pull carries it: its null is a state, so a
+// pull without it stores none, whatever the file held before.
 //
 // It writes the file, mode 0600, when the content, compared without
 // saved_at, differs from what is on disk, and on every pull while
@@ -205,6 +212,7 @@ func (s *Store) Observer(sealed func() []wireguard.SealedEdgePSK, maxAgeSeconds 
 			Secrets:          desired.Secrets,
 			SharedSubnets:    desired.SharedSubnets,
 			FailureDetection: desired.FailureDetection,
+			Area:             desired.Area,
 		}
 		if isNull(f.FailureDetection) {
 			f.FailureDetection = s.failureDetection
