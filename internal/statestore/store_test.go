@@ -67,8 +67,20 @@ func fullPull() *api.NodeStateSnapshot {
 		Secrets:          &[]api.NodeStateSecret{{Name: "s2s-psk", Version: 3}},
 		SharedSubnets:    []api.NodeStateSharedSubnet{{Subnet: "10.20.0.0/16", Bridges: []string{"peer-a", "peer-b"}}},
 		FailureDetection: json.RawMessage(`{"detect_after_seconds":20}`),
+		Area:             testArea(),
 		DNS:              &api.NodeStateDNS{SearchDomain: "app.internal"},
 		Executions:       []api.NodeStateExecution{{ExecutionID: "exec-1"}},
+	}
+}
+
+// testArea returns an area block with one route through peer-a, then peer-b.
+func testArea() *api.NodeStateArea {
+	return &api.NodeStateArea{
+		ID:     "area-a",
+		Border: true,
+		Routes: []api.NodeStateAreaRoute{
+			{AreaID: "area-b", Prefixes: []string{"10.61.0.0/16", "10.99.0.9/32"}, Via: []string{"peer-a", "peer-b"}},
+		},
 	}
 }
 
@@ -125,6 +137,7 @@ func TestStore_RoundTrip(t *testing.T) {
 		SharedSubnets:    pull.SharedSubnets,
 		FailureDetection: pull.FailureDetection,
 		EdgePSKs:         twoSealed(),
+		Area:             pull.Area,
 	}
 	if !reflect.DeepEqual(got, want) {
 		gotJSON, _ := json.Marshal(got)
@@ -332,6 +345,75 @@ func TestStore_CarriesFailureDetectionOver(t *testing.T) {
 	}
 	if bytes.Contains(data, []byte(`"edge_psks"`)) {
 		t.Errorf("a nil sealed callback stored edge_psks: %s", data)
+	}
+}
+
+// The observer writes the area block a pull carries, and a pull with a nil
+// block leaves the member out, also after a pull that carried one and after a
+// restart whose Load read one: null is a state, so nothing carries over.
+func TestStore_StoresTheAreaAsPulled(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := newTestStore(dir)
+	observe := s.Observer(nil, nil)
+	path := filepath.Join(dir, FileName)
+	rawFile := func() []byte {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	wantArea := `"area":{"id":"area-a","border":true,"routes":[{"area_id":"area-b","prefixes":["10.61.0.0/16","10.99.0.9/32"],"via":["peer-a","peer-b"]}]}`
+
+	observe(context.Background(), fullPull())
+	if raw := rawFile(); !bytes.Contains(raw, []byte(wantArea)) {
+		t.Errorf("stored state after a pull with an area block = %s, want %s", raw, wantArea)
+	}
+	if got := readFile(t, dir); !reflect.DeepEqual(got.Area, testArea()) {
+		t.Errorf("stored Area = %+v, want %+v", got.Area, testArea())
+	}
+
+	pull := fullPull()
+	pull.Area = nil
+	observe(context.Background(), pull)
+	if raw := rawFile(); bytes.Contains(raw, []byte(`"area"`)) {
+		t.Errorf("stored state after a pull with a nil area block = %s, want no area member", raw)
+	}
+
+	// A restarted store whose Load read an area block carries none over
+	// either.
+	observe(context.Background(), fullPull())
+	restarted, _, _ := newTestStore(dir)
+	loaded, err := restarted.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(loaded.Area, testArea()) {
+		t.Fatalf("Load() Area = %+v, want %+v", loaded.Area, testArea())
+	}
+	restarted.Observer(nil, nil)(context.Background(), pull)
+	if raw := rawFile(); bytes.Contains(raw, []byte(`"area"`)) {
+		t.Errorf("stored state after a restart and a pull with a nil area block = %s, want no area member", raw)
+	}
+}
+
+// A file without the area member, such as one an earlier release wrote,
+// loads with a nil Area.
+func TestStore_LoadWithoutAnAreaMember(t *testing.T) {
+	dir := t.TempDir()
+	writeRaw(t, dir, `{"version":1,"node_id":"`+testNodeID+`","saved_at":"2026-11-28T12:00:00Z","peers":[{"node_id":"peer-a","mesh_ip":"10.99.0.2","public_key":"pk-a"}],"policy":null,"bridge":null,"shared_subnets":null}`)
+	s, _, _ := newTestStore(dir)
+
+	f, err := s.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if f.Area != nil {
+		t.Errorf("Load() Area = %+v, want nil", f.Area)
+	}
+	if len(f.Peers) != 1 {
+		t.Errorf("Load() Peers = %+v, want the one stored peer", f.Peers)
 	}
 }
 
