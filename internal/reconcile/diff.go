@@ -15,6 +15,8 @@ import (
 // nil block and a populated block are distinct, so null on the wire ("not
 // populated") drives convergence rather than a no-op. SharedSubnetsChanged is
 // not: a nil and an empty shared_subnets list both mean no shared subnet.
+// AreaChanged is presence-aware for the area block, whose null is a state,
+// and not for the lists inside it.
 type StateDiff struct {
 	PeersToAdd    []api.SnapshotPeer
 	PeersToRemove []string          // node IDs
@@ -29,6 +31,12 @@ type StateDiff struct {
 	// the order is the failover order. A nil and an empty list are equal, as
 	// are a nil and an empty Bridges list.
 	SharedSubnetsChanged bool
+	// AreaChanged is true when one area block is nil and the other is not, or
+	// when the two differ in ID, in Border, or in their routes compared in
+	// order: in length, in an AreaID, or in a Prefixes or Via list compared
+	// in order, because the order of Via is the order the node walks. A nil
+	// and an empty Routes, Prefixes or Via list are equal.
+	AreaChanged bool
 }
 
 // IsEmpty reports whether there is no drift at all.
@@ -40,12 +48,13 @@ func (d StateDiff) IsEmpty() bool {
 		!d.BridgeChanged &&
 		!d.StateChanged &&
 		!d.ReportsChanged &&
-		!d.SharedSubnetsChanged
+		!d.SharedSubnetsChanged &&
+		!d.AreaChanged
 }
 
 // Summary returns a compact human-readable description of the diff for the
-// cycle log, e.g. "peers+1-0~2 policy bridge state reports shared_subnets".
-// Only changed parts are mentioned; an empty diff returns "none".
+// cycle log, e.g. "peers+1-0~2 policy bridge state reports shared_subnets
+// area". Only changed parts are mentioned; an empty diff returns "none".
 func (d StateDiff) Summary() string {
 	if d.IsEmpty() {
 		return "none"
@@ -69,6 +78,9 @@ func (d StateDiff) Summary() string {
 	}
 	if d.SharedSubnetsChanged {
 		parts = append(parts, "shared_subnets")
+	}
+	if d.AreaChanged {
+		parts = append(parts, "area")
 	}
 	return strings.Join(parts, " ")
 }
@@ -96,8 +108,30 @@ func ComputeDiff(desired, current *api.NodeStateSnapshot) StateDiff {
 	diff.StateChanged = !reflect.DeepEqual(desired.State, cur.State)
 	diff.ReportsChanged = !reflect.DeepEqual(desired.Reports, cur.Reports)
 	diff.SharedSubnetsChanged = sharedSubnetsChanged(desired.SharedSubnets, cur.SharedSubnets)
+	diff.AreaChanged = areaChanged(desired.Area, cur.Area)
 
 	return diff
+}
+
+// areaChanged reports whether the area blocks differ. It is presence-aware: a
+// nil block means the Areas do not shape the node, so nil against a block is
+// a change, also against a block without routes. Two blocks compare by ID,
+// Border and their routes in order, each route by AreaID and by its Prefixes
+// and Via in order, because the order of Via is the order the node walks.
+// slices.EqualFunc and slices.Equal compare lengths, so a nil and an empty
+// list are equal: a pull that drops a list and one that carries [] read the
+// same.
+func areaChanged(desired, current *api.NodeStateArea) bool {
+	if desired == nil || current == nil {
+		return desired != current
+	}
+	return desired.ID != current.ID ||
+		desired.Border != current.Border ||
+		!slices.EqualFunc(desired.Routes, current.Routes, func(d, c api.NodeStateAreaRoute) bool {
+			return d.AreaID == c.AreaID &&
+				slices.Equal(d.Prefixes, c.Prefixes) &&
+				slices.Equal(d.Via, c.Via)
+		})
 }
 
 // sharedSubnetsChanged reports whether the shared_subnets lists differ. The

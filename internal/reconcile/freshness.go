@@ -229,12 +229,13 @@ func (r *Reconciler) expiryIn() (time.Duration, bool) {
 // withdraw withdraws the desired state once its last successful pull is
 // older than the maximum age. It calls the withdraw handlers in order, then
 // hands the reconcile handlers the withdrawn snapshot: no peers, no shared
-// subnets, no policy, the bridge block withdrawnBridge leaves, and the state
-// and reports blocks as they are, since a nil state makes the node API clear
-// its cache. When nothing failed it records the withdrawn snapshot, so the
-// next successful pull adds every peer again; otherwise the withdrawal is
-// pending and retried on every later cycle whose fetch fails. The expiry
-// timer stays disarmed until a fetch succeeds.
+// subnets, no policy, no area block, the bridge block withdrawnBridge leaves,
+// and the state and reports blocks as they are, since a nil state makes the
+// node API clear its cache. Without the area block the node releases its Area
+// routes and stops forwarding between peers. When nothing failed it records
+// the withdrawn snapshot, so the next successful pull adds every peer again;
+// otherwise the withdrawal is pending and retried on every later cycle whose
+// fetch fails. The expiry timer stays disarmed until a fetch succeeds.
 func (r *Reconciler) withdraw(ctx context.Context) {
 	r.logger.Warn("desired state passed its maximum age, withdrawing",
 		"component", "reconcile",
