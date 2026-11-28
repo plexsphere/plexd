@@ -73,7 +73,7 @@ SSE `peer_*` events.
 | `Fallbacks`  | `[]string` | `"fallbacks,omitempty"` | The peer's relays as they end `Endpoints`, in dial order: the relay of its assigned bridge first, then its standby relays. Nil when the peer has no relay. Endpoint selection holds each relay as long as the entries before the first relay took together, and only a peer that connected over a relay dials the standbys (see [The trial](../networking/wireguard.md#the-trial)) |
 | `AllowedIPs` | `[]string` | `"allowed_ips"`| `mesh_ip/32` followed by `RoutedSubnets`, derived locally |
 | `PSK`        | `string`   | `"psk"`        | Edge PSK fetched for the peer's current public key, standard base64; empty when plexd holds none |
-| `RoutedSubnets` | `[]string` | `"routed_subnets,omitempty"` | The entries of the peer's `routed_subnets` this node accepted that are no shared subnet, in the list's order and in canonical form, followed by the shared subnets whose holder the peer is, sorted by address and then by prefix length; nil when the list is empty. The WireGuard manager routes each through the mesh interface (see [Routed subnets](../networking/wireguard.md#routed-subnets) and [Shared subnets](../networking/wireguard.md#shared-subnets)) |
+| `RoutedSubnets` | `[]string` | `"routed_subnets,omitempty"` | The entries of the peer's `routed_subnets` this node accepted that are no shared subnet, in the list's order and in canonical form, followed by the shared subnets whose holder the peer is, then by the prefixes of the Area routes whose holder the peer is, each of the two groups sorted by address and then by prefix length; nil when the list is empty. The WireGuard manager routes each through the mesh interface, except an Area prefix inside the mesh prefix, which the interface address routes there already (see [Routed subnets](../networking/wireguard.md#routed-subnets), [Shared subnets](../networking/wireguard.md#shared-subnets) and [Area routes](../networking/wireguard.md#area-routes)) |
 
 ## Heartbeat
 
@@ -87,7 +87,7 @@ SSE `peer_*` events.
 | `BinaryChecksum` | `string`         | `"binary_checksum"` | SHA-256 of the running binary (64-char hex or 44-char base64 of 32 bytes) |
 | `BinaryVersion`  | `string`         | `"binary_version"`  | Build version (`dev` when unset); never empty |
 | `NATSummary`     | `map[string]any` | `"nat_summary"`     | Always a JSON object: `{}` before discovery, else `{"endpoint", "nat_type"}` |
-| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`; a nil or empty list leaves the member off |
+| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
 
 `nat_summary` is a `map[string]any` rather than a nil-able pointer so it always
 marshals to an object: a nil map would emit `null`, which the control plane
@@ -103,6 +103,15 @@ applies a changed `NodeStateSnapshot.MeshIP` while it runs, and the control
 plane moves a node to another mesh address only while the node's latest
 heartbeat declared it (see
 [Mesh address changes](../networking/wireguard.md#mesh-address-changes)).
+
+| Constant | Value | Description |
+|---|---|---|
+| `FeatureMeshReaddress` | `"mesh_readdress"` | The node applies a changed `NodeStateSnapshot.MeshIP` while it runs |
+| `FeatureAreaRoutes` | `"area_routes"` | The node applies `NodeStateSnapshot.Area`. The control plane shapes a node's peers by its Area only while the node's latest heartbeat declared it |
+| `FeatureAreaForwarding` | `"area_forwarding"` | The node also forwards between its peers as a border Node. The control plane counts a marked border Node active only while it declared both. Only a Linux node declares it |
+
+`plexd up` declares the three in this order, each only when the node can do it
+(see [Declaring the features](../networking/wireguard.md#declaring-the-features)).
 
 The in-memory NAT discovery result that feeds `nat_summary` is
 [`nat.DiscoveryResult`](../networking/nat-traversal.md#discoveryresult); it is
@@ -124,7 +133,7 @@ never serialized on its own.
 
 The desired-state envelope. Every block key is **always present on the wire**: a
 `null` value means "block not populated", never "field absent", so the differ
-distinguishes a nil pointer from a populated block. None of the sixteen fields
+distinguishes a nil pointer from a populated block. None of the seventeen fields
 carry `omitempty`.
 
 | Field          | Type                   | JSON Tag         | Description                                              |
@@ -144,6 +153,7 @@ carry `omitempty`.
 | `DNS`          | `*NodeStateDNS`        | `"dns"`          | The mesh DNS names of the node's Domain and the node's DNS forwarding setting: the full set, never a delta, which replaces the names the node answers. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the names and the forwarding the node holds |
 | `FailureDetection` | `json.RawMessage` | `"failure_detection"` | The Domain's failure-detection time, a `NodeStateFailureDetection`, carried raw like `Reachability` and decoded leniently by the WireGuard manager's dispatch handler, so a malformed block never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the value the node holds |
 | `SharedSubnets` | `[]NodeStateSharedSubnet` | `"shared_subnets"` | Per shared site subnet of the node's Project, the bridges it may be routed through, the carrier first; the control plane sends `[]` when there is none, never `null`. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) and `[]` both mean no shared subnet. Typed, as `Peers` is, so a value of another JSON type fails the pull's decode; the WireGuard manager validates the entries (see `NodeStateSharedSubnet` below) |
+| `Area` | `*NodeStateArea` | `"area"` | The node's Area and its routes to the other Areas, sent only to a node whose latest heartbeat declared `area_routes`. A `nil` value (the wire's `null`, or a pull from a control plane that predates Areas and omits it) means the Areas do not shape the node: it holds no Area route and forwards nothing between peers. Unlike `Hooks` and `SigningKey`, `null` is a state here, not "keep what you hold". Typed, as `Peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds (see `NodeStateArea` below) |
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
 
 Nine members are consumed on the dispatch seam rather than by the differ.
@@ -180,15 +190,20 @@ every successful pull, before the dispatch handlers run (see
 `shared_subnets` goes to the differ alone: it reports a changed list as
 `shared_subnets` drift, and the WireGuard reconcile handler takes the block
 from the desired snapshot (see `NodeStateSharedSubnet` below).
+`area` goes to the differ alone as well: it reports a changed block as `area`
+drift, and the WireGuard reconcile handler and the Area forwarding reconcile
+handler take the block from the desired snapshot (see `NodeStateArea` below).
 
 **SnapshotPeer**
 
 Carries the peer's direct `endpoint`, its `endpoint_candidates` and its
 `routed_subnets` but **no** `psk` or `allowed_ips`. plexd derives `AllowedIPs`
 locally as `mesh_ip/32` followed by the entries of `routed_subnets` it accepts
-that are no shared subnet, and then by the shared subnets it routes through the
-peer (see [Routed subnets](../networking/wireguard.md#routed-subnets) and
-[Shared subnets](../networking/wireguard.md#shared-subnets)). plexd
+that are no shared subnet, then by the shared subnets it routes through the
+peer, and then by the prefixes of the Area routes the peer holds (see
+[Routed subnets](../networking/wireguard.md#routed-subnets),
+[Shared subnets](../networking/wireguard.md#shared-subnets) and
+[Area routes](../networking/wireguard.md#area-routes)). plexd
 builds the peer's dial order from the candidates on a subnet this node is also
 on, then `endpoint` when it is usable, then the remaining candidates, then the
 peer's relays (`fallback_endpoints`, or `fallback_endpoint` alone when that list
@@ -288,13 +303,13 @@ A single inclusive destination port range (`from <= to`).
 **BridgeSnapshot**
 
 Carries the four bridge subtrees. Each child is present-but-nullable; there are
-no base fields on the wire. `RelayConfig`, `RelayAssignment`, `UserAccessConfig`,
+no base fields on the wire. `RelayConfig`, `RelayAssignment`, `RelayPeer`, `UserAccessConfig`,
 `UserAccessProvider`, `UserAccessDevice`, `IngressConfig`, `IngressRule`,
 `SiteToSiteConfig` and `SiteToSiteTunnel` follow below.
 
 | Field        | Type                | JSON Tag           | Description                     |
 |--------------|---------------------|--------------------|---------------------------------|
-| `Relay`      | `*RelayConfig`      | `"relay"`          | Relay request: whether this bridge relays, on which UDP port, and the peers whose first relay it is |
+| `Relay`      | `*RelayConfig`      | `"relay"`          | Relay request: whether this bridge relays, on which UDP port, the peers whose first relay it is, and the Nodes it serves that are no peer of the pull |
 | `UserAccess` | `*UserAccessConfig` | `"user_access"`    | User access providers; `null` or absent serves no provider and deletes every provider's key file |
 | `Ingress`    | `*IngressConfig`    | `"ingress"`        | Public ingress rules; `null` or absent closes every public listener |
 | `SiteToSite` | `*SiteToSiteConfig` | `"site_to_site"`   | Site-to-site tunnels; `null` or absent serves no tunnel and deletes every tunnel's key file |
@@ -303,14 +318,17 @@ no base fields on the wire. `RelayConfig`, `RelayAssignment`, `UserAccessConfig`
 
 The `bridge.relay` block, the control plane's `NodeStateBridgeRelay`. A bridge
 relays only when both its local `bridge.relay_enabled` and `Enabled` are true;
-it then listens on `ListenPort` and forwards among the peers of the same pull.
-See [NAT Relay](/reference/bridge/nat-relay).
+it then listens on `ListenPort` and forwards among the peers of the same pull
+and the Nodes `RelayPeers` lists. In a Domain with Areas the pull's peers are
+the bridge's own Area, and `RelayPeers` the Nodes of the other Areas whose
+pairs the relay serves. See [NAT Relay](/reference/bridge/nat-relay).
 
 | Field         | Type                | JSON Tag          | Description                                  |
 |---------------|---------------------|-------------------|----------------------------------------------|
 | `Enabled`     | `bool`              | `"enabled"`       | Whether the control plane asks this bridge to relay |
 | `ListenPort`  | `int`               | `"listen_port"`   | UDP port the relay listens on; authoritative |
 | `Assignments` | `[]RelayAssignment` | `"assignments"`   | Peers whose first relay is this bridge; a peer that has this bridge only as a standby relay is not listed. Decoded and carried; the relay does not read it |
+| `RelayPeers`  | `[]RelayPeer`       | `"relay_peers"`   | The Nodes the relay serves that are no peer of the pull. The relay adds each whose `node_id` no peer and no earlier relay peer carries (see [The Nodes a relay serves](../bridge/nat-relay.md#the-nodes-a-relay-serves)). `nil` for a control plane that predates the member, `[]` when there are none; the reconciler's stored snapshot clones it |
 
 **RelayAssignment**
 
@@ -319,6 +337,16 @@ See [NAT Relay](/reference/bridge/nat-relay).
 | `PeerNodeID`           | `string` | `"peer_node_id"`           | Node ID of a peer whose first relay is this bridge |
 | `FallbackEndpoint`     | `string` | `"fallback_endpoint"`      | Host of that peer's first relay          |
 | `FallbackEndpointPort` | `int`    | `"fallback_endpoint_port"` | Port of that peer's first relay          |
+
+**RelayPeer**
+
+One entry of `RelayConfig.RelayPeers`: a Node the relay serves that is no peer
+of the pull.
+
+| Field       | Type     | JSON Tag       | Description                              |
+|-------------|----------|----------------|------------------------------------------|
+| `NodeID`    | `string` | `"node_id"`    | The Node's ID                            |
+| `PublicKey` | `string` | `"public_key"` | The Node's WireGuard public key, standard base64 of 32 bytes; the relay skips an invalid or repeated key with a Warn, as it skips such a peer |
 
 **UserAccessConfig**
 
@@ -739,7 +767,8 @@ another value. See
 The interior of the `state_freshness` block: the longest time, counted from the
 node's last successful pull, the node acts on the desired state it holds. A
 node whose last successful pull is older withdraws its peers, its policy and
-its bridge block, and does not restore a stored state that old at start. The
+its bridge block, releases its Area routes and stops forwarding between peers,
+and does not restore a stored state that old at start. The
 envelope carries the block raw, and the reconciler decodes it right after every
 successful pull, before the dispatch handlers run. A `null` block keeps the
 limit the node holds and logs nothing. A block `json.Unmarshal` refuses, such
@@ -780,6 +809,42 @@ subnet fails a rule of the routed subnets (`invalid`, `overlaps_mesh`,
 | Constant                 | Value | Description                                          |
 |--------------------------|-------|------------------------------------------------------|
 | `MaxSharedSubnetBridges` | `8`   | The contract's ceiling on the bridges of one entry: a carrier and up to seven standbys |
+
+**NodeStateArea**
+
+The `area` block of the state pull, as the "Areas" section of plexsphere's
+agent contract (`docs/reference/api/plexd-agent-contract.md` in
+plexsphere/plexsphere) describes it: the node's Area and its routes to the
+other Areas. A nil block means the Areas do not shape the node. The differ
+compares it by presence, `ID`, `Border` and the routes in order, each route's
+`Prefixes` and `Via` with `slices.Equal`, so a nil and an empty list compare
+equal, and the reconciler's stored snapshot copies the routes and both lists
+of each. The WireGuard reconcile handler programs the routes, and the Area
+forwarding reconcile handler makes a Linux border Node forward. See
+[Area routes](../networking/wireguard.md#area-routes).
+
+| Field    | Type                   | JSON Tag   | Description                                         |
+|----------|------------------------|------------|-----------------------------------------------------|
+| `ID`     | `string`               | `"id"`     | The node's Area |
+| `Border` | `bool`                 | `"border"` | Whether the node is an active border Node: a marked node whose agent declared both `FeatureAreaRoutes` and `FeatureAreaForwarding`. A Linux node that did not declare `area_forwarding` forwards nothing for `true` and logs a Warn |
+| `Routes` | `[]NodeStateAreaRoute` | `"routes"` | One entry per other Area that has an active border Node. `[]` decodes to an empty, non-nil list, and a nil and an empty list both mean no route |
+
+**NodeStateAreaRoute**
+
+One entry of `NodeStateArea.Routes`. The WireGuard manager skips a route whose
+`AreaID` an earlier route carries (`duplicate`), whose `Via` names no peer of
+the pull (`no_via`), or none of whose prefixes it accepts (`no_prefix`), each
+with a Warn.
+
+| Field      | Type       | JSON Tag     | Description                                         |
+|------------|------------|--------------|-----------------------------------------------------|
+| `AreaID`   | `string`   | `"area_id"`  | The Area the route reaches |
+| `Prefixes` | `[]string` | `"prefixes"` | CIDRs: the Area's address range, or one host prefix per node of that Area that is no peer, and the site subnets the node reaches through that Area. plexd accepts an IPv4 prefix without host bits that is not wider than the mesh prefix, not inside a local network, no peer's host prefix and no repeat of a shared subnet, a routed subnet or an earlier prefix |
+| `Via`      | `[]string` | `"via"`      | The border Nodes to send the prefixes through, each the `node_id` of a peer of the same pull, in the order the node walks. plexd drops an entry that names no peer or repeats an earlier one, keeps the first `MaxAreaRouteVia` of the rest, and moves the route along them by [the walk over via](../networking/wireguard.md#the-walk-over-via) |
+
+| Constant          | Value | Description                                          |
+|-------------------|-------|------------------------------------------------------|
+| `MaxAreaRouteVia` | `8`   | The most via entries of one route a node keeps, counted after the drops |
 
 ### Supporting types
 

@@ -961,7 +961,7 @@ rules, the `reachability` projection, all four bridge subtrees, the `state`
 and `reports` blocks (which mirror one another), and empty `executions`,
 `sessions`, `secrets` and `shared_subnets` blocks.
 It also carries a `dns` block that names the node and both peers, holds eight records, and carries a `forwarding` member with two empty lists.
-Its `failure_detection` block carries the Domain's default failure-detection time, 15 s.
+Its `failure_detection` block carries the Domain's default failure-detection time, 15 s, and its `area` block is `null`.
 The active fixture can be replaced at runtime via `POST /test/configure-state`.
 The `signing_key` block is not read from the fixture: every response sets it to
 the mock's current signing key, the key `POST /v1/register` hands out, whatever
@@ -985,7 +985,7 @@ address.
 | `peers` | 2 mesh peers (node_id ascending), no `psk`/`allowed_ips`; `...a0b1` carries `fallback_endpoint`, one `endpoint_candidates` entry (`192.0.2.10:51820`) and `routed_subnets` `["10.50.0.0/16"]` but no direct `endpoint`, `...a0b2` only a direct `endpoint` |
 | `reachability` | `{"state":"never_reported", ...}` — the mock accepts heartbeats but never evaluates them into a projection |
 | `policy` | merged block: 3 allow rules without `action`, the second with `log: true` and the third IPv6, `fingerprint` from `policyFingerprint`, and one `revisions` pair (`policy_id` `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1`, the block's `revision_id`) |
-| `bridge.relay` | `enabled: true`, `listen_port` 51820, 1 assignment for peer `...a0b1` at its fallback `203.0.113.1` port 51820 |
+| `bridge.relay` | `enabled: true`, `listen_port` 51820, 1 assignment for peer `...a0b1` at its fallback `203.0.113.1` port 51820, and `relay_peers` `[]`. `GET /v1/nodes/{id}/state` serves a relay block that holds no relay peer, a configured one included, with `"relay_peers": []`, never `null` |
 | `bridge.user_access` | `enabled: true`, 2 providers in the delivered shape: `field-team` (`...a0e1`), `wireguard` on port 51821 with the pool `10.98.0.0/24`, at most 64 devices and one device `alice-laptop` at `10.98.0.2`; and `tailnet` (`...a0e2`), `tailscale` with the Secret `ts-join`. No suite serves this block to a bridge: the systemd suite's bridge phases replace it |
 | `bridge.ingress` | `enabled: true`, 1 rule, `web`: `protocol` `tcp`, port 443, `passthrough`, `sni_host` `web.e2e.internal`, target peer `...a0b1` at its mesh IP `10.99.0.2` port 8443. The rule carries `protocol` and `targets`, as the control plane sends them on every rule: its one target and the deprecated `target_node_id`, `target_address` and `target_port` name the same target. The Docker and Kubernetes suites run node mode and ignore it; the systemd suite's ingress phase serves a block of its own |
 | `bridge.site_to_site` | `enabled: true`, 2 tunnels in the delivered shape: `branch-berlin` (`...a0e1`), `wireguard` on port 51830 to `vpn.branch.example.com:51820` for `10.20.0.0/16` with the Secret `branch-berlin-psk`; and `dc-east` (`...a0e2`), `ipsec` to `203.0.113.10:500` for `10.30.0.0/16` and `10.31.0.0/16` with the Secret `dc-east-ike`. No suite serves this block to a bridge: the systemd suite sets it to `null` before its node becomes one |
@@ -998,6 +998,7 @@ address.
 | `dns` | `search_domain` `app.e2e.internal`; `zones` `app.e2e.internal` and `e2e.internal`; `hosts` `node-1.app.e2e.internal` (the registered node, at its current mesh address, `10.99.0.1` until `POST /test/readdress`), `peer-1.app.e2e.internal` (`...a0b1`, `10.99.0.2`) and `peer-2.app.e2e.internal` (`...a0b2`, `10.99.0.3`), ordered by `fqdn`; `records` `_db._tcp.app.e2e.internal` `SRV` (priority 0, weight 5, port 5432, target `db.e2e.internal`), `alias.app.e2e.internal` `CNAME` (`peer-2.app.e2e.internal`), `db.e2e.internal` `A` (`192.0.2.10`), `A` (`192.0.2.11`) and `AAAA` (`2001:db8::10`), `e2e.internal` `MX` (priority 10, `mail.example.com`) and `TXT` (`v=e2e`, `owner=plexd`), and `ext.e2e.internal` `CNAME` (`ext.example.com`), ordered by `fqdn`, then `type`; `reverse_zones` `0.99.10.in-addr.arpa`; `forwarding` with `forward_zones` `[]` and `catch_all` `[]` |
 | `failure_detection` | `{"detect_after_seconds": 15}`, what the control plane serves for a Domain that never set the value, so every suite runs the timing production runs: the node probes its relayed peers on every pass, 1 s apart, and dials the next relay of a silent peer's set 14 to 15 s after its last packet. See [Failure detection time](../networking/wireguard.md#failure-detection-time) |
 | `shared_subnets` | `[]`: the fixture has no shared subnet. `GET /v1/nodes/{id}/state` serves a nil list as `[]`, never `null`, as the contract never sends `null` for the block. The Docker suite's phase `12e` splices an entry in its step `(h1)`. See [Shared subnets](../networking/wireguard.md#shared-subnets) |
+| `area` | `null`, what the control plane serves a node in a Domain without Areas, or one that does not declare `area_routes`: the Areas do not shape the node. A block `POST /test/configure-state` stores is served as configured, and a block with a member `api.NodeStateArea` does not know is refused with `400`. The Docker suite's phase `12i` and the systemd suite's Area section splice blocks of their own. See [Area routes](../networking/wireguard.md#area-routes) |
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
 
 The `dns` block names the node at its current mesh address, the one
@@ -1026,9 +1027,10 @@ the first times out. The [Docker e2e run](docker-e2e-test.md#phase-3-cont-endpoi
 asserts that switch.
 
 The relay block's one assignment is peer `...a0b1`, whose `fallback_endpoint`
-`203.0.113.1:51820` names the relay. No Docker e2e phase reads the block,
-because the Docker suite runs node mode only, and a node outside bridge mode
-ignores it.
+`203.0.113.1:51820` names the relay. Its `relay_peers` is `[]`, as the
+contract serves it for a bridge whose Domain has no Areas. No Docker e2e phase
+reads the block, because the Docker suite runs node mode only, and a node
+outside bridge mode ignores it.
 
 The user access block follows the example of the contract's "User access"
 section in the shape the control plane delivers since
@@ -1133,7 +1135,8 @@ answers `applied`.
           "fallback_endpoint": "203.0.113.1",
           "fallback_endpoint_port": 51820
         }
-      ]
+      ],
+      "relay_peers": []
     },
     "user_access": {
       "enabled": true,
@@ -1259,7 +1262,10 @@ answers `applied`.
     "reverse_zones": ["0.99.10.in-addr.arpa"],
     "forwarding": {"forward_zones": [], "catch_all": []}
   },
-  "failure_detection": {"detect_after_seconds": 15}
+  "failure_detection": {"detect_after_seconds": 15},
+  "shared_subnets": [],
+  "area": null,
+  "state_freshness": null
 }
 ```
 
@@ -1833,6 +1839,18 @@ same. The Docker suite's
 [phase `12f`](docker-e2e-test.md#phase-8-cont-failure-detection-time-from-the-state-pull)
 splices values into the live snapshot with `splice_state` and reads plexd's log
 after each.
+
+The `area` block is served as configured as well, and so is the `relay_peers`
+list of the relay block, which the state endpoint serves as `[]` when the
+configured block holds none. A body without an `area` key, or with
+`"area": null`, stores a nil block, which the state endpoint serves as
+`"area": null`: the Areas do not shape the node, which releases every Area
+route it holds. The decode is strict, so an `area` block with a member
+`api.NodeStateArea` does not know is a `400`. The Docker suite's
+[phase `12i`](docker-e2e-test.md#phase-8-cont-area-routes) splices blocks with
+`splice_state`. `TestState_CarriesTheAreaBlock` checks the `null` default, a
+configured block served unchanged and the refused member, and
+`TestState_ReturnsRelayChild` the relay block with `"relay_peers": []`.
 
 **Response:** `204 No Content`
 

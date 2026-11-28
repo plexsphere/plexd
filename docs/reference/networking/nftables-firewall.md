@@ -16,7 +16,7 @@ When every rule names an interface, each chain opens with a [guard](#connection-
 
 ![The PolicyEngine produces a slice of FirewallRule values, which goes to the NftablesController. The controller writes to nftables over nfnl: the table plexd of the family inet, with three chains named after the configured chain name with the suffixes -input, -forward and -output.](../../diagrams/networking-nftables-architecture.svg)
 
-The `Enforcer` calls `NftablesController` methods during policy reconciliation. Each method opens a fresh netlink connection, batches operations, and commits atomically via `Flush()`. The only state the controller keeps is the sink for [connection logging](#connection-logging), the NFLOG reader that feeds it, and `listOnly`, which records that the kernel refused the [rule sets](#rule-sets) once.
+The `Enforcer` calls `NftablesController` methods during policy reconciliation. Each method opens a fresh netlink connection, batches operations, and commits atomically via `Flush()`. The only state the controller keeps is the sink for [connection logging](#connection-logging), the NFLOG reader that feeds it, `listOnly`, which records that the kernel refused the [rule sets](#rule-sets) once, and the [transit mode](#transit-rules) of each interface `SetTransit` gave one.
 
 ## Constructor
 
@@ -28,7 +28,7 @@ Logger entries use `component=policy`.
 
 ## Interface Implementation
 
-`NftablesController` implements `FirewallController`, `ConnReporter` through `SetConnSink`, which stores the sink its [NFLOG reader](#connection-logging) hands events to, and `DropCounter` through [`DropCounts`](#dropcounts). `chainNames(chain)` derives the three chain names from the configured one, and every method acts on all three.
+`NftablesController` implements `FirewallController`, `ConnReporter` through `SetConnSink`, which stores the sink its [NFLOG reader](#connection-logging) hands events to, `DropCounter` through [`DropCounts`](#dropcounts), and `TransitController` through [`SetTransit`](#transit-rules). `chainNames(chain)` derives the three chain names from the configured one, and every method acts on all three.
 
 | Method        | nftables Operation                                                    |
 |---------------|-----------------------------------------------------------------------|
@@ -38,6 +38,7 @@ Logger entries use `component=policy`.
 | `FlushChain`  | `ListChainsOfTableFamily(INet)` → `FlushChain` for each chain found + `Flush` |
 | `DeleteChain` | `ListChainsOfTableFamily(INet)` → `DelChain` for each chain found + `Flush`; closes the NFLOG reader, also when no chain exists |
 | `DropCounts`  | `GetRules` for each of the three chains, read-only, then `sumDropCounters` over the rules |
+| `SetTransit`  | None: records the transit mode of an interface, which the next `ApplyRules` renders |
 
 ### Probe
 
@@ -56,7 +57,7 @@ A failed listing returns `policy: nftables: ensure chain: list tables: <error>`.
 Atomically replaces the rules of all three chains. It builds one list for each chain from the same rules before it touches the batch. The input and forward lists match the interface a packet arrives on (`meta iifname`), and the output list the interface a packet leaves through (`meta oifname`):
 
 1. Validates every `FirewallRule` and cuts the rules into segments, once for all three lists: `segmentRules(rules, sets)`. Each run of consecutive unlogged allows that name an address and share an `Interface` becomes [set rules](#rule-sets), and every other rule is a segment of its own. `sets` is false once the kernel has refused the sets (`listOnly`), and then every rule is a segment of its own
-2. Builds one list per chain from the segments: `chainRuleExprs(segments, hookInput)`, `chainRuleExprs(segments, hookForward)` and `chainRuleExprs(segments, hookOutput)`. When every rule names an interface, each list opens with the [guard](#connection-tracking), built by `guardExprs`, which accepts a packet on any interface no rule names
+2. Builds one list per chain from the segments and the transit modes `SetTransit` set, which it copies once per call: `chainRuleExprs(segments, hookInput, transit)`, `chainRuleExprs(segments, hookForward, transit)` and `chainRuleExprs(segments, hookOutput, transit)`. When every rule names an interface, each list opens with the [guard](#connection-tracking), built by `guardExprs`, which accepts a packet on any interface no rule names and no transit rule of the list names. The forward and output lists hold the [transit rules](#transit-rules) directly behind it, or first in a list without a guard
 3. Goes on with the two [connection tracking rules](#connection-tracking) once per distinct `Interface` among the rules, in order of first appearance. The input list follows them with that interface's round-trip probe rule, and the output list with its foreign-source rule, relay probe rule and round-trip probe rule. The forward list adds none, so nothing the node forwards passes an exemption. The segments follow in the order given: a rule, with its [log rule](#log-rules) directly in front of it when it carries a `LogTag`, or the set rules of a run, one per set
 4. Hands the three lists to `writeChains`, which opens a netlink socket sized by `applyBufferBytes`, ensures the table and all three chains exist, and flushes all three chains, which removes the sets of their old rules
 5. Writes each list into its own chain, each set rule behind its set, which `AddSet` and `SetAddElements` add
@@ -68,7 +69,7 @@ When a rule carries a `LogTag` and no NFLOG reader runs, `ApplyRules` opens one.
 
 A kernel that refuses the sets gets the rule list behind the same guard. When a write whose lists hold a set fails, `ApplyRules` builds the lists again without sets, so every rule is a segment of its own, and writes once more. When that write succeeds, it sets `listOnly`, logs `policy rule sets unavailable, rules are installed as a list` at Warn with `component`, `chain` and `error`, the first write's error, and returns `nil`. From then on every apply writes the list, until the process ends. When the list fails too, `ApplyRules` returns the list's error and logs no Warn line, and the next apply tries the sets again. `ApplyRules` does not retry a failed write of lists without a set. Each write is one atomic batch, so a failed one leaves the chains as they were. The retry is tied to no error number: the sets need interval concatenations, in mainline since Linux 5.6, and what an older kernel answers was not measured. `ApplyRules` writes through the controller's `write` field, which `NewNftablesController` sets to `writeChains` and tests replace.
 
-For n unlogged policy rules that name an address, m logged ones and s set rules per chain on one interface the kernel holds 3(2m + s) + 16 rules. Each chain holds the guard, the two connection tracking rules, the m log rules and the m logged rules, the s set rules and the default deny. The input chain adds the round-trip probe rule, and the output chain the foreign-source rule, the relay probe rule and the round-trip probe rule. n drops out, because the n rules are elements of the sets: s counts one set rule per family, shape and layer of each run, so 3,000 IPv4 rules of one shape that do not cross take one. An unlogged rule without an address, or another deny, adds one rule to each chain. Written as a list, the n rules take the place of the s set rules, and the kernel holds 3(2m + n) + 16. A packet is evaluated only by the chain whose hook it takes. plexd sets no cap of its own on n; the control plane's compile bounds it.
+For n unlogged policy rules that name an address, m logged ones and s set rules per chain on one interface the kernel holds 3(2m + s) + 16 rules. Each chain holds the guard, the two connection tracking rules, the m log rules and the m logged rules, the s set rules and the default deny. The input chain adds the round-trip probe rule, and the output chain the foreign-source rule, the relay probe rule and the round-trip probe rule. n drops out, because the n rules are elements of the sets: s counts one set rule per family, shape and layer of each run, so 3,000 IPv4 rules of one shape that do not cross take one. An unlogged rule without an address, or another deny, adds one rule to each chain. A [transit mode](#transit-rules) adds one rule to the forward chain, and `TransitForward` one more to the output chain. Written as a list, the n rules take the place of the s set rules, and the kernel holds 3(2m + n) + 16. A packet is evaluated only by the chain whose hook it takes. plexd sets no cap of its own on n; the control plane's compile bounds it.
 
 The kernel echoes every rule add back on the batch's netlink socket, and the echoes queue there until the batch is acknowledged. With the default socket buffers a batch failed with `ENOBUFS` or `EMSGSIZE` from about 55 policy rules with two chains, and from about 40 with three, measured on Linux 6.8. `ApplyRules` therefore sizes the socket to the batch. `applyBufferBytes` returns 1 MiB plus 8 KiB per rule and 256 bytes per set element the batch adds, counting each of the three lists once. A batch of 3 × 15,003 elements failed with `EMSGSIZE` on 1 MiB buffers and passed with 1 MiB plus 256 bytes per element, and it applied in 0.55 s. `sizeSocketBuffers` sets the send and receive buffers to that size with `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`, which go past the host's `net.core.wmem_max` and `net.core.rmem_max` and need `CAP_NET_ADMIN`. Without the capability it falls back to `SO_SNDBUF` and `SO_RCVBUF`, which the host caps. The option never returns an error, because google/nftables v0.3.0 leaves the netlink socket open when one does. A batch that still does not fit fails on its own, with the kernel's `ENOBUFS` or `EMSGSIZE` in the error `ApplyRules` returns. `TestNftablesController_Real` applies 3,000 policy rules in one batch, as one set of 3,002 elements per chain.
 
@@ -78,7 +79,7 @@ The kernel echoes every rule add back on the batch's netlink socket, and the ech
 
 ### DropCounts
 
-`DropCounts(chain)` returns the packets and bytes the default deny dropped, which the Enforcer sends as `drops` in the [policy status report](./network-policy.md#policy-status-report). It opens a netlink connection, calls `GetRules` for `<chain>-input`, `<chain>-forward` and `<chain>-output` in table `inet plexd`, and returns `sumDropCounters` over the rules of all three: the sum of the `expr.Counter` of every rule whose last expression is an `expr.Verdict` of kind `VerdictDrop`. Every rule but the guard and a log rule ends in a counter and a verdict, and the default deny is the only rule with a drop verdict, so the sum is what the default deny dropped on the three hooks. Rules that end in accept are not counted, among them the guard, which carries no counter, and the set rules. The read changes nothing.
+`DropCounts(chain)` returns the packets and bytes the default deny dropped, which the Enforcer sends as `drops` in the [policy status report](./network-policy.md#policy-status-report). It opens a netlink connection, calls `GetRules` for `<chain>-input`, `<chain>-forward` and `<chain>-output` in table `inet plexd`, and returns `sumDropCounters` over the rules of all three: the sum of the `expr.Counter` of every rule whose last expression is an `expr.Verdict` of kind `VerdictDrop`, the [transit rules](#transit-rules) left out. Every rule but the guard and a log rule ends in a counter and a verdict, the default deny is the only policy rule with a drop verdict, and the two transit rules that drop carry the comment `plexd transit`, which `sumDropCounters` skips, so the sum is what the default deny dropped on the three hooks. Rules that end in accept are not counted, among them the guard, which carries no counter, and the set rules. The read changes nothing.
 
 `ApplyRules` flushes the three chains and adds every rule anew, so the counters restart from 0 whenever it replaces the chains. The control plane reads a count below the previous one as such a restart. A failed read returns `policy: nftables: drop counts: <cause>`, and the Enforcer logs it as `policy drop counters unavailable`; see [DropCounts](./network-policy.md#dropcounts).
 
@@ -93,7 +94,7 @@ ct state related counter accept
 udp dport 7911 counter accept
 ```
 
-The forward chain holds the guard and the two connection tracking rules alone. The output chain matches the interface a packet leaves through, and follows the two rules with the foreign-source rule, the relay probe rule and the round-trip probe rule:
+The forward chain holds the guard and the two connection tracking rules alone, and a [transit rule](#transit-rules) between them while a transit mode is set. The output chain matches the interface a packet leaves through, and follows the two rules with the foreign-source rule, the relay probe rule and the round-trip probe rule:
 
 ```
 oifname != "plexd0" accept
@@ -139,6 +140,52 @@ A drop in the output chain reaches the local program. A blocked UDP or ICMP send
 ```bash
 sudo nft list chain inet plexd plexd-mesh-output
 ```
+
+## Transit Rules
+
+```go
+func (c *NftablesController) SetTransit(iface string, mode TransitMode)
+```
+
+A border Node of an Area forwards between its mesh peers with the source unchanged and ahead of its compiled ruleset, and every other node that applies Areas forwards nothing between them (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)). The transit rules carry that decision. `NftablesController` implements `TransitController`: `SetTransit` records the transit mode of an interface, which the Area forwarder sets through [`Enforcer.SetTransit`](./network-policy.md#settransit), and every later `ApplyRules` renders it. The chains change only with that apply, which the Enforcer runs right after. `TransitUnset` forgets the interface. `ApplyRules` copies the modes once per call, so its build with sets and its build without render the same modes.
+
+A mode decides, ahead of the policy rules, what arrives on an interface and leaves through the same interface: on the mesh interface, a packet one peer sends to another through this node. Per interface the lists gain these rules:
+
+| Mode | Forward list | Output list |
+|---|---|---|
+| `TransitUnset` | None: the lists are those of a plexd before Areas, byte for byte | None |
+| `TransitForward` | `meta nfproto ipv4 iifname "<if>" oifname "<if>" counter accept` | `oifname "<if>" icmp type redirect counter drop` |
+| `TransitBlock` | `iifname "<if>" oifname "<if>" counter drop`, for both families | None |
+
+The input list gains none. The transit rules stand directly behind the guard, or first in a list without one, one per interface of the list in sorted order, and in front of the connection tracking pairs. In the forward list the reply rule of the pair would otherwise pass the replies of a flow forwarded before a `TransitBlock`, and in the output list the related rule would pass the ICMP redirect, which conntrack counts as an error about the forwarded flow. Each transit rule names its interface on both sides, also behind a guard that names that interface alone, and the guard names every transit interface no policy rule names, behind the interfaces of the rules and in sorted order, so a transit rule sees the packets of its interface. An empty interface name gets no transit rule, which would otherwise match every interface. `transitExprs(iface, mode, hook)` builds the rules, and the output drop is encoded as nft encodes `icmp type` in an `inet` table: `meta nfproto ipv4`, `meta l4proto icmp` and the byte at offset 0 of the transport header.
+
+With the policy rules and `TransitForward` on `plexd0`, the forward chain opens with these rules in nft's syntax:
+
+```
+iifname != "plexd0" accept
+meta nfproto ipv4 iifname "plexd0" oifname "plexd0" counter accept comment "plexd transit"
+ct state established ct direction reply counter accept
+ct state related counter accept
+```
+
+and the output chain with these:
+
+```
+oifname != "plexd0" accept
+oifname "plexd0" icmp type redirect counter drop comment "plexd transit"
+ct state established ct direction reply counter accept
+ct state related counter accept
+```
+
+The accept passes a packet between two peers ahead of the policy rules and the default deny, with its source unchanged, so the destination's ruleset judges the original sender. It matches IPv4 alone, because the mesh is IPv4. The kernel sends an ICMP redirect to both ends of every flow that arrives on an interface and leaves through it while `send_redirects` is 1 on `all` or on the interface, as the two are ORed, and the output drop stops them; the host's `all` setting is not plexd's to change. Kernel WireGuard turns `send_redirects` off on its device and on `all` whenever the device comes up, so the kernel sends such a redirect only after a later write, by the operator or a sysctl configuration, raises one of the two. The `TransitBlock` drop keeps a node that applies Areas and is no acting border Node from forwarding between peers, also on a bridge, whose kernel forwards for bridge mode and whose policy rules match by address and may admit such a packet.
+
+Every transit rule carries the rule comment `plexd transit` (`transitComment`) as its user data, one comment TLV in libnftnl's encoding, as nft writes a rule comment, and no other rule carries user data. `sumDropCounters` compares a rule's user data with it byte for byte, so [`DropCounts`](#dropcounts) leaves the two transit drops out and the `drops` of the [policy status report](./network-policy.md#policy-status-report) stay what the default deny dropped: neither drop belongs to the policy, and counted, a packet the Area routes elsewhere would read as one the policy refused. The counter of the transit accept counts what the node forwarded between its peers:
+
+```bash
+sudo nft list chain inet plexd plexd-mesh-forward
+```
+
+The controller keeps the modes, so every later apply carries them: `Sync`, `ApplyFirewallRules` and `Withdraw`, whose default deny alone keeps the transit rules of the held mode. An apply that renders a new mode replaces the chains, as every apply does, and restarts the counters. With `policy.enabled: false` plexd installs no chain and so no transit rule: the host's own firewall decides what a border Node forwards, and the redirects are not dropped. Each flow the node forwards costs one connection tracking entry, as a flow a bridge forwards does. A connection the transit accept passes is not logged, because no rule with `log: true` admits it.
 
 ## Rule Translation
 
@@ -308,6 +355,8 @@ The output chain holds the same policy rules as the other two. A rule matches by
 
 The `Enforcer` puts the logged rules ahead of the unlogged ones (see [Log tags and rule order](./network-policy.md#log-tags-and-rule-order)), so a logged rule and its log rule come first among the policy rules.
 
+The listing is that of a node at `TransitUnset`. A border Node adds its [transit rules](#transit-rules) behind the guard of the forward and the output chain.
+
 Inspect the chains with:
 
 ```bash
@@ -345,7 +394,7 @@ Traffic the node sends to its own mesh address leaves through and arrives on `lo
 
 ## Downgrade
 
-An earlier plexd that writes the three chains, but neither the guard nor the rule sets, flushes and rewrites the three chains on its first apply. The anonymous sets of this release go with the flush, so nothing of this release stays, after a crash too.
+An earlier plexd that writes the three chains, but neither the guard nor the rule sets, flushes and rewrites the three chains on its first apply. The anonymous sets of this release go with the flush, and so do its transit rules, so nothing of this release stays, after a crash too.
 
 A plexd before the `inet` table knows only the `ip plexd` table, and a plexd before the output chain knows only the input and forward chains. After a clean stop this release has deleted its three chains, and the empty `inet plexd` table it leaves drops nothing. After a crash all three chains stay in place with their default deny. A binary before the `inet` table neither sees nor removes them. A binary before the output chain rewrites and deletes the input and forward chains, but leaves the output chain and its default deny in place, so the node keeps dropping what it sends that the last ruleset of this release did not allow. An operator who downgrades after a crash removes them with:
 
@@ -387,9 +436,11 @@ All methods require `CAP_NET_ADMIN`. When running without privileges, methods re
 
 Every test in `nftables_linux_test.go` that calls the controller runs through `inTestNetns(t, fn)`, which runs `fn` on the test's own goroutine, locked to a thread moved into a fresh network namespace. Run as root, those tests therefore never change the host's tables, and `EnsureChain` never deletes the `ip plexd` table of a live older plexd. A process that may not create a namespace and lacks `CAP_NET_ADMIN` runs `fn` in place, where every nftables call fails with the permission error the unprivileged assertions expect. A process that holds `CAP_NET_ADMIN` but may not create a namespace, such as a container granted `NET_ADMIN` alone, skips the test rather than change its ruleset.
 
-`TestSumDropCounters` needs no privilege either. It checks that `sumDropCounters` sums the counters of the rules that end in a drop verdict, ignores the rules that end in accept, and returns 0 packets and 0 bytes for an empty and for a nil rule list.
+`TestSumDropCounters` needs no privilege either. It checks that `sumDropCounters` sums the counters of the rules that end in a drop verdict, ignores the rules that end in accept and the two transit drops, which carry the transit comment, counts a drop with another comment, and returns 0 packets and 0 bytes for an empty and for a nil rule list.
 
 The list tests need no privilege either. `TestGuardExprs` pins the guard: `meta iifname` or `meta oifname` into register 1, one `!=` per interface in the order given, and accept. `TestChainRuleExprs`, `TestChainRuleExprsForward` and `TestChainRuleExprsOut` build the lists of a ruleset on one interface without sets and see the guard first, then the opening of each list without interface matches: the connection tracking pair and the round-trip probe rule in the input list, the pair alone in the forward list, and the pair, the foreign-source rule, the relay probe rule and the round-trip probe rule in the output list. No entry behind the guard matches an interface. `TestChainRuleExprsTwoInterfaces` sees one guard with `wg0` and `wg1`, and every other entry keep its interface match. `TestChainRuleExprsWithoutInterface` sees a ruleset with a rule whose `Interface` is empty get no guard and the lists plexd wrote before the guard. `TestChainRuleExprsEmpty` sees a nil and an empty ruleset give an empty list for all three hooks, with no guard and no set. `TestRTTProbeRule` checks that `rttProbeRule` is UDP to port 7911 on the interface and passes `Validate`.
+
+The transit tests need no privilege either. `TestChainRuleExprsTransitUnset` sees the three lists of a ruleset unchanged at `TransitUnset`. `TestChainRuleExprsTransitForward` sees the accept in the forward list and the redirect drop in the output list right behind the guard and in front of the connection tracking pair, each naming the interface on both sides, and `TestChainRuleExprsTransitBlock` the drop in the forward list at the same place. `TestChainRuleExprsTransitUnguarded`, `TestChainRuleExprsTransitOtherInterface` and `TestChainRuleExprsTransitEmptyInterface` cover a list without a guard, a transit interface the rules do not name, which the guard then names, and an empty name, which renders no rule. `TestEntryUserData` pins the comment's bytes and sees no user data on any other rule. `TestNftablesController_SetTransitReachesTheLists` sees the modes `SetTransit` sets reach the lists `ApplyRules` writes, through the `write` seam. `TestAreaForwarding_Real` in `./internal/bridge/` runs the transit rules on a real kernel (see [Tests of the Area routes](./wireguard.md#tests-of-the-area-routes)).
 
 The set tests need no privilege. `TestSegmentRules` cuts an allow, an allow, a logged allow, an allow, a deny and an allow without an address into a run of two, a rule, a run of one and two rules. Without sets it sees six rules, two consecutive allows on different interfaces give two runs, and a nil and an empty ruleset give no segment. `TestSegmentRulesRejectsInvalidRule` sees an invalid source address, in a logged and an unlogged rule, with and without sets, fail with an error that starts `policy: nftables: apply rules: policy: firewall rule:`. `TestBoxOf` pins the family, shape and box of a tcp rule with a port and with a port range, a udp rule without a port, an icmp rule in IPv4 (protocol 1) and IPv6 (protocol 58), an any-protocol rule, a rule with only a source and a zero-length prefix. `TestLayerBoxes` sees disjoint boxes share a layer, a contained box dropped in either input order, identical boxes kept once, port ranges 80-90 and 85-95 on equal addresses take two layers, and a box take the first layer it fits. `TestRuleBoxElement` pins the key and end bytes of each shape, the example under [Elements and Registers](#elements-and-registers) among them, and checks that `setKeyType` is as long as the key. `TestSetLookupExprs` pins the set rule of each shape in both families, with the registers above, with and without the interface match. `TestElementChunks` sees 0, 256, 257 and 1,000 elements cut into no chunk, one, two and four, none longer than 256. `TestApplyBufferBytes` checks that `applyBufferBytes` adds the allowance per rule and the allowance per element to the base. `TestChainRuleExprsSets` sees each list hold, behind the guard and its opening, a log rule, the logged rule, one IPv4 port-shape set rule with two elements, one IPv6 address-shape set rule with one element, and the deny. `TestChainRuleExprsLogged` sees a logged rule stay a rule behind its log rule, ahead of the set rule of the unlogged run that follows it.
 

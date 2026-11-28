@@ -6,7 +6,7 @@ feature: PXD-0027
 
 # Netlink Route Controller
 
-`NetlinkRouteController` is the Linux production implementation of the `RouteController` interface defined in `internal/bridge`. It manages IP routes via netlink, IP forwarding via sysctl, and NAT masquerading via nftables. It also implements `MeshSourceRewriter`, the source rewrite of user access and site-to-site traffic into the mesh, in an nftables table of its own (see [Mesh Source Rewrite](#mesh-source-rewrite)). It requires `CAP_NET_ADMIN` and the `//go:build linux` constraint.
+`NetlinkRouteController` is the Linux production implementation of the `RouteController` interface defined in `internal/bridge`. It manages IP routes via netlink, IP forwarding via sysctl, and NAT masquerading via nftables. It also implements `MeshSourceRewriter`, the source rewrite of user access and site-to-site traffic into the mesh, in an nftables table of its own (see [Mesh Source Rewrite](#mesh-source-rewrite)), and `TransitFlag`, the forwarding switch of the mesh interface that a border Node of an Area raises (see [TransitFlag](#transitflag)). It requires `CAP_NET_ADMIN` and the `//go:build linux` constraint.
 
 The macOS and Windows implementations are described in [macOS & Windows Route Controllers](./route-controllers-macos-windows.md).
 
@@ -21,9 +21,10 @@ The macOS and Windows implementations are described in [macOS & Windows Route Co
 | `Manager`, the bridge manager | in bridge mode | `EnableForwarding`, `DisableForwarding`, `AddRoute` and `RemoveRoute` for the access subnets, `AddNATMasquerade` and `RemoveNATMasquerade`, during bridge setup and teardown |
 | `UserAccessManager` | in bridge mode | `EnableForwarding` and the mesh source rewrite for each provider's interface (see [User Access Integration](user-access-integration.md)) |
 | `SiteToSiteManager` | in bridge mode | `EnableForwarding`, the mesh source rewrite, and `AddRoute` and `RemoveRoute` for each allowed subnet of a tunnel, through the tunnel's link (see [Site-to-Site VPN](site-to-site-vpn.md#routes-and-policy)) |
-| `wireguard.Manager` | on every node | `AddRoute` and `RemoveRoute` for the `routed_subnets` of each peer, through the mesh interface (see [Routed subnets](../networking/wireguard.md#routed-subnets)) |
+| `wireguard.Manager` | on every node | `AddRoute` and `RemoveRoute` for the `routed_subnets` of each peer and the site subnets of each Area route, through the mesh interface (see [Routed subnets](../networking/wireguard.md#routed-subnets)) |
+| `AreaForwarder` | on every node whose WireGuard interface came up | `RaiseTransit` and `RestoreTransit` for the mesh interface, when a pull makes the node a border Node of its Area and when it stops being one; `plexd up` calls `ProbeTransit` once before it declares `area_forwarding` (see [Forwarding on a border Node](../networking/wireguard.md#forwarding-on-a-border-node)) |
 
-Neither the user access nor the site-to-site manager calls `DisableForwarding`: the interface or link it forwarded for is deleted with it, and the forwarding of the mesh interface belongs to the bridge manager.
+Neither the user access nor the site-to-site manager calls `DisableForwarding`: the interface or link it forwarded for is deleted with it, and the forwarding of the mesh interface belongs to the bridge manager. The Area forwarder does not call it either: `RestoreTransit` puts back only what `RaiseTransit` changed.
 
 ## Constructor
 
@@ -56,6 +57,28 @@ Writes `"1"` or `"0"` to the per-interface sysctl path for both the mesh and acc
 ```
 
 Forwarding is enabled per-interface rather than globally to minimize the security surface.
+
+## TransitFlag
+
+```go
+type TransitFlag interface {
+    ProbeTransit(iface string) error   // can the switch be written; changes nothing
+    RaiseTransit(iface string) error   // forward what arrives on iface
+    RestoreTransit(iface string) error // put back what RaiseTransit changed
+}
+```
+
+`TransitFlag` (`route.go`) is the forwarding switch of the mesh interface, which a border Node of an Area raises to forward what one peer sends to another. The [Area forwarder](../networking/wireguard.md#forwarding-on-a-border-node) drives it beside the transit rule of the policy backend. `NetlinkRouteController` implements it through the same per-interface sysctl as `EnableForwarding`, `/proc/sys/net/ipv4/conf/{iface}/forwarding`, which the kernel resolves in the network namespace of the calling thread. macOS and Windows have no implementation, so a node there declares no `area_forwarding`.
+
+| Method | What it does |
+|---|---|
+| `ProbeTransit` | Validates the name and opens the sysctl file for writing without writing to it. The open alone fails on a read-only `/proc/sys`, without the privilege the kernel asks for the write, and for an interface that does not exist. `plexd up` declares `area_forwarding` only when it returns nil |
+| `RaiseTransit` | Reads the switch. At `0` it writes `1` and records the raise; at any other value it changes nothing and records nothing. An interface recorded as raised stays recorded, so a second raise does not lose the first |
+| `RestoreTransit` | Writes `0` only after a recorded raise, and forgets the raise; otherwise it does nothing. A failed write keeps the record, so the next call writes again |
+
+Only the switch of the one interface changes: `net.ipv4.conf.all.forwarding` stays as the host set it, and with it the switch of every other interface. A switch another part of the host raised stays raised. On a bridge, whose `Setup` raised the switch of the mesh interface through `EnableForwarding`, `RaiseTransit` reads `1` and writes nothing, and the `RestoreTransit` that follows writes nothing either, so bridge mode keeps forwarding. A plexd that is killed leaves a raised switch behind. The next run reads `1`, cannot tell it from one the host or bridge mode set, and never lowers it.
+
+The three methods log at Debug with `component=bridge` and `interface`: `transit forwarding already enabled, left as it is` for a raise that found the switch raised, `transit forwarding enabled` for a raise that wrote `1`, and `transit forwarding restored` for a restore that wrote `0`. A mutex guards the record of raised interfaces, so a raise and a restore never interleave.
 
 ## AddRoute / RemoveRoute
 
@@ -163,6 +186,7 @@ The rewrite logs at Debug with `component=bridge`: `mesh source rewrite added`, 
 | `AddMeshSourceRewrite` | `bridge: add mesh source rewrite:`; `bridge: add mesh source rewrite from "<fromIface>" to "<meshIface>":` when the commit to the kernel fails |
 | `RemoveMeshSourceRewrite` | `bridge: remove mesh source rewrite:`; `bridge: remove mesh source rewrite from "<fromIface>":` when the deletion of the rule or its commit fails |
 | `ResetMeshSourceRewrite` | `bridge: reset mesh source rewrite:`   |
+| `ProbeTransit`, `RaiseTransit`, `RestoreTransit` | `bridge: transit forwarding:`, followed by `sysctl <path>:` when the read or the write of the switch fails |
 
 ## Dependencies
 
@@ -176,7 +200,7 @@ The rewrite logs at Debug with `component=bridge`: `mesh source rewrite added`, 
 
 ## Privileges
 
-All methods require `CAP_NET_ADMIN`. Forwarding methods additionally require write access to `/proc/sys`. Tests that call privileged methods skip with `t.Skipf` when running without root.
+All methods require `CAP_NET_ADMIN`. Forwarding methods, `ProbeTransit`, `RaiseTransit` and `RestoreTransit` among them, additionally require write access to `/proc/sys`. Tests that call privileged methods skip with `t.Skipf` when running without root. `TestProbeTransit_Refuses` checks without privilege that `ProbeTransit` refuses an interface name that holds `/` and a sysctl file that does not exist, with `bridge: transit forwarding:`, and writes nothing, and `TestRaiseAndRestoreTransit_WithoutASwitch` that `RaiseTransit` fails the same way and records nothing, while `RestoreTransit` without a recorded raise does nothing. `TestAreaForwarding_Real` raises and restores the switch of a bridge device in a network namespace of its own (see [Tests of the Area routes](../networking/wireguard.md#tests-of-the-area-routes)).
 
 ## Usage
 

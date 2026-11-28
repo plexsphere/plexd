@@ -146,7 +146,7 @@ Sent at `heartbeat.interval` (default 30s).
   "binary_checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "binary_version": "1.2.3",
   "nat_summary": { "endpoint": "203.0.113.7:51820", "nat_type": "full_cone" },
-  "features": ["mesh_readdress"]
+  "features": ["mesh_readdress", "area_routes", "area_forwarding"]
 }
 ```
 
@@ -154,7 +154,7 @@ Sent at `heartbeat.interval` (default 30s).
 - `binary_checksum` — SHA-256 of the running binary, computed once at startup. Accepted as 64-char lowercase hex or 44-char standard base64 of 32 bytes.
 - `binary_version` — build version (`dev` when unset); never empty.
 - `nat_summary` — **always** a JSON object: `{}` before NAT discovery has produced a result, otherwise `{ "endpoint": <public endpoint>, "nat_type": <wire enum> }`. A `null` value is rejected.
-- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). The list is fixed for the run. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` alone. The list is fixed for the run. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 
 **Response** (`200 OK`):
 
@@ -1559,6 +1559,12 @@ absence.
           "fallback_endpoint": "203.0.113.1",
           "fallback_endpoint_port": 51820
         }
+      ],
+      "relay_peers": [
+        {
+          "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b4",
+          "public_key": "BAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiM="
+        }
       ]
     },
     "user_access": null,
@@ -1647,6 +1653,20 @@ absence.
       ]
     }
   ],
+  "area": {
+    "id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a1a1",
+    "border": false,
+    "routes": [
+      {
+        "area_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a1a2",
+        "prefixes": ["10.60.0.0/16", "10.99.0.128/25"],
+        "via": [
+          "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+          "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b2"
+        ]
+      }
+    ]
+  },
   "state_freshness": {
     "max_age_seconds": 86400
   }
@@ -1810,14 +1830,21 @@ See [Dial order](../networking/wireguard.md#dial-order),
 among their relays. A bridge listens only when both its local
 [`bridge.relay_enabled`](configuration.md#bridge) is true and the block carries
 `enabled: true`. It then binds UDP `listen_port`, which is authoritative, and
-forwards among the peers of the same pull's `peers` block, routing each
-datagram by its WireGuard header. A standby relay therefore carries a pair
-without holding its assignment. Without local consent a bridge logs a Warn and
+forwards among the peers of the same pull's `peers` block and the Nodes of
+the block's `relay_peers`, routing each datagram by its WireGuard header. A
+standby relay therefore carries a pair without holding its assignment.
+`relay_peers` lists, each as `node_id` and `public_key`, the Nodes the relay
+serves that are no peer of the pull: in a Domain with Areas the pull's `peers`
+are the bridge's own Area, and `relay_peers` the Nodes of the other Areas
+whose pairs the relay serves. plexd adds a relay peer whose `node_id` no peer
+and no earlier relay peer carries, and a Node that moves between the two lists
+keeps its sessions. A control plane that predates the member leaves it out,
+which plexd reads as none. Without local consent a bridge logs a Warn and
 opens no socket. A `null` block, or `enabled: false`, stops a running relay.
 `assignments` lists the peers whose first relay is this bridge, each as
 `peer_node_id` with the `fallback_endpoint` host and `fallback_endpoint_port`
 it dials. A peer that holds this bridge only as a standby relay is not listed.
-plexd decodes and carries the list, and the relay does not read it. A change of `enabled`, `listen_port` or an assignment is bridge
+plexd decodes and carries the list, and the relay does not read it. A change of `enabled`, `listen_port`, an assignment or `relay_peers` is bridge
 drift. A node outside bridge mode ignores the block. See
 [NAT Relay](../bridge/nat-relay.md).
 
@@ -2155,6 +2182,7 @@ describes it. `detect_after_seconds` is a whole number of seconds from 5 to
 stay silent before plexd dials the next relay of the peer's set, and how long
 the path to the bridge that holds a shared subnet may stay dead before plexd
 moves the subnet to the next live bridge of its entry (see `shared_subnets`
+below), and the same for the border Node that holds an Area route (see `area`
 below). plexd never switches the endpoint of a peer on a direct path. A plexd
 whose WireGuard interface came up reads
 the block on every successful pull, drift or not. No event carries a change,
@@ -2237,14 +2265,60 @@ v0.38.0 reads the block or sends the member; such a release routes a shared
 subnet through its carrier and follows a carrier move with its next pull. See
 [Shared subnets](../networking/wireguard.md#shared-subnets).
 
+`area` carries the node's Area and its routes to the other Areas, as the
+"Areas" section of plexsphere's agent contract
+(`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere)
+describes it. `id` is the node's Area, and `border` tells whether the node is
+an active border Node: a marked node whose agent declared both `area_routes`
+and `area_forwarding`. `routes` holds one entry per other Area that has an
+active border Node, each with its `area_id`, its `prefixes` and `via`. The
+`prefixes` are the Area's address range when it has one, otherwise one host
+prefix per node of that Area that is no peer, and the site subnets the node
+reaches through that Area. `via` names the border Nodes to send them through,
+each the `node_id` of a peer of the same pull, in one order for the whole
+Domain: a node that is no border Node receives its own Area's border Nodes,
+and a border Node those of the Area the route reaches. The control plane sends
+the block only to a node whose latest heartbeat declared `area_routes`; every
+other node, and every node of a Domain without Areas, receives `"area": null`
+and every node of the Domain in `peers`. No event announces a change: the
+node takes it from its next pull.
+
+`null`, and a key a control plane that predates Areas never sends, mean the
+Areas do not shape the node. Unlike `hooks` and `signing_key`, `null` is a
+state here: plexd releases every Area route it programmed and stops
+forwarding. A value of another JSON type fails the pull's decode, as a
+malformed `peers` does. plexd keeps every prefix of a route on the allowed IPs
+of exactly one entry of `via`, starting on the first one connected, or the
+first while none is. It moves the prefixes to the first other live entry once
+the path to the peer that has them has been dead for the failure-detection
+time, and back to an earlier entry once that entry's path has been alive for
+the same time, so a route settles on the first live entry, and on the first
+entry while none is alive. A peer's own mesh address stays on that peer, also when a range of a
+route contains it. plexd routes each prefix outside the Domain mesh prefix
+through the mesh interface, as it does for `routed_subnets`, and adds no route
+for a prefix inside it, which the interface address routes already. It skips a
+route that repeats an earlier `area_id`, names no peer in `via` or keeps no
+prefix, and a prefix that is no IPv4 prefix without host bits, is wider than
+the mesh prefix, lies inside a network of one of the host's interfaces, is a
+peer's host prefix, or repeats a shared subnet, a peer's routed subnet or an
+earlier prefix, each with a Warn. It keeps at most 8 entries of `via`. On a
+Linux node that declared `area_forwarding` and reads `border` true, plexd
+forwards between its peers with the source unchanged and ahead of its own
+compiled ruleset; with `border` false it forwards nothing between peers. The
+differ compares the block by presence and in order, the `prefixes` and `via` of
+each route included. plexd stores the block with its
+[stored state](reconciliation.md#stored-state), and the holder of each route
+lives in memory only. See
+[Area routes](../networking/wireguard.md#area-routes).
+
 `state_freshness` bounds how long the node acts on the desired state it holds
 without a successful pull. `max_age_seconds` is the limit in whole seconds,
 counted from the node's last successful pull. plexd stores the limit with its
 [stored state](reconciliation.md#stored-state) and honors it in two places: a
 stored state older than the limit is not restored at start, and a running node
 whose last successful pull is older than the limit withdraws its peers, its
-policy and its bridge block and waits behind the default deny until a pull
-succeeds. plexsphere/plexsphere#1177 serves the member. A control plane that
+policy and its bridge block, releases its Area routes, stops forwarding between
+peers, and waits behind the default deny until a pull succeeds. plexsphere/plexsphere#1177 serves the member. A control plane that
 predates it sends no key, and no limit applies until a pull carries one. No
 event carries a change: a new limit reaches the node with its next pull.
 

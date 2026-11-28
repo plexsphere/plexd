@@ -379,9 +379,12 @@ WireGuard interface and peer management. See [WireGuard Tunnel Management](../ne
 | `listen_port` | int | `51820` | UDP listen port for WireGuard |
 | `mtu` | int | `0` | MTU for the WireGuard interface. `0` sizes the interface to the uplink: `plexd up` measures the uplink's path MTU with the STUN servers in `nat.stun_servers` at startup and every 10 minutes, and sets the MTU to the path MTU minus 80 bytes, between `1280` and `1420`. A positive value pins the MTU and turns detection off; `1420` pins the default plexd used before detection. Detection also needs `nat.enabled`. See [MTU detection](../networking/wireguard.md#mtu-detection). |
 | `edge_psk` | bool | `true` | Fetch each edge's PSK from the control plane and program it on the peer. An omitted key means enabled; an explicit `false` is preserved. Takes effect only when the WireGuard interface came up. See [Edge PSKs](../networking/wireguard.md#edge-psks). |
+| `area_forwarding` | bool | `true` | Let this host forward between its mesh peers as a border Node of its Area. An omitted key means on, so the Domain admin's border mark is enough on a host nobody configured; an explicit `false` opts the host out: plexd declares no `area_forwarding` on its heartbeat, and the control plane counts the host as no border Node, whatever its mark. Only Linux declares the feature, and only when the forwarding switch of the mesh interface can be written. The heartbeat's features are fixed for the run, so a change takes a restart. See [Declaring the features](../networking/wireguard.md#declaring-the-features). |
 | `persistent_keepalive` | duration | `25s` | Keepalive interval written on every mesh peer. It holds open the NAT mapping a node opened by dialing out, and endpoint selection depends on it to try a newly programmed endpoint. `0s` turns the keepalive off, clears one an earlier run left on the device, and turns endpoint selection off, so every peer keeps the first entry of its dial order. Must be a whole number of seconds between `0s` and `65535s`. See [Endpoint selection](../networking/wireguard.md#endpoint-selection). |
 
 WireGuard needs the same PSK on both ends of a tunnel, and the NAT relay forwards the WireGuard packets end to end, so an edge between a plexd that installs edge PSKs and an older plexd fails, direct and relayed, until both ends match. During a rolling upgrade, set `edge_psk: false` on the upgraded nodes, and set it back to `true` (or remove the key) once every node of the Domain runs a plexd that installs edge PSKs. A node with the setting off and its WireGuard interface up logs `edge psk disabled by wireguard.edge_psk` when `plexd up` starts. See [Turning edge PSKs off](../networking/wireguard.md#turning-edge-psks-off).
+
+A Linux node with `area_forwarding: false` logs `area forwarding disabled by wireguard.area_forwarding` when `plexd up` starts, and still declares `area_routes`, so it follows its Area as an ordinary node.
 
 Source: `internal/wireguard/config.go`
 
@@ -769,6 +772,7 @@ wireguard:
   listen_port: 51820
   # mtu: 0                  # 0 = sized to the uplink; a positive value pins it
   # edge_psk: true          # false during a rolling upgrade, until every node installs edge PSKs
+  # area_forwarding: true   # default on; false opts this host out of forwarding as a border Node
   # persistent_keepalive: 25s  # 0s turns the keepalive and endpoint selection off
 
 nat:

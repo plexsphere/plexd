@@ -6,7 +6,7 @@ feature: PXD-0012
 
 # NAT Relay
 
-The NAT relay extends bridge mode (`internal/bridge`) to forward WireGuard between two peers that cannot reach each other directly, such as two nodes behind symmetric NATs. A bridge relays when both its local config and its state pull allow it. It listens on the UDP port the pull names and forwards among the peers the same pull lists. It works out each datagram's destination from the WireGuard message header: a handshake initiation goes to the peer whose public key verifies its `mac1`, and every other message goes by its receiver index. An initiation between two peers with a live session on this relay waits for its retry (see [Forwarding Table](#forwarding-table)). The relay does not need to know either peer's public address in advance. It holds no private or preshared key, decrypts nothing and never answers a datagram. On Linux 6.6 or newer it hands the transport datagrams of the sessions it placed to an eBPF program at the tcx ingress hook, which forwards them without the plexd process, while every decision stays in the process (see [Kernel Forwarding](#kernel-forwarding)).
+The NAT relay extends bridge mode (`internal/bridge`) to forward WireGuard between two peers that cannot reach each other directly, such as two nodes behind symmetric NATs. A bridge relays when both its local config and its state pull allow it. It listens on the UDP port the pull names and forwards among the peers the same pull lists and the Nodes its relay block lists in `relay_peers`. It works out each datagram's destination from the WireGuard message header: a handshake initiation goes to the peer whose public key verifies its `mac1`, and every other message goes by its receiver index. An initiation between two peers with a live session on this relay waits for its retry (see [Forwarding Table](#forwarding-table)). The relay does not need to know either peer's public address in advance. It holds no private or preshared key, decrypts nothing and never answers a datagram. On Linux 6.6 or newer it hands the transport datagrams of the sessions it placed to an eBPF program at the tcx ingress hook, which forwards them without the plexd process, while every decision stays in the process (see [Kernel Forwarding](#kernel-forwarding)).
 
 ## Data Flow
 
@@ -18,7 +18,7 @@ The NAT relay extends bridge mode (`internal/bridge`) to forward WireGuard betwe
 4. It writes the datagram unchanged to that address from the same socket. An initiation that waits for its retry is dropped and never written (see [Forwarding Table](#forwarding-table)).
 5. On Linux 6.6 or newer, when the relay routes the first transport datagram of a session index itself, it writes the session into the kernel's table `relay_sessions` before it writes that datagram to the socket. The program `relay_forward` at tcx ingress then forwards the session's next transport datagrams to the owner, with the payload unchanged and the relay's address and port as their source, as the socket would send them. They never reach the socket, and every datagram the program does not take reaches it as before (see [Kernel Forwarding](#kernel-forwarding)).
 
-The reconcile loop drives the relay. On each pull that shows drift, the pull's `bridge.relay` block and `peers` list reach [`RelayReconcileHandler`](#relayreconcilehandler), which calls `Configure` or `Stop`.
+The reconcile loop drives the relay. On each pull that shows drift, the pull's `bridge.relay` block, with its `relay_peers`, and `peers` list reach [`RelayReconcileHandler`](#relayreconcilehandler), which calls `Configure` or `Stop`.
 
 ## Consent
 
@@ -122,13 +122,21 @@ Returns a `reconcile.ReconcileHandler` that runs the relay the pull's `bridge.re
 | `nil` | Returns nil | None |
 | `bridge` is `null`, `bridge.relay` is `null`, or `enabled` is `false` | Stops the relay and returns nil. Logs `relay disabled by the control plane` at Info when a relay was running, so a second such snapshot logs nothing | `stopped`, also when `relay` is nil or not running, so a relay whose last bind failed reads `stopped` once the pull disables it |
 | `enabled: true`, `relay` is nil | Logs the Warn `relay: the control plane enables the relay, but bridge.relay_enabled is false` with `listen_port`, and returns nil | `not_consented` |
-| `enabled: true`, `relay` is set | Returns `relay.Configure(listen_port, peers)`, with the `peers` of the same snapshot | From `relay.Bound()`: `running` on its port and bind instant when the relay runs; otherwise `bind_failed` on `listen_port` when `Configure` failed and `listen_port` is in 1..65535; otherwise `stopped` |
+| `enabled: true`, `relay` is set | Returns `relay.Configure(listen_port, relayNodes(peers, relay_peers))`, with the `peers` of the same snapshot and the block's `relay_peers` | From `relay.Bound()`: `running` on its port and bind instant when the relay runs; otherwise `bind_failed` on `listen_port` when `Configure` failed and `listen_port` is in 1..65535; otherwise `stopped` |
 
 The last row covers three cases. A bind failure leaves the relay stopped, since `Configure` stops a relay on another port before it binds, so the relay reads `bind_failed` on the pulled port. An out-of-range `listen_port` fails before anything changes: a relay running on its old port keeps reading `running` on that port, and one that was not running reads `stopped`, because the contract refuses `bind_failed` without a valid port. The handler returns `Configure`'s error in every case.
 
 A `Configure` error, such as a bind failure, fails the reconcile cycle. The reconciler then holds its snapshot back, so the next pull sees the same drift and calls the handler again (see [Reconciliation Cycle](../core/reconciliation.md#reconciliation-cycle)).
 
-Reconcile handlers run only on a cycle with drift. The differ compares the bridge block with `reflect.DeepEqual`, so a change of `enabled`, `listen_port` or an assignment is bridge drift. Any other drift, a changed peer included, runs the handler too, so the relay's peer set follows the pull.
+### The Nodes a relay serves
+
+```go
+func relayNodes(peers []api.SnapshotPeer, extra []api.RelayPeer) []api.SnapshotPeer
+```
+
+A relay serves a pair when each of its two Nodes is in `peers` or in `bridge.relay.relay_peers`, as the "Areas" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. In a Domain with [Areas](../networking/wireguard.md#area-routes) the pull's `peers` are the bridge's own Area, and `relay_peers` the Nodes of the other Areas whose pairs the relay serves. `relayNodes` returns the peers, then one entry with `NodeID` and `PublicKey` for each relay peer whose `node_id` no peer and no earlier relay peer carries. A nil or empty `relay_peers` returns `peers` itself, so a pull from a control plane that predates the member, or one without Areas, configures the relay as before. A relay peer with an invalid or repeated key is kept here, and `Configure` skips it with the Warn `relay: skipping peer with invalid public key` or `relay: skipping peer with duplicate public key`, as it skips such a peer. A Node that moves between `peers` and `relay_peers` keeps its entry, its learned address and its placed sessions, because `Configure` keeps the entry of a Node whose node ID and public key did not change. A `bridge_config_updated` envelope carries `relay_peers` as `[]` and is only a prompt to pull. In `relay_test.go`, `TestRelayNodes` pins the list, `TestRelayReconcileHandler_ServesTheRelayPeers` forwards an initiation between a peer and a relay peer, `TestRelayReconcileHandler_NodeMovingToRelayPeersKeepsItsSession` keeps a placed session across the move, and `TestRelayReconcileHandler_SkipsARelayPeerWithAnInvalidKey` sees the Warn.
+
+Reconcile handlers run only on a cycle with drift. The differ compares the bridge block with `reflect.DeepEqual`, so a change of `enabled`, `listen_port`, an assignment or `relay_peers` is bridge drift. Any other drift, a changed peer included, runs the handler too, so the relay's peer set follows the pull.
 
 ### Registration
 
@@ -589,6 +597,7 @@ type RelayConfig struct {
     Enabled     bool              `json:"enabled"`
     ListenPort  int               `json:"listen_port"`
     Assignments []RelayAssignment `json:"assignments"`
+    RelayPeers  []RelayPeer       `json:"relay_peers"`
 }
 ```
 
@@ -597,6 +606,21 @@ type RelayConfig struct {
 | `Enabled`     | Whether the control plane asks this bridge to relay |
 | `ListenPort`  | The UDP port the relay listens on |
 | `Assignments` | The peers whose first relay is this bridge. A peer that holds this bridge only as a standby relay is not listed, and the relay forwards for it all the same. Decoded and carried; the relay does not read it |
+| `RelayPeers`  | The Nodes the relay serves that are no peer of the pull: in a Domain with Areas, the Nodes of the other Areas whose pairs the relay serves. Nil for a control plane that predates the member, and `[]` when there are none. See [The Nodes a relay serves](#the-nodes-a-relay-serves) |
+
+### RelayPeer
+
+```go
+type RelayPeer struct {
+    NodeID    string `json:"node_id"`
+    PublicKey string `json:"public_key"`
+}
+```
+
+| Field       | Description |
+|-------------|-------------|
+| `NodeID`    | The Node's ID |
+| `PublicKey` | The Node's WireGuard public key, standard base64 of 32 bytes; the relay verifies an initiation's `mac1` against it as against a peer's |
 
 ### RelayAssignment
 
@@ -623,6 +647,12 @@ type RelayAssignment struct {
       "peer_node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
       "fallback_endpoint": "203.0.113.50",
       "fallback_endpoint_port": 51821
+    }
+  ],
+  "relay_peers": [
+    {
+      "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b4",
+      "public_key": "BAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiM="
     }
   ]
 }
