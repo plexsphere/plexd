@@ -9,6 +9,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/google/nftables"
@@ -34,13 +37,24 @@ const meshNATChainName = "postrouting"
 
 // NetlinkRouteController implements RouteController using Linux netlink for
 // route management, sysctl for IP forwarding, and nftables for NAT masquerade.
-// It implements MeshSourceRewriter through nftables as well.
+// It implements MeshSourceRewriter through nftables as well, and TransitFlag
+// through the same per-interface forwarding sysctl as EnableForwarding.
 type NetlinkRouteController struct {
 	logger *slog.Logger
+
+	// mu guards raised.
+	mu sync.Mutex
+	// raised holds every interface whose forwarding switch RaiseTransit
+	// found at 0 and wrote 1 to, and RestoreTransit has not put back yet.
+	raised map[string]bool
 }
 
-// Compile-time check that NetlinkRouteController implements MeshSourceRewriter.
-var _ MeshSourceRewriter = (*NetlinkRouteController)(nil)
+// Compile-time checks that NetlinkRouteController implements
+// MeshSourceRewriter and TransitFlag.
+var (
+	_ MeshSourceRewriter = (*NetlinkRouteController)(nil)
+	_ TransitFlag        = (*NetlinkRouteController)(nil)
+)
 
 // NewNetlinkRouteController returns a new NetlinkRouteController.
 func NewNetlinkRouteController(logger *slog.Logger) *NetlinkRouteController {
@@ -98,10 +112,111 @@ func setSysctl(iface, value string) error {
 	if err := validateIfaceName(iface); err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/forwarding", iface)
+	path := forwardingPath(iface)
 	if err := os.WriteFile(path, []byte(value), 0o644); err != nil {
 		return fmt.Errorf("sysctl %s: %w", path, err)
 	}
+	return nil
+}
+
+// forwardingPath returns the path of the IPv4 forwarding sysctl of iface,
+// net.ipv4.conf.<iface>.forwarding. The kernel resolves /proc/sys/net in the
+// network namespace of the calling thread.
+func forwardingPath(iface string) string {
+	return fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/forwarding", iface)
+}
+
+// ProbeTransit reports whether the forwarding switch of iface can be
+// written, and changes nothing. It implements TransitFlag. It validates the
+// name and opens the sysctl file for writing without writing to it: the open
+// alone fails on a read-only /proc/sys, without the privilege the kernel
+// asks for the write, and for an interface that does not exist. plexd up
+// declares area_forwarding only when it returns nil. Errors read
+// "bridge: transit forwarding: ...".
+func (c *NetlinkRouteController) ProbeTransit(iface string) error {
+	if err := validateIfaceName(iface); err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	f, err := os.OpenFile(forwardingPath(iface), os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	return nil
+}
+
+// RaiseTransit makes iface forward what arrives on it. It implements
+// TransitFlag. It reads the forwarding switch of iface: at 0 it writes 1 and
+// records the raise, at any other value it changes nothing and records
+// nothing. An interface already recorded as raised stays recorded, so a
+// second raise does not lose the first. Only the per-interface switch
+// changes; net.ipv4.conf.all.forwarding stays as the host set it, and with
+// it the switch of every other interface.
+//
+// On a bridge, whose Setup set the switch of the mesh interface through
+// EnableForwarding, the raise reads 1 and writes nothing, and the restore
+// that follows writes nothing either, so bridge mode keeps forwarding. A
+// plexd that is killed leaves a raised switch behind; the next run reads 1,
+// cannot tell it from one the host or bridge mode set, and never lowers it.
+// Errors read "bridge: transit forwarding: ...".
+func (c *NetlinkRouteController) RaiseTransit(iface string) error {
+	if err := validateIfaceName(iface); err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	path := forwardingPath(iface)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("bridge: transit forwarding: sysctl %s: %w", path, err)
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return fmt.Errorf("bridge: transit forwarding: sysctl %s: %w", path, err)
+	}
+	if value != 0 {
+		c.logger.Debug("transit forwarding already enabled, left as it is",
+			"component", "bridge",
+			"interface", iface,
+		)
+		return nil
+	}
+	if err := setSysctl(iface, "1"); err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	if c.raised == nil {
+		c.raised = make(map[string]bool)
+	}
+	c.raised[iface] = true
+	c.logger.Debug("transit forwarding enabled",
+		"component", "bridge",
+		"interface", iface,
+	)
+	return nil
+}
+
+// RestoreTransit puts back what RaiseTransit changed on iface. It implements
+// TransitFlag. After a recorded raise it writes 0 and forgets the raise;
+// otherwise it does nothing, so a switch the host or bridge mode raised
+// stays raised. A failed write keeps the record, so the next call writes
+// again. Errors read "bridge: transit forwarding: ...".
+func (c *NetlinkRouteController) RestoreTransit(iface string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.raised[iface] {
+		return nil
+	}
+	if err := setSysctl(iface, "0"); err != nil {
+		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	}
+	delete(c.raised, iface)
+	c.logger.Debug("transit forwarding restored",
+		"component", "bridge",
+		"interface", iface,
+	)
 	return nil
 }
 

@@ -4,9 +4,12 @@ package bridge
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"reflect"
@@ -201,6 +204,70 @@ func TestValidateIfaceName(t *testing.T) {
 		if !tt.wantErr && err != nil {
 			t.Errorf("validateIfaceName(%q) unexpected error: %v", tt.name, err)
 		}
+	}
+}
+
+// heldRaises returns the interfaces ctrl records as raised.
+func heldRaises(ctrl *NetlinkRouteController) map[string]bool {
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	return maps.Clone(ctrl.raised)
+}
+
+// ProbeTransit refuses a name that holds "/" before it touches a file, and
+// a name no host's interface carries because its sysctl file does not exist.
+// It writes nothing: no file appears, and the switch of lo, which it may or
+// may not be allowed to open, reads as before.
+func TestProbeTransit_Refuses(t *testing.T) {
+	ctrl := NewNetlinkRouteController(discardLoggerRoute())
+	const want = "bridge: transit forwarding:"
+	const missing = "plexd-nx-0"
+
+	for _, iface := range []string{"wg0/../lo", missing} {
+		err := ctrl.ProbeTransit(iface)
+		if err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("ProbeTransit(%q) error = %v, want one starting %q", iface, err, want)
+		}
+	}
+	if err := ctrl.ProbeTransit(missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ProbeTransit(%q) error = %v, want one wrapping fs.ErrNotExist", missing, err)
+	}
+	if _, err := os.Stat(forwardingPath(missing)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("after ProbeTransit(%q): stat %s = %v, want it still missing", missing, forwardingPath(missing), err)
+	}
+
+	before, err := os.ReadFile(forwardingPath("lo"))
+	if err != nil {
+		t.Fatalf("read the forwarding switch of lo: %v", err)
+	}
+	_ = ctrl.ProbeTransit("lo")
+	after, err := os.ReadFile(forwardingPath("lo"))
+	if err != nil {
+		t.Fatalf("read the forwarding switch of lo: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("ProbeTransit(lo) changed the switch from %q to %q", before, after)
+	}
+	if got := heldRaises(ctrl); len(got) != 0 {
+		t.Errorf("after ProbeTransit the controller records raises %v, want none", got)
+	}
+}
+
+// RaiseTransit fails like ProbeTransit for an invalid or missing interface
+// and records nothing; RestoreTransit without a recorded raise does nothing.
+func TestRaiseAndRestoreTransit_WithoutASwitch(t *testing.T) {
+	ctrl := NewNetlinkRouteController(discardLoggerRoute())
+	const want = "bridge: transit forwarding:"
+	for _, iface := range []string{"wg0/../lo", "plexd-nx-0"} {
+		if err := ctrl.RaiseTransit(iface); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("RaiseTransit(%q) error = %v, want one starting %q", iface, err, want)
+		}
+		if err := ctrl.RestoreTransit(iface); err != nil {
+			t.Errorf("RestoreTransit(%q) without a raise error = %v, want nil", iface, err)
+		}
+	}
+	if got := heldRaises(ctrl); len(got) != 0 {
+		t.Errorf("the controller records raises %v, want none", got)
 	}
 }
 

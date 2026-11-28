@@ -49,6 +49,23 @@ type RouteController interface {
 	NATController
 }
 
+// TransitFlag is the forwarding switch of the mesh interface, which a border
+// Node of an Area raises to forward what one peer sends to another.
+// AreaForwarder drives it beside the transit rule of the policy backend.
+// NetlinkRouteController implements it on Linux; macOS and Windows have no
+// implementation, so a Node there declares no area_forwarding.
+//
+// ProbeTransit reports whether the switch of iface can be written, and
+// changes nothing. RaiseTransit makes iface forward what arrives on it and
+// remembers whether it had to change the switch for that; RestoreTransit
+// puts back only what RaiseTransit changed, so a switch another part of the
+// host raised, bridge mode among them, stays raised.
+type TransitFlag interface {
+	ProbeTransit(iface string) error   // can the switch be written; changes nothing
+	RaiseTransit(iface string) error   // forward what arrives on iface
+	RestoreTransit(iface string) error // put back what RaiseTransit changed
+}
+
 // UserAccessInterfacePrefix begins the name of every kernel interface plexd
 // creates for a wireguard user access provider, so that the interfaces a
 // killed process left behind can be found by their name.
