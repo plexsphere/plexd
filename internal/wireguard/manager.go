@@ -98,16 +98,17 @@ type Manager struct {
 	now func() time.Time
 
 	// sendProbe sends the relay liveness probe to a relayed peer's mesh IP
-	// (see checkRelay), and to a bridge of a shared subnet that answers no
-	// round-trip probe (see watchBridges). It is nil until SetRelayProbe sets
-	// it, and no probe goes out then.
+	// (see checkRelay), and to a bridge of a shared subnet or a via entry of
+	// an Area route that answers no round-trip probe (see watchBridges). It is
+	// nil until SetRelayProbe sets it, and no probe goes out then.
 	sendProbe func(meshIP netip.Addr) error
 
 	// detectAfter is the failure-detection time the last pull that carried
 	// one delivered (see SetFailureDetection), guarded by mu. It is zero while
 	// no pull carried a value, and endpoint selection then keeps the relay
-	// liveness probe's fixed windows and its own pass interval, and watches
-	// no bridge of a shared subnet.
+	// liveness probe's fixed windows and its own pass interval, watches no
+	// bridge of a shared subnet and no via entry of an Area route, and keeps
+	// each Area route on its holder.
 	detectAfter time.Duration
 
 	// probe measures the uplink: it returns the largest IPv4 packet size, in
