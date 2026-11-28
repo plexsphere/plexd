@@ -106,6 +106,16 @@ func newRouteController(logger *slog.Logger, fw policy.FirewallController) bridg
 	return bridge.NewDarwinRouteController(logger, nat)
 }
 
+// newAreaForwardingFlag returns nil on macOS: only a Linux Node forwards as
+// a border Node of an Area. macOS has one forwarding switch for the whole
+// host, and pf cannot name the interface a packet leaves through on an
+// inbound rule, so neither the switch nor the transit rule is measured here.
+// A macOS Node declares area_routes and no area_forwarding, logs nothing
+// about it, and runs no area forwarder.
+func newAreaForwardingFlag(_ bridge.RouteController) bridge.TransitFlag {
+	return nil
+}
+
 // newMeshRewriter returns nil on macOS: PFController rewrites the source of
 // user access and site-to-site traffic in pf, so no device of this process
 // needs the in-process rewriter.

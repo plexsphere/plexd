@@ -38,6 +38,7 @@ import (
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/auditfwd"
+	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/health"
 	"github.com/plexsphere/plexd/internal/integrity"
 	"github.com/plexsphere/plexd/internal/kubernetes"
@@ -1999,6 +2000,68 @@ func useWGController(t *testing.T, ctrl wireguard.WGController) {
 	old := wgController
 	t.Cleanup(func() { wgController = old })
 	wgController = func(*slog.Logger) wireguard.WGController { return ctrl }
+}
+
+// useRouteController makes runUp take routes as its route controller, which
+// the WireGuard manager routes with and bridge mode drives. A nil routes is a
+// platform without one, so the manager gets no peer router.
+func useRouteController(t *testing.T, routes bridge.RouteController) {
+	t.Helper()
+	old := routeController
+	t.Cleanup(func() { routeController = old })
+	routeController = func(*slog.Logger, policy.FirewallController) bridge.RouteController { return routes }
+}
+
+// useAreaForwardingFlag makes runUp take flag as the forwarding switch of the
+// mesh interface, whatever route controller it built. A nil flag is a
+// platform without one, as macOS and Windows are.
+func useAreaForwardingFlag(t *testing.T, flag bridge.TransitFlag) {
+	t.Helper()
+	old := areaForwardingFlag
+	t.Cleanup(func() { areaForwardingFlag = old })
+	areaForwardingFlag = func(bridge.RouteController) bridge.TransitFlag { return flag }
+}
+
+// recordingTransitFlag is a forwarding switch that touches no sysctl.
+// ProbeTransit answers probeErr, and every call is recorded as its method's
+// name and the interface it named. probeErr is set before the flag is handed
+// over and only read afterwards; mu guards calls, which the daemon's
+// goroutines append to while the test reads them.
+type recordingTransitFlag struct {
+	probeErr error
+
+	mu    sync.Mutex
+	calls []string
+}
+
+var _ bridge.TransitFlag = (*recordingTransitFlag)(nil)
+
+func (f *recordingTransitFlag) record(method, iface string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, method+" "+iface)
+}
+
+func (f *recordingTransitFlag) ProbeTransit(iface string) error {
+	f.record("ProbeTransit", iface)
+	return f.probeErr
+}
+
+func (f *recordingTransitFlag) RaiseTransit(iface string) error {
+	f.record("RaiseTransit", iface)
+	return nil
+}
+
+func (f *recordingTransitFlag) RestoreTransit(iface string) error {
+	f.record("RestoreTransit", iface)
+	return nil
+}
+
+// recorded returns the calls received so far.
+func (f *recordingTransitFlag) recorded() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }
 
 // loopbackInterface returns the loopback's name and one IPv4 address it
@@ -7169,6 +7232,13 @@ type heartbeatCapture struct {
 
 func newHeartbeatCapture(t *testing.T) (*heartbeatCapture, string) {
 	t.Helper()
+	return newHeartbeatCaptureServing(t, "")
+}
+
+// newHeartbeatCaptureServing is newHeartbeatCapture answering every state
+// pull with state, a node state in JSON, unless state is empty.
+func newHeartbeatCaptureServing(t *testing.T, state string) (*heartbeatCapture, string) {
+	t.Helper()
 	cp := &heartbeatCapture{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -7177,6 +7247,10 @@ func newHeartbeatCapture(t *testing.T) (*heartbeatCapture, string) {
 			cp.mu.Lock()
 			cp.bodies = append(cp.bodies, raw)
 			cp.mu.Unlock()
+		}
+		if state != "" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/state") {
+			_, _ = w.Write([]byte(state))
+			return
 		}
 		_, _ = w.Write([]byte("{}"))
 	}))
@@ -7205,32 +7279,115 @@ func (cp *heartbeatCapture) firstHeartbeat(t *testing.T) []byte {
 	}
 }
 
-// The heartbeat declares mesh_readdress when the node can follow a move:
-// WireGuard came up on a controller that replaces an address, and the
-// interface carries the Domain mesh CIDR. A node whose WireGuard setup failed
-// and one whose identity has no domain_mesh_cidr, so that its interface
-// carries the host /32, declare nothing and send no features key.
+const (
+	// areaForwardingOffMsg is the Info line of a Linux node whose
+	// wireguard.area_forwarding is false.
+	areaForwardingOffMsg = "area forwarding disabled by wireguard.area_forwarding"
+	// areaForwardingUnavailableMsg is the Info line of a Linux node whose
+	// forwarding switch cannot be written.
+	areaForwardingUnavailableMsg = "area forwarding unavailable, the forwarding switch of the mesh interface cannot be written"
+)
+
+// The heartbeat declares, in this order, mesh_readdress when the node can
+// follow a move (WireGuard came up on a controller that replaces an address,
+// and the interface carries the Domain mesh CIDR), area_routes when WireGuard
+// came up with a peer router, and area_forwarding when area_routes is
+// declared, wireguard.area_forwarding is not false, the platform has a
+// forwarding switch and the switch of the mesh interface can be written. An
+// Info line says why a node with a switch that declares area_routes does not
+// declare area_forwarding, and a node without a switch logs nothing. A node
+// whose WireGuard setup failed declares nothing and sends no features key. A
+// node whose identity has no domain_mesh_cidr, so that its interface carries
+// the host /32, cannot follow a move but routes Areas.
+//
+// The route controller and the forwarding switch are doubles, so the table
+// runs the same on Linux, macOS and Windows.
 func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
+	errUnwritable := errors.New("bridge: transit forwarding: open /proc/sys/net/ipv4/conf/" + readdressTestInterface + "/forwarding: read-only file system")
+	probed := []string{"ProbeTransit " + readdressTestInterface}
 	tests := []struct {
 		name       string
 		ctrl       wireguard.WGController
 		domainCIDR string
-		want       string
+		// routes is the route controller, nil for none; flag is the
+		// forwarding switch, nil for a platform without one.
+		routes bridge.RouteController
+		flag   *recordingTransitFlag
+		// wireguardYAML is appended to the wireguard block.
+		wireguardYAML string
+		// want is the features member, empty for no features key.
+		want string
+		// wantInfo is the Info line that says why area_forwarding is not
+		// declared, empty for neither, and wantInfoError its error.
+		wantInfo      string
+		wantInfoError string
+		// wantProbe is whether the switch of the mesh interface was probed.
+		wantProbe bool
 	}{
 		{
-			name:       "a controller that replaces an address and a Domain mesh CIDR",
+			name:       "a node that can do all three",
 			ctrl:       &statsWGController{},
 			domainCIDR: "100.64.0.0/10",
+			routes:     fakeBridgeKernel{},
+			flag:       &recordingTransitFlag{},
+			want:       `["mesh_readdress","area_routes","area_forwarding"]`,
+			wantProbe:  true,
+		},
+		{
+			name:          "wireguard.area_forwarding: false",
+			ctrl:          &statsWGController{},
+			domainCIDR:    "100.64.0.0/10",
+			routes:        fakeBridgeKernel{},
+			flag:          &recordingTransitFlag{},
+			wireguardYAML: "  area_forwarding: false\n",
+			want:          `["mesh_readdress","area_routes"]`,
+			wantInfo:      areaForwardingOffMsg,
+		},
+		{
+			name:       "a platform without a forwarding switch",
+			ctrl:       &statsWGController{},
+			domainCIDR: "100.64.0.0/10",
+			routes:     fakeBridgeKernel{},
+			want:       `["mesh_readdress","area_routes"]`,
+		},
+		{
+			name:          "a forwarding switch that cannot be written",
+			ctrl:          &statsWGController{},
+			domainCIDR:    "100.64.0.0/10",
+			routes:        fakeBridgeKernel{},
+			flag:          &recordingTransitFlag{probeErr: errUnwritable},
+			want:          `["mesh_readdress","area_routes"]`,
+			wantInfo:      areaForwardingUnavailableMsg,
+			wantInfoError: errUnwritable.Error(),
+			wantProbe:     true,
+		},
+		{
+			// Without area_routes there is nothing to forward for, so the
+			// switch is not probed and nothing is logged about it.
+			name:       "no peer router",
+			ctrl:       &statsWGController{},
+			domainCIDR: "100.64.0.0/10",
+			flag:       &recordingTransitFlag{},
 			want:       `["mesh_readdress"]`,
 		},
 		{
 			name:       "WireGuard setup fails",
 			ctrl:       setupRefusingReplacerWGController{},
 			domainCIDR: "100.64.0.0/10",
+			routes:     fakeBridgeKernel{},
+			flag:       &recordingTransitFlag{},
 		},
 		{
-			name: "an identity without domain_mesh_cidr",
-			ctrl: &statsWGController{},
+			// The host /32 fallback declared nothing before #220. It routes
+			// Areas, because its address routes no other address into the
+			// mesh interface, so it now declares area_routes, and with a
+			// writable switch area_forwarding.
+			name:      "an identity without domain_mesh_cidr",
+			ctrl:      &statsWGController{},
+			routes:    fakeBridgeKernel{},
+			flag:      &recordingTransitFlag{},
+			want:      `["area_routes","area_forwarding"]`,
+			wantProbe: true,
 		},
 	}
 	for _, tt := range tests {
@@ -7241,9 +7398,18 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 
 			cp, apiBase := newHeartbeatCapture(t)
 			useWGController(t, tt.ctrl)
+			useRouteController(t, tt.routes)
+			// A nil *recordingTransitFlag must reach runUp as an untyped
+			// nil, the platform without a switch.
+			var flag bridge.TransitFlag
+			if tt.flag != nil {
+				flag = tt.flag
+			}
+			useAreaForwardingFlag(t, flag)
+			logs := useRecordingDaemonLog(t)
 			dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t)+
 				"heartbeat:\n  interval: 1s\n"+
-				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n")
+				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n"+tt.wireguardYAML)
 			err := registration.SaveIdentity(dataDir, &registration.NodeIdentity{
 				NodeID:           upResumedNodeID,
 				MeshIP:           startMeshIP,
@@ -7271,6 +7437,126 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 				t.Errorf("heartbeat carries features %s, want no features key (body: %s)", got, body)
 			case tt.want != "" && string(got) != tt.want:
 				t.Errorf("heartbeat features = %s, want %s (body: %s)", got, tt.want, body)
+			}
+
+			// The features are computed before the heartbeat starts, so
+			// both lines are logged, or not, by the time it arrives.
+			for _, msg := range []string{areaForwardingOffMsg, areaForwardingUnavailableMsg} {
+				want := 0
+				if msg == tt.wantInfo {
+					want = 1
+				}
+				if n := logs.count(slog.LevelInfo, msg); n != want {
+					t.Errorf("Info %q logged %d times, want %d", msg, n, want)
+				}
+			}
+			if tt.wantInfoError != "" {
+				if attrs := logs.attrsOf(slog.LevelInfo, tt.wantInfo); attrs["error"] != tt.wantInfoError {
+					t.Errorf("Info %q attrs = %v, want error %q", tt.wantInfo, attrs, tt.wantInfoError)
+				}
+			}
+			if tt.flag != nil {
+				// The pulls carry no area block, so the forwarder makes no
+				// call while the daemon runs; only the probe can be here.
+				var want []string
+				if tt.wantProbe {
+					want = probed
+				}
+				if got := tt.flag.recorded(); !reflect.DeepEqual(got, want) {
+					t.Errorf("forwarding switch calls = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// The area forwarder follows the area block of the pull and the drain: a
+// node with a forwarding switch that declared area_forwarding raises the
+// switch of the configured mesh interface for a pull that makes it a border
+// Node, and the drain puts the switch back. A node whose
+// wireguard.area_forwarding is false raises nothing for the same pull and
+// warns that the control plane asked for a border Node it did not declare.
+// The switch is a double, so the test runs the same on every platform.
+func TestRunUp_AreaForwarderFollowsThePull(t *testing.T) {
+	const areaID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+	state := `{"area":{"id":"` + areaID + `","border":true,"routes":[]}}`
+	tests := []struct {
+		name          string
+		wireguardYAML string
+		// wantRunning are the switch calls once the pull was applied, and
+		// wantDrained the calls after the drain.
+		wantRunning []string
+		wantDrained []string
+		wantEnabled bool
+	}{
+		{
+			name: "declared",
+			wantRunning: []string{
+				"ProbeTransit " + readdressTestInterface,
+				"RaiseTransit " + readdressTestInterface,
+			},
+			wantDrained: []string{
+				"ProbeTransit " + readdressTestInterface,
+				"RaiseTransit " + readdressTestInterface,
+				"RestoreTransit " + readdressTestInterface,
+			},
+			wantEnabled: true,
+		},
+		{
+			// A node that applies Areas and is no acting border Node puts
+			// the switch back, which changes nothing on a switch it never
+			// raised, and drops what passes between its peers. The drain
+			// puts it back once more.
+			name:          "wireguard.area_forwarding: false",
+			wireguardYAML: "  area_forwarding: false\n",
+			wantRunning:   []string{"RestoreTransit " + readdressTestInterface},
+			wantDrained: []string{
+				"RestoreTransit " + readdressTestInterface,
+				"RestoreTransit " + readdressTestInterface,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Outside a cluster no PlexdHook list runs; an ambient
+			// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
+			t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+			_, apiBase := newHeartbeatCaptureServing(t, state)
+			useWGController(t, &statsWGController{})
+			useRouteController(t, fakeBridgeKernel{})
+			flag := &recordingTransitFlag{}
+			useAreaForwardingFlag(t, flag)
+			logs := useRecordingDaemonLog(t)
+			dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t)+
+				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n"+tt.wireguardYAML)
+			seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
+
+			shutdown := startRunUp(t)
+			waitUntil(t, "the first pull's area block to reach the forwarder", func() bool {
+				return len(flag.recorded()) >= len(tt.wantRunning)
+			})
+			if got := flag.recorded(); !reflect.DeepEqual(got, tt.wantRunning) {
+				t.Errorf("forwarding switch calls while running = %q, want %q", got, tt.wantRunning)
+			}
+			shutdown()
+
+			if got := flag.recorded(); !reflect.DeepEqual(got, tt.wantDrained) {
+				t.Errorf("forwarding switch calls after the drain = %q, want %q", got, tt.wantDrained)
+			}
+			enabled := logs.attrsOf(slog.LevelInfo, "area forwarding enabled")
+			switch {
+			case tt.wantEnabled && (enabled["interface"] != readdressTestInterface || enabled["area_id"] != areaID):
+				t.Errorf("Info %q attrs = %v, want interface %s and area_id %s", "area forwarding enabled", enabled, readdressTestInterface, areaID)
+			case !tt.wantEnabled && enabled != nil:
+				t.Errorf("Info %q logged with %v, want none", "area forwarding enabled", enabled)
+			}
+			wantWarn := 0
+			if !tt.wantEnabled {
+				wantWarn = 1
+			}
+			if n := logs.count(slog.LevelWarn, "area forwarding requested but not declared"); n != wantWarn {
+				t.Errorf("Warn %q logged %d times, want %d", "area forwarding requested but not declared", n, wantWarn)
 			}
 		})
 	}
@@ -7331,6 +7617,24 @@ func TestMeshDNSRevertAtStart_PerPlatform(t *testing.T) {
 func TestForwardingKnobIsShared_PerPlatform(t *testing.T) {
 	if want := runtime.GOOS == "darwin"; forwardingKnobIsShared != want {
 		t.Errorf("forwardingKnobIsShared = %t on %s, want %t", forwardingKnobIsShared, runtime.GOOS, want)
+	}
+}
+
+// Only Linux forwards as a border Node of an Area: its route controller is
+// the forwarding switch, and every other platform's yields none. No route
+// controller yields none anywhere.
+func TestNewAreaForwardingFlag_PerPlatform(t *testing.T) {
+	routes := newRouteController(discardLogger(), nil)
+	got := newAreaForwardingFlag(routes)
+	if runtime.GOOS == "linux" {
+		if got == nil || any(got) != any(routes) {
+			t.Errorf("newAreaForwardingFlag(%T) = %#v on linux, want the route controller itself", routes, got)
+		}
+	} else if got != nil {
+		t.Errorf("newAreaForwardingFlag(%T) = %#v on %s, want nil", routes, got, runtime.GOOS)
+	}
+	if got := newAreaForwardingFlag(nil); got != nil {
+		t.Errorf("newAreaForwardingFlag(nil) = %#v, want nil", got)
 	}
 }
 

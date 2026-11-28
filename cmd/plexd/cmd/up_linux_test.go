@@ -149,6 +149,27 @@ func TestNewMeshSourceRewriter_Linux(t *testing.T) {
 	}
 }
 
+// TestNewAreaForwardingFlag_Linux pins that the netlink route controller is
+// the forwarding switch of a border Node on Linux, and that any other route
+// controller, a nil one included, yields an untyped nil, which declares no
+// area_forwarding and builds no area forwarder.
+func TestNewAreaForwardingFlag_Linux(t *testing.T) {
+	routes := newRouteController(discardLogger(), nil)
+	if got, ok := newAreaForwardingFlag(routes).(*bridge.NetlinkRouteController); !ok || got != routes {
+		t.Errorf("newAreaForwardingFlag(routes) = %T %p, want the route controller %p itself", got, got, routes)
+	}
+	if got := newAreaForwardingFlag(nil); got != nil {
+		t.Errorf("newAreaForwardingFlag(nil) = %#v, want nil", got)
+	}
+	var typedNil *bridge.NetlinkRouteController
+	if got := newAreaForwardingFlag(typedNil); got != nil {
+		t.Errorf("newAreaForwardingFlag(typed nil) = %#v, want an untyped nil", got)
+	}
+	if got := newAreaForwardingFlag(fakeBridgeKernel{}); got != nil {
+		t.Errorf("newAreaForwardingFlag(another route controller) = %#v, want nil", got)
+	}
+}
+
 // TestNewTunnelProviders_Linux pins the two providers a Linux bridge serves
 // ipsec and openvpn tunnels with.
 func TestNewTunnelProviders_Linux(t *testing.T) {

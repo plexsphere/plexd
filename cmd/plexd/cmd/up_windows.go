@@ -106,6 +106,15 @@ func newRouteController(logger *slog.Logger, fw policy.FirewallController) bridg
 	return bridge.NewWindowsRouteController(logger, nat)
 }
 
+// newAreaForwardingFlag returns nil on Windows: only a Linux Node forwards
+// as a border Node of an Area, and nobody has measured whether Windows
+// forwards a packet back out of the Wintun adapter it arrived on. A Windows
+// Node declares area_routes and no area_forwarding, logs nothing about it,
+// and runs no area forwarder.
+func newAreaForwardingFlag(_ bridge.RouteController) bridge.TransitFlag {
+	return nil
+}
+
 // The in-process rewriter stands in for the kernel rewrites of Linux and
 // macOS, and the WFP controller exempts a tunnel's adapter from the bridge
 // NAT. internal/wireguard and internal/policy do not import internal/bridge,
