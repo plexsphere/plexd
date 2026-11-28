@@ -40,6 +40,12 @@ type Manager struct {
 	// Guarded by mu.
 	shared map[string]*sharedSubnet
 
+	// area is the Area routes of the last pull, keyed by area_id, and
+	// areaPrefix the prefixes of those routes, canonical CIDR to area_id (see
+	// setAreaRoutes). Guarded by mu.
+	area       map[string]*areaRoute
+	areaPrefix map[string]string
+
 	// meshPrefix is the prefix the interface address carries, masked: the
 	// Domain mesh CIDR, or the mesh IP's host /32 when the identity has no
 	// usable CIDR. It is zero until Setup succeeds, and Readdress does not
@@ -155,6 +161,8 @@ func NewManager(ctrl WGController, cfg Config, logger *slog.Logger) *Manager {
 		peers:         NewPeerIndex(),
 		dial:          make(map[string]*dialState),
 		shared:        make(map[string]*sharedSubnet),
+		area:          make(map[string]*areaRoute),
+		areaPrefix:    make(map[string]string),
 		localPrefixes: func() ([]netip.Prefix, error) { return nil, nil },
 		now:           time.Now,
 		rttAddr:       rttProbeAddr,
@@ -496,18 +504,19 @@ func (m *Manager) Teardown() error {
 }
 
 // syncPeerRoutes brings the routes on the mesh interface in line with the
-// routed subnets of the peers the manager last wrote, the peers of dial: it
-// removes the route of every programmed subnet no such peer lists any more,
-// then adds one for every listed subnet that has none, each through
-// OSInterfaceName, in subnet order. A subnet two peers list is routed once
-// and keeps its route until the last of them drops it. A shared subnet is the
-// routed subnet of one peer at a time, its holder (see setSharedSubnets), so
-// the union, and with it the routes, do not change when the subnet moves
-// from one bridge to another. A move of endpoint selection's bridge watch
-// (see moveSharedSubnet) makes no route call: it changes the union only when
-// a failed handler run left the old holder's record without the subnet, and
-// the handler's next run, which the reconciler makes because the run failed,
-// routes it.
+// routed subnets of the peers the manager last wrote, the peers of dial, less
+// the subnets inside the mesh prefix (see wantedPeerRoutes): it removes the
+// route of every programmed subnet no such peer lists any more, then adds one
+// for every listed subnet that has none, each through OSInterfaceName, in
+// subnet order. A subnet two peers list is routed once and keeps its route
+// until the last of them drops it. A shared subnet is the routed subnet of
+// one peer at a time, its holder (see setSharedSubnets), and so is the prefix
+// of an Area route (see setAreaRoutes), so the union, and with it the routes,
+// do not change when the subnet moves from one peer to another. A move of
+// endpoint selection's bridge watch (see moveSharedSubnet) makes no route
+// call: it changes the union only when a failed handler run left the old
+// holder's record without the subnet, and the handler's next run, which the
+// reconciler makes because the run failed, routes it.
 //
 // A call that fails is logged at Error and leaves that subnet's state as it
 // was, so the next run tries it again; the failures are returned joined, so
@@ -571,13 +580,27 @@ func (m *Manager) syncPeerRoutes() error {
 }
 
 // wantedPeerRoutes returns the union of the routed subnets of the peers the
-// manager last wrote.
+// manager last wrote, less every subnet the mesh prefix contains, while the
+// prefix is valid: the interface address already routes the whole mesh into
+// the mesh interface (see interfaceAddress). Only a prefix of an Area route
+// can lie there, the host prefix of a node of another Area or the address
+// range of another Area, because no routed or shared subnet overlaps the mesh
+// (see checkRoutedSubnet). An Area route of a Domain without Area ranges
+// carries one host prefix per node of the other Area, which would otherwise
+// add one route per node. A site subnet of an Area route lies outside the
+// mesh and is routed like a routed subnet. An entry that does not parse is
+// kept.
 func (m *Manager) wantedPeerRoutes() map[string]struct{} {
+	mesh := m.meshPrefix
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	wanted := make(map[string]struct{})
 	for _, st := range m.dial {
 		for _, subnet := range st.peer.RoutedSubnets {
+			if p, err := netip.ParsePrefix(subnet); err == nil && mesh.IsValid() &&
+				mesh.Bits() <= p.Bits() && mesh.Contains(p.Addr()) {
+				continue
+			}
 			wanted[subnet] = struct{}{}
 		}
 	}

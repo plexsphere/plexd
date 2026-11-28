@@ -105,20 +105,25 @@ type EdgePSKLookup interface {
 // order dialOrder builds, the relays that end it as Fallbacks, and the edge
 // PSK psks holds for the peer's current public key. A nil psks programs no
 // PSK.
-// Order: removes first, then the pull's shared subnets, then updates, then
-// adds, then the shared subnet writes, then the peer routes. The shared
-// subnets step (see Manager.setSharedSubnets) takes the shared_subnets block
-// and picks each subnet's holder before the updates and adds convert a peer,
-// so every peer written carries the shared subnets it holds and none it does
-// not. A pull can change a holder without changing either peer entry, so the
-// shared subnet writes (see Manager.syncSharedSubnets) then write every peer
-// on the device whose routed subnets the holders changed. They leave out a
-// peer whose update or add failed in the run: a failed write leaves the peer
-// as it was, and the next run applies the whole entry. A nil desired skips
-// both steps, and the manager keeps the shared subnets it holds. The handler
-// ends with syncPeerRoutes, which routes the routed subnets of the peers now
-// on the device through the mesh interface and removes the routes no peer
-// lists any more.
+// Order: removes first, then the pull's shared subnets, then its Area
+// routes, then updates, then adds, then the shared subnet writes, then the
+// peer routes. The shared subnets step (see Manager.setSharedSubnets) takes
+// the shared_subnets block and picks each subnet's holder, and the Area
+// routes step (see Manager.setAreaRoutes) takes the area block and picks the
+// holder of each route, which reads the accepted shared subnets. Both run
+// before the updates and adds convert a peer, so every peer written carries
+// the shared subnets and the Area prefixes it holds and none it does not. A
+// pull can change a holder without changing either peer entry, so the shared
+// subnet writes (see Manager.syncSharedSubnets) then write every peer on the
+// device whose routed subnets the holders changed, Area prefixes included.
+// They leave out a peer whose update or add failed in the run: a failed write
+// leaves the peer as it was, and the next run applies the whole entry. A nil
+// desired skips the three steps, and the manager keeps the shared subnets and
+// the Area routes it holds; a desired whose area is nil releases every Area
+// route. The handler ends with syncPeerRoutes, which routes the routed
+// subnets of the peers now on the device through the mesh interface, except
+// those inside the mesh prefix, and removes the routes no peer lists any
+// more.
 // Individual failures are logged and collected; an aggregated error is returned.
 //
 // The host's interface prefixes and the mesh prefix are read once per call.
@@ -161,7 +166,12 @@ func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandl
 			mgr.setSharedSubnets(desired.SharedSubnets, desired.Peers, mesh, local)
 		}
 
-		// 3. Update peers.
+		// 3. Take the pull's Area routes and pick their holders.
+		if desired != nil {
+			mgr.setAreaRoutes(desired.Area, desired.Peers, mesh, local)
+		}
+
+		// 4. Update peers.
 		for _, peer := range diff.PeersToUpdate {
 			p, err := mgr.snapshotPeer(peer, psks, local, mesh)
 			if err != nil {
@@ -185,7 +195,7 @@ func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandl
 			}
 		}
 
-		// 4. Add peers.
+		// 5. Add peers.
 		for _, peer := range diff.PeersToAdd {
 			p, err := mgr.snapshotPeer(peer, psks, local, mesh)
 			if err != nil {
@@ -209,7 +219,7 @@ func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandl
 			}
 		}
 
-		// 5. Write the peers whose routed subnets the holders changed, but
+		// 6. Write the peers whose routed subnets the holders changed, but
 		// not one whose update or add failed above.
 		if desired != nil {
 			peers := slices.DeleteFunc(slices.Clone(desired.Peers), func(p api.SnapshotPeer) bool {
@@ -221,7 +231,7 @@ func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandl
 			}
 		}
 
-		// 6. Route the peers' routed subnets through the mesh interface.
+		// 7. Route the peers' routed subnets through the mesh interface.
 		if err := mgr.syncPeerRoutes(); err != nil {
 			errs = append(errs, err)
 		}
@@ -233,8 +243,9 @@ func ReconcileHandler(mgr *Manager, psks EdgePSKLookup) reconcile.ReconcileHandl
 // snapshotPeer converts a snapshot peer with its dial order, the PSK psks
 // holds for it and the routed subnets routedSubnets gives it: the subnets of
 // its routed_subnets usableRoutedSubnets accepts that are no shared subnet,
-// followed by the shared subnets it holds. It logs a direct endpoint,
-// candidates and routed subnets it had to refuse.
+// followed by the shared subnets it holds and then by the prefixes of the
+// Area routes it holds. It logs a direct endpoint, candidates and routed
+// subnets it had to refuse.
 func (m *Manager) snapshotPeer(p api.SnapshotPeer, psks EdgePSKLookup, local []netip.Prefix, mesh netip.Prefix) (api.Peer, error) {
 	var psk []byte
 	if psks != nil {
@@ -291,7 +302,8 @@ func (m *Manager) snapshotPeer(p api.SnapshotPeer, psks EdgePSKLookup, local []n
 // into a /32 prefix, silently authorizing a huge range through the tunnel. For
 // the same reason routed must come from Manager.routedSubnets, whose every
 // entry passed the rules of usableRoutedSubnets, which refuse a subnet that
-// would widen the range past the networks behind the peer.
+// would widen the range past the networks behind the peer, or, for the
+// prefix of an Area route the peer holds, those of checkAreaPrefix.
 func peerFromSnapshot(p api.SnapshotPeer, order, fallbacks []string, psk []byte, routed []string) (api.Peer, error) {
 	addr, err := netip.ParseAddr(p.MeshIP)
 	if err != nil || !addr.Is4() {
@@ -338,6 +350,8 @@ func peerAllowedIPs(addr netip.Addr, routed []string) []string {
 // Warn "wireguard: routed subnet not programmed" logs them. setSharedSubnets
 // gives them for a shared subnet it skips, as the Warn "wireguard: shared
 // subnet not programmed" logs them, beside routedSubnetNoBridge.
+// checkAreaPrefix gives invalid, inside_local_network and duplicate for a
+// prefix of an Area route, and setAreaRoutes gives duplicate for a route.
 const (
 	// routedSubnetInvalid: the entry is no IPv4 prefix, or has host bits set.
 	routedSubnetInvalid = "invalid"

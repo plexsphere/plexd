@@ -226,11 +226,15 @@ func (m *Manager) sharedHeldLocked() map[string][]string {
 // routedSubnets returns the routed subnets the device carries for p, its
 // effective list: the entries of p.RoutedSubnets that are no shared subnet,
 // as usableRoutedSubnets accepts them and in their order, followed by the
-// shared subnets whose holder p is, sorted by address and then by prefix
-// length. skipped is what usableRoutedSubnets refused. An entry is compared
-// with the shared subnets parsed and in canonical form; one that does not
-// parse goes on to usableRoutedSubnets, which skips it as invalid. routed is
-// nil when it is empty. It reads the shared subnets under m.mu.
+// shared subnets whose holder p is, and then by the prefixes of the Area
+// routes whose holder p is, each of the two groups sorted by address and
+// then by prefix length. skipped is what usableRoutedSubnets refused. An
+// entry is compared with the shared subnets parsed and in canonical form; one
+// that does not parse goes on to usableRoutedSubnets, which skips it as
+// invalid. No entry equals an Area prefix: checkAreaPrefix refuses a prefix
+// that equals an entry of a peer's routed_subnets as a duplicate. routed is
+// nil when it is empty. It reads the shared subnets and the Area routes under
+// m.mu.
 func (m *Manager) routedSubnets(p api.SnapshotPeer, mesh netip.Prefix, local []netip.Prefix) (routed []string, skipped []skippedSubnet) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -238,7 +242,13 @@ func (m *Manager) routedSubnets(p api.SnapshotPeer, mesh netip.Prefix, local []n
 }
 
 // routedSubnetsLocked is routedSubnets for a caller that holds m.mu, with
-// held as sharedHeldLocked returns it.
+// held as sharedHeldLocked returns it. It reads the Area prefixes p holds
+// through areaHeldLocked.
+//
+// DECISION: an Area prefix is carried in api.Peer.RoutedSubnets of the peer
+// that holds it, behind the shared subnets. Every device write, the two-round
+// write of syncSharedSubnets and the route sync already work on that list. A
+// second list per peer would duplicate all three.
 func (m *Manager) routedSubnetsLocked(p api.SnapshotPeer, held map[string][]string, mesh netip.Prefix, local []netip.Prefix) (routed []string, skipped []skippedSubnet) {
 	var own []string
 	for _, subnet := range p.RoutedSubnets {
@@ -250,18 +260,22 @@ func (m *Manager) routedSubnetsLocked(p api.SnapshotPeer, held map[string][]stri
 		own = append(own, subnet)
 	}
 	routed, skipped = usableRoutedSubnets(own, mesh, local)
-	return append(routed, held[p.NodeID]...), skipped
+	routed = append(routed, held[p.NodeID]...)
+	return append(routed, m.areaHeldLocked(p.NodeID)...), skipped
 }
 
-// syncSharedSubnets writes the peers whose routed subnets the shared subnets'
-// holders changed, for a pull whose peers are peers. A pull can move a
-// subnet without changing either peer entry, and then neither the update nor
-// the add of the reconcile handler writes them.
+// syncSharedSubnets writes the peers whose routed subnets the holders of the
+// shared subnets and of the Area routes changed, for a pull whose peers are
+// peers. A pull can move a subnet without changing either peer entry, and
+// then neither the update nor the add of the reconcile handler writes them.
+// The step treats a prefix of an Area route exactly as it treats a shared
+// subnet, with the route's holder as the prefix's holder; "a held subnet"
+// below is either.
 //
 // Each peer m tracks gets a target list. For a peer of peers last written
 // with the pull's public key it is the effective list (see routedSubnets).
 // Any other tracked peer only loses subnets: its target is the list it was
-// last written with, less the shared subnets another peer holds. Such a peer
+// last written with, less the held subnets another peer holds. Such a peer
 // is one the pull no longer lists and whose removal failed, one whose key
 // rotation failed, so that its device peer belongs to the old key, or one
 // whose update or add failed in the run, which the handler leaves out of
@@ -270,16 +284,16 @@ func (m *Manager) routedSubnetsLocked(p api.SnapshotPeer, held map[string][]stri
 // The step writes in two rounds, each in node ID order, and holds mu for
 // both, so no move of endpoint selection runs in between:
 //  1. A peer of peers whose target holds a subnet its record lacks, or that
-//     holds a shared subnet another tracked peer was last written with, is
+//     holds a held subnet another tracked peer was last written with, is
 //     written with its target and with every subnet its record lists that
 //     the target drops. The second case repairs a race: snapshotPeer reads
 //     the holders before UpdatePeer takes mu, so a move in between writes
 //     the old holder back with the subnet, and the device gives an equal
 //     prefix to the peer written last. In steady state only the holder
-//     carries a shared subnet, and the second case writes nothing.
+//     carries a held subnet, and the second case writes nothing.
 //  2. Every peer whose record differs from its target is then written with
 //     its target and with each subnet the target drops that has not landed
-//     yet: a shared subnet whose holder is untracked or was not written with
+//     yet: a held subnet whose holder is untracked or was not written with
 //     it, or another subnet the target of an other peer holds while that
 //     peer's record lacks it. The device takes a subnet off a peer when
 //     another peer is written with it, so a peer gives a subnet up only once
@@ -314,18 +328,18 @@ func (m *Manager) syncSharedSubnets(peers []api.SnapshotPeer, mesh netip.Prefix,
 			continue
 		}
 		target[id] = slices.DeleteFunc(slices.Clone(st.peer.RoutedSubnets), func(subnet string) bool {
-			s, shared := m.shared[subnet]
-			return shared && s.holder != id
+			holder, carried := m.carrierLocked(subnet)
+			return carried && holder != id
 		})
 	}
 
 	// landed reports whether subnet, which id's target drops, is where it
-	// goes next: on the record of its holder for a shared subnet, and
+	// goes next: on the record of its holder for a held subnet, and
 	// otherwise on the record of every other peer whose target holds it.
 	landed := func(id, subnet string) bool {
-		if s, shared := m.shared[subnet]; shared {
-			hst, tracked := m.dial[s.holder]
-			return s.holder != id && tracked && slices.Contains(hst.peer.RoutedSubnets, subnet)
+		if holder, carried := m.carrierLocked(subnet); carried {
+			hst, tracked := m.dial[holder]
+			return holder != id && tracked && slices.Contains(hst.peer.RoutedSubnets, subnet)
 		}
 		for _, other := range ids {
 			if other != id && slices.Contains(target[other], subnet) && !slices.Contains(m.dial[other].peer.RoutedSubnets, subnet) {
@@ -358,7 +372,7 @@ func (m *Manager) syncSharedSubnets(peers []api.SnapshotPeer, mesh netip.Prefix,
 		}
 		record := m.dial[id].peer.RoutedSubnets
 		gains := slices.ContainsFunc(target[id], func(subnet string) bool { return !slices.Contains(record, subnet) })
-		if !gains && !m.listedElsewhereLocked(id, held[id]) {
+		if !gains && !m.listedElsewhereLocked(id, held[id]) && !m.listedElsewhereLocked(id, m.areaHeldLocked(id)) {
 			continue
 		}
 		routed := slices.Clone(target[id])
@@ -651,10 +665,11 @@ func (m *Manager) stimulateBridge(nodeID string, st *dialState, proven bool, ech
 
 // moveSharedSubnet moves subnet, a shared subnet whose holder is from, to the
 // bridge to, which has a dial state. It first writes to with the subnet added
-// to the routed subnets it was last written with: the entries that are no
-// shared subnet stay first and in their order, and the shared ones follow
-// with subnet among them, sorted by address and then by prefix length. That
-// write moves the prefix on the device off whichever peer had it. It then
+// to the routed subnets it was last written with (see withHeldLocked): the
+// entries that are no shared subnet and no Area prefix stay first and in
+// their order, the shared ones follow with subnet among them, sorted by
+// address and then by prefix length, and the Area prefixes end the list.
+// That write moves the prefix on the device off whichever peer had it. It then
 // writes from, and any other peer m tracks whose record still lists subnet,
 // without it and otherwise as recorded. Each write is the one
 // writeRoutedSubnets makes. A move adds and removes this one subnet: a shared
@@ -676,7 +691,7 @@ func (m *Manager) moveSharedSubnet(subnet, from, to string, now time.Time) error
 	s := m.shared[subnet]
 	target := m.dial[to]
 
-	if err := m.writeRoutedSubnets(target, m.withSharedLocked(target.peer.RoutedSubnets, subnet)); err != nil {
+	if err := m.writeRoutedSubnets(target, m.withHeldLocked(target.peer.RoutedSubnets, subnet)); err != nil {
 		m.logMoveFailed(subnet, from, to, err)
 		return fmt.Errorf("wireguard: move shared subnet %s to peer %s: %w", subnet, to, err)
 	}
@@ -700,29 +715,43 @@ func (m *Manager) moveSharedSubnet(subnet, from, to string, now time.Time) error
 	return nil
 }
 
-// withSharedLocked returns routed, a peer's routed subnets as last written,
-// with subnet, a shared subnet, added: the entries that are no shared subnet
-// first and in their order, then the shared ones and subnet, sorted by
-// address and then by prefix length (see comparePrefixes). An entry is
-// compared with the shared subnets parsed and in canonical form, as
-// routedSubnetsLocked compares it. Callers hold m.mu.
-func (m *Manager) withSharedLocked(routed []string, subnet string) []string {
-	var own []string
-	shared := []netip.Prefix{netip.MustParsePrefix(subnet)}
-	for _, r := range routed {
-		if r == subnet {
-			continue
-		}
+// withHeldLocked returns routed, a peer's routed subnets as last written,
+// with add, shared subnets or prefixes of Area routes m holds, added, in the
+// order routedSubnets gives: the entries that are neither a shared subnet
+// nor an Area prefix first and in their order, then the shared subnets, then
+// the Area prefixes, each of the two groups sorted by address and then by
+// prefix length (see comparePrefixes). An entry is compared with the shared
+// subnets and the Area prefixes parsed and in canonical form, as
+// routedSubnetsLocked compares it, and an entry of add that routed already
+// lists is listed once. Callers hold m.mu.
+func (m *Manager) withHeldLocked(routed []string, add ...string) []string {
+	var (
+		own          []string
+		shared, area []netip.Prefix
+	)
+	seen := make(map[netip.Prefix]struct{}, len(routed)+len(add))
+	for _, r := range slices.Concat(routed, add) {
 		if prefix, err := netip.ParsePrefix(r); err == nil {
-			if _, ok := m.shared[prefix.String()]; ok {
-				shared = append(shared, prefix)
+			_, isShared := m.shared[prefix.String()]
+			_, isArea := m.areaPrefix[prefix.String()]
+			if isShared || isArea {
+				if _, dup := seen[prefix]; dup {
+					continue
+				}
+				seen[prefix] = struct{}{}
+				if isShared {
+					shared = append(shared, prefix)
+				} else {
+					area = append(area, prefix)
+				}
 				continue
 			}
 		}
 		own = append(own, r)
 	}
 	slices.SortFunc(shared, comparePrefixes)
-	for _, p := range shared {
+	slices.SortFunc(area, comparePrefixes)
+	for _, p := range slices.Concat(shared, area) {
 		own = append(own, p.String())
 	}
 	return own
