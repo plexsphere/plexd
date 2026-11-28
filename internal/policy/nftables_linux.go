@@ -3,10 +3,12 @@
 package policy
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/google/nftables/userdata"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -80,6 +83,10 @@ const nflogGroup uint16 = 28772
 // packet of each connection it admits to NFLOG group nflogGroup. The
 // controller reads that group and hands each record to the sink SetConnSink
 // set.
+//
+// An interface SetTransit gave a transit mode gets a rule ahead of the
+// others in the forward and output chains, which decides what arrives on it
+// and leaves through it (chainRuleExprs).
 type NftablesController struct {
 	logger *slog.Logger
 
@@ -91,13 +98,16 @@ type NftablesController struct {
 	// batch. It is writeChains, which tests replace.
 	write func(chain string, lists [3][]chainEntry) error
 
-	mu     sync.Mutex // guards sink, reader and listOnly
+	mu     sync.Mutex // guards sink, reader, listOnly and transit
 	sink   ConnSink
 	reader *nflogReader
 	// listOnly is set once the kernel refused a ruleset with sets and took
 	// it as a list. Every later apply writes the list until the process
 	// ends.
 	listOnly bool
+	// transit holds the transit mode of every interface SetTransit gave
+	// one other than TransitUnset.
+	transit map[string]TransitMode
 }
 
 // ruleSetsUnavailable is the Warn line ApplyRules logs when the kernel
@@ -105,8 +115,9 @@ type NftablesController struct {
 const ruleSetsUnavailable = "policy rule sets unavailable, rules are installed as a list"
 
 var (
-	_ ConnReporter = (*NftablesController)(nil)
-	_ DropCounter  = (*NftablesController)(nil)
+	_ ConnReporter      = (*NftablesController)(nil)
+	_ DropCounter       = (*NftablesController)(nil)
+	_ TransitController = (*NftablesController)(nil)
 )
 
 // NewNftablesController returns a new NftablesController.
@@ -114,6 +125,24 @@ func NewNftablesController(logger *slog.Logger) *NftablesController {
 	c := &NftablesController{logger: logger, openLog: openNflog}
 	c.write = c.writeChains
 	return c
+}
+
+// SetTransit records mode as the transit mode of iface, which every later
+// ApplyRules renders into the forward and output lists (chainRuleExprs). It
+// implements TransitController. TransitUnset forgets iface, so its lists are
+// those of a plexd before Areas again. The chains in the kernel change only
+// with the next ApplyRules.
+func (c *NftablesController) SetTransit(iface string, mode TransitMode) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if mode == TransitUnset {
+		delete(c.transit, iface)
+		return
+	}
+	if c.transit == nil {
+		c.transit = make(map[string]TransitMode)
+	}
+	c.transit[iface] = mode
 }
 
 // SetConnSink sets the sink the NFLOG reader hands the connections of logged
@@ -342,11 +371,16 @@ func (c *NftablesController) EnsureChain(chain string) error {
 // leaves through. When every rule names an interface, each list opens with a
 // guard that accepts a packet on any interface no rule names (guardExprs),
 // so traffic outside the policy's interfaces passes one rule instead of all
-// of them. Each list goes on with the connection tracking rules of every
-// interface the rules name. The input list follows them with that
-// interface's round-trip probe rule, and the output list with its
-// foreign-source rule, relay probe rule and round-trip probe rule; the
-// forward list adds none, so nothing the node forwards passes an exemption.
+// of them. Behind the guard the forward and output lists hold the transit
+// rules of the modes SetTransit set, which ApplyRules reads once per call:
+// the accept or the drop of what arrives on an interface and leaves through
+// it in the forward list, and the drop of the ICMP redirects the node sends
+// for what it forwards in the output list. Each list goes on with the
+// connection tracking rules of every interface the rules name. The input
+// list follows them with that interface's round-trip probe rule, and the
+// output list with its foreign-source rule, relay probe rule and round-trip
+// probe rule; the forward list adds none, so nothing the node forwards
+// passes an exemption.
 // Then each list holds the rules in the order given (segmentRules): a rule
 // with a LogTag, a deny and a rule without an address as an nftables rule
 // with its match expressions and verdict, behind its log rule when it
@@ -410,6 +444,9 @@ func (c *NftablesController) EnsureChain(chain string) error {
 // Linux 5.6, and what an older kernel answers was not measured.
 func (c *NftablesController) ApplyRules(chain string, rules []FirewallRule) error {
 	rules = c.prepareLogging(rules)
+	// transit is a copy of the modes SetTransit set, taken below, so both
+	// builds of one call render the same modes.
+	var transit map[string]TransitMode
 	// build returns the three lists and whether they hold a set.
 	build := func(sets bool) (lists [3][]chainEntry, held bool, err error) {
 		segments, err := segmentRules(rules, sets)
@@ -417,7 +454,7 @@ func (c *NftablesController) ApplyRules(chain string, rules []FirewallRule) erro
 			return lists, false, err
 		}
 		for i, hook := range []chainHook{hookInput, hookForward, hookOutput} {
-			if lists[i], err = chainRuleExprs(segments, hook); err != nil {
+			if lists[i], err = chainRuleExprs(segments, hook, transit); err != nil {
 				return lists, false, err
 			}
 		}
@@ -426,6 +463,7 @@ func (c *NftablesController) ApplyRules(chain string, rules []FirewallRule) erro
 
 	c.mu.Lock()
 	sets := !c.listOnly
+	transit = maps.Clone(c.transit)
 	c.mu.Unlock()
 	lists, held, err := build(sets)
 	if err != nil {
@@ -552,11 +590,14 @@ func (c *NftablesController) DeleteChain(chain string) error {
 }
 
 // DropCounts returns the packets and bytes the drop rules in the three base
-// chains of the named chain dropped. It implements DropCounter. buildRuleExprs
-// ends every rule it builds in a counter and a verdict, the guard ends in
-// accept without a counter, the set rules end in a counter and accept, and
-// the default deny is the only rule the engine gives a drop verdict, so the
-// sum is what the default deny dropped. The counters restart when ApplyRules
+// chains of the named chain dropped, the transit rules left out. It
+// implements DropCounter. buildRuleExprs ends every rule it builds in a
+// counter and a verdict, the guard ends in accept without a counter, the set
+// rules end in a counter and accept, the default deny is the only rule the
+// engine gives a drop verdict, and the two transit rules that drop, the
+// transit drop of TransitBlock and the redirect drop of TransitForward,
+// carry transitComment, which sumDropCounters skips. So the sum is what the
+// default deny dropped. The counters restart when ApplyRules
 // replaces the chain: it flushes the three chains and adds every rule again
 // with a counter at zero. It reads the counters with one rule dump per base
 // chain.
@@ -582,12 +623,25 @@ func (c *NftablesController) DropCounts(chain string) (packets, bytes uint64, er
 
 // sumDropCounters sums the counters of the rules whose last expression is a
 // drop verdict, and ignores every other rule: those that accept, the guard
-// and the set rules among them, and the log rules, which end in their log
-// expression. A rule's counter is the first counter expression it holds;
-// buildRuleExprs gives every rule it builds exactly one.
+// and the set rules among them, the log rules, which end in their log
+// expression, and the transit rules, whose user data is transitTag. A rule's
+// counter is the first counter expression it holds; buildRuleExprs gives
+// every rule it builds exactly one.
+//
+// DECISION: the transit drop and the redirect drop are not counted (#220).
+// The drops member of the policy status report is, by plexsphere's agent
+// contract, what the node's default deny dropped, and neither rule belongs
+// to the policy: the transit drop keeps a Node that is no acting border Node
+// from forwarding between peers, and the redirect drop stops the ICMP
+// redirects a border Node's kernel sends for what it forwards. Counted, a
+// packet the Area routes elsewhere would read as one the policy refused.
+// Each transit rule carries transitComment as its rule comment, and a rule
+// is told by comparing its user data with transitTag byte for byte, which
+// needs no parsing of user data another program may have written.
 func sumDropCounters(rules []*nftables.Rule) (packets, bytes uint64) {
+	tag := transitTag()
 	for _, rule := range rules {
-		if len(rule.Exprs) == 0 {
+		if len(rule.Exprs) == 0 || isTransitRule(rule, tag) {
 			continue
 		}
 		verdict, ok := rule.Exprs[len(rule.Exprs)-1].(*expr.Verdict)
@@ -615,6 +669,9 @@ func applyBufferBytes(rules, elements int) int {
 // writeChains writes lists, the input, forward and output list in that
 // order, into the three base chains of the named chain in one batch: per
 // chain AddChain, FlushChain and one AddRule per entry, then one Flush.
+//
+// A transit entry's rule carries the comment transitComment as its user data
+// (entryUserData), every other rule none.
 //
 // An entry with a set gets its own anonymous, constant, interval,
 // concatenated set first, so each chain holds its own copy. AddSet carries
@@ -678,7 +735,7 @@ func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) er
 					}
 				}
 			}
-			conn.AddRule(&nftables.Rule{Table: table, Chain: nftChain, Exprs: exprs})
+			conn.AddRule(&nftables.Rule{Table: table, Chain: nftChain, Exprs: exprs, UserData: entryUserData(entry)})
 		}
 	}
 
@@ -1037,34 +1094,86 @@ func elementChunks(elems []nftables.SetElement) [][]nftables.SetElement {
 	return slices.Collect(slices.Chunk(elems, setElemsPerMessage))
 }
 
-// chainEntry is one rule of a list: its expressions, and for a set rule the
-// set its lookup reads, which set is nil for every other rule.
+// chainEntry is one rule of a list: its expressions, for a set rule the set
+// its lookup reads, which set is nil for every other rule, and whether it is
+// a transit rule, which writeChains marks with transitComment.
 type chainEntry struct {
-	exprs []expr.Any
-	set   *ruleSet
+	exprs   []expr.Any
+	set     *ruleSet
+	transit bool
 }
+
+// transitComment is the rule comment of every transit rule chainRuleExprs
+// builds. nft lists it as comment "plexd transit", and sumDropCounters
+// leaves the rules that carry it out of the drop counts.
+const transitComment = "plexd transit"
+
+// transitTag returns transitComment as a rule's user data carries it: one
+// comment TLV in the encoding of libnftnl, as nft writes a rule comment.
+func transitTag() []byte {
+	return userdata.AppendString(nil, userdata.TypeComment, transitComment)
+}
+
+// isTransitRule reports whether rule's user data is tag, the transitTag a
+// transit rule carries.
+func isTransitRule(rule *nftables.Rule, tag []byte) bool {
+	return bytes.Equal(rule.UserData, tag)
+}
+
+// entryUserData returns the user data writeChains gives the rule of entry:
+// transitTag for a transit rule, nil, which adds no user data attribute, for
+// every other one.
+func entryUserData(entry chainEntry) []byte {
+	if entry.transit {
+		return transitTag()
+	}
+	return nil
+}
+
+// icmpTypeRedirect is ICMP_REDIRECT, the ICMP type of a redirect.
+const icmpTypeRedirect = 5
 
 // chainRuleExprs translates segments into the list ApplyRules writes into the
 // base chain hook selects, with every interface match reading the interface
-// that chain matches (chainHook.dir).
+// that chain matches (chainHook.dir). transit holds the transit mode of each
+// interface SetTransit set; a nil transit, and an interface at TransitUnset,
+// add nothing, so the list is the one of a plexd before Areas.
 //
-// A list is guarded when the segments name at least one interface and none
-// has an empty one. A guarded list starts with the guard (guardExprs), which
-// names every interface of the segments in order of first appearance. When
-// it names exactly one, every other rule of the list is built without an
-// interface match (dirNone); with two or more each keeps the match of its
-// rule or run. An unguarded list has no guard, and every rule carries the
-// interface match of its rule or run, which is none for an empty one.
-// Whether a list is guarded does not decide whether it holds sets.
+// The transit interfaces of a list are those whose mode gives the list a
+// transit rule: in the forward list every interface at TransitForward or
+// TransitBlock, in the output list every interface at TransitForward, and in
+// the input list none. A list is guarded when the segments name at least one
+// interface and none has an empty one. A guarded list starts with the guard
+// (guardExprs), which names every interface of the segments in order of
+// first appearance, then every transit interface of the list that no
+// segment names, in sorted order, so the transit rule behind the guard sees
+// the packets of its interface. When the guard names exactly one interface,
+// every other rule of the list is built without an interface match
+// (dirNone); with two or more each keeps the match of its rule or run. An
+// unguarded list has no guard, and every rule carries the interface match of
+// its rule or run, which is none for an empty one. Whether a list is guarded
+// does not decide whether it holds sets.
 //
-// The list goes on, for every interface, once per interface in order of
-// first appearance, with its two connection tracking rules. In the input
-// list its round-trip probe rule follows them, and in the output list its
-// foreign-source rule, its relay probe rule and its round-trip probe rule;
-// the forward list holds the pair alone. Then per segment, in the order
-// given, either the rule, with the log rule of a rule that carries a LogTag
-// directly in front of it, or the set rules of the run, one per set.
-func chainRuleExprs(segments []segment, hook chainHook) ([]chainEntry, error) {
+// Directly behind the guard, or first in an unguarded list, come the transit
+// rules, one per transit interface of the list in sorted order, each naming
+// its interface whatever the guard named (transitExprs). In the forward list
+// TransitForward gives meta nfproto ipv4 iifname "<if>" oifname "<if>"
+// counter accept, and TransitBlock iifname "<if>" oifname "<if>" counter
+// drop; in the output list TransitForward gives oifname "<if>" icmp type
+// redirect counter drop. They stand in front of the connection tracking
+// pairs: the related rule would pass a redirect, which conntrack counts as
+// an error about the forwarded flow, and the reply rule would pass the
+// replies of a flow forwarded before a TransitBlock.
+//
+// The list goes on, for every interface of the segments, once per interface
+// in order of first appearance, with its two connection tracking rules. In
+// the input list its round-trip probe rule follows them, and in the output
+// list its foreign-source rule, its relay probe rule and its round-trip
+// probe rule; the forward list holds the pair alone. Then per segment, in
+// the order given, either the rule, with the log rule of a rule that carries
+// a LogTag directly in front of it, or the set rules of the run, one per
+// set.
+func chainRuleExprs(segments []segment, hook chainHook, transit map[string]TransitMode) ([]chainEntry, error) {
 	var ifaces []string
 	seen := make(map[string]bool)
 	guarded := len(segments) > 0
@@ -1077,14 +1186,24 @@ func chainRuleExprs(segments []segment, hook chainHook) ([]chainEntry, error) {
 			ifaces = append(ifaces, s.iface)
 		}
 	}
+	transitIfaces := transitInterfaces(transit, hook)
 
 	dir := hook.dir()
 	var list []chainEntry
 	if guarded {
-		list = append(list, chainEntry{exprs: guardExprs(ifaces, dir)})
-		if len(ifaces) == 1 {
+		guardIfaces := slices.Clone(ifaces)
+		for _, iface := range transitIfaces {
+			if !seen[iface] {
+				guardIfaces = append(guardIfaces, iface)
+			}
+		}
+		list = append(list, chainEntry{exprs: guardExprs(guardIfaces, dir)})
+		if len(guardIfaces) == 1 {
 			dir = dirNone
 		}
+	}
+	for _, iface := range transitIfaces {
+		list = append(list, chainEntry{exprs: transitExprs(iface, transit[iface], hook), transit: true})
 	}
 
 	for _, iface := range ifaces {
@@ -1155,6 +1274,69 @@ func guardExprs(ifaces []string, dir ifaceDir) []expr.Any {
 		})
 	}
 	return append(exprs, &expr.Verdict{Kind: expr.VerdictAccept})
+}
+
+// transitInterfaces returns, in sorted order, the interfaces of transit
+// whose mode gives the list hook selects a transit rule (transitExprs):
+// those at TransitForward or TransitBlock for the forward list, those at
+// TransitForward for the output list, none for the input list. An empty
+// name names no interface and gets no rule, which would otherwise match
+// every interface.
+func transitInterfaces(transit map[string]TransitMode, hook chainHook) []string {
+	var ifaces []string
+	for iface, mode := range transit {
+		if iface == "" {
+			continue
+		}
+		switch {
+		case hook == hookForward && (mode == TransitForward || mode == TransitBlock),
+			hook == hookOutput && mode == TransitForward:
+			ifaces = append(ifaces, iface)
+		}
+	}
+	slices.Sort(ifaces)
+	return ifaces
+}
+
+// transitExprs builds the transit rule of iface at mode for the list hook
+// selects, or returns nil when that list holds none for the mode
+// (transitInterfaces). Every rule names iface itself, also behind a guard
+// that names iface alone, and ends in a counter and a verdict:
+//
+//   - forward list, TransitForward: meta nfproto ipv4 iifname "<iface>"
+//     oifname "<iface>" counter accept. A border Node forwards between its
+//     peers with the source unchanged and ahead of its compiled rules; the
+//     mesh is IPv4.
+//   - forward list, TransitBlock: iifname "<iface>" oifname "<iface>"
+//     counter drop, for both families. A Node that applies Areas and is no
+//     acting border Node forwards nothing between peers.
+//   - output list, TransitForward: oifname "<iface>" icmp type redirect
+//     counter drop, encoded as nft encodes icmp type in an inet table: meta
+//     nfproto ipv4, meta l4proto icmp, and the byte at offset 0 of the
+//     transport header. The kernel sends a redirect to both ends of a flow
+//     that arrives on an interface and leaves through it while send_redirects
+//     is 1 on all or on the interface, and the host's all is not plexd's to
+//     change.
+func transitExprs(iface string, mode TransitMode, hook chainHook) []expr.Any {
+	both := append(ifaceMatchExprs(iface, dirIn), ifaceMatchExprs(iface, dirOut)...)
+	switch {
+	case hook == hookForward && mode == TransitForward:
+		exprs := append(nfprotoExprs(unix.NFPROTO_IPV4), both...)
+		return append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictAccept})
+	case hook == hookForward && mode == TransitBlock:
+		return append(both, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop})
+	case hook == hookOutput && mode == TransitForward:
+		exprs := append(ifaceMatchExprs(iface, dirOut), nfprotoExprs(unix.NFPROTO_IPV4)...)
+		return append(exprs,
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_ICMP}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{icmpTypeRedirect}},
+			&expr.Counter{},
+			&expr.Verdict{Kind: expr.VerdictDrop},
+		)
+	}
+	return nil
 }
 
 // logRuleExprs builds the log rule of a rule that carries a LogTag: the
