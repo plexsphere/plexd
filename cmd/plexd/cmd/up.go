@@ -75,6 +75,18 @@ var firewallController = newFirewallController
 // test configures, the loopback's included.
 var wgController = newWGController
 
+// routeController indirects the platform-specific constructor so tests can
+// hand runUp a peer router, or none, on every platform: whether the node
+// declares area_routes depends on it, and the real controllers program the
+// host's routing table.
+var routeController = newRouteController
+
+// areaForwardingFlag indirects the platform-specific constructor so tests can
+// hand runUp a forwarding switch, or none, on every platform: whether the
+// node declares area_forwarding and runs an area forwarder depends on it, and
+// only Linux has a real one, which writes /proc/sys.
+var areaForwardingFlag = newAreaForwardingFlag
+
 // meshDNSRegistrar indirects the platform-specific constructor so tests can
 // record what runUp registers without reaching the host's resolver: on Linux
 // the registrar talks to systemd-resolved on the system bus, on macOS it
@@ -338,12 +350,14 @@ func runAgent(ctx context.Context) error {
 	}
 
 	// The route controller is built once, here. Every node routes the
-	// networks a peer's routed_subnets lists through the mesh interface with
-	// it, and bridge mode (step 5e) drives the same instance. newRouteController
-	// returns an untyped nil only where no implementation exists, and a
-	// manager without a router programs the routed subnets as allowed IPs and
-	// adds no route.
-	routeCtrl := newRouteController(logger, fwCtrl)
+	// networks a peer's routed_subnets lists, and the prefixes of its Area
+	// routes outside the mesh prefix, through the mesh interface with it, and
+	// bridge mode (step 5e) drives the same instance. On Linux it is also the
+	// forwarding switch of a border Node (newAreaForwardingFlag, step 8).
+	// newRouteController returns an untyped nil only where no implementation
+	// exists, and a manager without a router programs the routed subnets as
+	// allowed IPs, adds no route and cannot route Areas.
+	routeCtrl := routeController(logger, fwCtrl)
 	if wgReady && routeCtrl != nil {
 		wgMgr.SetPeerRouter(routeCtrl)
 	}
@@ -939,18 +953,63 @@ func runAgent(ctx context.Context) error {
 		}()
 	})
 
-	// The heartbeat declares mesh_readdress when the node can follow a
-	// changed mesh address while it runs: the interface came up and the
-	// WireGuard manager can replace its address (wgMgr.CanReaddress). The
-	// control plane moves a node only once it declared the feature, and the
-	// value is fixed for the run.
+	// The heartbeat declares these features, in this order, and the list is
+	// fixed for the run:
 	//
-	// DECISION: no configuration key is added. The Domain admin consents to
-	// each move with allow_readdress, and the declaration follows from what
-	// the node can do.
+	//   - mesh_readdress when the node can follow a changed mesh address
+	//     while it runs: the interface came up and the WireGuard manager can
+	//     replace its address (wgMgr.CanReaddress). The control plane moves a
+	//     node only once it declared the feature.
+	//   - area_routes when the node applies the Areas of its Domain: the
+	//     interface came up on an IPv4 mesh address and the manager has a
+	//     peer router (wgMgr.CanRouteAreas), which routes the prefixes of an
+	//     Area route outside the mesh prefix through the mesh interface.
+	//   - area_forwarding when the node also forwards as a border Node:
+	//     area_routes is declared, wireguard.area_forwarding is not false, the
+	//     platform has a forwarding switch (newAreaForwardingFlag, Linux
+	//     only), and the switch of the mesh interface can be written
+	//     (ProbeTransit). A marked node that does not declare it is no border
+	//     Node for the control plane.
+	//
+	// Two Info lines say why a Linux node that declares area_routes does not
+	// declare area_forwarding; the second is what a container with
+	// CAP_NET_ADMIN and a read-only /proc/sys logs. macOS and Windows have no
+	// forwarding switch and log nothing.
+	//
+	// DECISION: the declaration follows from what the node can do. The
+	// Domain admin consents to each move with allow_readdress and marks the
+	// border Nodes of an Area, and the only key is wireguard.area_forwarding,
+	// which defaults to on (per the author, #220): the mark is enough on a
+	// host nobody configured, and an explicit false keeps a host from
+	// forwarding other Nodes' traffic. A node whose interface carries the
+	// host /32 fallback of the WireGuard manager declared nothing before and
+	// declares area_routes now. A control plane that predates features
+	// refuses its heartbeat with 400 malformed_heartbeat_request, which the
+	// decision on agent.HeartbeatService (#248) accepts: the control plane is
+	// upgraded first.
+	areaFlag := areaForwardingFlag(routeCtrl)
 	var heartbeatFeatures []string
 	if wgReady && wgMgr.CanReaddress() {
-		heartbeatFeatures = []string{api.FeatureMeshReaddress}
+		heartbeatFeatures = append(heartbeatFeatures, api.FeatureMeshReaddress)
+	}
+	areaForwardingDeclared := false
+	if wgReady && wgMgr.CanRouteAreas() {
+		heartbeatFeatures = append(heartbeatFeatures, api.FeatureAreaRoutes)
+		switch {
+		case areaFlag == nil:
+			// No forwarding switch on this platform: nothing to declare.
+		case !cfg.WireGuard.AreaForwardingEnabled():
+			logger.Info("area forwarding disabled by wireguard.area_forwarding")
+		default:
+			if err := areaFlag.ProbeTransit(cfg.WireGuard.InterfaceName); err != nil {
+				logger.Info("area forwarding unavailable, the forwarding switch of the mesh interface cannot be written",
+					"error", err,
+				)
+			} else {
+				heartbeatFeatures = append(heartbeatFeatures, api.FeatureAreaForwarding)
+				areaForwardingDeclared = true
+			}
+		}
 	}
 	heartbeat.SetBuildRequest(func() api.HeartbeatRequest {
 		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), heartbeatFeatures)
@@ -1348,6 +1407,12 @@ func runAgent(ctx context.Context) error {
 	// exists only when the interface came up, and the policy handler.
 	var failureDetectionHandler reconcile.DispatchHandler
 
+	// The area forwarder exists only when the interface came up on a platform
+	// with a forwarding switch, and the drain closes it. A node whose
+	// interface did not come up declares no area_routes, so its pulls carry
+	// no area block.
+	var areaForwarder *bridge.AreaForwarder
+
 	// Register the WireGuard reconcile handler only when the interface came up.
 	// A handler that fails every cycle would hold back the reconciler snapshot,
 	// so the fingerprint short-circuit could never converge on such hosts. The
@@ -1372,6 +1437,32 @@ func runAgent(ctx context.Context) error {
 			psksLookup = edgePSKs
 		}
 		reconciler.RegisterHandler(wireguard.ReconcileHandler(wgMgr, psksLookup))
+
+		// The area forwarder follows the area block of each pull on a node
+		// with a forwarding switch (Linux): a border Node forwards between
+		// its peers ahead of its rules, and every other node that applies
+		// Areas drops what would pass between them. It is registered directly
+		// after the WireGuard handler, so a cycle writes the peers and the
+		// Area routes before it raises the switch. Its rules take policyIface,
+		// the name the policy handler syncs and the withdraw handler
+		// withdraws, because Enforcer.SetTransit applies the installed ruleset
+		// again for the interface it is given; its switch takes the
+		// configured name, as the probe of step 8 does. It forwards as a
+		// border Node only when the heartbeat declares area_forwarding, and
+		// treats a pull's border true as no border Node otherwise.
+		//
+		// The restore of step 18 and a withdrawal reach it through the
+		// reconciler, as a pull does: Reconciler.Restore hands the stored
+		// area block (restoreStoredState) to the reconcile handlers, and a
+		// withdrawal hands them a snapshot without one, which puts the node
+		// back into its state before Areas. A platform without a switch builds
+		// no forwarder: it declares no area_forwarding, so the control plane
+		// makes it no border Node, and its policy backend renders no transit
+		// rule.
+		if areaFlag != nil {
+			areaForwarder = bridge.NewAreaForwarder(areaFlag, enforcer, cfg.WireGuard.InterfaceName, policyIface, areaForwardingDeclared, logger)
+			reconciler.RegisterHandler(bridge.AreaForwardingReconcileHandler(areaForwarder))
+		}
 	} else {
 		logger.Warn("wireguard unavailable, skipping peer reconcile handler, handshake reports, tunnel metrics, endpoint selection and endpoint candidates")
 	}
@@ -1965,6 +2056,17 @@ func runAgent(ctx context.Context) error {
 	if acmeMgr != nil {
 		if err := acmeMgr.Teardown(); err != nil {
 			logger.Error("acme teardown error", "error", err)
+		}
+	}
+	// The area forwarder puts back the forwarding switch it raised before the
+	// bridge and the policy go, so the switch drops while the transit rules
+	// still decide what passes between peers, and bridge mode's
+	// DisableForwarding, which writes 0 without knowing the forwarder, runs
+	// after it. A closed forwarder makes no call, so a cycle the reconciler
+	// still runs cannot raise the switch again.
+	if areaForwarder != nil {
+		if err := areaForwarder.Close(); err != nil {
+			logger.Error("area forwarding teardown error", "error", err)
 		}
 	}
 	if bridgeMgr != nil {

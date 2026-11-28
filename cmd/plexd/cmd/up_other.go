@@ -65,6 +65,12 @@ func newRouteController(_ *slog.Logger, _ policy.FirewallController) bridge.Rout
 	return nil
 }
 
+// newAreaForwardingFlag returns nil on platforms without an implementation:
+// only a Linux Node forwards as a border Node of an Area.
+func newAreaForwardingFlag(_ bridge.RouteController) bridge.TransitFlag {
+	return nil
+}
+
 // newMeshRewriter returns nil on platforms without an implementation.
 func newMeshRewriter(_ bool, _ *slog.Logger) *wireguard.MeshRewriter {
 	return nil

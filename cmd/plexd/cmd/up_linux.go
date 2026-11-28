@@ -81,6 +81,19 @@ func newRouteController(logger *slog.Logger, _ policy.FirewallController) bridge
 	return bridge.NewNetlinkRouteController(logger)
 }
 
+// newAreaForwardingFlag returns the route controller itself on Linux: the
+// NetlinkRouteController writes the per-interface forwarding switch a border
+// Node of an Area raises, so plexd up probes it for the area_forwarding
+// feature and drives it through the area forwarder. It returns an untyped
+// nil for any other route controller, a nil one included, which leaves the
+// Node without the feature and without a forwarder.
+func newAreaForwardingFlag(routes bridge.RouteController) bridge.TransitFlag {
+	if r, ok := routes.(*bridge.NetlinkRouteController); ok && r != nil {
+		return r
+	}
+	return nil
+}
+
 // newMeshRewriter returns nil on Linux: the NetlinkRouteController rewrites
 // the source of user access and site-to-site traffic in the kernel, so no
 // device of this process needs the in-process rewriter.
