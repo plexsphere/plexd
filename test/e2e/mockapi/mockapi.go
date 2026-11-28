@@ -5031,20 +5031,25 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // GetState returns the current state fixture with the peers, executions,
 // sessions, secrets, and shared_subnets slices normalized to non-nil so they
 // always serialize as [] rather than null; the contract never sends null for
-// shared_subnets. The sixteen envelope members carry no omitempty, so
-// all keys are emitted (null for unpopulated blocks). The hooks block is left as
-// configured: a fixture without one serves null, which keeps every hook a
-// rollout installed. The dns block is left as configured too: a fixture
-// without one serves null, which keeps the names the node holds. So is the
-// failure_detection block: a fixture without one serves null, which keeps the
-// failure-detection time the node holds. So is the state_freshness block: the
-// default fixture has none and serves null, what a control plane without a
-// maximum age sends.
+// shared_subnets. The bridge block's relay_peers member is served as [] when
+// the configured relay block holds none, as a control plane that knows Areas
+// serves it to every relaying bridge. The seventeen envelope members carry no
+// omitempty, so all keys are emitted (null for unpopulated blocks). The hooks
+// block is left as configured: a fixture without one serves null, which keeps
+// every hook a rollout installed. The dns block is left as configured too: a
+// fixture without one serves null, which keeps the names the node holds. So
+// is the failure_detection block: a fixture without one serves null, which
+// keeps the failure-detection time the node holds. So is the state_freshness
+// block: the default fixture has none and serves null, what a control plane
+// without a maximum age sends. So is the area block: the default fixture has
+// none and serves null, the state of a node the Areas do not shape.
 //
-// The result is a SHALLOW copy: the policy, bridge, state, reports, and dns
+// The result is a SHALLOW copy: the policy, state, reports, dns, and area
 // pointers and the peers, executions, sessions, secrets, and shared_subnets
 // backing arrays alias the live fixture, and so do the failure_detection and
-// state_freshness bytes.
+// state_freshness bytes. The bridge pointer aliases it too unless relay_peers
+// had to be filled in, which is done on a copy of the bridge and relay blocks;
+// the other children of the bridge block alias the fixture either way.
 // Reading is safe — SetState replaces the whole struct under the mutex, so no
 // caller observes a half-written fixture — but callers must NOT mutate through
 // the returned pointers or slices, which would race the state handler serving a
@@ -5053,6 +5058,15 @@ func (s *Server) GetState() api.NodeStateSnapshot {
 	s.stateFixtureMu.RLock()
 	state := s.stateFixture
 	s.stateFixtureMu.RUnlock()
+	if state.Bridge != nil && state.Bridge.Relay != nil && state.Bridge.Relay.RelayPeers == nil {
+		// Fill relay_peers in on copies: the fixture's bridge and relay
+		// blocks are shared with every concurrent reader.
+		bridge := *state.Bridge
+		relay := *bridge.Relay
+		relay.RelayPeers = []api.RelayPeer{}
+		bridge.Relay = &relay
+		state.Bridge = &bridge
+	}
 	if state.Peers == nil {
 		state.Peers = []api.SnapshotPeer{}
 	}

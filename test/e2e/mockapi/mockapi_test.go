@@ -1695,6 +1695,62 @@ func TestState_CarriesTheSharedSubnetsBlock(t *testing.T) {
 	}
 }
 
+// TestState_CarriesTheAreaBlock proves the mock criterion for the area
+// member: a fresh mock serves it as null, the state of a node the Areas do
+// not shape; a configured block is served back byte for byte; and a state
+// whose area block carries a member outside the contract is refused with 400
+// by the strict decode of configure-state and leaves the served block as it
+// was.
+func TestState_CarriesTheAreaBlock(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	raw, ok := stateEnvelope(t, ts.URL)["area"]
+	if !ok {
+		t.Fatal("envelope missing key \"area\", want it present as null")
+	}
+	if string(raw) != "null" {
+		t.Errorf("area = %s, want null", raw)
+	}
+
+	// Configure the served state with a block, the way a suite splices a
+	// state together, and read the raw block back.
+	configured := stateEnvelope(t, ts.URL)
+	want := `{"id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a8","border":false,"routes":[` +
+		`{"area_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a9","prefixes":["10.61.0.0/16","10.99.0.9/32"],` +
+		`"via":["` + testFixturePeerB1 + `","` + testFixturePeerB2 + `"]}]}`
+	configured["area"] = json.RawMessage(want)
+	configureStateEnvelope(t, ts.URL, configured)
+	raw, ok = stateEnvelope(t, ts.URL)["area"]
+	if !ok {
+		t.Fatal("envelope after configure-state missing key \"area\"")
+	}
+	if string(raw) != want {
+		t.Errorf("area after configure-state = %s, want %s", raw, want)
+	}
+
+	// A member the contract does not name, in the block or in a route, is
+	// refused, and the block configured before is served on.
+	for _, unknown := range []string{
+		`{"id":"a","border":true,"routes":[],"name":"x"}`,
+		`{"id":"a","border":true,"routes":[{"area_id":"b","prefixes":[],"via":[],"border":"x"}]}`,
+	} {
+		withUnknown := stateEnvelope(t, ts.URL)
+		withUnknown["area"] = json.RawMessage(unknown)
+		body, err := json.Marshal(withUnknown)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-state", string(body))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("configure-state with area %s: status = %d, want %d", unknown, resp.StatusCode, http.StatusBadRequest)
+		}
+		if raw := stateEnvelope(t, ts.URL)["area"]; string(raw) != want {
+			t.Errorf("area after a refused configure-state = %s, want %s", raw, want)
+		}
+	}
+}
+
 // configureStateEnvelope posts envelope, a served state with members changed
 // by key, to /test/configure-state, failing the test on a non-204 answer.
 func configureStateEnvelope(t *testing.T, baseURL string, envelope map[string]json.RawMessage) {
@@ -10940,6 +10996,18 @@ func TestState_ReturnsRelayChild(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("no peer %s in the fixture, want the peer the relay assignment names", a.PeerNodeID)
+	}
+
+	// The fixture's relay block holds no relay peer, and the pull serves the
+	// member as [], as a control plane that knows Areas does, never as null.
+	var bridge struct {
+		Relay map[string]json.RawMessage `json:"relay"`
+	}
+	if err := json.Unmarshal(stateEnvelope(t, ts.URL)["bridge"], &bridge); err != nil {
+		t.Fatalf("decode bridge.relay: %v", err)
+	}
+	if got, ok := bridge.Relay["relay_peers"]; !ok || string(got) != "[]" {
+		t.Errorf("bridge.relay relay_peers = %s (present %t), want []", got, ok)
 	}
 }
 
