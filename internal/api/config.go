@@ -8,7 +8,7 @@ import (
 // Config holds the configuration for the ControlPlane client.
 // Config is passed as a constructor argument: this package reads no
 // configuration file, and the only files it opens are the CA bundles that
-// LoadRootCAs reads.
+// LoadRootCAs reads and the proxy's password file.
 type Config struct {
 	// BaseURL is the control plane API base URL (required).
 	// Example: "https://api.plexsphere.com"
@@ -24,6 +24,23 @@ type Config struct {
 	// disabled verification. NewControlPlane reads it once. Empty means the
 	// system roots alone.
 	TLSCAFile string `yaml:"tls_ca_file"`
+
+	// ProxyURL is the HTTP proxy every connection of the client goes through,
+	// as a CONNECT tunnel: an http or https URL, with the proxy's credentials
+	// as its userinfo. It needs an https BaseURL. Empty means a direct
+	// connection; HTTPS_PROXY and NO_PROXY are never read.
+	ProxyURL string `yaml:"proxy_url"`
+
+	// ProxyCAFile names a PEM file whose certificates the client trusts for an
+	// https proxy in addition to the host's system roots. They are not trusted
+	// for the control plane, as TLSCAFile's are not for the proxy, and
+	// TLSInsecureSkipVerify does not cover the proxy. NewControlPlane reads the
+	// file once.
+	ProxyCAFile string `yaml:"proxy_ca_file"`
+
+	// ProxyPasswordFile names a file whose content, without trailing line
+	// ends, replaces the password in ProxyURL. NewControlPlane reads it once.
+	ProxyPasswordFile string `yaml:"proxy_password_file"`
 
 	// ConnectTimeout is the maximum time to wait for a TCP connection.
 	// Default: 10s
@@ -95,5 +112,5 @@ func (c *Config) Validate() error {
 	if c.TLSCAFile != "" && c.TLSInsecureSkipVerify {
 		return errors.New("api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive")
 	}
-	return nil
+	return c.validateProxy()
 }

@@ -99,6 +99,32 @@ func TestRedactSensitiveLine_SecretKey(t *testing.T) {
 	}
 }
 
+// TestDumpConfig_RedactsProxyPassword pins that config.dump, whose output
+// leaves the node, carries the proxy URL without its password. No sensitive
+// keyword matches the key proxy_url, so the line rule does not cover it. The
+// agent runs on the configuration DumpConfig is given, which must keep the
+// password.
+func TestDumpConfig_RedactsProxyPassword(t *testing.T) {
+	const proxyURL = "http://u:hunter2@proxy.example:3128"
+	cfg := &agent.AgentConfig{API: api.Config{ProxyURL: proxyURL}}
+
+	dump := (&agentConfigProvider{cfg: cfg}).DumpConfig()
+	if want := "proxy_url: http://u:xxxxx@proxy.example:3128\n"; !strings.Contains(dump, want) {
+		t.Errorf("dump lacks %q:\n%s", want, dump)
+	}
+	if strings.Contains(dump, "hunter2") {
+		t.Errorf("dump holds the proxy's password:\n%s", dump)
+	}
+	if cfg.API.ProxyURL != proxyURL {
+		t.Errorf("API.ProxyURL after the dump = %q, want %q unchanged", cfg.API.ProxyURL, proxyURL)
+	}
+
+	dump = (&agentConfigProvider{cfg: &agent.AgentConfig{}}).DumpConfig()
+	if want := "proxy_url: \"\"\n"; !strings.Contains(dump, want) {
+		t.Errorf("dump without a proxy lacks %q:\n%s", want, dump)
+	}
+}
+
 // TestLoadMergedConfig_AbsentFile exercises the loader runUp calls: an absent
 // config file is not fatal, the CLI flags are merged on top of the defaults,
 // and the result is what validation then runs against. Without the flag the

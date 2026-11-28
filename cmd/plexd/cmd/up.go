@@ -2302,7 +2302,12 @@ type agentConfigProvider struct {
 }
 
 func (a *agentConfigProvider) DumpConfig() string {
-	data, err := yaml.Marshal(a.cfg)
+	// proxy_url holds its password inside a URL, under a key no sensitive
+	// keyword matches. It is redacted in a copy, because a.cfg is the
+	// configuration the agent runs on.
+	cfg := *a.cfg
+	cfg.API.ProxyURL = api.RedactProxyURL(cfg.API.ProxyURL)
+	data, err := yaml.Marshal(&cfg)
 	if err != nil {
 		return "# error dumping config: " + err.Error()
 	}

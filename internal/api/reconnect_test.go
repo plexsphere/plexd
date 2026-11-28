@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -431,6 +433,25 @@ func TestClassifyError_503EventStreamUnavailable(t *testing.T) {
 	err := &APIError{StatusCode: 503, Code: "event_stream_unavailable"}
 	if action := ClassifyError(err); action != RetryTransient {
 		t.Errorf("expected RetryTransient, got %v", action)
+	}
+}
+
+// A proxy's refusal says nothing about the node, and an unreachable proxy may
+// come back. A proxy's 403 must above all not stop the event stream, as a
+// control plane's 403 does.
+func TestClassifyError_ProxyErrorsAreTransient(t *testing.T) {
+	forbidden := &ProxyConnectError{Proxy: "proxy.example:3128", Target: "cp.example:443", StatusCode: 403}
+	unauthorized := &ProxyConnectError{Proxy: "proxy.example:3128", Target: "cp.example:443", StatusCode: 407}
+	for _, err := range []error{
+		forbidden,
+		unauthorized,
+		&url.Error{Op: "Get", URL: "https://cp.example/v1/health", Err: forbidden},
+		&url.Error{Op: "Get", URL: "https://cp.example/v1/health", Err: unauthorized},
+		&net.OpError{Op: "proxyconnect", Net: "tcp", Err: refused()},
+	} {
+		if action := ClassifyError(err); action != RetryTransient {
+			t.Errorf("ClassifyError(%T %v) = %v, want RetryTransient", err, err, action)
+		}
 	}
 }
 

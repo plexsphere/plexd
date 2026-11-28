@@ -77,6 +77,23 @@ var (
 	ErrServer          = &APIError{StatusCode: 500, Message: "server error"}
 )
 
+// ProxyConnectError reports that the HTTP proxy answered a CONNECT with a
+// status other than 200. It is not an *APIError: the control plane never saw
+// the request.
+type ProxyConnectError struct {
+	Proxy      string // the proxy URL's host, with its port when the URL names one
+	Target     string // host:port the tunnel was asked for
+	StatusCode int
+}
+
+// Error names the proxy, the target and the status. The status text comes from
+// the code: the proxy's own status line and body are not control-plane output,
+// so nothing the proxy sends is spliced into the message.
+func (e *ProxyConnectError) Error() string {
+	return fmt.Sprintf("api: proxy %s refused CONNECT to %s: %d %s",
+		e.Proxy, e.Target, e.StatusCode, http.StatusText(e.StatusCode))
+}
+
 // ErrCredentialRefused is returned before any HTTP request by every call that
 // presents the node's bearer credential while the client is marked refused
 // (see ControlPlane.SetCredentialRefused). The heartbeat marks it after the
