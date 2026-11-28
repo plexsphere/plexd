@@ -24,12 +24,15 @@ These variables are read via `envOrDefault()` in `cmd/plexd/cmd/root.go` and app
 
 ## plexd up Variables
 
-These variables are read by `applyEnvOverrides()` in `cmd/plexd/cmd/up.go` and only apply to the `plexd up` command, with one exception: `PLEXD_API_TLS_CA_FILE` is read by `applyAPIEnvOverrides()` in `cmd/plexd/cmd/root.go`, which `applyEnvOverrides()` and `plexd join` both call, so it applies to `plexd join` as well. They override YAML config values but are themselves overridden by CLI flags.
+These variables are read by `applyEnvOverrides()` in `cmd/plexd/cmd/up.go` and only apply to the `plexd up` command, with four exceptions: `PLEXD_API_TLS_CA_FILE`, `PLEXD_API_PROXY`, `PLEXD_API_PROXY_CA_FILE` and `PLEXD_API_PROXY_PASSWORD_FILE` are read by `applyAPIEnvOverrides()` in `cmd/plexd/cmd/root.go`, which `applyEnvOverrides()` and `plexd join` both call, so they apply to `plexd join` as well. They override YAML config values but are themselves overridden by CLI flags.
 
 | Variable | Config field | Description |
 |----------|-------------|-------------|
 | `PLEXD_BOOTSTRAP_TOKEN_FILE` | `registration.token_file` | Path to the bootstrap token file |
 | `PLEXD_API_TLS_CA_FILE` | `api.tls_ca_file` | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. A non-empty value replaces the file's `api.tls_ca_file`; an empty or unset one leaves it. `plexd join` reads it too. The mutual exclusion with `api.tls_insecure_skip_verify` is checked on the merged value, so setting it while the file sets `tls_insecure_skip_verify: true` stops `plexd up` and `plexd join` at startup. No variable sets `local_endpoint.tls_ca_file`. See [CA bundle](configuration.md#ca-bundle). |
+| `PLEXD_API_PROXY` | `api.proxy_url` | URL of the HTTP proxy that plexd reaches the control plane through. A non-empty value replaces the file's `api.proxy_url`, and a non-empty `--api-proxy` replaces both. `plexd join` reads it too. The URL can hold a password, so `--help` does not print it as the flag's default, as it does with `PLEXD_API`. See [HTTP proxy](configuration.md#http-proxy). |
+| `PLEXD_API_PROXY_CA_FILE` | `api.proxy_ca_file` | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots. A non-empty value replaces the file's `api.proxy_ca_file`. `plexd join` reads it too. |
+| `PLEXD_API_PROXY_PASSWORD_FILE` | `api.proxy_password_file` | Path to a file whose content replaces the password in the proxy URL. A non-empty value replaces the file's `api.proxy_password_file`. `plexd join` reads it too. |
 | `PLEXD_ACTIONS_ENABLED` | `actions.enabled` | Enable/disable action execution. Parsed with Go's `strconv.ParseBool`: `1`, `t`, `T`, `true`, `TRUE`, `True` enable; `0`, `f`, `F`, `false`, `FALSE`, `False` disable. Any other value is ignored with a warning and leaves `actions.enabled` as the file or the default set it. Required to enable it on the file-less path, where `actions.enabled` defaults to `false`. |
 | `PLEXD_ACTIONS_ROLLOUTS_ENABLED` | `actions.rollouts_enabled` | Accept or refuse the hooks the control plane rolls out. Parsed with `strconv.ParseBool`, like `PLEXD_ACTIONS_ENABLED`: `0`, `f`, `F`, `false`, `FALSE` and `False` are the node owner's veto, and plexd removes every rolled-out hook at start and fetches none; `1`, `t`, `T`, `true`, `TRUE` and `True` accept rolled-out hooks. Any other value is ignored with the warning `invalid PLEXD_ACTIONS_ROLLOUTS_ENABLED, leaving actions.rollouts_enabled unchanged` and leaves the setting as the file or the default set it. Unlike `actions.enabled`, it defaults to `true` on the file-less path too. |
 | `PLEXD_HOOKS_ENABLED` | `integrity.watch_enabled` | Enable/disable the integrity verifier's inotify watch of `integrity.hooks_dir`, which re-runs the hooks sweep when a file there changes. Values: `true`, `1` to enable; any other non-empty value disables it, and an unset variable leaves the file's value. It has no effect where neither `integrity.hooks_dir` nor `PLEXD_HOOKS_DIR` names a directory, and it does not touch `HookWatcher`'s watch of `actions.hooks_dir`, which runs regardless. |
@@ -43,6 +46,8 @@ These variables are read by `applyEnvOverrides()` in `cmd/plexd/cmd/up.go` and o
 | `PLEXD_HEALTH_LISTEN` | `health.listen` | Health listen address, e.g. `0.0.0.0:9101`. Applied verbatim: an address that cannot be bound fails at startup with the bind error, not a config-validation error. Needed by a Pod-network deployment, where the kubelet dials the Pod IP and the `127.0.0.1:9101` default answers nothing. The endpoints are unauthenticated, so widening the bind is a deliberate choice — see [health](configuration.md#health). |
 | `PLEXD_DNS_ENABLED` | `dns.enabled` | Turn the mesh DNS resolver and its registration with the system resolver, systemd-resolved on Linux, configd on macOS and Dnscache on Windows, on or off. Parsed with `strconv.ParseBool`, like `PLEXD_POLICY_ENABLED`: `1`, `t`, `T`, `true`, `TRUE` and `True` enable it; `0`, `f`, `F`, `false`, `FALSE` and `False` disable it. Any other value is ignored with the warning `invalid PLEXD_DNS_ENABLED, leaving dns.enabled unchanged` and leaves `dns.enabled` as the file or the default set it. `false` is the Node operator's way out without editing the config file. See [Mesh DNS](../networking/mesh-dns.md). |
 
+The control-plane client does not read `HTTPS_PROXY` and `NO_PROXY`, in upper or lower case. Only `api.proxy_url`, `PLEXD_API_PROXY` and `--api-proxy` select its proxy, and plexd logs one line at start when `HTTPS_PROXY` or `https_proxy` is set and none of the three is (see [HTTP proxy](configuration.md#http-proxy)). Other HTTP clients in plexd do follow `HTTPS_PROXY` and `NO_PROXY`: the upgrade download, a bridge's ACME client, and the reporters of the local endpoints.
+
 ## Bootstrap Token Variable
 
 | Variable | Config field | Description |
@@ -55,8 +60,8 @@ This variable is not processed by `applyEnvOverrides()`. Instead, the registrati
 
 From highest to lowest priority:
 
-1. **CLI flags** — `--api`, `--mode`, `--log-level` (applied in `runUp` before `applyEnvOverrides`)
-2. **`applyEnvOverrides()`** — `PLEXD_BOOTSTRAP_TOKEN_FILE`, `PLEXD_ACTIONS_ENABLED`, etc. It calls `applyAPIEnvOverrides()` for `PLEXD_API_TLS_CA_FILE`, which `plexd join` calls on its own, after its `--api` override and before validation.
+1. **CLI flags** — `--api`, `--mode`, `--log-level` (applied in `runUp` before `applyEnvOverrides`), and `--api-proxy`, which `applyAPIEnvOverrides()` applies ahead of `PLEXD_API_PROXY`
+2. **`applyEnvOverrides()`** — `PLEXD_BOOTSTRAP_TOKEN_FILE`, `PLEXD_ACTIONS_ENABLED`, etc. It calls `applyAPIEnvOverrides()` for `--api-proxy`, `PLEXD_API_TLS_CA_FILE` and the three `PLEXD_API_PROXY` variables. `plexd join` calls that function on its own, after its `--api` override and before validation.
 3. **Global env vars** — `PLEXD_CONFIG`, `PLEXD_LOG_LEVEL`, `PLEXD_API`, `PLEXD_MODE` (via `envOrDefault` in flag defaults)
 4. **YAML config file** — values from `/etc/plexd/config.yaml` on Linux (or the `--config` path; see [Platform defaults](configuration.md#platform-defaults))
 5. **`ApplyDefaults()`** — built-in defaults for zero-valued fields
@@ -73,6 +78,12 @@ PLEXD_BOOTSTRAP_TOKEN_FILE=/run/secrets/plexd-token plexd up
 
 ```bash
 PLEXD_API_TLS_CA_FILE=/etc/plexd/control-plane-ca.pem plexd join --token-file /etc/plexd/bootstrap-token
+```
+
+**Join through an HTTP proxy:**
+
+```bash
+PLEXD_API_PROXY=http://proxy.example.com:3128 plexd join --token-file /etc/plexd/bootstrap-token
 ```
 
 **Disable actions via environment:**

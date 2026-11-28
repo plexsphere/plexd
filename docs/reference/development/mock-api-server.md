@@ -16,6 +16,10 @@ A fixture-based mock of the Central API for end-to-end testing. Returns static r
 | TLS listen address | `-tls-addr` | — | `:8443` | TLS address (`host:port`) for local endpoint handlers |
 | Control plane TLS listen address | `-api-tls-addr` | none | empty | TLS address (`host:port`) that serves the control plane API, the same handler as `-addr`, with the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such listener |
 | DNS stub listen address | `-dns-addr` | none | empty | UDP and TCP address (`host:port`) of the [DNS stub](#dns-stub). Empty runs no stub and binds no DNS socket |
+| Proxy listen address | `-proxy-addr` | none | empty | TCP address (`host:port`) of a plain [CONNECT proxy](#get-test-proxy) in front of the `-api-tls-addr` listener. Empty runs no such proxy |
+| TLS proxy listen address | `-proxy-tls-addr` | none | empty | TLS address (`host:port`) of a second CONNECT proxy, which presents the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such proxy |
+| Proxy target | `-proxy-target` | none | empty | The only `host:port` both proxies admit in a CONNECT. Empty admits any |
+| Proxy credentials | `-proxy-credentials` | none | empty | The `user:password` both proxies ask for. Empty asks for none |
 
 The binary prints `MOCKAPI_ADDR=<address>` to stdout on startup, which allows test scripts to discover the dynamically assigned port when using `:0`.
 
@@ -214,6 +218,31 @@ Returns the CA certificate that signed the leaf of the [TLS listeners](#tls-list
 The binary generates a new CA at every start, so a script fetches it from the running mock rather than keeping a copy. Go callers set the PEM through `(*Server).SetTLSCA(caPEM)`; the binary passes the one `GenerateCATLSConfig()` returned.
 
 **Error:** Returns `404` when no CA was set. The binary always sets one; an in-process server answers `404` until a test calls `SetTLSCA`.
+
+### `GET /test/proxy`
+
+Returns what the CONNECT proxies of `-proxy-addr` and `-proxy-tls-addr` have answered since the mock started, so a test script can prove that a client came through a proxy or did not. Like every `/test/` route it needs no credential.
+
+**Response:** `200 OK`
+
+```json
+{
+  "plain": { "tunnels": 0, "refused_auth": 1, "refused_target": 0, "other_requests": 0, "targets": null },
+  "tls": { "tunnels": 2, "refused_auth": 0, "refused_target": 0, "other_requests": 0, "targets": ["mock-api:8444"] }
+}
+```
+
+| Member | Counts |
+|--------|--------|
+| `tunnels` | CONNECTs answered `200` |
+| `refused_auth` | CONNECTs without the credentials, answered `407` with `Proxy-Authenticate: Basic realm="plexd-test"` |
+| `refused_target` | CONNECTs to another `host:port` than `-proxy-target`, answered `403` |
+| `other_requests` | Requests other than CONNECT, answered `405` |
+| `targets` | The distinct `host:port` of the CONNECTs answered `200`, sorted; `null` before the first |
+
+A proxy that does not run reads as zero counts. A CONNECT whose upstream the proxy cannot connect to is answered `502` and counted nowhere. Each answer is counted before it is sent, so the counts include every answer a client has read.
+
+Both proxies are `internal/proxytest` proxies. They connect every admitted tunnel to the `-api-tls-addr` listener over `127.0.0.1`, whatever host the CONNECT names. A script can therefore name a target that its own network does not resolve, which only a client that uses the proxy reaches. Without `-api-tls-addr`, either proxy address stops the binary with exit status 1, and so do credentials without a colon and an address that cannot be bound. The binary logs `proxy started` and `TLS proxy started` with the address each proxy got. Go callers hand the proxies to the server through `(*Server).SetProxies(plain, tls)`, with `nil` for one that does not run.
 
 ## Endpoints
 
@@ -2243,7 +2272,7 @@ Returns the raw request body captured from the last call to the specified endpoi
 
 The server runs a second listener on the TLS address (`-tls-addr`, default `:8443`). This listener serves local endpoint handlers that simulate a secondary on-premises HTTPS endpoint with Bearer token authentication.
 
-At startup `GenerateCATLSConfig()` creates an ECDSA P-256 CA and a leaf certificate signed by it for the DNS names `mock-api` (the Docker suite's name for the mock), `plexd-e2e-mockapi` (the systemd suite's) and `localhost`. The Kubernetes suite reaches the mock as `mock-api.plexd-e2e`, which the leaf does not name, and its local endpoints keep `tls_insecure_skip_verify: true`. Both certificates are valid for 24 hours. The listener presents the leaf only, as a control plane behind a private CA does, and the mock serves the CA certificate as PEM at [`GET /test/tls-ca`](#get-test-tls-ca). A client either trusts that CA, by writing the PEM to a file it names in `tls_ca_file`, or skips verification with `tls_insecure_skip_verify: true`. A client that does neither refuses the leaf.
+At startup `GenerateCATLSConfig()` creates an ECDSA P-256 CA and a leaf certificate signed by it for the DNS names `mock-api` (the Docker suite's name for the mock, and the name the systemd suite reaches only through a [CONNECT proxy](#get-test-proxy)), `plexd-e2e-mockapi` (the systemd suite's) and `localhost`. The Kubernetes suite reaches the mock as `mock-api.plexd-e2e`, which the leaf does not name, and its local endpoints keep `tls_insecure_skip_verify: true`. Both certificates are valid for 24 hours. The listener presents the leaf only, as a control plane behind a private CA does, and the mock serves the CA certificate as PEM at [`GET /test/tls-ca`](#get-test-tls-ca). A client either trusts that CA, by writing the PEM to a file it names in `tls_ca_file`, or skips verification with `tls_insecure_skip_verify: true`. A client that does neither refuses the leaf.
 
 With `-api-tls-addr` set, a third listener serves the control plane API over TLS with the same certificate. It serves the same handler as `-addr`, bearer gate and `/test/` routes included, so only the transport differs. Without the flag no such listener runs, and a suite reaches the control plane over plain HTTP.
 
@@ -2507,5 +2536,6 @@ defer ts.Close()
 - Server: `test/e2e/mockapi/mockapi.go`
 - CLI entry point: `test/e2e/mockapi/cmd/mockapi/main.go`
 - DNS stub: `test/e2e/mockapi/dnsstub.go`
+- CONNECT proxies: `internal/proxytest/proxytest.go`
 - Tests: `test/e2e/mockapi/mockapi_test.go`, `test/e2e/mockapi/dnsstub_test.go`, `test/e2e/mockapi/cmd/mockapi/main_test.go`
 - Dockerfile: `test/e2e/mockapi/Dockerfile`

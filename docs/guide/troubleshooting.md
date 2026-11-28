@@ -32,7 +32,17 @@ plexd status   # Check current state
 plexd logs     # View service logs
 ```
 
-Verify that the bootstrap token has not expired and that the node can reach the control plane API (`PLEXD_API`).
+Verify that the bootstrap token has not expired and that the node can reach the control plane API (`PLEXD_API`), or the HTTP proxy when `api.proxy_url` is set.
+
+With an HTTP proxy, some errors show that the connection to the proxy failed, or that the proxy refused the tunnel. plexd retries each error in this list:
+
+- `refused CONNECT to <host:port>: 407 Proxy Authentication Required` means the proxy asks for credentials that plexd did not send or that are wrong. Check the user name in `api.proxy_url` and the password in the URL or in `api.proxy_password_file`. plexd sends Basic authentication only, so a proxy that accepts only another scheme always answers `407`.
+- `refused CONNECT to <host:port>: 403 Forbidden` means the proxy does not allow a tunnel to the control plane. Allow the host and port the error names. This is not the control plane's `403`, which stops the registration.
+- `proxyconnect tcp: dial tcp …` means plexd cannot connect to the proxy. Check the host and port of `api.proxy_url`, whether the node resolves that host, and the firewalls between the node and the proxy.
+- `proxyconnect tcp: tls: failed to verify certificate: x509: …` means plexd does not accept the certificate of an `https` proxy. With `certificate signed by unknown authority`, name the CA that signed it in `api.proxy_ca_file`. Any other text after `x509:` is usually about the certificate itself. When the certificate does not name the proxy's host or IP address, use a name from the certificate in `api.proxy_url`. An expired certificate has to be renewed. `api.tls_ca_file` and `tls_insecure_skip_verify` do not apply to the proxy. An `x509` error without `proxyconnect` is about the control plane's certificate. If its CA should be trusted already, look for a proxy that inspects TLS.
+- `context deadline exceeded` and `unexpected EOF` name no hop, and both the proxy and the control plane can cause them. A proxy that accepts the connection and does not answer ends in the first one. Check the host and port of `api.proxy_url`, and whether that port expects `http` or `https`: an `http` URL for a TLS port often ends in `unexpected EOF`.
+
+The line `HTTPS_PROXY is set but the control plane client does not read it, set api.proxy_url, --api-proxy or PLEXD_API_PROXY to use a proxy` at Info means that no proxy is configured for the control plane, although the host has a proxy variable. The key `variable` names it. When the node reaches its control plane directly, nothing needs to change. Otherwise set the proxy as [Reaching the Control Plane through an HTTP Proxy](../how-to/http-proxy.md) describes.
 
 Until registration completes the node API is not up, so `plexd status` reports that the agent is not running; the log and `/readyz` say what registration is doing.
 
@@ -302,7 +312,7 @@ resolvectl status plexd0                      # The link's server, domains and d
 resolvectl query db-1.openstack.lab.internal  # Ask systemd-resolved directly
 resolvectl query --type=SRV _postgres._tcp.openstack.lab.internal  # A record of another type
 resolvectl query host.corp.example.com        # A name under a forward zone
-plexd logs | grep -E 'mesh dns|component=meshdns|dns block|PLEXD_DNS_ENABLED|control plane name'  # The resolver's log lines
+plexd logs | grep -E 'mesh dns|component=meshdns|dns block|PLEXD_DNS_ENABLED|(control plane|proxy) name'  # The resolver's log lines
 ```
 
 On Linux, plexd answers the mesh names of its Domain on the Node's own mesh IP, port 5354 by default, and registers the Domain's zones with systemd-resolved on the mesh interface (`wireguard.interface_name`, `plexd0` by default). `resolvectl status plexd0` should list the server `<mesh IP>:5354`, the search domain, each routing domain with a leading `~` (every other zone that no zone above it covers, every reverse zone, and every forward zone of the Node's forwarding setting), and `-DefaultRoute`. With a catch-all it shows `+DefaultRoute` instead, and the domains end in `~.`. A link without that server has no registration. `resolvectl query` names the link an answer came from, so a mesh name answered through the mesh interface shows `plexd0`. A bare host name resolves through the search domain, and a mesh IP resolves to its name when the Domain's reverse zones cover it.
@@ -341,7 +351,7 @@ A catch-all takes only the names no other link claims: a name under a domain tha
 
 ### A catch-all that does not answer
 
-systemd-resolved does not fall back to another server for the names a catch-all takes, so a catch-all whose resolvers are all down fails every lookup of the host outside the mesh zones and the other links' domains with `SERVFAIL`. The mesh names keep answering, and plexd keeps reaching its control plane: when the control plane's name stops resolving, it dials the address the name last resolved to and logs `control plane name does not resolve, dialing its last address` (see [Dial Fallback](../reference/core/control-plane-client.md#dial-fallback)). To recover:
+systemd-resolved does not fall back to another server for the names a catch-all takes, so a catch-all whose resolvers are all down fails every lookup of the host outside the mesh zones and the other links' domains with `SERVFAIL`. The mesh names keep answering, and plexd keeps reaching its control plane: when the control plane's name stops resolving, it dials the address the name last resolved to and logs `control plane name does not resolve, dialing its last address` (see [Dial Fallback](../reference/core/control-plane-client.md#dial-fallback)). With `api.proxy_url` set, the same holds for the name of the HTTP proxy, and the line starts with `proxy name`. To recover:
 
 1. Correct the setting on the control plane: point the catch-all at resolvers that answer, or remove it. The next pull brings the setting within one reconcile interval. New catch-all resolvers take over at once, with no call to systemd-resolved. A removed catch-all makes plexd register the link again, without `~.` and with `-DefaultRoute`.
 2. When the Node must resolve other names before that pull, `resolvectl revert plexd0` clears the link by hand. The mesh names and the forward zones then no longer resolve through systemd-resolved either, and plexd does not apply the same registration again: the link stays cleared until the registration changes, as it does when the catch-all is removed, or plexd restarts. New catch-all resolvers leave the registration as it was, so restart plexd after that correction to register the link again.
@@ -386,4 +396,4 @@ plexd status   # Verify heartbeat is being sent
 plexd logs | grep heartbeat
 ```
 
-If plexd is running but the control plane shows the node as `unreachable`, the heartbeat POST may be failing. Common causes: DNS resolution failure for the control plane API, expired TLS certificate on an intermediate proxy, or network partition. Check that `PLEXD_API` is reachable with `curl -s -o /dev/null -w "%{http_code}" $PLEXD_API/health`. A control plane that predates the heartbeat's `features` member refuses every heartbeat that carries it; see [Every heartbeat refused after an agent upgrade](#every-heartbeat-refused-after-an-agent-upgrade).
+If plexd is running but the control plane shows the node as `unreachable`, the heartbeat POST may be failing. Common causes: DNS resolution failure for the control plane API, expired TLS certificate on an intermediate proxy, or network partition. Check that `PLEXD_API` is reachable with `curl -s -o /dev/null -w "%{http_code}" $PLEXD_API/health`. With `api.proxy_url` set, add `--noproxy ''` and `--proxy` with that URL, and `--proxy-cacert` with `api.proxy_ca_file` when one is set. Write out the port of the URL, 80 for `http` and 443 for `https` when it has none, because curl uses 1080 for an `http` proxy without a port. `--noproxy ''` makes curl ignore `no_proxy`, as plexd does. For a proxy with credentials, use the URL without its userinfo and add `--proxy-user <user>`, so that curl asks for the password. A control plane that predates the heartbeat's `features` member refuses every heartbeat that carries it; see [Every heartbeat refused after an agent upgrade](#every-heartbeat-refused-after-an-agent-upgrade).

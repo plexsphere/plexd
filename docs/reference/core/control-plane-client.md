@@ -10,15 +10,18 @@ The `internal/api` package provides the Go client for communicating with the Ple
 
 ## Config
 
-`Config` holds connection parameters passed to the client constructor. The package reads no configuration file; loading one is the caller's responsibility. The only files it opens are CA bundles, read by `LoadRootCAs`: the one `TLSCAFile` names, and those of the local endpoints (`LocalEndpointConfig.TLSCAFile`).
+`Config` holds connection parameters passed to the client constructor. The package reads no configuration file; loading one is the caller's responsibility. The only files it opens are the proxy's password file (`ProxyPasswordFile`) and CA bundles, read by `LoadRootCAs`: the ones `TLSCAFile` and `ProxyCAFile` name, and those of the local endpoints (`LocalEndpointConfig.TLSCAFile`).
 
 | Field                   | Type            | Default | Description                                    |
 |-------------------------|-----------------|---------|------------------------------------------------|
 | `BaseURL`               | `string`        | —       | Control plane API base URL (required)          |
 | `TLSInsecureSkipVerify` | `bool`          | `false` | Disable TLS certificate verification. For a private CA, set `TLSCAFile` instead |
 | `TLSCAFile`             | `string`        | —       | PEM file whose certificates the client trusts in addition to the system roots (YAML `tls_ca_file`). Mutually exclusive with `TLSInsecureSkipVerify`; see [CA bundle](configuration.md#ca-bundle) |
+| `ProxyURL`              | `string`        | —       | HTTP proxy every connection goes through, as a CONNECT tunnel (YAML `proxy_url`). Empty means a direct connection; see [HTTP Proxy](#http-proxy) |
+| `ProxyCAFile`           | `string`        | —       | PEM file whose certificates the client trusts for an `https` proxy in addition to the system roots, and not for the control plane (YAML `proxy_ca_file`) |
+| `ProxyPasswordFile`     | `string`        | —       | File whose content replaces the password in `ProxyURL` (YAML `proxy_password_file`) |
 | `ConnectTimeout`        | `time.Duration` | `10s`   | TCP connection timeout. Bounds the ordinary dial and the [dial fallback](#dial-fallback) each |
-| `RequestTimeout`        | `time.Duration` | `30s`   | Full HTTP request/response timeout; bounds only the setup of the SSE stream |
+| `RequestTimeout`        | `time.Duration` | `30s`   | Full HTTP request/response timeout; bounds only the setup of the SSE stream, and also the TLS handshake with an `https` proxy |
 | `SSEIdleTimeout`        | `time.Duration` | `90s`   | Max idle time before SSE reconnect; the only bound on an open stream. Must not be negative |
 | `SSEReprobeInterval`    | `time.Duration` | `10m`   | How often pull-only delivery re-probes a descoped SSE endpoint |
 
@@ -34,7 +37,7 @@ if err := cfg.Validate(); err != nil {
 }
 ```
 
-`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does.
+`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does. After that it checks the proxy settings and returns the first of the nine errors that [HTTP proxy](configuration.md#http-proxy) lists, such as `api: config: proxy_url needs an https base_url`. It opens neither proxy file, and no error repeats `ProxyURL`, which can hold a password. An error of `url.Parse` would, so `Validate` drops that error instead of wrapping it.
 
 ## ControlPlane
 
@@ -50,13 +53,31 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 - Loads the CA bundle with `LoadRootCAs(cfg.TLSCAFile, logger)`, which returns the host's system roots plus the certificates in the file. An empty `TLSCAFile` returns a nil pool, which `crypto/tls` reads as the system roots alone. A file that cannot be read or holds no certificate fails the constructor with `api: config: tls_ca_file: read CA file: …` or `api: config: tls_ca_file: no certificate found in CA file <path>`. With a file set it logs `control plane CA bundle loaded` at Info with `path`. A host whose system pool cannot be loaded gets the Warn `system certificate pool unavailable, trusting only the CA file` with `path` and `error`, and the client trusts the file alone. See [CA bundle](configuration.md#ca-bundle)
 - Installs the [dial fallback](#dial-fallback) as the transport's dialer
 - Configures TLS (TLS 1.2 at least, `InsecureSkipVerify`, and the loaded pool as `RootCAs`), connect timeout, request timeout (`ConnectSSE` and `OpenSessionConnection` send through a copy without the request timeout, see [SSE Stream](#sse-stream))
+- With `ProxyURL` set, sets up the [HTTP proxy](#http-proxy). A password file that cannot be read or is empty fails the constructor with `api: config: proxy_password_file: read password file: …` or `api: config: proxy_password_file: <path> is empty`, and a proxy CA file that cannot be loaded fails it with `api: config: proxy_ca_file: …`. It logs `control plane reached through an HTTP proxy` at Info with `proxy`, the URL with its password as `xxxxx`, and with `proxy_ca_file` when one is set
 - Sets `User-Agent: plexd/{version}` on all requests
 - Gzip-compresses request bodies larger than 1 KiB **on the three observability ingest operations only** — they are the ones whose contract accepts `Content-Encoding: gzip`. Every other handler decodes the body as it arrives, so a compressed one is read as JSON and refused with `400`, naming the gzip magic byte as `invalid character '\x1f'`.
 - Transparently decompresses gzip responses
 
+### HTTP Proxy
+
+With `ProxyURL` set, the constructor makes `proxy` the subject of the dial fallback and calls `useProxy`, which sets the other settings below on the shared transport. Every request of the client uses this transport, the SSE stream, the session WebSocket and the upload of execution output included, so all of them go through the proxy. Without `ProxyURL` the transport's `Proxy`, `DialTLSContext` and `OnProxyConnectResponse` stay `nil`, and the client reads no proxy variable of the environment.
+
+| Setting | Effect |
+|---------|--------|
+| `Proxy` | `http.ProxyURL` of the parsed URL, with the password from `ProxyPasswordFile` when one is set. `Validate` admits only an `https` `BaseURL`, so `net/http` sends a CONNECT, with the userinfo as `Proxy-Authorization: Basic`, and runs the control plane's TLS session inside the tunnel under `TLSClientConfig`, which the proxy does not change |
+| `DialTLSContext` | Only for an `https` proxy. It dials the proxy through the [dial fallback](#dial-fallback) and runs the TLS handshake under a configuration of its own: TLS 1.2 at least, the host of the address `net/http` dials as the server name, no ALPN, and the pool that `LoadRootCAs(cfg.ProxyCAFile, logger)` returns. That address holds the proxy's host in the ASCII form a certificate names, also for an internationalized name in `ProxyURL`. Without this function, `net/http` would verify the proxy with `TLSClientConfig`, the control plane's settings. Every request has a proxy, so this function never serves a direct connection |
+| `OnProxyConnectResponse` | Returns a [`*ProxyConnectError`](#error-types) for any answer to the CONNECT other than `200` |
+| Subject of the dial fallback | `proxy` instead of `control plane`, because the name the client resolves is the proxy's. The proxy resolves the control plane's name |
+
+A new connection costs one CONNECT round trip more, and one more TLS handshake for an `https` proxy. The transport reuses connections as before, so the cost is not per request.
+
+`net/http` detaches a dial from the request that started it. The end of a request, at `RequestTimeout` for example, therefore ends the caller's wait and not the dial. `DialTLSContext` bounds the handshake with the proxy by `RequestTimeout` itself, because without a bound each attempt against a proxy that accepts connections and never answers would leave a goroutine and a socket behind. A non-positive `RequestTimeout` sets no bound, as for `http.Client`. `net/http` bounds the CONNECT exchange at one minute.
+
+`RedactProxyURL(raw string) string` returns a proxy URL for output that leaves the node, such as the `config.dump` action: the password reads `xxxxx`, an empty string stays empty, and a string that does not parse as a URL becomes `[REDACTED]`.
+
 ### Dial Fallback
 
-The transport dials through `fallbackDialer`, which keeps plexd reaching the control plane while the control plane's name does not resolve on the Node. That happens when the Node's [mesh DNS catch-all](../networking/mesh-dns.md#the-catch-all-as-default-route) sends every name to resolvers that do not answer: the pull that corrects the setting still arrives, and the setting is corrected from the control plane rather than on every Node by hand.
+The transport dials through `fallbackDialer`, which keeps plexd reaching the control plane while the name it dials does not resolve on the Node. That is the control plane's name, or the proxy's with an [HTTP proxy](#http-proxy). That happens when the Node's [mesh DNS catch-all](../networking/mesh-dns.md#the-catch-all-as-default-route) sends every name to resolvers that do not answer: the pull that corrects the setting still arrives, and the setting is corrected from the control plane rather than on every Node by hand.
 
 | Case | What the dialer does |
 |------|----------------------|
@@ -67,12 +88,14 @@ The transport dials through `fallbackDialer`, which keeps plexd reaching the con
 | A dial fails with any other error, such as a refused connection | Returns the error unchanged, with no second dial |
 | A dial fails after the request's context ended | Returns the error unchanged, with no second dial. A lookup that the context cuts short fails with a `*net.DNSError` too, although the name may resolve |
 
-Each dial is a `net.Dialer` dial bounded by `ConnectTimeout`. TLS still verifies the certificate against the host name of the URL, because the transport takes the server name from the request and not from the dialed address. Every request of the client goes through the same transport, so the SSE stream, the session WebSocket and the upload of execution output fall back too. Nothing persists across a restart. A restart that resumes its identity dials the control plane for the first time after `plexd up` has set up mesh DNS, and by then nothing a killed run registered is left: on Linux the mesh interface's link holds no setting plexd made, on macOS the start removed plexd's keys from configd's dynamic store, and on Windows the start removed plexd's Name Resolution Policy Table rules and cleared the mesh adapter's search list (see [Stop, Crash and Opt-Out](../networking/mesh-dns.md#stop-crash-and-opt-out)), so the name resolves through the host's own servers then and the address is kept from the first dial.
+Each dial is a `net.Dialer` dial bounded by `ConnectTimeout`. TLS still verifies each certificate against a name and never against the dialed address: the control plane's against the host of the request URL, and an `https` proxy's against the host of `ProxyURL`. Every request of the client goes through the same transport, so the SSE stream, the session WebSocket and the upload of execution output fall back too. Nothing persists across a restart. A restart that resumes its identity dials the control plane for the first time after `plexd up` has set up mesh DNS, and by then nothing a killed run registered is left: on Linux the mesh interface's link holds no setting plexd made, on macOS the start removed plexd's keys from configd's dynamic store, and on Windows the start removed plexd's Name Resolution Policy Table rules and cleared the mesh adapter's search list (see [Stop, Crash and Opt-Out](../networking/mesh-dns.md#stop-crash-and-opt-out)), so the name resolves through the host's own servers then and the address is kept from the first dial.
 
 | Level  | Message | Keys |
 |--------|---------|------|
 | `Warn` | `control plane name does not resolve, dialing its last address` | `host`, `address` (the kept address with the request's port, such as `203.0.113.10:443`), `error` (the original dial error). Logged on the first fallback of a name, before the fallback dial, and again only after the name resolved in between |
 | `Info` | `control plane name resolves again` | `host`. The first ordinary dial of the name that succeeds after a logged fallback |
+
+With an HTTP proxy, the lines are `proxy name does not resolve, dialing its last address` and `proxy name resolves again`. Their levels and keys are the same, and `host` is the proxy's.
 
 The lines go to the logger passed to `NewControlPlane`, without a `component` key.
 
@@ -149,7 +172,7 @@ func (c *ControlPlane) GetJSON(ctx context.Context, path string, result any) err
 
 ## Error Types
 
-HTTP errors are mapped to structured `*APIError` values supporting `errors.Is` and `errors.As`.
+HTTP errors the control plane answers are mapped to structured `*APIError` values supporting `errors.Is` and `errors.As`. A refusal by the [HTTP proxy](#http-proxy) is a `*ProxyConnectError` instead, described below.
 
 | Sentinel           | Status | Description                          |
 |--------------------|--------|--------------------------------------|
@@ -175,6 +198,18 @@ if errors.Is(err, api.ErrUnauthorized) {
     time.Sleep(apiErr.RetryAfter)
 }
 ```
+
+An HTTP proxy that refuses a tunnel gives an error type of its own:
+
+```go
+type ProxyConnectError struct {
+    Proxy      string // the proxy URL's host, with its port when the URL names one
+    Target     string // host:port the tunnel was asked for
+    StatusCode int
+}
+```
+
+`ProxyConnectError` reports that the [HTTP proxy](#http-proxy) answered a CONNECT with a status other than `200`. `errors.As` finds it in the error of every call. It is not an `*APIError`, because the control plane never saw the request: `errors.Is(err, api.ErrForbidden)` is false for a proxy's `403`, and none of the functions below classifies it. Its text is `api: proxy <Proxy> refused CONNECT to <Target>: <StatusCode> <status text>`. The status text comes from the code, and nothing else the proxy sent is in the error. A proxy that cannot be reached and a failed TLS handshake with an `https` proxy keep the error of `net/http`, a `*net.OpError` whose `Op` is `proxyconnect`, unless the request ends first: it then fails with its timeout. A failure to send the CONNECT or to read its answer, such as `unexpected EOF`, is not wrapped in one either. A control plane certificate that fails verification inside the tunnel carries no such `*net.OpError`.
 
 `IsSessionRevokedOrExpired(err error) bool` classifies the answers to `ReportSessionActivity`. It extracts the `*APIError` with `errors.As`, so a wrapped error is classified too, and reports true for a `409` carrying `session_already_revoked` or `session_expired`. Everything else is false, including a `400` `malformed_session_activity`, which is a verdict on the row rather than on the session; a `501` `access_session_not_provisioned`, which faults the callback endpoint rather than the session, and that endpoint may be provisioned mid-session; and a `404` `session_not_found`, which is not a terminal state but the `sessions` block and the session store disagreeing — two separate reads, so a lagging replica or a record written after the block was rendered produces it, and the entry standing in the block is the control plane still asking for the session. All three stay retryable, except a `400` to a tcp `session_active` row: its bytes never change, so the session warns once and does not re-send it (see [Activity Reports](../networking/secure-access-tunneling.md#activity-reports)). A true answer is the control plane's verdict that the session has reached a terminal state, and the node reads it as the drain signal: the entry leaves the `sessions` block on a following pull and the block drain, or a verified `session_revoked` event naming the session, performs the teardown. The answer itself never closes a session.
 
@@ -389,11 +424,15 @@ Manages SSE reconnection with exponential backoff and polling fallback.
 | Error Type                                | Action                                          |
 |-------------------------------------------|-------------------------------------------------|
 | Network / 5xx                             | `RetryTransient` — exponential backoff          |
+| `*ProxyConnectError`, any status          | `RetryTransient` — exponential backoff          |
+| `proxyconnect` (`*net.OpError`)           | `RetryTransient` — exponential backoff          |
 | 401 Unauthorized                          | `RetryAuth` — exponential backoff               |
 | 429 Rate Limited                          | `RespectServer` — use Retry-After header        |
 | 403 / 404                                 | `PermanentFailure` — stop reconnection          |
 | 501 `signed_event_bus_not_provisioned`    | `RetryDescoped` — switch to pull-only delivery  |
 | `ErrCredentialRefused`                    | `RetryAuth` — exponential backoff               |
+
+The two proxy rows need no rule of their own: `ClassifyError` returns `RetryTransient` for every error that is not an `*APIError`, apart from `ErrCredentialRefused`. A `403` from the HTTP proxy is therefore retried and does not stop the stream or a registration, as the control plane's `403` does.
 
 `ErrCredentialRefused` is classified ahead of the check for an `*APIError`, which would otherwise read it as a transient network error. It stands for the `401` the heartbeat already saw. Registration stops on `RetryAuth`, while the reconnect engine backs off on it exactly as on `RetryTransient`, polling fallback included: a `401` does not always mean the credential is gone, since a control plane whose credential store is briefly unavailable refuses every node at once. Each backoff step after a `401` logs a Warn `SSE credential refused, backing off`. While the heartbeat is parked (see [Credential Park](heartbeat-service.md#credential-park)), the gate refuses every connect and every poll before any request, so the stream sends nothing; the same line and a refused poll log at Debug then. The stream reconnects at its next attempt once the credential is accepted, at most 75s later while backing off and 60s later in the polling fallback. Only a 403 or 404 ends it.
 

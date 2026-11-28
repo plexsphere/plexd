@@ -45,6 +45,7 @@ export default defineConfig({
           { text: 'Delivery Modes', link: '/how-to/delivery-modes' },
           { text: 'Custom Hook Scripts', link: '/how-to/custom-hook-scripts' },
           { text: 'Local Endpoint Setup', link: '/how-to/local-endpoint-setup' },
+          { text: 'HTTP Proxy', link: '/how-to/http-proxy' },
           { text: 'Cutting a Release', link: '/how-to/cutting-a-release' },
         ],
       },

@@ -381,7 +381,7 @@ The catch-all therefore has these limits:
 
 - It takes only the names no other link claims. A name under another link's domain, a DHCP search domain included, goes to that link and not to the catch-all resolvers.
 - Another link that also holds `~.`, such as one a VPN client set up, shares the default route with the mesh interface, so the names no domain matches go to both links.
-- A catch-all whose resolvers do not answer fails every lookup that the catch-all takes, because systemd-resolved does not fall back, as a forward zone whose resolvers do not answer fails the lookups of its names. plexd answers each query of such a lookup with `SERVFAIL`, and systemd-resolved asks three times before it gives up. Under resolvers that send nothing back, each round waits the 4 seconds, so the lookup fails after about 12 seconds; resolvers that refuse the query fail it at once (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering. plexd keeps reaching its control plane through the last address of its name (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
+- A catch-all whose resolvers do not answer fails every lookup that the catch-all takes, because systemd-resolved does not fall back, as a forward zone whose resolvers do not answer fails the lookups of its names. plexd answers each query of such a lookup with `SERVFAIL`, and systemd-resolved asks three times before it gives up. Under resolvers that send nothing back, each round waits the 4 seconds, so the lookup fails after about 12 seconds; resolvers that refuse the query fail it at once (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering. plexd keeps reaching its control plane through the last address of its name, or of its HTTP proxy's name when `api.proxy_url` is set (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
 - A program that does not resolve through systemd-resolved never asks plexd, for example one that reads an `/etc/resolv.conf` naming other servers, or a container with a resolver configuration of its own.
 
 ### plexd Owns the Link
@@ -498,7 +498,7 @@ A catch-all writes plexd's own default-resolver entry, `State:/Network/Service/p
 
 - macOS keeps the primary network service's resolver as a second default resolver. Whether mDNSResponder ever asks that resolver for a name the catch-all should take, for example after plexd answers `SERVFAIL` for a catch-all whose resolvers do not answer, was not measured. A catch-all on macOS therefore does not guarantee that the catch-all resolvers see every name.
 - It takes only the names no other entry's domain matches. A name under a domain another entry holds, such as one a VPN client registered, goes to that entry's servers and not to the catch-all resolvers.
-- A catch-all whose resolvers do not answer makes plexd answer `SERVFAIL` for every name the default entry takes, after at most 4 seconds (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering, and plexd keeps reaching its control plane through the last address of its name (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
+- A catch-all whose resolvers do not answer makes plexd answer `SERVFAIL` for every name the default entry takes, after at most 4 seconds (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering, and plexd keeps reaching its control plane through the last address of its name, or of its HTTP proxy's name when `api.proxy_url` is set (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
 - A program that does not resolve through mDNSResponder never asks plexd, for example `dig` and `nslookup` (see [Seeing the Entries](#seeing-the-entries)).
 
 ## Registration on Windows
@@ -668,7 +668,7 @@ A catch-all writes `plexd-meshdns-exempt-local` and then `plexd-meshdns-default`
 - It is exclusive. The rule for `.` takes every name that no more specific rule of the table matches, and the DNS Client sends it to plexd and to no adapter's server. The host's DHCP suffixes, its primary DNS suffix and the names of its Active Directory domain are no rules of the table, so their names go to plexd as well, and on to the catch-all resolvers. A Windows host in an Active Directory domain therefore needs catch-all resolvers that answer that domain, or a forward zone for it, or it cannot resolve the names of its domain.
 - `.local` stays with multicast DNS: the exemption, a rule for `.local` without servers, keeps those names away from plexd. `TestNRPTRegistrar_Real` proves that a `.local` name never reaches the catch-all resolvers.
 - A more specific rule of another program keeps its names: a name under its namespace goes to that rule's servers and not to the catch-all resolvers.
-- A catch-all whose resolvers do not answer makes plexd answer `SERVFAIL` for every name the rule takes, after at most 4 seconds (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering, and plexd keeps reaching its control plane through the last address of its name (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
+- A catch-all whose resolvers do not answer makes plexd answer `SERVFAIL` for every name the rule takes, after at most 4 seconds (see [Asking the Resolvers](#asking-the-resolvers)). The mesh names keep answering, and plexd keeps reaching its control plane through the last address of its name, or of its HTTP proxy's name when `api.proxy_url` is set (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)), so the pull that corrects the setting still arrives.
 - After a crash or a kill, the rule stays until the next start of plexd or a reboot, and every name the rule takes fails meanwhile, because nothing answers on `127.0.0.1:53`.
 - A program that does not resolve through the DNS Client never asks plexd, for example `nslookup` (see [Seeing the Rules](#seeing-the-rules)).
 
@@ -819,12 +819,14 @@ The first line sends every name under `corp.example.com` to plexd, which passes 
 | `Error` | `mesh dns stopped` | `error`. The resolver stopped while plexd was running. plexd reverts the link right after it |
 | `Error` | `mesh dns shutdown error` | `error`. The revert after `mesh dns stopped`, or the drain's revert, failed |
 
-The control-plane client logs these without a `component` key when the control plane's name stops resolving, as it does on a Node whose catch-all resolvers do not answer (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)):
+The control-plane client logs these without a `component` key when the control plane's name stops resolving, or with `api.proxy_url` set the name of the HTTP proxy, as it does on a Node whose catch-all resolvers do not answer (see [Dial Fallback](../core/control-plane-client.md#dial-fallback)):
 
 | Level  | Message | Keys |
 |--------|---------|------|
 | `Warn` | `control plane name does not resolve, dialing its last address` | `host`, `address` (the last address with the request's port), `error`. Once, and again only after the name resolved in between |
 | `Info` | `control plane name resolves again` | `host`. The first ordinary dial that succeeds after the line above |
+| `Warn` | `proxy name does not resolve, dialing its last address` | With an HTTP proxy, in place of the first line and with the same keys. `host` is the proxy's |
+| `Info` | `proxy name resolves again` | With an HTTP proxy, in place of the second line |
 
 The manager, the server for the forward resolvers, and on Windows the registrar, log these with `component=meshdns`:
 

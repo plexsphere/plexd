@@ -15,11 +15,14 @@ The `plexd` binary is a single static executable providing node agent lifecycle 
 | `--config`    | `/etc/plexd/config.yaml` (Linux) | Path to the configuration file ([per platform](configuration.md#platform-defaults)) |
 | `--log-level` | `info`                      | Log level: `debug`, `info`, `warn`, `error`|
 | `--api`       | —                           | Control plane API URL (overrides config)   |
+| `--api-proxy` | —                           | HTTP proxy URL for the control plane (env `PLEXD_API_PROXY`; overrides config) |
 | `--mode`      | —                           | Operating mode: `node` or `bridge`         |
 | `--project-id` | —                          | Platform project UUID for registration (env `PLEXD_PROJECT_ID`; overrides config) |
 | `--resource-handle` | —                     | Platform resource handle for registration (env `PLEXD_RESOURCE_HANDLE`; overrides config) |
 | `--requested-resource-id` | —               | Resource ID override when substrate naming differs (env `PLEXD_REQUESTED_RESOURCE_ID`; overrides config) |
 | `--version`   | —                           | Print version, commit hash, and build date |
+
+`--api-proxy` applies to `plexd up` and `plexd join`. Every local user can read a command's flags in the process list, so use the flag only for a URL without a password. Keep the password out of the URL, in the file that `api.proxy_password_file` names. You can also set a URL with a password in `PLEXD_API_PROXY`; a file that sets this variable, such as `/etc/plexd/environment`, must then be readable by root only. See [HTTP proxy](configuration.md#http-proxy).
 
 ## Build-Time Variables
 
