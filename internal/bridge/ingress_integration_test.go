@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1185,17 +1186,124 @@ func TestIngressIntegration_DialSucceededIsRecorded(t *testing.T) {
 	requireNoSignal(t, changed, "a second dial that succeeded")
 }
 
-// closedPort returns a loopback port nothing listens on.
+// closedPort returns a loopback port that refuses a dial and that no listener
+// on port 0 is handed until the test ends. holdClosedPort names the one
+// exception.
 func closedPort(t *testing.T) int {
+	t.Helper()
+	port, _ := holdClosedPort(t)
+	return port
+}
+
+// holdClosedPort returns the local port of a loopback connection it keeps
+// open, and a release that closes the connection and frees the port. The end
+// of the test releases the port too, and a second release does nothing.
+//
+// On Linux, macOS and Windows a dial to that port is refused, and a listener
+// on port 0 is not handed it. The one exception is a listener on [::]:0 on
+// macOS: it is handed the port about once in 16,000 picks and then takes the
+// dials. The other ways to find a closed port each fail:
+//
+//   - A port that a listener has released can go to the next listener on port
+//     0, such as the test's own ingress listener. The dial meant to be refused
+//     then reaches the bridge (plexd#270).
+//   - A socket that is bound and never listens holds its port, but on macOS a
+//     dial to it times out instead of being refused.
+//   - A port that Linux picks at the connect is shared with other connections,
+//     also with those in TIME_WAIT. They keep it after the release, and a
+//     listener on it fails with EADDRINUSE. LocalAddr makes the dialer bind
+//     the port before it connects, so the port belongs to this socket alone.
+//
+// A test that listens on the port itself releases it first. While the port is
+// held, Linux refuses a listener that names it, and Windows refuses one on
+// 127.0.0.1. macOS gives the port to a listener that names it, and Windows to
+// one on a wildcard address, and that listener then takes the dials.
+func holdClosedPort(t *testing.T) (port int, release func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatalf("closed port: listen: %v", err)
 	}
-	_, p, _ := net.SplitHostPort(ln.Addr().String())
-	_ = ln.Close()
-	port, _ := strconv.Atoi(p)
-	return port
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+	conn, err := dialer.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("closed port: dial: %v", err)
+	}
+	peer, err := ln.Accept()
+	if err != nil {
+		_ = conn.Close()
+		_ = ln.Close()
+		t.Fatalf("closed port: accept: %v", err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			// Close with a reset, which frees the port at once and leaves no
+			// TIME_WAIT behind.
+			_ = conn.(*net.TCPConn).SetLinger(0)
+			_ = conn.Close()
+			_ = peer.Close()
+			_ = ln.Close()
+		})
+	}
+	t.Cleanup(release)
+	return conn.LocalAddr().(*net.TCPAddr).Port, release
+}
+
+// TestClosedPort_RefusesAndHolds dials a closed port, which refuses every
+// dial, and listens on it, which fails until the subtest that took the port
+// ends. macOS gives a held port to a listener that names it, so the listen is
+// left out there.
+func TestClosedPort_RefusesAndHolds(t *testing.T) {
+	var addr string
+	t.Run("held", func(t *testing.T) {
+		addr = addrOf(targetOn(closedPort(t)))
+		for i := range 3 {
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err == nil {
+				_ = conn.Close()
+			}
+			if !errors.Is(err, errConnRefused) {
+				t.Errorf("dial %d to %s: %v, want %v", i+1, addr, err, errConnRefused)
+			}
+		}
+		if runtime.GOOS == "darwin" {
+			return
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			_ = ln.Close()
+		}
+		if !isAddrInUse(err) {
+			t.Errorf("listen on %s while it is held: %v, want address in use", addr, err)
+		}
+	})
+
+	backend := startBackend(t, "tcp", addr, banner("one\n"))
+	if got := bannerOf(t, connect(t, addr)); got != "one\n" {
+		t.Errorf("the connection read %q, want the backend's banner", got)
+	}
+	if got := backend.accepted.Load(); got != 1 {
+		t.Errorf("the backend accepted %d connections, want 1", got)
+	}
+}
+
+// TestHoldClosedPort_ReleaseFreesThePort listens on a held port right after
+// its release. A second release does nothing.
+func TestHoldClosedPort_ReleaseFreesThePort(t *testing.T) {
+	port, release := holdClosedPort(t)
+	release()
+	release()
+
+	addr := addrOf(targetOn(port))
+	backend := startBackend(t, "tcp", addr, banner("one\n"))
+	if got := bannerOf(t, connect(t, addr)); got != "one\n" {
+		t.Errorf("the connection read %q, want the backend's banner", got)
+	}
+	if got := backend.accepted.Load(); got != 1 {
+		t.Errorf("the backend accepted %d connections, want 1", got)
+	}
 }
 
 // TestIngressIntegration_DialRefusedIsReported reports a dial to a closed
@@ -1446,7 +1554,8 @@ func TestIngressIntegration_TargetReturnsAfterHoldOut(t *testing.T) {
 	two := startBackend(t, "tcp", "127.0.0.1:0", banner("two\n"))
 	ctrl := newLoopbackIngressController(t)
 	fx, clock, dials := newDialLogFixture(t, ctrl)
-	returning, serving := targetOn(closedPort(t)), targetOn(two.port(t))
+	port, release := holdClosedPort(t)
+	returning, serving := targetOn(port), targetOn(two.port(t))
 	rule := ingressRule("web", 7022, "", returning.Port)
 	rule.Targets = []api.IngressTarget{returning, serving}
 	if err := fx.mgr.Apply(t.Context(), rulesBlock(rule)); err != nil {
@@ -1456,6 +1565,7 @@ func TestIngressIntegration_TargetReturnsAfterHoldOut(t *testing.T) {
 	if got := bannerOf(t, connect(t, ctrl.addr(7022))); got != "two\n" {
 		t.Fatalf("the first connection read %q, want the second backend's banner", got)
 	}
+	release()
 	one := startBackend(t, "tcp", addrOf(returning), banner("one\n"))
 
 	clock.Add(ingressTargetHoldOut - time.Millisecond)
