@@ -48,7 +48,10 @@ func lastLogged(log, msg string) string {
 // route needs: the handler refuses the loopback endpoints the border Nodes
 // are dialed on, so AddPeer added them before. The pull is sent only once
 // pings cross both pairs both ways, because a handshake collision drops the
-// data of a pair's first session for 15 s.
+// data of a pair's first session for 15 s, and once N has logged both border
+// Nodes as selected: a new route goes to the first connected entry of via,
+// and a border Node is connected only once a selection pass, every 100 ms,
+// has found its handshake.
 //
 // The same collision can follow A's return, when A's new initiation crosses
 // one of N's retries. The test waits for pings to cross between N and A
@@ -84,6 +87,13 @@ func TestAreaRouteIntegration_DeadBorderMovesTheRouteAndBack(t *testing.T) {
 	n.startSelection()
 	pingBoth(t, n, a, 1, 30*time.Second)
 	pingBoth(t, n, b, 1, 30*time.Second)
+	for _, border := range []*meshNode{a, b} {
+		if !waitFor(5*time.Second, func() bool {
+			return logged(n.logs.String(), "wireguard: endpoint selected", "peer_id="+border.id)
+		}) {
+			t.Fatalf("%s: %s is not connected 5s after pings crossed", n.id, border.id)
+		}
+	}
 
 	desired := &api.NodeStateSnapshot{
 		Peers: []api.SnapshotPeer{
