@@ -608,13 +608,7 @@ func TestIngressIntegration_ChangedTargetPort(t *testing.T) {
 // TestIngressIntegration_DialRefusedClosesClient closes the client when the
 // target refuses the connection and logs the failed dial.
 func TestIngressIntegration_DialRefusedClosesClient(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	_, p, _ := net.SplitHostPort(closed.Addr().String())
-	_ = closed.Close()
-	port, _ := strconv.Atoi(p)
+	port := closedPort(t)
 
 	ctrl := newLoopbackIngressController(t)
 	mgr, logs := newActiveIngressManager(t, ctrl)
@@ -629,7 +623,7 @@ func TestIngressIntegration_DialRefusedClosesClient(t *testing.T) {
 	defer conn.Close()
 	requireClosed(t, conn)
 	logs.waitFor(t, `msg="bridge: ingress: dial target failed"`, 1)
-	target := "target=127.0.0.1:" + p
+	target := "target=127.0.0.1:" + strconv.Itoa(port)
 	if got := logLines(logs, `level=ERROR`, `msg="bridge: ingress: dial target failed"`, "rule_id=id-web", "slug=web", target, errConnRefused.Error()); got != 1 {
 		t.Errorf("no Error line with rule_id, slug, %s and %q:\n%s", target, errConnRefused.Error(), logs.String())
 	}
