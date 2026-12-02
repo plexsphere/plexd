@@ -73,12 +73,14 @@
 #     completes a handshake and the policy probes answer as before; once the
 #     mock answers, the first pull changes no peer and applies no ruleset
 #     again (phase 12h)
-#   - Area routes: plexd declares area_routes and, unable to write /proc/sys,
-#     no area_forwarding; the prefixes of an Area route whose first via entry
-#     never connects start there and move to meshpeer once its window passed,
-#     sit on meshpeer's allowed IPs alone, are routed through the mesh
-#     interface only outside the mesh, carry traffic, appear on no handshake
-#     report entry, and go with a null area block (phase 12i)
+#   - Area routes: the prefixes of an Area route whose first via entry never
+#     connects start there and move to meshpeer once its window passed, sit
+#     on meshpeer's allowed IPs alone, are routed through the mesh interface
+#     only outside the mesh, carry traffic, appear on no handshake report
+#     entry, and go with a null area block; plexd declares area_routes and,
+#     unable to write /proc/sys but with a forwarding switch that reads 1,
+#     area_forwarding, withdraws it while the switch reads 0 and declares it
+#     again once it reads 1 (phase 12i)
 #   - Key rotation completes end to end via RotateKeys flag
 #   - Deeper body validation (metrics, audit, logs, capabilities fields)
 #   - Capability manifest kept current: a hook added, changed, touched, reloaded
@@ -7113,7 +7115,7 @@ echo "=== Phase 12f PASSED: failure-detection time from the state pull ==="
 #   (b) meshpeer's wg0 comes back as in Phase 12e, whose step (i) deleted it,
 #       and peer ...a0b2 becomes meshpeer again
 #   (c) the last heartbeat body carries features
-#       ["mesh_readdress","area_routes"]
+#       ["mesh_readdress","area_routes","area_forwarding"]
 #   (d) a tcp session opened before the move listens on 10.99.0.1
 #   (e) after POST /test/readdress to 10.99.0.9 and a node_state_updated
 #       event, plexd logs "mesh address changed from state pull"
@@ -7449,11 +7451,13 @@ echo "  PASS: [readdress peer] meshpeer completed a handshake with plexd $((SECO
 # (c) plexd declares mesh_readdress on every heartbeat, since its interface
 # came up with the Domain's mesh prefix and its controller replaces an address
 # in place, and area_routes, since that mesh address is IPv4 and plexd routes
-# prefixes through the interface. It declares no area_forwarding: its
+# prefixes through the interface. It declares area_forwarding too: its
 # container cannot write /proc/sys, which holds the forwarding switch of the
-# mesh interface (Phase 12i). The mock captures a heartbeat body before it
-# checks it, so the step waits for a heartbeat the mock accepted after (a),
-# one 30 s interval and 15 s to spare, and reads the body captured last.
+# mesh interface, but the switch reads 1, the value a new network namespace
+# inherits from a Docker host that forwards (Phase 12i). The mock captures a
+# heartbeat body before it checks it, so the step waits for a heartbeat the
+# mock accepted after (a), one 30 s interval and 15 s to spare, and reads the
+# body captured last.
 READDR_HB_START=${SECONDS}
 while :; do
     READDR_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
@@ -7470,8 +7474,8 @@ READDR_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2
     || fail "[readdress heartbeat] reading the last heartbeat body failed: ${READDR_HB_BODY}"
 READDR_FEATURES=$(printf '%s' "${READDR_HB_BODY}" | jq -c '.features' 2>&1) \
     || fail "[readdress heartbeat] jq could not read the last heartbeat body '${READDR_HB_BODY}': ${READDR_FEATURES}"
-if [ "${READDR_FEATURES}" != '["mesh_readdress","area_routes"]' ]; then
-    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\",\"area_routes\"] (body: ${READDR_HB_BODY})"
+if [ "${READDR_FEATURES}" != '["mesh_readdress","area_routes","area_forwarding"]' ]; then
+    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"area_forwarding\"]: area_forwarding needs the forwarding switch of ${MESH_IFACE} at 1, which plexd's container inherits from a Docker host whose IPv4 forwarding is on (body: ${READDR_HB_BODY})"
 fi
 echo "  PASS: [readdress heartbeat] the last heartbeat body carries features ${READDR_FEATURES}"
 
@@ -7934,10 +7938,24 @@ echo "=== Phase 12h PASSED: a restart without the control plane ==="
 #   (e) plexd's container connects to meshpeer at 10.61.0.1:443 and at
 #       10.99.0.9:443
 #   (f) the next handshake report names neither prefix in shared_subnets
-#   (g) the heartbeat declares exactly ["mesh_readdress","area_routes"], and
-#       plexd logged "area forwarding unavailable": its container cannot
-#       write /proc/sys, so the forwarding switch of wg-plexd cannot be
-#       written and plexd does not declare area_forwarding
+#   (g) the forwarding switch of wg-plexd reads 1 in plexd's network
+#       namespace, which inherits it from a Docker host that forwards; the
+#       heartbeat declares exactly
+#       ["mesh_readdress","area_routes","area_forwarding"], and plexd logged
+#       "area forwarding declared" with switch=on and no "area forwarding
+#       unavailable": its container cannot write /proc/sys, but the switch
+#       is on already
+#   (g1) a pull with border true makes plexd log "area forwarding enabled",
+#       and no raise fails: the switch reads 1, so the raise writes nothing
+#   (g2) a privileged container in plexd's network namespace writes 0 to the
+#       switch; plexd logs "area forwarding withdrawn" and the heartbeat
+#       declares ["mesh_readdress","area_routes"]
+#   (g3) a pull with border false logs "area forwarding disabled", and a pull
+#       with border true then logs "area forwarding requested but not
+#       declared" and no "area forwarding enabled"
+#   (g4) the same container writes 1; plexd logs a second "area forwarding
+#       declared" with switch=on, the heartbeat declares area_forwarding
+#       again, and a pull with border false ends the step
 #   (h) a pull with "area": null logs "wireguard: area route released" with
 #       border=...a0b2, takes both prefixes off meshpeer's key and the route
 #       of 10.61.0.0/16 away, and 10.99.0.9:443 no longer connects
@@ -7953,8 +7971,10 @@ echo "=== Phase 12h PASSED: a restart without the control plane ==="
 # phase runs wg from meshpeer's image in plexd's network namespace. Every
 # step that waits for a pull runs with the heartbeat's reconcile hint off, as
 # Phase 12g's moves do, so the splice's nudge brings the pull, and (i)
-# switches it on again. Like Phase 12e it needs kernel WireGuard and fails
-# without it.
+# switches it on again. Steps (g) to (g4) wait up to 75 s for a heartbeat or
+# a log line, two heartbeat intervals of 30 s and 15 s to spare. Like Phase
+# 12e the phase needs kernel WireGuard and fails without it, and (g) needs a
+# Docker host whose IPv4 forwarding is on.
 echo "=== Testing Area routes ==="
 
 if [ "${WG_CONFIGURED}" -eq 0 ]; then
@@ -7972,6 +7992,11 @@ AREA_MSG_MOVED="wireguard: area route moved"
 AREA_MSG_RELEASED="wireguard: area route released"
 AREA_FD_SET_MSG='msg="wireguard: failure detection time set"'
 AREA_UNAVAILABLE_MSG='msg="area forwarding unavailable'
+AREA_MSG_DECLARED="area forwarding declared"
+AREA_MSG_WITHDRAWN="area forwarding withdrawn, the forwarding switch of the mesh interface cannot be written"
+AREA_MSG_ENABLED="area forwarding enabled"
+AREA_MSG_DISABLED="area forwarding disabled"
+AREA_MSG_UNDECLARED="area forwarding requested but not declared"
 
 # area_skipped_count <log> prints how many "wireguard: area route not
 # programmed" and "wireguard: area prefix not programmed" lines of log name
@@ -8016,6 +8041,41 @@ area_wait_line() {
         fi
         sleep 2
     done
+}
+
+# area_wait_features <tag> <since> <baseline> <features> reads the mock every
+# 2 s until it accepted more than baseline heartbeats and the body it
+# captured last carries exactly the features given, as jq -c prints them. It
+# fails 75 s after AREA_START, which the step sets at the event that since
+# names.
+area_wait_features() {
+    local tag=$1 since=$2 base=$3 want=$4 body features="not read"
+    while :; do
+        if mock_counter heartbeat_count && [ "${MESH_SHARED_COUNT}" -gt "${base}" ]; then
+            body=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
+                || fail "[${tag}] reading the last heartbeat body failed: ${body}"
+            features=$(printf '%s' "${body}" | jq -c '.features' 2>&1) \
+                || fail "[${tag}] jq could not read the last heartbeat body '${body}': ${features}"
+            if [ "${features}" = "${want}" ]; then
+                echo "  PASS: [${tag}] the last heartbeat body carries features ${features} $((SECONDS - AREA_START))s after ${since}"
+                return 0
+            fi
+        fi
+        if [ $((SECONDS - AREA_START)) -ge 75 ]; then
+            fail "[${tag}] 75s after ${since}, heartbeat_count is '${MESH_SHARED_COUNT}' (want more than ${base}) and the last heartbeat body carries the features ${features}, want ${want} (body: ${body:-none})"
+        fi
+        sleep 2
+    done
+}
+
+# area_switch_write <tag> <value> writes value to the forwarding switch of
+# MESH_IFACE from a privileged container in plexd's network namespace, as a
+# host operator would: plexd's own container cannot write /proc/sys.
+area_switch_write() {
+    local out
+    out=$(docker run --rm --privileged --network "container:${AREA_PLEXD_CID}" "${AREA_MESHPEER_IMAGE}" \
+        sh -c 'echo "$1" > "/proc/sys/net/ipv4/conf/$2/forwarding"' sh "$2" "${MESH_IFACE}" 2>&1) \
+        || fail "[$1] writing $2 to the forwarding switch of ${MESH_IFACE} from a privileged container in plexd's network namespace failed: ${out}"
 }
 
 # area_allowed_ips reads the allowed IPs of plexd's mesh device with wg show
@@ -8232,34 +8292,112 @@ if [ "${AREA_REPORT_OK}" != true ]; then
 fi
 echo "  PASS: [area report] the first handshake report after the move names neither Area prefix, and peer ...a0b2's entry carries no shared_subnets"
 
-# (g) The features plexd declares. As in Phase 12g step (c), the step waits for
-# a heartbeat the mock accepted since (a) and reads the body captured last.
-AREA_HB_START=${SECONDS}
+# (g) The features plexd declares. plexd's container cannot write /proc/sys,
+# but the forwarding switch of wg-plexd reads 1: a new network namespace
+# inherits net.ipv4.conf.default.forwarding from a Docker host that forwards,
+# and a new interface takes the default. So plexd declares area_forwarding
+# with switch=on. As in Phase 12g step (c), the step waits for a heartbeat the
+# mock accepted since (a) and reads the body captured last.
+AREA_SWITCH=$(docker run --rm --network "container:${AREA_PLEXD_CID}" "${AREA_MESHPEER_IMAGE}" \
+    cat "/proc/sys/net/ipv4/conf/${MESH_IFACE}/forwarding" 2>&1) \
+    || fail "[area heartbeat] reading the forwarding switch of ${MESH_IFACE} in plexd's network namespace failed: ${AREA_SWITCH}"
+if [ "${AREA_SWITCH}" != 1 ]; then
+    fail "[area heartbeat] the forwarding switch of ${MESH_IFACE} reads '${AREA_SWITCH}' in plexd's network namespace, want 1: the step needs a Docker host whose IPv4 forwarding is on (net.ipv4.conf.default.forwarding 1), which a new network namespace inherits"
+fi
+echo "  PASS: [area heartbeat] the forwarding switch of ${MESH_IFACE} reads 1 in plexd's network namespace"
+AREA_START=${SECONDS}
+area_wait_features "area heartbeat" "the step started" "${AREA_HB_BASE}" '["mesh_readdress","area_routes","area_forwarding"]'
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area heartbeat] dc logs plexd failed: ${AREA_LOG}"
+AREA_DECLARED_KEYS=("interface=${MESH_IFACE}" switch=on)
+AREA_DECLARED=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_DECLARED}\"" "${AREA_DECLARED_KEYS[@]}")
+if [ "${AREA_DECLARED}" -lt 1 ]; then
+    fail "[area heartbeat] the plexd log holds no '${AREA_MSG_DECLARED}' line with ${AREA_DECLARED_KEYS[*]}, want one from each start: the switch reads 1 and cannot be written; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+AREA_UNAVAILABLE=$(count_log_lines "${AREA_LOG}" "${AREA_UNAVAILABLE_MSG}")
+if [ "${AREA_UNAVAILABLE}" -ne 0 ]; then
+    fail "[area heartbeat] the plexd log holds ${AREA_UNAVAILABLE} 'area forwarding unavailable' line(s), want none: the forwarding switch of ${MESH_IFACE} reads 1; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+echo "  PASS: [area heartbeat] plexd logged '${AREA_MSG_DECLARED}' with ${AREA_DECLARED_KEYS[*]} ${AREA_DECLARED} time(s) and no 'area forwarding unavailable'"
+
+# (g1) A pull with border true makes plexd an acting border Node. The switch
+# reads 1, so the raise writes nothing and cannot fail on the read-only
+# /proc/sys; a failed raise would reach the log as the reconciler's handler
+# error.
+AREA_FWD_KEYS=(component=area "interface=${MESH_IFACE}" "area_id=${AREA_ID}")
+AREA_ENABLED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_ENABLED}\"" "${AREA_FWD_KEYS[@]}")
+AREA_RAISE_FAILED_BASE=$(count_log_lines "${AREA_LOG}" 'area forwarding: raise forwarding:')
+splice_state "area-border" '.area.border = $v' 'true'
+AREA_START=${SECONDS}
+area_wait_line "area border" "the splice of border true" 75 "${AREA_MSG_ENABLED}" "${AREA_ENABLED_BASE}" "${AREA_FWD_KEYS[@]}"
+AREA_RAISE_FAILED=$(count_log_lines "${AREA_LOG}" 'area forwarding: raise forwarding:')
+if [ "${AREA_RAISE_FAILED}" -gt "${AREA_RAISE_FAILED_BASE}" ]; then
+    fail "[area border] the plexd log holds $((AREA_RAISE_FAILED - AREA_RAISE_FAILED_BASE)) 'area forwarding: raise forwarding:' line(s) since the splice, want none: the switch reads 1, so the raise writes nothing; its Area lines: $(area_log_lines "${AREA_LOG}")"
+fi
+echo "  PASS: [area border] no raise of the forwarding switch failed"
+
+# (g2) A host operator lowers the switch, which plexd cannot raise again: a
+# privileged container in plexd's network namespace writes 0. The next
+# heartbeat withdraws area_forwarding with a Warn. The step also takes the
+# base of (g3)'s "area forwarding disabled" before the switch goes down; see
+# (g3).
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area withdrawn] dc logs plexd failed: ${AREA_LOG}"
+AREA_WITHDRAWN_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_WITHDRAWN}\"" "interface=${MESH_IFACE}")
+AREA_DISABLED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_DISABLED}\"" "${AREA_FWD_KEYS[@]}")
+mock_counter heartbeat_count \
+    || fail "[area withdrawn] could not read heartbeat_count from ${ASSERT_URL} (got '${MESH_SHARED_COUNT}')"
+AREA_HB_LOWERED=${MESH_SHARED_COUNT}
+area_switch_write "area withdrawn" 0
+AREA_START=${SECONDS}
+area_wait_line "area withdrawn" "the switch was lowered" 75 "${AREA_MSG_WITHDRAWN}" "${AREA_WITHDRAWN_BASE}" "interface=${MESH_IFACE}"
+area_wait_features "area withdrawn" "the switch was lowered" "${AREA_HB_LOWERED}" '["mesh_readdress","area_routes"]'
+
+# (g3) A pull with border false takes plexd out of the forward state. The
+# reconcile ticker may pull the served border true first, once 60 s passed
+# since (g1)'s pull: the forwarder, no longer declared, then takes the block
+# state, warns and logs "area forwarding disabled" before the splice. So the
+# step counts that line from before (g2), and passes in either order. Once
+# the pull of border false has reached the mock, a splice of border true
+# makes a node that does not declare area_forwarding warn again and forward
+# nothing.
+mock_counter state_count \
+    || fail "[area undeclared] could not read state_count from ${ASSERT_URL} (got '${MESH_SHARED_COUNT}')"
+AREA_STATE_BASE=${MESH_SHARED_COUNT}
+splice_state "area-border-false" '.area.border = $v' 'false'
+AREA_START=${SECONDS}
+area_wait_line "area undeclared" "the splice of border false" 75 "${AREA_MSG_DISABLED}" "${AREA_DISABLED_BASE}" "${AREA_FWD_KEYS[@]}"
 while :; do
-    AREA_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
-    case "${AREA_HB}" in
-        *[!0-9]* | '') ;;
-        *) if [ "${AREA_HB}" -gt "${AREA_HB_BASE}" ]; then break; fi ;;
-    esac
-    if [ $((SECONDS - AREA_HB_START)) -ge 45 ]; then
-        fail "[area heartbeat] heartbeat_count is '${AREA_HB}' 45s on, want more than ${AREA_HB_BASE}"
+    if mock_counter state_count && [ "${MESH_SHARED_COUNT}" -gt "${AREA_STATE_BASE}" ]; then
+        break
+    fi
+    if [ $((SECONDS - AREA_START)) -ge 75 ]; then
+        fail "[area undeclared] state_count is '${MESH_SHARED_COUNT}' 75s after the splice of border false, want more than ${AREA_STATE_BASE}: plexd did not pull"
     fi
     sleep 2
 done
-AREA_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
-    || fail "[area heartbeat] reading the last heartbeat body failed: ${AREA_HB_BODY}"
-AREA_FEATURES=$(printf '%s' "${AREA_HB_BODY}" | jq -c '.features' 2>&1) \
-    || fail "[area heartbeat] jq could not read the last heartbeat body '${AREA_HB_BODY}': ${AREA_FEATURES}"
-if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes"]' ]; then
-    fail "[area heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\"] and no area_forwarding, since plexd's container cannot write /proc/sys (body: ${AREA_HB_BODY})"
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area undeclared] dc logs plexd failed: ${AREA_LOG}"
+AREA_UNDECLARED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_UNDECLARED}\"" "${AREA_FWD_KEYS[@]}")
+splice_state "area-border-undeclared" '.area.border = $v' 'true'
+AREA_START=${SECONDS}
+area_wait_line "area undeclared" "the splice of border true" 75 "${AREA_MSG_UNDECLARED}" "${AREA_UNDECLARED_BASE}" "${AREA_FWD_KEYS[@]}"
+AREA_ENABLED=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_ENABLED}\"" "${AREA_FWD_KEYS[@]}")
+if [ "${AREA_ENABLED}" -ne $((AREA_ENABLED_BASE + 1)) ]; then
+    fail "[area undeclared] the plexd log holds $((AREA_ENABLED - AREA_ENABLED_BASE)) '${AREA_MSG_ENABLED}' line(s) since (g1), want the one of (g1): a node that withdrew area_forwarding forwards nothing; its Area lines: $(area_log_lines "${AREA_LOG}")"
 fi
-echo "  PASS: [area heartbeat] the last heartbeat body carries features ${AREA_FEATURES}, without area_forwarding"
-AREA_LOG=$(dc logs plexd 2>&1) || fail "[area heartbeat] dc logs plexd failed: ${AREA_LOG}"
-AREA_UNAVAILABLE=$(count_log_lines "${AREA_LOG}" "${AREA_UNAVAILABLE_MSG}" "error=")
-if [ "${AREA_UNAVAILABLE}" -lt 1 ]; then
-    fail "[area heartbeat] the plexd log holds no 'area forwarding unavailable' line with an error, want one from each start: the forwarding switch of ${MESH_IFACE} lies on the read-only /proc/sys of plexd's container; its Area lines: $(area_log_lines "${AREA_LOG}")"
-fi
-echo "  PASS: [area heartbeat] plexd logged 'area forwarding unavailable' with its error ${AREA_UNAVAILABLE} time(s)"
+echo "  PASS: [area undeclared] plexd logged no further '${AREA_MSG_ENABLED}' for border true after the withdrawal"
+
+# (g4) The host raises the switch again, and plexd declares area_forwarding
+# with its next heartbeat. A pull with border false ends the step, so (h)
+# starts from the block it would start from without (g1) to (g4).
+AREA_LOG=$(dc logs plexd 2>&1) || fail "[area declared again] dc logs plexd failed: ${AREA_LOG}"
+AREA_DECLARED_BASE=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_DECLARED}\"" "${AREA_DECLARED_KEYS[@]}")
+mock_counter heartbeat_count \
+    || fail "[area declared again] could not read heartbeat_count from ${ASSERT_URL} (got '${MESH_SHARED_COUNT}')"
+AREA_HB_RAISED=${MESH_SHARED_COUNT}
+area_switch_write "area declared again" 1
+AREA_START=${SECONDS}
+area_wait_line "area declared again" "the switch was raised" 75 "${AREA_MSG_DECLARED}" "${AREA_DECLARED_BASE}" "${AREA_DECLARED_KEYS[@]}"
+area_wait_features "area declared again" "the switch was raised" "${AREA_HB_RAISED}" '["mesh_readdress","area_routes","area_forwarding"]'
+splice_state "area-border-end" '.area.border = $v' 'false'
 
 # (h) A null area block releases the route. plexd logs the release before it
 # writes meshpeer without the prefixes, so the step reads the device every
