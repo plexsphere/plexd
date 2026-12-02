@@ -19,6 +19,18 @@ type Config struct {
 	// ChainName is the iptables chain name for firewall rules.
 	// Default: plexd-mesh.
 	ChainName string `yaml:"chain_name"`
+
+	// OpenHostFirewall controls whether plexd opens the paths it forwards
+	// in a forward chain of the host firewall that drops them, such as
+	// Docker's ip filter FORWARD: on Linux the host firewall guard
+	// (internal/hostfw) inserts an accept for each blocked direction where
+	// the host firewall takes its operator's rules. With false it only
+	// logs and reports the blocked directions. Opening needs enforcement on:
+	// with Enabled false plexd opens nothing whatever this says. A pointer,
+	// so an unset key stays distinguishable from an explicit false, which
+	// must survive ApplyDefaults exactly as written.
+	// Default: true (nil reads as enabled).
+	OpenHostFirewall *bool `yaml:"open_host_firewall"`
 }
 
 // IsEnabled returns the effective Enabled setting: true unless explicitly set
@@ -27,9 +39,16 @@ func (c *Config) IsEnabled() bool {
 	return c.Enabled == nil || *c.Enabled
 }
 
-// ApplyDefaults sets default values for zero-valued fields. Enabled is left
-// untouched — nil already means enabled, and writing a value into it would
-// erase the difference between an omitted key and an operator's `false`.
+// OpenHostFirewallEnabled returns the effective OpenHostFirewall setting:
+// true unless explicitly set to false.
+func (c *Config) OpenHostFirewallEnabled() bool {
+	return c.OpenHostFirewall == nil || *c.OpenHostFirewall
+}
+
+// ApplyDefaults sets default values for zero-valued fields. Enabled and
+// OpenHostFirewall are left untouched — nil already means enabled, and
+// writing a value into them would erase the difference between an omitted
+// key and an operator's `false`.
 func (c *Config) ApplyDefaults() {
 	if c.ChainName == "" {
 		c.ChainName = DefaultChainName
