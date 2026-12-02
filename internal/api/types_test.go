@@ -226,6 +226,95 @@ func TestTypesHeartbeatRequest(t *testing.T) {
 	}
 }
 
+func TestTypesHeartbeatRequest_ForwardingBlocked(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	base := HeartbeatRequest{
+		ClientNow:      now,
+		BinaryChecksum: "3b0c4429b1a4f1d2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f7081920",
+		BinaryVersion:  "1.2.3",
+		NATSummary:     map[string]any{},
+	}
+	keys := func(t *testing.T, data []byte) map[string]json.RawMessage {
+		t.Helper()
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// A nil or empty list leaves the member off: the member only appears
+	// while a path is blocked.
+	for name, blocked := range map[string][]ForwardingBlocked{"nil": nil, "empty": {}} {
+		req := base
+		req.ForwardingBlocked = blocked
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		if raw := keys(t, data); len(raw) != 4 {
+			t.Errorf("%s forwarding_blocked: got %d JSON keys %v, want the 4 without forwarding_blocked", name, len(raw), raw)
+		}
+	}
+
+	// An entry without an ID leaves id off and carries the other seven
+	// members; an entry with one carries all eight.
+	req := base
+	req.ForwardingBlocked = []ForwardingBlocked{
+		{
+			Path:    ForwardingPathAreaTransit,
+			In:      "plexd0",
+			Out:     "plexd0",
+			Backend: ForwardingBackendNftables,
+			Table:   "ip filter",
+			Chain:   "FORWARD",
+			Reason:  ForwardingBlockedOpeningDisabled,
+		},
+		{
+			Path:    ForwardingPathUserAccess,
+			ID:      "ua-1",
+			In:      "plexd0",
+			Out:     "wg-ua-1",
+			Backend: ForwardingBackendIptablesLegacy,
+			Table:   "filter",
+			Chain:   "FORWARD",
+			Reason:  ForwardingBlockedLegacyBackend,
+		},
+	}
+	data, got := roundTrip(t, req)
+	requireEqual(t, req, got)
+	if raw := keys(t, data); len(raw) != 5 {
+		t.Errorf("with forwarding_blocked: got %d JSON keys %v, want 5", len(raw), raw)
+	}
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(keys(t, data)["forwarding_blocked"], &entries); err != nil {
+		t.Fatalf("forwarding_blocked: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("forwarding_blocked has %d entries, want 2", len(entries))
+	}
+	seven := []string{"path", "in", "out", "backend", "table", "chain", "reason"}
+	if _, ok := entries[0]["id"]; ok || len(entries[0]) != 7 {
+		t.Errorf("entry without ID = %v, want the 7 members %v without id", entries[0], seven)
+	}
+	for _, key := range append(seven, "id") {
+		if _, ok := entries[1][key]; !ok {
+			t.Errorf("entry with ID lacks %q: %v", key, entries[1])
+		}
+	}
+	for _, key := range seven {
+		if _, ok := entries[0][key]; !ok {
+			t.Errorf("entry without ID lacks %q: %v", key, entries[0])
+		}
+	}
+}
+
+func TestMaxForwardingBlocked(t *testing.T) {
+	if MaxForwardingBlocked != 1027 {
+		t.Errorf("MaxForwardingBlocked = %d, want 1027", MaxForwardingBlocked)
+	}
+}
+
 func TestTypesHeartbeatResponse(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	orig := HeartbeatResponse{
