@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -990,8 +991,9 @@ func runAgent(ctx context.Context) error {
 		}()
 	})
 
-	// The heartbeat declares these features, in this order, and the list is
-	// fixed for the run:
+	// The heartbeat declares these features, in this order. The list is
+	// fixed for the run, except area_forwarding, which follows the
+	// forwarding switch of the mesh interface on every heartbeat:
 	//
 	//   - mesh_readdress when the node can follow a changed mesh address
 	//     while it runs: the interface came up and the WireGuard manager can
@@ -1004,14 +1006,16 @@ func runAgent(ctx context.Context) error {
 	//   - area_forwarding when the node also forwards as a border Node:
 	//     area_routes is declared, wireguard.area_forwarding is not false, the
 	//     platform has a forwarding switch (newAreaForwardingFlag, Linux
-	//     only), and the switch of the mesh interface can be written
-	//     (ProbeTransit). A marked node that does not declare it is no border
-	//     Node for the control plane.
+	//     only), and the switch of the mesh interface can be written or
+	//     already reads a value other than 0 (ProbeTransit). A marked node
+	//     that does not declare it is no border Node for the control plane.
 	//
-	// Two Info lines say why a Linux node that declares area_routes does not
-	// declare area_forwarding; the second is what a container with
-	// CAP_NET_ADMIN and a read-only /proc/sys logs. macOS and Windows have no
-	// forwarding switch and log nothing.
+	// Two Info lines say at start why a Linux node that declares area_routes
+	// does not declare area_forwarding; the second is what a container with
+	// CAP_NET_ADMIN and a read-only /proc/sys logs when the switch reads 0.
+	// areaForwardingDeclaration logs when the feature is declared, and
+	// withdrawn or declared again later. macOS and Windows have no forwarding
+	// switch and log nothing.
 	//
 	// DECISION: the declaration follows from what the node can do. The
 	// Domain admin consents to each move with allow_readdress and marks the
@@ -1024,12 +1028,21 @@ func runAgent(ctx context.Context) error {
 	// refuses its heartbeat with 400 malformed_heartbeat_request, which the
 	// decision on agent.HeartbeatService (#248) accepts: the control plane is
 	// upgraded first.
+	//
+	// DECISION: area_forwarding is checked again for every heartbeat (per
+	// the author, #276), rather than fixed for the run. A switch plexd
+	// cannot write, as in a container on a forwarding host, cannot be raised
+	// again once a host operator lowers it, so the next heartbeat withdraws
+	// the feature and the control plane stops routing another Area's
+	// traffic through a node that drops it. The check costs one open of the
+	// switch per heartbeat, and one read of its 2 bytes when it cannot be
+	// written.
 	areaFlag := areaForwardingFlag(routeCtrl)
 	var heartbeatFeatures []string
 	if wgReady && wgMgr.CanReaddress() {
 		heartbeatFeatures = append(heartbeatFeatures, api.FeatureMeshReaddress)
 	}
-	areaForwardingDeclared := false
+	var areaDecl *areaForwardingDeclaration
 	if wgReady && wgMgr.CanRouteAreas() {
 		heartbeatFeatures = append(heartbeatFeatures, api.FeatureAreaRoutes)
 		switch {
@@ -1038,33 +1051,20 @@ func runAgent(ctx context.Context) error {
 		case !cfg.WireGuard.AreaForwardingEnabled():
 			logger.Info("area forwarding disabled by wireguard.area_forwarding")
 		default:
-			if _, err := areaFlag.ProbeTransit(cfg.WireGuard.InterfaceName); err != nil {
-				logger.Info("area forwarding unavailable, the forwarding switch of the mesh interface cannot be written",
-					"error", err,
-				)
-			} else {
-				heartbeatFeatures = append(heartbeatFeatures, api.FeatureAreaForwarding)
-				areaForwardingDeclared = true
-				// DECISION: area transit is checked for the whole run,
-				// whatever border says (per the author, #274). The pull's
-				// border is the active state, marked and declared, so a
-				// Node that dropped its report once border turned false
-				// would flap in and out of the border order. The accept
-				// has no effect on a Node that forwards nothing between
-				// peers: its TransitBlock drop and a lowered switch still
-				// stop transit. The path stays until the drain's Close.
-				if guard != nil {
-					guard.Add(hostfw.Path{
-						Kind: api.ForwardingPathAreaTransit,
-						In:   cfg.WireGuard.InterfaceName,
-						Out:  cfg.WireGuard.InterfaceName,
-					})
-				}
-			}
+			// The first check logs before the first heartbeat, and hands a
+			// guard that is nil off Linux over as a nil hostfw.Paths.
+			areaDecl = newAreaForwardingDeclaration(areaFlag, cfg.WireGuard.InterfaceName, guard, logger)
+			areaDecl.check()
 		}
 	}
 	heartbeat.SetBuildRequest(func() api.HeartbeatRequest {
-		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), heartbeatFeatures, blockedOf(guard))
+		// The shared slice is never appended to: each heartbeat that
+		// declares area_forwarding gets a list of its own.
+		features := heartbeatFeatures
+		if areaDecl != nil && areaDecl.check() {
+			features = slices.Concat(heartbeatFeatures, []string{api.FeatureAreaForwarding})
+		}
+		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), features, blockedOf(guard))
 	})
 
 	// 9. Create the integrity verifier. The executor uses it for hook
@@ -1500,8 +1500,13 @@ func runAgent(ctx context.Context) error {
 		// withdraws, because Enforcer.SetTransit applies the installed ruleset
 		// again for the interface it is given; its switch takes the
 		// configured name, as the probe of step 8 does. It forwards as a
-		// border Node only when the heartbeat declares area_forwarding, and
-		// treats a pull's border true as no border Node otherwise.
+		// border Node only while the heartbeat declares area_forwarding,
+		// which it reads on every Apply from the last check of step 8's
+		// areaDecl, false when there is none, and treats a pull's border
+		// true as no border Node otherwise. A withdrawal makes no call by
+		// itself: the switch reads 0 already, and the pull whose border
+		// turned false once the control plane stored the heartbeat moves the
+		// node to the block state.
 		//
 		// The restore of step 18 and a withdrawal reach it through the
 		// reconciler, as a pull does: Reconciler.Restore hands the stored
@@ -1512,7 +1517,7 @@ func runAgent(ctx context.Context) error {
 		// makes it no border Node, and its policy backend renders no transit
 		// rule.
 		if areaFlag != nil {
-			areaForwarder = bridge.NewAreaForwarder(areaFlag, enforcer, cfg.WireGuard.InterfaceName, policyIface, func() bool { return areaForwardingDeclared }, logger)
+			areaForwarder = bridge.NewAreaForwarder(areaFlag, enforcer, cfg.WireGuard.InterfaceName, policyIface, areaDecl.Declared, logger)
 			reconciler.RegisterHandler(bridge.AreaForwardingReconcileHandler(areaForwarder))
 		}
 	} else {
