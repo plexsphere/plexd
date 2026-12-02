@@ -5237,7 +5237,8 @@ echo "=== Site-to-site through a bridge PASSED ==="
 #      border true: plexd logs "area forwarding enabled" and "wireguard: area
 #      route assigned" for ...a0b1, and routes 10.62.0.0/16 through plexd0
 #   2. the heartbeat declares exactly
-#      ["mesh_readdress","area_routes","area_forwarding"]
+#      ["mesh_readdress","area_routes","area_forwarding"], and plexd logged
+#      "area forwarding declared" with switch=writable
 #   3. the mesh node's probe connects, the listener names 10.99.0.3 as the
 #      peer, the transit accept of chain plexd-mesh-forward in table inet
 #      plexd counts it, and a counter for ICMP redirects in the input hook of
@@ -5806,7 +5807,9 @@ echo "  PASS: [border-true] ${MESH_IFACE} lists ${AREA_PREFIX} on the area node'
 area_switch "border-true"
 
 # 2. The features plexd declares: the heartbeat the mock accepted after the
-# section started, read from the body captured last.
+# section started, read from the body captured last. The unit's plexd can
+# write the forwarding switch of plexd0, so it logged "area forwarding
+# declared" with switch=writable.
 AREA_START=${SECONDS}
 while :; do
     AREA_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
@@ -5827,6 +5830,13 @@ if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes","area_forwarding"]' 
     fail "[heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"area_forwarding\"]: the unit's plexd can write the forwarding switch of ${MESH_IFACE} (body: ${AREA_HB_BODY})"
 fi
 echo "  PASS: [heartbeat] the last heartbeat body carries features ${AREA_FEATURES}"
+area_journal
+AREA_DECLARED_KEYS=('msg="area forwarding declared"' "interface=${MESH_IFACE}" switch=writable)
+AREA_DECLARED=$(journal_count "${AREA_JOURNAL}" "${AREA_DECLARED_KEYS[@]}")
+if [ "${AREA_DECLARED}" -lt 1 ]; then
+    fail "[heartbeat] the plexd journal holds no line with ${AREA_DECLARED_KEYS[*]}, want one from each start: the unit's plexd can write the forwarding switch of ${MESH_IFACE}"
+fi
+echo "  PASS: [heartbeat] plexd logged ${AREA_DECLARED_KEYS[*]} ${AREA_DECLARED} time(s)"
 
 # 3. The border Node forwards the probe with its source unchanged, and the
 # transit accept counts it. No ICMP redirect reaches either end; the kernel
