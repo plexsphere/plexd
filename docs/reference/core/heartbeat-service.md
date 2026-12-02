@@ -87,16 +87,22 @@ on every heartbeat. The list holds, in this order:
    a node's peers by its Area only while its latest heartbeat declared it.
 3. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
    `area_routes` is declared, `wireguard.area_forwarding` is not `false`, and
-   `ProbeTransit` finds the forwarding switch of the mesh interface writable.
-   The control plane counts a marked border Node active only while it declared
-   both. A Linux node that declares `area_routes` without it logs
+   `ProbeTransit` finds that the forwarding switch of the mesh interface can
+   be written, or cannot be written and already reads `1`. The control plane
+   counts a marked border Node active only while it declared both. A Linux
+   node that declares `area_routes` without it logs
    `area forwarding disabled by wireguard.area_forwarding` or
    `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`
-   at Info; macOS and Windows log nothing.
+   at Info at start; macOS and Windows log nothing.
 
 A node that can do all three sends `["mesh_readdress","area_routes","area_forwarding"]`,
 and one whose WireGuard interface did not come up sends no `features` member.
-The list is fixed for the run. See
+The list is fixed for the run, except `area_forwarding`: the request builder
+checks the switch again for every heartbeat and parked probe. A switch plexd
+cannot write that drops to `0` withdraws the feature from the next heartbeat
+with the Warn
+`area forwarding withdrawn, the forwarding switch of the mesh interface cannot be written`,
+and one that reads `1` again declares it again. See
 [Declaring the features](../networking/wireguard.md#declaring-the-features).
 
 `ForwardingBlocked` lists each direction of a path the node forwards that a

@@ -37,9 +37,9 @@ Heartbeat payload:
 
 - `mesh_readdress`, when it can follow a move to another mesh address while it runs: the WireGuard interface came up with the Domain mesh CIDR, and its controller can replace an address (see [Mesh Address Changes](#mesh-address-changes)).
 - `area_routes`, when the WireGuard interface came up with an IPv4 mesh IP and a route controller, on Linux, macOS and Windows: the node then follows its Area, and the control plane gives it the peers of its own Area and routes to the other Areas through border Nodes (see [Areas](#areas)).
-- `area_forwarding`, on Linux alone, when the node also declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written: a Node the Domain admin marks as a border Node then forwards between Areas.
+- `area_forwarding`, on Linux alone, when the node also declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written or already reads `1`, as in a container on a host that forwards: a Node the Domain admin marks as a border Node then forwards between Areas.
 
-The list is fixed for the run, and a node that declares nothing leaves the member off. A control plane that predates the member refuses every heartbeat that carries it, and plexd has no fallback, so upgrade the control plane before the agents.
+The list is fixed for the run, except `area_forwarding`, which plexd checks again for every heartbeat: a switch it cannot write withdraws the feature once it reads `0`, and declares it again once it reads `1`. A node that declares nothing leaves the member off. A control plane that predates the member refuses every heartbeat that carries it, and plexd has no fallback, so upgrade the control plane before the agents.
 
 A Linux node also sends `forwarding_blocked` while the host's firewall drops a path the guard checks and plexd did not open it: transit between peers of an Area, which every Linux node that declares `area_forwarding` checks whether or not it is a border Node, bridge mode's access routes, a user access provider or a site-to-site tunnel. Each entry names one direction, the chain that drops it and why plexd did not open it:
 
