@@ -375,7 +375,8 @@ the server restarts.
 ### `POST /v1/nodes/{id}/heartbeat`
 
 Enforces the v1 heartbeat contract: strict JSON decoding (unknown fields
-rejected), a required `nat_summary` **object**, a bounded `features` list,
+rejected), a required `nat_summary` **object**, a bounded `features` list, a
+`forwarding_blocked` list whose entries keep the contract's rules,
 clock-skew tolerance, and checksum/version shape. `heartbeat_count` increments
 only when every check passes, so invalid requests are not counted. The success
 response is the configurable `HeartbeatResponse` fixture (defaults to
@@ -387,9 +388,18 @@ call.
 1. **Body decode** → `400` `malformed_heartbeat_request` if the body is unreadable or strict decoding fails.
 2. **`nat_summary` object** → `400` `malformed_heartbeat_request` if `nat_summary` is absent, `null`, or not a JSON object. This is what proves the agent sends `{}` — not `null` — before NAT discovery has a result.
 3. **Features** → `400` `invalid_features` if `features` holds more than 16 names, or a name that does not match `^[a-z][a-z0-9_]{0,31}$`. The `detail` states the rule and never names the refused name. The control plane checks the list at the same place, so a body that also fails the clock-skew check answers `invalid_features`.
-4. **Clock skew** → `400` `clock_skew` if `client_now` is more than 60s from server time in either direction.
-5. **Binary checksum** → `400` `binary_checksum_empty` unless `binary_checksum` is a 64-char lowercase hex digest or the 44-char standard base64 of 32 bytes.
-6. **Binary version** → `400` `binary_version_empty` if `binary_version` is empty.
+4. **Forwarding blocked** → `400` `malformed_heartbeat_request` if `forwarding_blocked` holds more than 1,027 entries (`api.MaxForwardingBlocked`), or an entry breaks one of these rules, checked in this order:
+   - `path` is one of `area_transit`, `bridge_access`, `user_access`, `site_to_site`;
+   - `backend` is one of `nftables`, `iptables_legacy`;
+   - `reason` is one of `policy_disabled`, `opening_disabled`, `legacy_backend`, `open_failed`;
+   - `id` is set for `user_access` and `site_to_site`, and absent for `area_transit` and `bridge_access`;
+   - `in` and `out` hold 1 to 15 bytes, as a Linux interface name does;
+   - `table` and `chain` hold 1 to 255 bytes.
+
+   The `detail` states the rule the first refused entry breaks and never names the refused value. A heartbeat without the member, as plexd sends while no path is blocked, passes this step.
+5. **Clock skew** → `400` `clock_skew` if `client_now` is more than 60s from server time in either direction.
+6. **Binary checksum** → `400` `binary_checksum_empty` unless `binary_checksum` is a 64-char lowercase hex digest or the 44-char standard base64 of 32 bytes.
+7. **Binary version** → `400` `binary_version_empty` if `binary_version` is empty.
 
 **Declared features.** An accepted heartbeat replaces the set of features the
 node declared with the names of its `features` list, sorted and without
@@ -400,7 +410,8 @@ for the counter to move sees what that heartbeat declared. It lives in memory
 and is empty when the mock starts. [`POST /test/readdress`](#post-test-readdress)
 moves the node only while the set holds `mesh_readdress`. The body of the last
 heartbeat, a refused one included, is retrievable via
-`GET /test/last-request/heartbeat`.
+`GET /test/last-request/heartbeat`. The mock keeps no other record of
+`forwarding_blocked`, so a suite reads the member from that body.
 
 **Response:** `200 OK`
 

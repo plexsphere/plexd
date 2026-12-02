@@ -641,6 +641,13 @@ const (
 	// maxHeartbeatFeatures is how many names a heartbeat's features list may
 	// hold, as the contract bounds it.
 	maxHeartbeatFeatures = 16
+	// maxForwardingIfaceLen bounds the in and out interface of a heartbeat's
+	// forwarding_blocked entry: a Linux interface name holds at most 15 bytes
+	// (IFNAMSIZ less its NUL).
+	maxForwardingIfaceLen = 15
+	// maxForwardingNameLen bounds the table and chain of a heartbeat's
+	// forwarding_blocked entry, as the contract bounds them.
+	maxForwardingNameLen = 255
 	// mockSigningKeyID is the id of the key the mock starts with: it stamps it on
 	// every signed envelope and returns it from register and on every pull until
 	// POST /test/rotate-signing-key replaces the key. The agent's verifier selects
@@ -690,6 +697,18 @@ var (
 	// featureNameRe matches one name of a heartbeat's features list, the
 	// grammar the contract gives it.
 	featureNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	// forwardingPaths, forwardingBackends and forwardingReasons are the values
+	// the path, backend and reason of a heartbeat's forwarding_blocked entry
+	// may take, in the order the refusal's detail lists them.
+	forwardingPaths = []string{
+		api.ForwardingPathAreaTransit, api.ForwardingPathBridgeAccess,
+		api.ForwardingPathUserAccess, api.ForwardingPathSiteToSite,
+	}
+	forwardingBackends = []string{api.ForwardingBackendNftables, api.ForwardingBackendIptablesLegacy}
+	forwardingReasons  = []string{
+		api.ForwardingBlockedPolicyDisabled, api.ForwardingBlockedOpeningDisabled,
+		api.ForwardingBlockedLegacyBackend, api.ForwardingBlockedOpenFailed,
+	}
 	// mockMeshPrefix is mockDomainMeshCIDR parsed.
 	mockMeshPrefix = netip.MustParsePrefix(mockDomainMeshCIDR)
 )
@@ -1098,11 +1117,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 // handleHeartbeat handles POST /v1/nodes/{id}/heartbeat. It enforces
 // the v1 heartbeat contract: strict decoding, a required nat_summary object,
 // a features list of at most maxHeartbeatFeatures names in the grammar of
-// featureNameRe, refused as 400 invalid_features, clock-skew tolerance, and
-// checksum/version shape. The counter increments only when every check passes,
-// so invalid requests do not count and change nothing. An accepted heartbeat
-// replaces the declared features, sorted and without duplicates, so one
-// without the list declares none.
+// featureNameRe, refused as 400 invalid_features, a forwarding_blocked list
+// that forwardingBlockedRule accepts, refused as 400
+// malformed_heartbeat_request, clock-skew tolerance, and checksum/version
+// shape. The counter increments only when every check passes, so invalid
+// requests do not count and change nothing. An accepted heartbeat replaces
+// the declared features, sorted and without duplicates, so one without the
+// list declares none.
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	data, err := s.captureBody("heartbeat", r)
 	if err != nil {
@@ -1145,6 +1166,16 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// forwarding_blocked is checked after features and before the clock-skew
+	// gate. Unlike features, which answers invalid_features, the member has
+	// no code of its own, so a list that breaks a rule answers
+	// malformed_heartbeat_request (#274). The detail states the rule, never
+	// the refused value.
+	if rule := forwardingBlockedRule(req.ForwardingBlocked); rule != "" {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_heartbeat_request", rule)
+		return
+	}
+
 	// Clock skew: client_now must be within 60s of server time either way.
 	if skew := time.Since(req.ClientNow); skew > 60*time.Second || skew < -60*time.Second {
 		writeProblem(w, r, http.StatusBadRequest, "clock_skew", "client_now is outside the accepted tolerance")
@@ -1183,6 +1214,42 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// forwardingBlockedRule returns the rule that the first refused entry of a
+// heartbeat's forwarding_blocked list breaks, phrased as the refusal's
+// detail, or "" when the list keeps every rule. A list holds at most
+// api.MaxForwardingBlocked entries. In each entry, path, backend and reason
+// take one of their constants; id is set for a user_access or site_to_site
+// path and absent for the other two; in and out name an interface of 1 to 15
+// bytes; table and chain hold 1 to 255 bytes. The rules are checked in that
+// order, so an entry that breaks several answers the first.
+func forwardingBlockedRule(entries []api.ForwardingBlocked) string {
+	if len(entries) > api.MaxForwardingBlocked {
+		return fmt.Sprintf("forwarding_blocked holds more than %d entries", api.MaxForwardingBlocked)
+	}
+	for _, e := range entries {
+		switch {
+		case !slices.Contains(forwardingPaths, e.Path):
+			return "every path in forwarding_blocked must be one of " + strings.Join(forwardingPaths, ", ")
+		case !slices.Contains(forwardingBackends, e.Backend):
+			return "every backend in forwarding_blocked must be one of " + strings.Join(forwardingBackends, ", ")
+		case !slices.Contains(forwardingReasons, e.Reason):
+			return "every reason in forwarding_blocked must be one of " + strings.Join(forwardingReasons, ", ")
+		case (e.ID != "") != (e.Path == api.ForwardingPathUserAccess || e.Path == api.ForwardingPathSiteToSite):
+			return "every id in forwarding_blocked must be set for user_access and site_to_site and absent for area_transit and bridge_access"
+		case !lenWithin(e.In, maxForwardingIfaceLen) || !lenWithin(e.Out, maxForwardingIfaceLen):
+			return fmt.Sprintf("every in and out in forwarding_blocked must hold 1 to %d bytes", maxForwardingIfaceLen)
+		case !lenWithin(e.Table, maxForwardingNameLen) || !lenWithin(e.Chain, maxForwardingNameLen):
+			return fmt.Sprintf("every table and chain in forwarding_blocked must hold 1 to %d bytes", maxForwardingNameLen)
+		}
+	}
+	return ""
+}
+
+// lenWithin reports whether s holds 1 to limit bytes.
+func lenWithin(s string, limit int) bool {
+	return s != "" && len(s) <= limit
 }
 
 // handleState handles GET /v1/nodes/{id}/state. The executions block
