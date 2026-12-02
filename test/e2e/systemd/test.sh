@@ -5247,6 +5247,27 @@ echo "=== Site-to-site through a bridge PASSED ==="
 #   4. border false: "area forwarding disabled", the chain holds the transit
 #      drop and no transit accept, and the probe fails at the drop
 #   5. border true again: "area forwarding enabled", and the probe connects
+#   5a. a host firewall as Docker's: table ip filter, whose FORWARD chain
+#      (policy drop) jumps to an empty DOCKER-USER. Within 10 s DOCKER-USER
+#      holds plexd's accepts for plexd0 to plexd0, plexd0 to eth0 and eth0
+#      to plexd0, and FORWARD none, plexd logs "host firewall opened for
+#      forwarding" with path=area_transit, and the probe connects
+#   5b. the table deleted and created again in one transaction, as a
+#      firewall reload does: within 5 s the accepts are back, and plexd logs
+#      a new "opened" line with trigger=nftables_change
+#   5c. policy.open_host_firewall: false and a restart: the stopped plexd
+#      removed its three accepts, the new one opens nothing and logs "host
+#      firewall opening disabled by policy.open_host_firewall" once and the
+#      Warn "host firewall drops forwarded traffic" with path=area_transit,
+#      reason=opening_disabled and the rule to add, the probe fails, and the
+#      heartbeat's forwarding_blocked lists exactly the three directions
+#   5d. the operator adds the rule the Warn names: plexd logs "host firewall
+#      no longer drops forwarded traffic" for area_transit, the heartbeat
+#      lists only the two bridge_access directions, and the probe connects
+#   5e. the table goes, the policy block goes, and a restart: "area
+#      forwarding enabled" from the new process, a heartbeat without
+#      forwarding_blocked, the probe connects, and the process of 5c and 5d
+#      logged no heartbeat the mock refused
 #   6. "area": null: "area forwarding disabled" and "wireguard: area route
 #      released", neither transit rule is left, and the probe fails
 #   7. the saved peers are served again, plexd-e2e-area goes, the mesh node
@@ -5256,6 +5277,33 @@ echo "=== Site-to-site through a bridge PASSED ==="
 # so the switch reads 1 throughout: the raise finds it at 1 and records
 # nothing, and the restore writes nothing. TestAreaForwarding_Real proves the
 # raise and the restore.
+#
+# Steps 5a to 5e exercise the host firewall guard (internal/hostfw). plexd
+# holds the area_transit path from start-up, since it declares
+# area_forwarding, and the bridge_access paths from its Setup. The bridge
+# serves no user access and no tunnel, so these three directions are every
+# path it forwards, and the heartbeat's forwarding_blocked must equal them
+# in the order the guard sorts its report: by path, id, in and out.
+#
+# Steps 5c and 5e restart plexd, which removes plexd0; the new process
+# creates it again. Bridge mode's Setup raises the new device's forwarding
+# switch before the area forwarder exists, so the switch still reads 1 at
+# step 6. The new device comes up with send_redirects 0 (wg_open), which
+# matters no more after step 3, and step 7 writes the recorded value back
+# as before. The mesh node and the area node still hold sessions of the
+# removed device, so 5c waits until both have a handshake with the new one
+# before its probe, and the probe fails at the host firewall rather than at
+# a stale session. 5e ends with a probe that connects, so step 6's failing
+# probe starts from a working path, as it did after step 5. Steps 6 and 7
+# count their journal lines and connections against baselines they take
+# themselves, which the restarts leave intact.
+#
+# A check of the guard runs 1 s after a burst of nftables change events and
+# every heartbeat.interval (30 s) on its own. When the interval check falls
+# into the second after 5b's reload, it opens the table first and logs
+# trigger=interval, and the change watch finds nothing left to do. 5b then
+# reloads once more, after that interval check and more than 15 s before
+# the next one, and that reload must be opened with trigger=nftables_change.
 #
 # Kernel WireGuard turns send_redirects off on its device and on all each
 # time the device comes up (wg_open), so plexd0 forwards without sending a
@@ -5275,6 +5323,28 @@ AREA_REDIRECT_TABLE="e2e-area-redirect"
 AREA_FORWARD_CHAIN="plexd-mesh-forward"
 AREA_OUTPUT_CHAIN="plexd-mesh-output"
 AREA_TRANSIT_COMMENT='comment "plexd transit"'
+# The access_interface of the bridge block the public ingress phase appended.
+AREA_ACCESS_IFACE="eth0"
+# The host firewall of steps 5a to 5e, Docker's chains in brief, and the
+# comments of plexd's accepts for the three directions the bridge forwards.
+AREA_HOSTFW_TABLE='table ip filter {
+    chain DOCKER-USER {
+    }
+    chain FORWARD {
+        type filter hook forward priority filter; policy drop;
+        jump DOCKER-USER
+    }
+}'
+AREA_HOSTFW_COMMENTS=(
+    "plexd forward ${MESH_IFACE} ${MESH_IFACE}"
+    "plexd forward ${MESH_IFACE} ${AREA_ACCESS_IFACE}"
+    "plexd forward ${AREA_ACCESS_IFACE} ${MESH_IFACE}"
+)
+AREA_HOSTFW_DIRECTIONS="${MESH_IFACE} to ${MESH_IFACE}, ${MESH_IFACE} to ${AREA_ACCESS_IFACE} and ${AREA_ACCESS_IFACE} to ${MESH_IFACE}"
+# The rule the guard names for area_transit, and the same rule as slog's
+# text handler quotes it in the journal.
+AREA_HOSTFW_RULE="insert rule ip filter DOCKER-USER iifname \"${MESH_IFACE}\" oifname \"${MESH_IFACE}\" accept"
+AREA_HOSTFW_RULE_LOGGED=$(printf 'rule="nft insert rule ip filter DOCKER-USER iifname \\"%s\\" oifname \\"%s\\" accept"' "${MESH_IFACE}" "${MESH_IFACE}")
 
 # area_journal leaves the plexd unit's journal in AREA_JOURNAL.
 area_journal() {
@@ -5449,6 +5519,145 @@ area_switch() {
         fail "[$1] the forwarding switch of ${MESH_IFACE} reads '${value}', want 1: bridge mode set it, and neither the raise nor the restore of a border Node may change it"
     fi
     echo "  PASS: [$1] the forwarding switch of ${MESH_IFACE} reads 1"
+}
+
+# area_nft_file <tag> <ruleset> loads the ruleset with nft -f - in the
+# systemd container's network namespace. bridge_netns gives its container no
+# standard input, so the ruleset travels as an argument that sh pipes into
+# nft.
+area_nft_file() {
+    local out
+    out=$(bridge_netns sh -c 'printf "%s\n" "$1" | nft -f -' sh "$2" 2>&1) \
+        || fail "[$1] nft -f - in the systemd container's network namespace failed: ${out}; the ruleset: $2"
+}
+
+# area_hostfw <chain> leaves the listing of chain <chain> of the host
+# firewall table ip filter in AREA_HOSTFW.
+area_hostfw() {
+    AREA_HOSTFW=$(bridge_netns nft list chain ip filter "$1" 2>&1) \
+        || fail "nft list chain ip filter $1 failed: ${AREA_HOSTFW}"
+}
+
+# area_hostfw_opened succeeds when AREA_HOSTFW holds the comment of each of
+# plexd's three accepts exactly once.
+area_hostfw_opened() {
+    local comment
+    for comment in "${AREA_HOSTFW_COMMENTS[@]}"; do
+        if [ "$(journal_count "${AREA_HOSTFW}" "comment \"${comment}\"")" != 1 ]; then
+            return 1
+        fi
+    done
+}
+
+# area_wait_hostfw_opened <tag> <timeout-s> waits until chain DOCKER-USER
+# holds each of plexd's three accepts exactly once.
+area_wait_hostfw_opened() {
+    local tag=$1 timeout=$2 start=${SECONDS}
+    until area_hostfw DOCKER-USER && area_hostfw_opened; do
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, chain DOCKER-USER of table ip filter does not hold plexd's accept for each of ${AREA_HOSTFW_DIRECTIONS} exactly once: ${AREA_HOSTFW}"
+        fi
+        sleep 1
+    done
+    echo "  PASS: [${tag}] chain DOCKER-USER holds plexd's accepts for ${AREA_HOSTFW_DIRECTIONS} $((SECONDS - start))s on"
+}
+
+# area_hostfw_closed <tag> <chain> fails when chain <chain> of table ip
+# filter holds a rule with a plexd forward comment.
+area_hostfw_closed() {
+    area_hostfw "$2"
+    if journal_has "${AREA_HOSTFW}" 'comment "plexd forward '; then
+        fail "[$1] chain $2 of table ip filter holds a plexd forward accept, want none: ${AREA_HOSTFW}"
+    fi
+}
+
+# area_blocked <path> <in> <out> prints the forwarding_blocked entry the
+# guard reports under policy.open_host_firewall: false for a direction that
+# the FORWARD chain of table ip filter drops.
+area_blocked() {
+    jq -cn --arg path "$1" --arg in "$2" --arg out "$3" \
+        '{path: $path, in: $in, out: $out, backend: "nftables", table: "ip filter", chain: "FORWARD", reason: "opening_disabled"}'
+}
+
+# area_main_pid <tag> leaves the MainPID of the plexd unit in AREA_PID and
+# fails unless it names a running process.
+area_main_pid() {
+    AREA_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd 2>&1) \
+        || fail "[$1] systemctl show -p MainPID plexd failed: ${AREA_PID}"
+    case "${AREA_PID}" in
+        "" | 0 | *[!0-9]*) fail "[$1] the plexd unit's MainPID is '${AREA_PID}', want a running process" ;;
+    esac
+}
+
+# area_heartbeats leaves the mock's heartbeat_count in AREA_HB_COUNT.
+area_heartbeats() {
+    AREA_HB_COUNT=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
+    case "${AREA_HB_COUNT}" in
+        *[!0-9]* | '') fail "could not read heartbeat_count from ${ASSERT_URL} (got '${AREA_HB_COUNT}')" ;;
+    esac
+}
+
+# area_wait_heartbeat <tag> <base> <what> <jq-filter> [jq-args]... waits up
+# to 45 s until heartbeat_count exceeds base, so a heartbeat of the running
+# process arrived, and the last heartbeat body satisfies the filter. The
+# mock captures a body before it validates it, so the count tells that a
+# fresh heartbeat came and the filter judges the body; step 5e proves that
+# the mock refused none.
+area_wait_heartbeat() {
+    local tag=$1 base=$2 what=$3 filter=$4 start=${SECONDS} body=""
+    shift 4
+    while :; do
+        area_heartbeats
+        if [ "${AREA_HB_COUNT}" -gt "${base}" ]; then
+            body=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
+                || fail "[${tag}] reading the last heartbeat body failed: ${body}"
+            if printf '%s' "${body}" | jq -e "$@" "${filter}" >/dev/null 2>&1; then
+                echo "  PASS: [${tag}] the last heartbeat body ${what}: $(printf '%s' "${body}" | jq -c '.forwarding_blocked')"
+                return 0
+            fi
+        fi
+        if [ $((SECONDS - start)) -ge 45 ]; then
+            fail "[${tag}] 45s on, heartbeat_count is ${AREA_HB_COUNT} (base ${base}) and the last heartbeat body is '${body}', want one that ${what}"
+        fi
+        sleep 2
+    done
+}
+
+# area_wait_sessions <tag> <ifindex> waits up to 45 s until plexd0 is a
+# device other than the one with index <ifindex> and lists a handshake with
+# the mesh node and with the area node. Both are sessions of the device a
+# restart created, so a probe that fails then fails at the firewall and not
+# at a session the removed device took with it.
+area_wait_sessions() {
+    local tag=$1 before=$2 start=${SECONDS} index hs key at mesh area
+    while :; do
+        index=$(docker exec "${SYSTEMD_CONTAINER}" cat "/sys/class/net/${MESH_IFACE}/ifindex" 2>/dev/null || true)
+        hs=""
+        mesh=no
+        area=no
+        if [ -n "${index}" ] && [ "${index}" != "${before}" ]; then
+            hs=$(bridge_netns wg show "${MESH_IFACE}" latest-handshakes 2>&1) \
+                || fail "[${tag}] wg show ${MESH_IFACE} latest-handshakes failed: ${hs}"
+            while IFS=$'\t' read -r key at; do
+                case "${at}" in
+                    *[!0-9]* | '' | 0) continue ;;
+                esac
+                if [ "${key}" = "${UA_MESHNODE_PUBKEY}" ]; then
+                    mesh=yes
+                elif [ "${key}" = "${AREA_PUBKEY}" ]; then
+                    area=yes
+                fi
+            done <<< "${hs}"
+            if [ "${mesh}" = yes ] && [ "${area}" = yes ]; then
+                echo "  PASS: [${tag}] ${MESH_IFACE} is a new device (ifindex ${before} -> ${index}) with a handshake with the mesh node and with the area node"
+                return 0
+            fi
+        fi
+        if [ $((SECONDS - start)) -ge 45 ]; then
+            fail "[${tag}] 45s on, ${MESH_IFACE} has ifindex '${index}' (${before} before the restart) and lists the handshakes '${hs}', want a new device with a handshake with the mesh node ${UA_MESHNODE_PUBKEY} and the area node ${AREA_PUBKEY}"
+        fi
+        sleep 2
+    done
 }
 
 # What the section starts from: bridge mode's switch, the policy, and the
@@ -5712,6 +5921,206 @@ if area_rule drop "iifname \"${MESH_IFACE}\""; then
     fail "[border-true-again] chain ${AREA_FORWARD_CHAIN} still holds the transit drop '${AREA_RULE}'"
 fi
 echo "  PASS: [border-true-again] chain ${AREA_FORWARD_CHAIN} holds the transit accept again and no transit drop"
+
+# 5a. A host firewall as Docker's drops forwarded traffic in a table of its
+# own, which plexd's transit accept does not end. The guard opens each
+# direction at the head of DOCKER-USER, the chain the walk entered before
+# FORWARD's policy dropped it, and logs the area_transit path it opened. The
+# table must not exist yet, or nft -f - would add to it.
+AREA_TABLES=$(bridge_netns nft list tables 2>&1) || fail "[hostfw-open] nft list tables failed: ${AREA_TABLES}"
+while IFS= read -r line; do
+    if [ "${line}" = "table ip filter" ]; then
+        fail "[hostfw-open] the systemd container's network namespace holds table ip filter already, want none before the step creates it: ${AREA_TABLES}"
+    fi
+done <<< "${AREA_TABLES}"
+AREA_OPENED_KEYS=('msg="host firewall opened for forwarding"' "component=hostfw" "path=area_transit"
+    "in=${MESH_IFACE}" "out=${MESH_IFACE}" 'table="ip filter"' "chain=DOCKER-USER")
+area_journal
+AREA_OPENED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_OPENED_KEYS[@]}")
+area_nft_file hostfw-open "${AREA_HOSTFW_TABLE}"
+echo "  table ip filter created: FORWARD, policy drop, jumps to an empty DOCKER-USER"
+area_wait_hostfw_opened hostfw-open 10
+area_hostfw_closed hostfw-open FORWARD
+echo "  PASS: [hostfw-open] chain FORWARD holds no plexd accept"
+area_wait_journal hostfw-open 10 "${AREA_OPENED_BASE}" "${AREA_OPENED_KEYS[@]}"
+area_connections
+AREA_CONNS_BEFORE=${AREA_CONNS}
+area_wait_probe hostfw-open
+area_connections
+if [ "${AREA_CONNS}" -le "${AREA_CONNS_BEFORE}" ]; then
+    fail "[hostfw-open] the probe connected, but the listener of ${AREA_CONTAINER} logged no new connection from 10.99.0.3: '${AREA_LISTEN}'"
+fi
+
+# 5b. A firewall reload deletes the table and creates it again in one
+# transaction, which takes plexd's accepts with it. The change watch
+# triggers a check 1 s after the burst of events, which opens the new table.
+# When an interval check opened it first, the step reloads once more (see
+# the section's header).
+AREA_RELOAD=$(printf 'delete table ip filter\n%s' "${AREA_HOSTFW_TABLE}")
+AREA_ROUND=1
+while :; do
+    area_journal
+    AREA_CHANGE_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_OPENED_KEYS[@]}" "trigger=nftables_change")
+    AREA_TICK_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_OPENED_KEYS[@]}" "trigger=interval")
+    area_nft_file hostfw-reload "${AREA_RELOAD}"
+    echo "  table ip filter deleted and created again in one transaction (round ${AREA_ROUND})"
+    area_wait_hostfw_opened hostfw-reload 5
+    AREA_START=${SECONDS}
+    AREA_OPENER=""
+    while [ -z "${AREA_OPENER}" ]; do
+        area_journal
+        if [ "$(journal_count "${AREA_JOURNAL}" "${AREA_OPENED_KEYS[@]}" "trigger=nftables_change")" -gt "${AREA_CHANGE_BASE}" ]; then
+            AREA_OPENER=nftables_change
+        elif [ "$(journal_count "${AREA_JOURNAL}" "${AREA_OPENED_KEYS[@]}" "trigger=interval")" -gt "${AREA_TICK_BASE}" ]; then
+            AREA_OPENER=interval
+        elif [ $((SECONDS - AREA_START)) -ge 5 ]; then
+            fail "[hostfw-reload] the accepts are back, but 5s on the plexd journal holds no new line 'host firewall opened for forwarding' for area_transit with trigger=nftables_change or trigger=interval"
+        else
+            sleep 1
+        fi
+    done
+    if [ "${AREA_OPENER}" = nftables_change ]; then
+        break
+    fi
+    if [ "${AREA_ROUND}" -ge 2 ]; then
+        fail "[hostfw-reload] an interval check opened the table again on the second reload, which lies well within the 30s before the next interval check: the change watch triggered no check"
+    fi
+    echo "  [hostfw-reload] an interval check ran within the second after the reload and opened the table before the change watch's check; reloading once more, clear of the next interval check"
+    AREA_ROUND=2
+done
+echo "  PASS: [hostfw-reload] plexd logged 'host firewall opened for forwarding' for area_transit with trigger=nftables_change"
+
+# 5c. policy.open_host_firewall: false and a restart. The stopping plexd
+# removes its accepts, and the new one opens nothing: it reports the three
+# directions with reason opening_disabled and warns with the rule an
+# operator would add. Its own transit accept stands, and the mesh node and
+# the area node hold sessions with the new plexd0, so only the host
+# firewall can stop the probe.
+AREA_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${AREA_CONFIG}"
+while IFS= read -r line; do
+    case "${line}" in
+        policy:*) fail "/etc/plexd/config.yaml already has the line '${line}', so the policy block cannot be appended" ;;
+    esac
+done <<< "${AREA_CONFIG}"
+docker exec "${SYSTEMD_CONTAINER}" bash -c 'printf "policy:\n  open_host_firewall: false\n" >> /etc/plexd/config.yaml' \
+    || fail "could not append the policy block to /etc/plexd/config.yaml"
+echo "  policy.open_host_firewall: false appended to /etc/plexd/config.yaml"
+area_main_pid hostfw-off
+AREA_OPEN_PID=${AREA_PID}
+AREA_IFINDEX=$(docker exec "${SYSTEMD_CONTAINER}" cat "/sys/class/net/${MESH_IFACE}/ifindex" 2>&1) \
+    || fail "[hostfw-off] reading the ifindex of ${MESH_IFACE} failed: ${AREA_IFINDEX}"
+area_heartbeats
+AREA_HB_BEFORE=${AREA_HB_COUNT}
+docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd || fail "[hostfw-off] systemctl restart plexd failed"
+area_main_pid hostfw-off
+AREA_OFF_PID=${AREA_PID}
+if [ "${AREA_OFF_PID}" = "${AREA_OPEN_PID}" ]; then
+    fail "[hostfw-off] the plexd unit's MainPID is still ${AREA_OPEN_PID} after the restart"
+fi
+area_wait_journal hostfw-off 45 0 "plexd[${AREA_OFF_PID}]:" "${AREA_ENABLED_KEYS[@]}"
+area_wait_journal hostfw-off 45 0 "plexd[${AREA_OFF_PID}]:" "level=WARN" 'msg="host firewall drops forwarded traffic"' \
+    "component=hostfw" "path=area_transit" "in=${MESH_IFACE}" "out=${MESH_IFACE}" "backend=nftables" \
+    'table="ip filter"' "chain=FORWARD" "reason=opening_disabled" "${AREA_HOSTFW_RULE_LOGGED}"
+AREA_N=$(journal_count "${AREA_JOURNAL}" "plexd[${AREA_OFF_PID}]:" "level=INFO" 'msg="host firewall opening disabled by policy.open_host_firewall"')
+if [ "${AREA_N}" != 1 ]; then
+    fail "[hostfw-off] plexd[${AREA_OFF_PID}] logged ${AREA_N} Info lines 'host firewall opening disabled by policy.open_host_firewall', want 1"
+fi
+echo "  PASS: [hostfw-off] plexd[${AREA_OFF_PID}] logged 'host firewall opening disabled by policy.open_host_firewall' once"
+for AREA_DIRECTION in "${MESH_IFACE} ${MESH_IFACE}" "${MESH_IFACE} ${AREA_ACCESS_IFACE}" "${AREA_ACCESS_IFACE} ${MESH_IFACE}"; do
+    read -r AREA_DIR_IN AREA_DIR_OUT <<< "${AREA_DIRECTION}"
+    if ! journal_has "${AREA_JOURNAL}" "plexd[${AREA_OPEN_PID}]:" 'msg="host firewall accept removed"' \
+        "in=${AREA_DIR_IN}" "out=${AREA_DIR_OUT}" 'table="ip filter"' "chain=DOCKER-USER"; then
+        fail "[hostfw-off] the stopped plexd[${AREA_OPEN_PID}] logged no 'host firewall accept removed' for ${AREA_DIR_IN} to ${AREA_DIR_OUT} in chain DOCKER-USER of table ip filter"
+    fi
+done
+echo "  PASS: [hostfw-off] the stopped plexd[${AREA_OPEN_PID}] removed its accepts for ${AREA_HOSTFW_DIRECTIONS}"
+area_hostfw_closed hostfw-off DOCKER-USER
+area_hostfw_closed hostfw-off FORWARD
+echo "  PASS: [hostfw-off] table ip filter holds no plexd accept"
+area_chain "${AREA_FORWARD_CHAIN}"
+if ! area_rule accept "iifname \"${MESH_IFACE}\"" "oifname \"${MESH_IFACE}\""; then
+    fail "[hostfw-off] chain ${AREA_FORWARD_CHAIN} holds no transit accept for ${MESH_IFACE}: ${AREA_CHAIN}"
+fi
+echo "  PASS: [hostfw-off] chain ${AREA_FORWARD_CHAIN} holds the transit accept"
+area_wait_sessions hostfw-off "${AREA_IFINDEX}"
+area_probe_fails hostfw-off "the FORWARD chain of table ip filter drops what the bridge forwards between peers, and plexd may not open it"
+AREA_BLOCKED_ALL="[$(area_blocked area_transit "${MESH_IFACE}" "${MESH_IFACE}"),$(area_blocked bridge_access "${AREA_ACCESS_IFACE}" "${MESH_IFACE}"),$(area_blocked bridge_access "${MESH_IFACE}" "${AREA_ACCESS_IFACE}")]"
+area_wait_heartbeat hostfw-off "${AREA_HB_BEFORE}" "reports ${AREA_HOSTFW_DIRECTIONS} with reason opening_disabled" \
+    '.forwarding_blocked == $want' --argjson want "${AREA_BLOCKED_ALL}"
+
+# 5d. The operator adds the rule the Warn of 5c names. The guard honors an
+# accept that matches on interfaces alone: area_transit leaves the report,
+# the two bridge_access directions stay, and plexd still writes nothing.
+area_journal
+AREA_CLEARED_KEYS=("plexd[${AREA_OFF_PID}]:" "level=INFO" 'msg="host firewall no longer drops forwarded traffic"'
+    "component=hostfw" "path=area_transit" "in=${MESH_IFACE}" "out=${MESH_IFACE}")
+AREA_CLEARED_BASE=$(journal_count "${AREA_JOURNAL}" "${AREA_CLEARED_KEYS[@]}")
+area_heartbeats
+AREA_HB_BEFORE=${AREA_HB_COUNT}
+AREA_OUT=$(bridge_netns nft "${AREA_HOSTFW_RULE}" 2>&1) || fail "[hostfw-operator] nft ${AREA_HOSTFW_RULE} failed: ${AREA_OUT}"
+echo "  the operator ran nft ${AREA_HOSTFW_RULE}"
+area_wait_journal hostfw-operator 45 "${AREA_CLEARED_BASE}" "${AREA_CLEARED_KEYS[@]}"
+area_connections
+AREA_CONNS_BEFORE=${AREA_CONNS}
+area_wait_probe hostfw-operator
+area_connections
+if [ "${AREA_CONNS}" -le "${AREA_CONNS_BEFORE}" ]; then
+    fail "[hostfw-operator] the probe connected, but the listener of ${AREA_CONTAINER} logged no new connection from 10.99.0.3: '${AREA_LISTEN}'"
+fi
+AREA_BLOCKED_BRIDGE="[$(area_blocked bridge_access "${AREA_ACCESS_IFACE}" "${MESH_IFACE}"),$(area_blocked bridge_access "${MESH_IFACE}" "${AREA_ACCESS_IFACE}")]"
+area_wait_heartbeat hostfw-operator "${AREA_HB_BEFORE}" "reports only the two bridge_access directions" \
+    '.forwarding_blocked == $want' --argjson want "${AREA_BLOCKED_BRIDGE}"
+area_hostfw_closed hostfw-operator DOCKER-USER
+echo "  PASS: [hostfw-operator] chain DOCKER-USER holds no plexd accept beside the operator's"
+
+# 5e. Back to the start: the table goes, the policy block goes, and a
+# restart. The new plexd finds no host firewall to open, and its heartbeat
+# carries no forwarding_blocked. The process of 5c and 5d has exited, so its
+# journal is complete, and it must hold no heartbeat the mock refused: the
+# mock accepted the forwarding_blocked bodies it captured.
+AREA_OUT=$(bridge_netns nft delete table ip filter 2>&1) || fail "[hostfw-restore] nft delete table ip filter failed: ${AREA_OUT}"
+AREA_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${AREA_CONFIG_NOW}"
+case "${AREA_CONFIG_NOW}" in
+    *$'\npolicy:\n  open_host_firewall: false') ;;
+    *) fail "[hostfw-restore] the last two lines of /etc/plexd/config.yaml are not the policy block step 5c appended: ${AREA_CONFIG_NOW}" ;;
+esac
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'head -n -2 "$1" > "$1.e2e"; cat "$1.e2e" > "$1"; rm "$1.e2e"' sh /etc/plexd/config.yaml \
+    || fail "[hostfw-restore] could not remove the policy block from /etc/plexd/config.yaml"
+AREA_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${AREA_CONFIG_NOW}"
+if [ "${AREA_CONFIG_NOW}" != "${AREA_CONFIG}" ]; then
+    fail "[hostfw-restore] /etc/plexd/config.yaml reads '${AREA_CONFIG_NOW}' without the policy block, want what it read before step 5c: '${AREA_CONFIG}'"
+fi
+echo "  table ip filter deleted, and the policy block removed from /etc/plexd/config.yaml"
+docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd || fail "[hostfw-restore] systemctl restart plexd failed"
+area_main_pid hostfw-restore
+AREA_BACK_PID=${AREA_PID}
+if [ "${AREA_BACK_PID}" = "${AREA_OFF_PID}" ]; then
+    fail "[hostfw-restore] the plexd unit's MainPID is still ${AREA_OFF_PID} after the restart"
+fi
+# Read after the restart, so every heartbeat it counts is one of the new run's.
+area_heartbeats
+AREA_HB_BEFORE=${AREA_HB_COUNT}
+area_wait_journal hostfw-restore 60 0 "plexd[${AREA_BACK_PID}]:" "${AREA_ENABLED_KEYS[@]}"
+# The new run's first heartbeat goes out at step 17, before the guard's
+# start check at step 17g, so it lacks forwarding_blocked whatever the
+# guard finds. Wait until it was counted, then judge a later heartbeat,
+# built at least one interval after it and so after the start check.
+area_wait_heartbeat hostfw-restore "${AREA_HB_BEFORE}" "is one of the new run's" 'true'
+area_heartbeats
+AREA_HB_FIRST=${AREA_HB_COUNT}
+area_wait_heartbeat hostfw-restore "${AREA_HB_FIRST}" "carries no forwarding_blocked" 'has("forwarding_blocked") | not'
+area_connections
+AREA_CONNS_BEFORE=${AREA_CONNS}
+area_wait_probe hostfw-restore
+area_connections
+if [ "${AREA_CONNS}" -le "${AREA_CONNS_BEFORE}" ]; then
+    fail "[hostfw-restore] the probe connected, but the listener of ${AREA_CONTAINER} logged no new connection from 10.99.0.3: '${AREA_LISTEN}'"
+fi
+area_journal
+if journal_has "${AREA_JOURNAL}" "plexd[${AREA_OFF_PID}]:" 'msg="agent: heartbeat: rejected as malformed'; then
+    fail "[hostfw-restore] plexd[${AREA_OFF_PID}] logged 'agent: heartbeat: rejected as malformed', so the mock refused a heartbeat that carried forwarding_blocked"
+fi
+echo "  PASS: [hostfw-restore] plexd[${AREA_OFF_PID}] logged no heartbeat the mock refused"
 
 # 6. A null area block: the Areas no longer shape the bridge, its policy
 # decides again, and it holds no rule for the flow. The route goes with the
