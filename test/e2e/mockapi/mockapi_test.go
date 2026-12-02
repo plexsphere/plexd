@@ -26,6 +26,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1057,6 +1058,189 @@ func TestHeartbeat_RefusesInvalidFeatures(t *testing.T) {
 	if got := getAssertions(t, ts.URL).HeartbeatCount; got != 1 {
 		t.Errorf("heartbeat_count = %d, want 1 (the refused heartbeats do not count)", got)
 	}
+	if status, code := answerStatusAndCode(t, http.MethodPost, ts.URL+"/test/readdress", `{"mesh_ip":"10.99.0.9"}`); status != http.StatusOK {
+		t.Errorf("readdress after the refused heartbeats = %d %q, want %d (mesh_readdress still declared)", status, code, http.StatusOK)
+	}
+}
+
+// heartbeatBodyWithForwardingBlocked builds a contract-valid heartbeat body
+// that carries entries as its forwarding_blocked list, marshaled through the
+// api struct as the agent marshals it.
+func heartbeatBodyWithForwardingBlocked(t *testing.T, entries []api.ForwardingBlocked) string {
+	t.Helper()
+	body, err := json.Marshal(api.HeartbeatRequest{
+		ClientNow:         time.Now().UTC(),
+		BinaryChecksum:    validHexChecksum,
+		BinaryVersion:     "1.2.3",
+		NATSummary:        map[string]any{},
+		ForwardingBlocked: entries,
+	})
+	if err != nil {
+		t.Fatalf("marshal heartbeat: %v", err)
+	}
+	return string(body)
+}
+
+// validForwardingBlocked returns a forwarding_blocked entry that keeps every
+// rule: the area_transit direction a border Node on a Docker host reports.
+func validForwardingBlocked() api.ForwardingBlocked {
+	return api.ForwardingBlocked{
+		Path:    api.ForwardingPathAreaTransit,
+		In:      "plexd0",
+		Out:     "plexd0",
+		Backend: api.ForwardingBackendNftables,
+		Table:   "ip filter",
+		Chain:   "FORWARD",
+		Reason:  api.ForwardingBlockedOpeningDisabled,
+	}
+}
+
+// forwardingBlockedList returns n copies of validForwardingBlocked.
+func forwardingBlockedList(n int) []api.ForwardingBlocked {
+	entries := make([]api.ForwardingBlocked, n)
+	for i := range entries {
+		entries[i] = validForwardingBlocked()
+	}
+	return entries
+}
+
+// answerProblem sends a request and returns the answer's status and the code
+// and detail members of its JSON body, empty when the body carries none.
+func answerProblem(t *testing.T, method, url, body string) (status int, code, detail string) {
+	t.Helper()
+	resp := doRequest(t, method, url, body)
+	defer resp.Body.Close()
+	var answer struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatalf("%s %s: decode answer: %v", method, url, err)
+	}
+	return resp.StatusCode, answer.Code, answer.Detail
+}
+
+// TestHeartbeat_AcceptsForwardingBlocked pins that a heartbeat whose
+// forwarding_blocked list keeps every rule is accepted and counted, at the
+// limits of each rule too, and that GET /test/last-request/heartbeat serves
+// the body with the member as the agent sent it.
+func TestHeartbeat_AcceptsForwardingBlocked(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		entries []api.ForwardingBlocked
+	}{
+		{name: "one entry", entries: []api.ForwardingBlocked{validForwardingBlocked()}},
+		{name: "every path, backend and reason", entries: []api.ForwardingBlocked{
+			{Path: api.ForwardingPathAreaTransit, In: "plexd0", Out: "plexd0", Backend: api.ForwardingBackendNftables, Table: "ip filter", Chain: "FORWARD", Reason: api.ForwardingBlockedPolicyDisabled},
+			{Path: api.ForwardingPathBridgeAccess, In: "eth0", Out: "plexd0", Backend: api.ForwardingBackendIptablesLegacy, Table: "filter", Chain: "FORWARD", Reason: api.ForwardingBlockedLegacyBackend},
+			{Path: api.ForwardingPathSiteToSite, ID: "tunnel-1", In: "plexd0", Out: "wg-s2s-1", Backend: api.ForwardingBackendNftables, Table: "inet firewalld", Chain: "filter_FORWARD", Reason: api.ForwardingBlockedOpenFailed},
+			{Path: api.ForwardingPathUserAccess, ID: "provider-1", In: "plexd0", Out: "tailscale0", Backend: api.ForwardingBackendNftables, Table: "ip filter", Chain: "FORWARD", Reason: api.ForwardingBlockedOpeningDisabled},
+		}},
+		{name: "names at their limits", entries: []api.ForwardingBlocked{{
+			Path:    api.ForwardingPathUserAccess,
+			ID:      "provider-1",
+			In:      strings.Repeat("i", 15),
+			Out:     strings.Repeat("o", 15),
+			Backend: api.ForwardingBackendNftables,
+			Table:   strings.Repeat("t", 255),
+			Chain:   strings.Repeat("c", 255),
+			Reason:  api.ForwardingBlockedOpenFailed,
+		}}},
+		{name: "MaxForwardingBlocked entries", entries: forwardingBlockedList(api.MaxForwardingBlocked)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+
+			status, code, detail := answerProblem(t, http.MethodPost, ts.URL+"/v1/nodes/node-1/heartbeat", heartbeatBodyWithForwardingBlocked(t, tt.entries))
+			if status != http.StatusOK {
+				t.Fatalf("answer = %d %q (%s), want %d", status, code, detail, http.StatusOK)
+			}
+			if got := getAssertions(t, ts.URL).HeartbeatCount; got != 1 {
+				t.Errorf("heartbeat_count = %d, want 1", got)
+			}
+
+			raw := getCapturedBody(t, ts.URL, "heartbeat")
+			if !bytes.Contains(raw, []byte(`"forwarding_blocked":[`)) {
+				t.Fatalf("last heartbeat body = %s, want it to carry forwarding_blocked", raw)
+			}
+			var served api.HeartbeatRequest
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&served); err != nil {
+				t.Fatalf("decode last heartbeat body: %v", err)
+			}
+			if !slices.Equal(served.ForwardingBlocked, tt.entries) {
+				t.Errorf("served forwarding_blocked = %+v, want %+v", served.ForwardingBlocked, tt.entries)
+			}
+		})
+	}
+}
+
+// TestHeartbeat_RefusesInvalidForwardingBlocked pins that a heartbeat whose
+// forwarding_blocked list breaks a rule is refused with 400
+// malformed_heartbeat_request and a detail that states the rule, and changes
+// nothing: it does not count, and the declaration of the heartbeat before it
+// stays.
+func TestHeartbeat_RefusesInvalidForwardingBlocked(t *testing.T) {
+	const (
+		ruleCount   = "forwarding_blocked holds more than 1027 entries"
+		rulePath    = "every path in forwarding_blocked must be one of area_transit, bridge_access, user_access, site_to_site"
+		ruleBackend = "every backend in forwarding_blocked must be one of nftables, iptables_legacy"
+		ruleReason  = "every reason in forwarding_blocked must be one of policy_disabled, opening_disabled, legacy_backend, open_failed"
+		ruleID      = "every id in forwarding_blocked must be set for user_access and site_to_site and absent for area_transit and bridge_access"
+		ruleIface   = "every in and out in forwarding_blocked must hold 1 to 15 bytes"
+		ruleName    = "every table and chain in forwarding_blocked must hold 1 to 255 bytes"
+	)
+	// entry returns a valid entry changed by mutate, as the only entry of a
+	// list.
+	entry := func(mutate func(*api.ForwardingBlocked)) []api.ForwardingBlocked {
+		e := validForwardingBlocked()
+		mutate(&e)
+		return []api.ForwardingBlocked{e}
+	}
+
+	_, ts := newTestServer(t)
+	declareFeatures(t, ts.URL, []string{api.FeatureMeshReaddress})
+
+	for _, tt := range []struct {
+		name    string
+		entries []api.ForwardingBlocked
+		want    string
+	}{
+		{name: "count above MaxForwardingBlocked", entries: forwardingBlockedList(api.MaxForwardingBlocked + 1), want: ruleCount},
+		{name: "unknown path", entries: entry(func(e *api.ForwardingBlocked) { e.Path = "relay" }), want: rulePath},
+		{name: "empty path", entries: entry(func(e *api.ForwardingBlocked) { e.Path = "" }), want: rulePath},
+		{name: "unknown backend", entries: entry(func(e *api.ForwardingBlocked) { e.Backend = "iptables" }), want: ruleBackend},
+		{name: "unknown reason", entries: entry(func(e *api.ForwardingBlocked) { e.Reason = "blocked" }), want: ruleReason},
+		{name: "id set for area_transit", entries: entry(func(e *api.ForwardingBlocked) { e.ID = "x" }), want: ruleID},
+		{name: "id set for bridge_access", entries: entry(func(e *api.ForwardingBlocked) { e.Path, e.ID = api.ForwardingPathBridgeAccess, "x" }), want: ruleID},
+		{name: "id empty for user_access", entries: entry(func(e *api.ForwardingBlocked) { e.Path = api.ForwardingPathUserAccess }), want: ruleID},
+		{name: "id empty for site_to_site", entries: entry(func(e *api.ForwardingBlocked) { e.Path = api.ForwardingPathSiteToSite }), want: ruleID},
+		{name: "empty in", entries: entry(func(e *api.ForwardingBlocked) { e.In = "" }), want: ruleIface},
+		{name: "in of 16 bytes", entries: entry(func(e *api.ForwardingBlocked) { e.In = strings.Repeat("i", 16) }), want: ruleIface},
+		{name: "empty out", entries: entry(func(e *api.ForwardingBlocked) { e.Out = "" }), want: ruleIface},
+		{name: "out of 16 bytes", entries: entry(func(e *api.ForwardingBlocked) { e.Out = strings.Repeat("o", 16) }), want: ruleIface},
+		{name: "empty table", entries: entry(func(e *api.ForwardingBlocked) { e.Table = "" }), want: ruleName},
+		{name: "table of 256 bytes", entries: entry(func(e *api.ForwardingBlocked) { e.Table = strings.Repeat("t", 256) }), want: ruleName},
+		{name: "empty chain", entries: entry(func(e *api.ForwardingBlocked) { e.Chain = "" }), want: ruleName},
+		{name: "chain of 256 bytes", entries: entry(func(e *api.ForwardingBlocked) { e.Chain = strings.Repeat("c", 256) }), want: ruleName},
+		{name: "invalid entry after a valid one", entries: append(forwardingBlockedList(1), entry(func(e *api.ForwardingBlocked) { e.Reason = "" })...), want: ruleReason},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := getAssertions(t, ts.URL).HeartbeatCount
+			status, code, detail := answerProblem(t, http.MethodPost, ts.URL+"/v1/nodes/node-1/heartbeat", heartbeatBodyWithForwardingBlocked(t, tt.entries))
+			if status != http.StatusBadRequest || code != "malformed_heartbeat_request" {
+				t.Errorf("answer = %d %q, want %d %q", status, code, http.StatusBadRequest, "malformed_heartbeat_request")
+			}
+			if detail != tt.want {
+				t.Errorf("detail = %q, want %q", detail, tt.want)
+			}
+			if got := getAssertions(t, ts.URL).HeartbeatCount; got != before {
+				t.Errorf("heartbeat_count = %d, want %d (the refused heartbeat does not count)", got, before)
+			}
+		})
+	}
+
 	if status, code := answerStatusAndCode(t, http.MethodPost, ts.URL+"/test/readdress", `{"mesh_ip":"10.99.0.9"}`); status != http.StatusOK {
 		t.Errorf("readdress after the refused heartbeats = %d %q, want %d (mesh_readdress still declared)", status, code, http.StatusOK)
 	}
