@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/logfwd"
@@ -113,6 +114,14 @@ func newRouteController(logger *slog.Logger, fw policy.FirewallController) bridg
 // A macOS Node declares area_routes and no area_forwarding, logs nothing
 // about it, and runs no area forwarder.
 func newAreaForwardingFlag(_ bridge.RouteController) bridge.TransitFlag {
+	return nil
+}
+
+// newHostFirewallGuard returns an untyped nil on macOS: plexd does not
+// forward between Areas there, and its bridge paths pass pf, which the guard
+// does not read. A macOS Node runs no guard, and its heartbeat never carries
+// forwarding_blocked.
+func newHostFirewallGuard(_ *agent.AgentConfig, _ *slog.Logger) hostFirewallGuard {
 	return nil
 }
 

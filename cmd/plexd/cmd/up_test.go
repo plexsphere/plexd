@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ import (
 	"github.com/plexsphere/plexd/internal/auditfwd"
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/health"
+	"github.com/plexsphere/plexd/internal/hostfw"
 	"github.com/plexsphere/plexd/internal/integrity"
 	"github.com/plexsphere/plexd/internal/kubernetes"
 	"github.com/plexsphere/plexd/internal/logfwd"
@@ -219,7 +221,7 @@ func TestMeshMTUProbe(t *testing.T) {
 
 func TestBuildHeartbeatRequest(t *testing.T) {
 	t.Run("nil NAT info yields empty non-nil summary", func(t *testing.T) {
-		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil)
+		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil)
 
 		if req.NATSummary == nil {
 			t.Fatal("NATSummary = nil, want non-nil empty map")
@@ -257,7 +259,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 		req := buildHeartbeatRequest("checksum-abc", "1.2.3", &nat.DiscoveryResult{
 			Endpoint: "203.0.113.9:51820",
 			NATType:  nat.NATNone,
-		}, nil)
+		}, nil, nil)
 
 		if got := req.NATSummary["endpoint"]; got != "203.0.113.9:51820" {
 			t.Errorf("summary endpoint = %v, want %q", got, "203.0.113.9:51820")
@@ -271,7 +273,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 	// A node that declares a feature sends the list; one that declares none
 	// sends the four members a control plane that predates features accepts.
 	t.Run("features are declared, and nil leaves the member off", func(t *testing.T) {
-		declared := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, []string{api.FeatureMeshReaddress})
+		declared := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, []string{api.FeatureMeshReaddress}, nil)
 		data, err := json.Marshal(declared)
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
@@ -284,7 +286,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 			t.Errorf("features = %s, want [\"mesh_readdress\"] (body: %s)", got, data)
 		}
 
-		none := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil)
+		none := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil)
 		data, err = json.Marshal(none)
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
@@ -298,6 +300,60 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 		}
 		if len(keys) != 4 {
 			t.Errorf("a request without features has %d keys, want the four of a node that declares nothing: %s", len(keys), data)
+		}
+	})
+
+	// A guard's report is the forwarding_blocked member as the guard sorted
+	// it. Without a guard, as off Linux, or while nothing is blocked, the
+	// request carries the four members a control plane that predates the
+	// member accepts.
+	t.Run("forwarding_blocked carries the guard's report, and a nil guard leaves the member off", func(t *testing.T) {
+		guard := &recordingHostFirewallGuard{blocked: []api.ForwardingBlocked{
+			{
+				Path: api.ForwardingPathAreaTransit, In: "plexd0", Out: "plexd0",
+				Backend: api.ForwardingBackendNftables, Table: "ip filter", Chain: "FORWARD",
+				Reason: api.ForwardingBlockedOpeningDisabled,
+			},
+			{
+				Path: api.ForwardingPathUserAccess, ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e1", In: "plexd0", Out: "wg-ua-a0a0a0e1",
+				Backend: api.ForwardingBackendIptablesLegacy, Table: "filter", Chain: "FORWARD",
+				Reason: api.ForwardingBlockedLegacyBackend,
+			},
+		}}
+		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard))
+		if !reflect.DeepEqual(req.ForwardingBlocked, guard.blocked) {
+			t.Errorf("ForwardingBlocked = %+v, want the guard's %+v", req.ForwardingBlocked, guard.blocked)
+		}
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal(data, &keys); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		want := `[{"path":"area_transit","in":"plexd0","out":"plexd0","backend":"nftables","table":"ip filter","chain":"FORWARD","reason":"opening_disabled"},` +
+			`{"path":"user_access","id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e1","in":"plexd0","out":"wg-ua-a0a0a0e1","backend":"iptables_legacy","table":"filter","chain":"FORWARD","reason":"legacy_backend"}]`
+		if got := string(keys["forwarding_blocked"]); got != want {
+			t.Errorf("forwarding_blocked = %s, want %s", got, want)
+		}
+
+		for name, guard := range map[string]hostFirewallGuard{
+			"no guard":        nil,
+			"nothing blocked": &recordingHostFirewallGuard{},
+		} {
+			req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard))
+			data, err := json.Marshal(req)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", name, err)
+			}
+			keys = nil
+			if err := json.Unmarshal(data, &keys); err != nil {
+				t.Fatalf("%s: unmarshal: %v", name, err)
+			}
+			if _, ok := keys["forwarding_blocked"]; ok || len(keys) != 4 {
+				t.Errorf("%s: request = %s, want the four members without forwarding_blocked", name, data)
+			}
 		}
 	})
 }
@@ -2136,6 +2192,85 @@ func useAreaForwardingFlag(t *testing.T, flag bridge.TransitFlag) {
 	old := areaForwardingFlag
 	t.Cleanup(func() { areaForwardingFlag = old })
 	areaForwardingFlag = func(bridge.RouteController) bridge.TransitFlag { return flag }
+}
+
+// useHostFirewallGuard makes runUp take guard as its host firewall guard, in
+// place of the nil TestMain installs for every test of the package. A nil
+// guard is a platform without one, as macOS and Windows are.
+func useHostFirewallGuard(t *testing.T, guard hostFirewallGuard) {
+	t.Helper()
+	old := buildHostFirewallGuard
+	t.Cleanup(func() { buildHostFirewallGuard = old })
+	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return guard }
+}
+
+// recordingHostFirewallGuard is a host firewall guard that touches no
+// firewall. It records the paths it is handed, whether Run started and
+// returned and how often Close was called, and Blocked answers blocked.
+// blocked is set before the guard is handed over and only read afterwards;
+// mu guards the rest, which the daemon's goroutines write while the test
+// reads it.
+type recordingHostFirewallGuard struct {
+	blocked []api.ForwardingBlocked
+
+	mu       sync.Mutex
+	added    []hostfw.Path
+	removed  []hostfw.Path
+	runs     int
+	returned int
+	closes   int
+}
+
+var _ hostFirewallGuard = (*recordingHostFirewallGuard)(nil)
+
+func (g *recordingHostFirewallGuard) Add(paths ...hostfw.Path) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.added = append(g.added, paths...)
+}
+
+func (g *recordingHostFirewallGuard) Remove(paths ...hostfw.Path) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.removed = append(g.removed, paths...)
+}
+
+// Run blocks until ctx ends, as the real guard's Run does in the daemon,
+// whose drain cancels ctx before it calls Close.
+func (g *recordingHostFirewallGuard) Run(ctx context.Context) error {
+	g.mu.Lock()
+	g.runs++
+	g.mu.Unlock()
+	<-ctx.Done()
+	g.mu.Lock()
+	g.returned++
+	g.mu.Unlock()
+	return ctx.Err()
+}
+
+func (g *recordingHostFirewallGuard) Blocked() []api.ForwardingBlocked {
+	return slices.Clone(g.blocked)
+}
+
+func (g *recordingHostFirewallGuard) Close() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closes++
+	return nil
+}
+
+// recordedPaths returns the paths added and removed so far.
+func (g *recordingHostFirewallGuard) recordedPaths() (added, removed []hostfw.Path) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.added), slices.Clone(g.removed)
+}
+
+// lifecycle returns how often Run started and returned and Close was called.
+func (g *recordingHostFirewallGuard) lifecycle() (runs, returned, closes int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.runs, g.returned, g.closes
 }
 
 // recordingTransitFlag is a forwarding switch that touches no sysctl.
@@ -7673,6 +7808,160 @@ func TestRunUp_AreaForwarderFollowsThePull(t *testing.T) {
 			}
 			if n := logs.count(slog.LevelWarn, "area forwarding requested but not declared"); n != wantWarn {
 				t.Errorf("Warn %q logged %d times, want %d", "area forwarding requested but not declared", n, wantWarn)
+			}
+		})
+	}
+}
+
+// A node that declares area_forwarding hands its host firewall guard the
+// area transit, from the configured mesh interface back into it, before the
+// heartbeat starts, whatever border says, and never takes it back: the
+// drain's Close sweeps it. A node that does not declare area_forwarding
+// hands over nothing. The guard runs beside the heartbeat and closes in the
+// drain. The guard, the route controller and the forwarding switch are
+// doubles, so the table runs the same on Linux, macOS and Windows.
+func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
+	errUnwritable := errors.New("bridge: transit forwarding: open /proc/sys/net/ipv4/conf/" + readdressTestInterface + "/forwarding: read-only file system")
+	transit := []hostfw.Path{{Kind: api.ForwardingPathAreaTransit, In: readdressTestInterface, Out: readdressTestInterface}}
+	tests := []struct {
+		name string
+		// flag is the forwarding switch, nil for a platform without one.
+		flag          *recordingTransitFlag
+		wireguardYAML string
+		want          []hostfw.Path
+	}{
+		{name: "a node that declares area_forwarding", flag: &recordingTransitFlag{}, want: transit},
+		{name: "wireguard.area_forwarding: false", flag: &recordingTransitFlag{}, wireguardYAML: "  area_forwarding: false\n"},
+		{name: "a forwarding switch that cannot be written", flag: &recordingTransitFlag{probeErr: errUnwritable}},
+		{name: "a platform without a forwarding switch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Outside a cluster no PlexdHook list runs; an ambient
+			// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
+			t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+			cp, apiBase := newHeartbeatCapture(t)
+			useWGController(t, &statsWGController{})
+			useRouteController(t, fakeBridgeKernel{})
+			// A nil *recordingTransitFlag must reach runUp as an untyped
+			// nil, the platform without a switch.
+			var flag bridge.TransitFlag
+			if tt.flag != nil {
+				flag = tt.flag
+			}
+			useAreaForwardingFlag(t, flag)
+			// The guard's report reaches the heartbeat through blockedOf.
+			blocked := []api.ForwardingBlocked{{
+				Path: api.ForwardingPathAreaTransit, In: readdressTestInterface, Out: readdressTestInterface,
+				Backend: api.ForwardingBackendNftables, Table: "ip filter", Chain: "FORWARD",
+				Reason: api.ForwardingBlockedOpeningDisabled,
+			}}
+			guard := &recordingHostFirewallGuard{blocked: blocked}
+			useHostFirewallGuard(t, guard)
+			dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t)+
+				"heartbeat:\n  interval: 1s\n"+
+				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n"+tt.wireguardYAML)
+			seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
+
+			shutdown := startRunUp(t)
+			var once sync.Once
+			stop := func() { once.Do(shutdown) }
+			defer stop()
+
+			// The features, and with them the area transit, are settled
+			// before the heartbeat starts.
+			var hb api.HeartbeatRequest
+			if err := json.Unmarshal(cp.firstHeartbeat(t), &hb); err != nil {
+				t.Fatalf("decoding the first heartbeat: %v", err)
+			}
+			if !reflect.DeepEqual(hb.ForwardingBlocked, blocked) {
+				t.Errorf("the first heartbeat's forwarding_blocked = %+v, want the guard's report %+v", hb.ForwardingBlocked, blocked)
+			}
+			if added, _ := guard.recordedPaths(); !reflect.DeepEqual(added, tt.want) {
+				t.Errorf("paths added to the guard = %+v, want %+v", added, tt.want)
+			}
+			waitUntil(t, "the guard's Run to start", func() bool {
+				runs, _, _ := guard.lifecycle()
+				return runs == 1
+			})
+			stop()
+
+			added, removed := guard.recordedPaths()
+			if !reflect.DeepEqual(added, tt.want) {
+				t.Errorf("paths added to the guard after the drain = %+v, want %+v", added, tt.want)
+			}
+			if removed != nil {
+				t.Errorf("paths removed from the guard = %+v, want none: Close sweeps them", removed)
+			}
+			if runs, returned, closes := guard.lifecycle(); runs != 1 || returned != 1 || closes != 1 {
+				t.Errorf("guard Run started %d, returned %d, Close called %d times, want 1, 1, 1", runs, returned, closes)
+			}
+		})
+	}
+}
+
+// Only Linux builds a host firewall guard; macOS, Windows and every other
+// platform build none, so their heartbeat never carries forwarding_blocked.
+// The test builds the platform's guard without running or closing it, so it
+// reads and writes no firewall.
+func TestNewHostFirewallGuard_LinuxOnly(t *testing.T) {
+	guard := newHostFirewallGuard(&agent.AgentConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if runtime.GOOS != "linux" {
+		if guard != nil {
+			t.Errorf("newHostFirewallGuard() = %T on %s, want nil", guard, runtime.GOOS)
+		}
+		return
+	}
+	if got := fmt.Sprintf("%T", guard); got != "*hostfw.Guard" {
+		t.Fatalf("newHostFirewallGuard() = %s on linux, want *hostfw.Guard", got)
+	}
+	if got := blockedOf(guard); got != nil {
+		t.Errorf("blockedOf(a guard that never checked) = %+v, want nil", got)
+	}
+}
+
+// policy.open_host_firewall: false makes plexd up log once, at start, that it
+// opens nothing in the host firewall. A node that leaves the key out, or sets
+// it to true, logs nothing about it.
+func TestRunUp_HostFirewallOpeningDisabledIsLogged(t *testing.T) {
+	const msg = "host firewall opening disabled by policy.open_host_firewall"
+	for _, tt := range []struct {
+		name string
+		// policyYAML is appended to the policy block.
+		policyYAML string
+		want       int
+	}{
+		{"open_host_firewall: false", "  open_host_firewall: false\n", 1},
+		{"open_host_firewall: true", "  open_host_firewall: true\n", 0},
+		{"open_host_firewall left out", "", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Outside a cluster no PlexdHook list runs; an ambient
+			// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
+			t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+			cp, apiBase := newHeartbeatCapture(t)
+			useWGController(t, &statsWGController{})
+			useHostFirewallGuard(t, &recordingHostFirewallGuard{})
+			logs := useRecordingDaemonLog(t)
+			const policyBlock = "policy:\n  enabled: false\n"
+			daemonYAML := upDaemonYAML(t)
+			if !strings.HasPrefix(daemonYAML, policyBlock) {
+				t.Fatalf("upDaemonYAML() = %q, want it to start with %q", daemonYAML, policyBlock)
+			}
+			daemonYAML = policyBlock + tt.policyYAML + strings.TrimPrefix(daemonYAML, policyBlock)
+			dataDir := writeUpConfig(t, apiBase, daemonYAML+
+				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n")
+			seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
+
+			shutdown := startRunUp(t)
+			defer shutdown()
+
+			// The line is logged before the heartbeat starts.
+			cp.firstHeartbeat(t)
+			if n := logs.count(slog.LevelInfo, msg); n != tt.want {
+				t.Errorf("Info %q logged %d times, want %d", msg, n, tt.want)
 			}
 		})
 	}
