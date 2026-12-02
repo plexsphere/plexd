@@ -332,19 +332,32 @@ func TestHeartbeatService_ClockSkew(t *testing.T) {
 
 // TestHeartbeatService_RejectedAsMalformed answers heartbeats with 400
 // malformed_heartbeat_request, as a control plane that predates the features
-// member does. A heartbeat that carried features names that cause and the next
-// one carries the features again; one without features is an ordinary failed
-// send.
+// or forwarding_blocked member does. A heartbeat that carried either member
+// names that cause and the next one carries the members again; one without
+// either is an ordinary failed send.
 func TestHeartbeatService_RejectedAsMalformed(t *testing.T) {
 	malformed := &api.APIError{StatusCode: 400, Code: "malformed_heartbeat_request", Message: "heartbeat body is malformed"}
+	blocked := []api.ForwardingBlocked{{
+		Path:    api.ForwardingPathAreaTransit,
+		In:      "plexd0",
+		Out:     "plexd0",
+		Backend: api.ForwardingBackendNftables,
+		Table:   "ip filter",
+		Chain:   "FORWARD",
+		Reason:  api.ForwardingBlockedOpeningDisabled,
+	}}
 	tests := []struct {
 		name     string
 		features []string
+		blocked  []api.ForwardingBlocked
 		wantMsg  string
 		notMsg   string
 	}{
 		{name: "with features", features: []string{api.FeatureMeshReaddress}, wantMsg: heartbeatMalformedMsg, notMsg: heartbeatSendFailedMsg},
-		{name: "without features", wantMsg: heartbeatSendFailedMsg, notMsg: heartbeatMalformedMsg},
+		{name: "with forwarding_blocked only", blocked: blocked, wantMsg: heartbeatMalformedMsg, notMsg: heartbeatSendFailedMsg},
+		{name: "with both", features: []string{api.FeatureMeshReaddress}, blocked: blocked, wantMsg: heartbeatMalformedMsg, notMsg: heartbeatSendFailedMsg},
+		{name: "with an empty forwarding_blocked", blocked: []api.ForwardingBlocked{}, wantMsg: heartbeatSendFailedMsg, notMsg: heartbeatMalformedMsg},
+		{name: "without either", wantMsg: heartbeatSendFailedMsg, notMsg: heartbeatMalformedMsg},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -352,7 +365,7 @@ func TestHeartbeatService_RejectedAsMalformed(t *testing.T) {
 			logger, logs := newDebugLogger()
 			svc := NewHeartbeatService(HeartbeatConfig{NodeID: "node-1", Interval: time.Hour}, client, logger)
 			svc.SetBuildRequest(func() api.HeartbeatRequest {
-				return api.HeartbeatRequest{NATSummary: map[string]any{}, Features: tt.features}
+				return api.HeartbeatRequest{NATSummary: map[string]any{}, Features: tt.features, ForwardingBlocked: tt.blocked}
 			})
 			ctx := context.Background()
 
@@ -378,6 +391,9 @@ func TestHeartbeatService_RejectedAsMalformed(t *testing.T) {
 				if !slices.Equal(req.Features, tt.features) {
 					t.Errorf("heartbeat %d features = %v, want %v", i+1, req.Features, tt.features)
 				}
+				if !slices.Equal(req.ForwardingBlocked, tt.blocked) {
+					t.Errorf("heartbeat %d forwarding_blocked = %v, want %v", i+1, req.ForwardingBlocked, tt.blocked)
+				}
 			}
 		})
 	}
@@ -394,7 +410,7 @@ const (
 	heartbeatResumedMsg      = "agent: heartbeat: node credential accepted again, control-plane calls resumed"
 	heartbeatClockSkewMsg    = "agent: heartbeat: rejected for clock skew, synchronize the system clock via NTP"
 	heartbeatSendFailedMsg   = "agent: heartbeat: send failed"
-	heartbeatMalformedMsg    = "agent: heartbeat: rejected as malformed, a control plane that predates the features member refuses it; upgrade the control plane"
+	heartbeatMalformedMsg    = "agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane"
 )
 
 // credentialCallback records every call of the credential-refused callback.
