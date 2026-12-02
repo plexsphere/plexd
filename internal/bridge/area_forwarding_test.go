@@ -23,9 +23,9 @@ type areaRecorder struct {
 	raiseErr, restoreErr, setErr error
 }
 
-func (r *areaRecorder) ProbeTransit(iface string) error {
+func (r *areaRecorder) ProbeTransit(iface string) (TransitProbe, error) {
 	r.calls = append(r.calls, "ProbeTransit "+iface)
-	return nil
+	return TransitWritable, nil
 }
 
 func (r *areaRecorder) RaiseTransit(iface string) error {

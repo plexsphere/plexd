@@ -49,21 +49,44 @@ type RouteController interface {
 	NATController
 }
 
+// TransitProbe is what ProbeTransit found about the forwarding switch of an interface.
+type TransitProbe int
+
+const (
+	TransitWritable  TransitProbe = iota + 1 // the switch can be written; RaiseTransit raises it from 0
+	TransitAlreadyOn                         // the switch cannot be written and reads a value other than 0
+)
+
+// String returns "writable", "on", or "unknown" for any other value.
+func (p TransitProbe) String() string {
+	switch p {
+	case TransitWritable:
+		return "writable"
+	case TransitAlreadyOn:
+		return "on"
+	}
+	return "unknown"
+}
+
 // TransitFlag is the forwarding switch of the mesh interface, which a border
 // Node of an Area raises to forward what one peer sends to another.
 // AreaForwarder drives it beside the transit rule of the policy backend.
 // NetlinkRouteController implements it on Linux; macOS and Windows have no
 // implementation, so a Node there declares no area_forwarding.
 //
-// ProbeTransit reports whether the switch of iface can be written, and
-// changes nothing. RaiseTransit makes iface forward what arrives on it and
-// remembers whether it had to change the switch for that; RestoreTransit
-// puts back only what RaiseTransit changed, so a switch another part of the
-// host raised, bridge mode among them, stays raised.
+// ProbeTransit reports whether iface can forward what arrives on it, and
+// changes nothing: it answers TransitWritable when the switch can be
+// written, TransitAlreadyOn when it cannot be written but already reads a
+// value other than 0, and an error otherwise, so a switch that reads 0 and
+// cannot be written is never reported as usable. RaiseTransit makes iface
+// forward what arrives on it and remembers whether it had to change the
+// switch for that; RestoreTransit puts back only what RaiseTransit changed,
+// so a switch another part of the host raised, bridge mode among them, stays
+// raised.
 type TransitFlag interface {
-	ProbeTransit(iface string) error   // can the switch be written; changes nothing
-	RaiseTransit(iface string) error   // forward what arrives on iface
-	RestoreTransit(iface string) error // put back what RaiseTransit changed
+	ProbeTransit(iface string) (TransitProbe, error) // can iface forward; changes nothing
+	RaiseTransit(iface string) error                 // forward what arrives on iface
+	RestoreTransit(iface string) error               // put back what RaiseTransit changed
 }
 
 // UserAccessInterfacePrefix begins the name of every kernel interface plexd

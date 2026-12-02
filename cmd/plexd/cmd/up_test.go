@@ -2293,9 +2293,12 @@ func (f *recordingTransitFlag) record(method, iface string) {
 	f.calls = append(f.calls, method+" "+iface)
 }
 
-func (f *recordingTransitFlag) ProbeTransit(iface string) error {
+func (f *recordingTransitFlag) ProbeTransit(iface string) (bridge.TransitProbe, error) {
 	f.record("ProbeTransit", iface)
-	return f.probeErr
+	if f.probeErr != nil {
+		return 0, f.probeErr
+	}
+	return bridge.TransitWritable, nil
 }
 
 func (f *recordingTransitFlag) RaiseTransit(iface string) error {

@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -214,23 +215,28 @@ func heldRaises(ctrl *NetlinkRouteController) map[string]bool {
 	return maps.Clone(ctrl.raised)
 }
 
-// ProbeTransit refuses a name that holds "/" before it touches a file, and
-// a name no host's interface carries because its sysctl file does not exist.
-// It writes nothing: no file appears, and the switch of lo, which it may or
-// may not be allowed to open, reads as before.
+// ProbeTransit refuses an empty name and a name that holds "/" before it
+// touches a file, and a name no host's interface carries because its sysctl
+// file does not exist, which it does not try to read. It writes nothing: no
+// file appears, and the switch of lo, which it may or may not be allowed to
+// open, reads as before.
 func TestProbeTransit_Refuses(t *testing.T) {
 	ctrl := NewNetlinkRouteController(discardLoggerRoute())
 	const want = "bridge: transit forwarding:"
 	const missing = "plexd-nx-0"
 
-	for _, iface := range []string{"wg0/../lo", missing} {
-		err := ctrl.ProbeTransit(iface)
-		if err == nil || !strings.HasPrefix(err.Error(), want) {
-			t.Errorf("ProbeTransit(%q) error = %v, want one starting %q", iface, err, want)
+	for _, iface := range []string{"", "wg0/../lo", missing} {
+		probe, err := ctrl.ProbeTransit(iface)
+		if probe != 0 || err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("ProbeTransit(%q) = (%v, %v), want a zero probe and an error starting %q", iface, probe, err, want)
 		}
 	}
-	if err := ctrl.ProbeTransit(missing); !errors.Is(err, fs.ErrNotExist) {
+	_, err := ctrl.ProbeTransit(missing)
+	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("ProbeTransit(%q) error = %v, want one wrapping fs.ErrNotExist", missing, err)
+	}
+	if err != nil && strings.Contains(err.Error(), "sysctl") {
+		t.Errorf("ProbeTransit(%q) error = %v, want one without sysctl: a missing switch is not read", missing, err)
 	}
 	if _, err := os.Stat(forwardingPath(missing)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("after ProbeTransit(%q): stat %s = %v, want it still missing", missing, forwardingPath(missing), err)
@@ -240,7 +246,7 @@ func TestProbeTransit_Refuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the forwarding switch of lo: %v", err)
 	}
-	_ = ctrl.ProbeTransit("lo")
+	_, _ = ctrl.ProbeTransit("lo")
 	after, err := os.ReadFile(forwardingPath("lo"))
 	if err != nil {
 		t.Fatalf("read the forwarding switch of lo: %v", err)
@@ -250,6 +256,97 @@ func TestProbeTransit_Refuses(t *testing.T) {
 	}
 	if got := heldRaises(ctrl); len(got) != 0 {
 		t.Errorf("after ProbeTransit the controller records raises %v, want none", got)
+	}
+}
+
+// ProbeTransit answers TransitWritable for a switch it can open for writing,
+// and reads one it cannot: a value other than 0 answers TransitAlreadyOn, and
+// 0 or a value that does not parse is an error that wraps the failed open.
+// It writes no switch and records no raise. The switches are files under a
+// temporary directory, and a mode of 0444 stands in for a read-only
+// /proc/sys, which root ignores, so the test skips as root.
+func TestProbeTransit_ReadsAReadOnlySwitch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file of mode 0444 for writing, so no switch here is read-only")
+	}
+	old := procSysIPv4Conf
+	t.Cleanup(func() { procSysIPv4Conf = old })
+	procSysIPv4Conf = t.TempDir()
+
+	// writeSwitch creates the switch of iface with content and mode.
+	writeSwitch := func(t *testing.T, iface, content string, mode os.FileMode) string {
+		t.Helper()
+		dir := procSysIPv4Conf + "/" + iface
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+		path := forwardingPath(iface)
+		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		return path
+	}
+
+	const prefix = "bridge: transit forwarding:"
+	tests := []struct {
+		name, iface, content string
+		mode                 os.FileMode
+		want                 TransitProbe
+		// wantErr is whether an error is wanted, which then starts with
+		// prefix and wraps fs.ErrPermission; wantSuffix ends it, and
+		// wantSyntax asks it to wrap strconv.ErrSyntax and name the path.
+		wantErr    bool
+		wantSuffix string
+		wantSyntax bool
+	}{
+		{name: "a writable switch at 0", iface: "plexd-w0", content: "0\n", mode: 0o644, want: TransitWritable},
+		{name: "a read-only switch at 1", iface: "plexd-r1", content: "1\n", mode: 0o444, want: TransitAlreadyOn},
+		{name: "a read-only switch at 2", iface: "plexd-r2", content: "2\n", mode: 0o444, want: TransitAlreadyOn},
+		{name: "a read-only switch at 0", iface: "plexd-r0", content: "0\n", mode: 0o444, wantErr: true, wantSuffix: ", and the switch reads 0"},
+		{name: "an empty read-only switch", iface: "plexd-re", content: "", mode: 0o444, wantErr: true, wantSyntax: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := NewNetlinkRouteController(discardLoggerRoute())
+			path := writeSwitch(t, tt.iface, tt.content, tt.mode)
+
+			probe, err := ctrl.ProbeTransit(tt.iface)
+			if probe != tt.want {
+				t.Errorf("ProbeTransit(%q) probe = %v, want %v", tt.iface, probe, tt.want)
+			}
+			switch {
+			case !tt.wantErr && err != nil:
+				t.Errorf("ProbeTransit(%q) error = %v, want nil", tt.iface, err)
+			case tt.wantErr && err == nil:
+				t.Errorf("ProbeTransit(%q) error = nil, want one", tt.iface)
+			case tt.wantErr:
+				msg := err.Error()
+				if !strings.HasPrefix(msg, prefix) {
+					t.Errorf("ProbeTransit(%q) error = %q, want one starting %q", tt.iface, msg, prefix)
+				}
+				if !strings.HasSuffix(msg, tt.wantSuffix) {
+					t.Errorf("ProbeTransit(%q) error = %q, want one ending %q", tt.iface, msg, tt.wantSuffix)
+				}
+				if !errors.Is(err, fs.ErrPermission) {
+					t.Errorf("ProbeTransit(%q) error = %q, want one wrapping fs.ErrPermission, the failed open", tt.iface, msg)
+				}
+				if tt.wantSyntax {
+					if !errors.Is(err, strconv.ErrSyntax) {
+						t.Errorf("ProbeTransit(%q) error = %q, want one wrapping strconv.ErrSyntax", tt.iface, msg)
+					}
+					if want := "sysctl " + path + ":"; !strings.Contains(msg, want) {
+						t.Errorf("ProbeTransit(%q) error = %q, want one containing %q", tt.iface, msg, want)
+					}
+				}
+			}
+
+			if got, err := os.ReadFile(path); err != nil || string(got) != tt.content {
+				t.Errorf("after ProbeTransit(%q) the switch reads %q (error %v), want %q unchanged", tt.iface, got, err, tt.content)
+			}
+			if got := heldRaises(ctrl); len(got) != 0 {
+				t.Errorf("after ProbeTransit(%q) the controller records raises %v, want none", tt.iface, got)
+			}
+		})
 	}
 }
 

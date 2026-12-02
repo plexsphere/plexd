@@ -1038,7 +1038,7 @@ func runAgent(ctx context.Context) error {
 		case !cfg.WireGuard.AreaForwardingEnabled():
 			logger.Info("area forwarding disabled by wireguard.area_forwarding")
 		default:
-			if err := areaFlag.ProbeTransit(cfg.WireGuard.InterfaceName); err != nil {
+			if _, err := areaFlag.ProbeTransit(cfg.WireGuard.InterfaceName); err != nil {
 				logger.Info("area forwarding unavailable, the forwarding switch of the mesh interface cannot be written",
 					"error", err,
 				)
