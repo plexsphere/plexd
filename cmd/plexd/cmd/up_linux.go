@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 
+	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/bridge"
+	"github.com/plexsphere/plexd/internal/hostfw"
 	"github.com/plexsphere/plexd/internal/logfwd"
 	"github.com/plexsphere/plexd/internal/meshdns"
 	"github.com/plexsphere/plexd/internal/metrics"
@@ -92,6 +94,20 @@ func newAreaForwardingFlag(routes bridge.RouteController) bridge.TransitFlag {
 		return r
 	}
 	return nil
+}
+
+// newHostFirewallGuard returns the host firewall guard on Linux, where plexd
+// forwards through the kernel's forward hook and a forward base chain of
+// another table can drop that traffic. It opens a blocked path only with
+// policy enforcement on and policy.open_host_firewall not false, and its
+// interval check, which also catches changes of the legacy iptables table,
+// runs every heartbeat interval.
+func newHostFirewallGuard(cfg *agent.AgentConfig, logger *slog.Logger) hostFirewallGuard {
+	return hostfw.New(hostfw.Config{
+		PolicyEnabled: cfg.Policy.IsEnabled(),
+		Open:          cfg.Policy.OpenHostFirewallEnabled(),
+		Interval:      cfg.Heartbeat.Interval,
+	}, logger)
 }
 
 // newMeshRewriter returns nil on Linux: the NetlinkRouteController rewrites

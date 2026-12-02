@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 
+	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/logfwd"
@@ -68,6 +69,13 @@ func newRouteController(_ *slog.Logger, _ policy.FirewallController) bridge.Rout
 // newAreaForwardingFlag returns nil on platforms without an implementation:
 // only a Linux Node forwards as a border Node of an Area.
 func newAreaForwardingFlag(_ bridge.RouteController) bridge.TransitFlag {
+	return nil
+}
+
+// newHostFirewallGuard returns an untyped nil on platforms without an
+// implementation: only Linux runs a host firewall guard, so the heartbeat
+// never carries forwarding_blocked here.
+func newHostFirewallGuard(_ *agent.AgentConfig, _ *slog.Logger) hostFirewallGuard {
 	return nil
 }
 

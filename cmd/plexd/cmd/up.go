@@ -31,6 +31,7 @@ import (
 	"github.com/plexsphere/plexd/internal/auditfwd"
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/health"
+	"github.com/plexsphere/plexd/internal/hostfw"
 	"github.com/plexsphere/plexd/internal/integrity"
 	"github.com/plexsphere/plexd/internal/kubernetes"
 	"github.com/plexsphere/plexd/internal/logfwd"
@@ -86,6 +87,24 @@ var routeController = newRouteController
 // node declares area_forwarding and runs an area forwarder depends on it, and
 // only Linux has a real one, which writes /proc/sys.
 var areaForwardingFlag = newAreaForwardingFlag
+
+// hostFirewallGuard is the host firewall guard plexd up runs
+// (internal/hostfw): the set of paths the bridge managers and the area
+// transit hand it, Run, which checks the host firewall until the run ends,
+// Blocked, the directions it reports to the control plane in the heartbeat,
+// and Close, which sweeps every accept plexd inserted.
+type hostFirewallGuard interface {
+	hostfw.Paths
+	Run(ctx context.Context) error
+	Blocked() []api.ForwardingBlocked
+	Close() error
+}
+
+// buildHostFirewallGuard indirects the platform-specific constructor so tests
+// can hand runUp a recording guard, or none, on every platform: whether the
+// heartbeat carries forwarding_blocked depends on it, and only Linux builds a
+// real one, which inserts into and deletes from the host's nftables ruleset.
+var buildHostFirewallGuard = newHostFirewallGuard
 
 // meshDNSRegistrar indirects the platform-specific constructor so tests can
 // record what runUp registers without reaching the host's resolver: on Linux
@@ -627,6 +646,20 @@ func runAgent(ctx context.Context) error {
 		}
 	}
 
+	// 5d-1. Build the host firewall guard, before the bridge managers that
+	// hand it their paths. A forward base chain of another table, such as
+	// Docker's ip filter FORWARD with policy drop, drops what this node
+	// forwards whatever plexd's own chain says. The guard opens each path
+	// with an accept where the host firewall takes its operator's rules, and
+	// reports the directions it may not or cannot open in the heartbeat
+	// (step 8). It checks nothing before Run (step 17). Only Linux builds
+	// one; elsewhere guard is nil and the heartbeat never carries the
+	// member.
+	guard := buildHostFirewallGuard(cfg, logger)
+	if !cfg.Policy.OpenHostFirewallEnabled() {
+		logger.Info("host firewall opening disabled by policy.open_host_firewall")
+	}
+
 	// 5e. Initialize bridge subsystem (conditional on bridge mode).
 	var (
 		bridgeMgr     *bridge.Manager
@@ -640,6 +673,7 @@ func runAgent(ctx context.Context) error {
 	)
 	if cfg.Mode == "bridge" && cfg.Bridge.Enabled {
 		bridgeMgr = bridge.NewManager(routeCtrl, cfg.Bridge, logger)
+		bridgeMgr.SetForwardPaths(guard)
 		if err := bridgeMgr.Setup(cfg.WireGuard.InterfaceName); err != nil {
 			return fmt.Errorf("plexd up: bridge setup: %w", err)
 		}
@@ -748,6 +782,7 @@ func runAgent(ctx context.Context) error {
 				MeshInterface:     wgMgr.OSInterfaceName(),
 				MeshCIDR:          userAccessMeshCIDR(wgMgr.MeshPrefix()),
 				ReleaseForwarding: forwardingKnobIsShared,
+				ForwardPaths:      guard,
 				Logger:            logger,
 			})
 			if err := userAccessMgr.Setup(); err != nil {
@@ -806,6 +841,7 @@ func runAgent(ctx context.Context) error {
 				MeshInterface:     wgMgr.OSInterfaceName(),
 				MeshCIDR:          userAccessMeshCIDR(wgMgr.MeshPrefix()),
 				ReleaseForwarding: forwardingKnobIsShared,
+				ForwardPaths:      guard,
 				Logger:            logger,
 			})
 			if err := s2sMgr.Setup(); err != nil {
@@ -1009,11 +1045,26 @@ func runAgent(ctx context.Context) error {
 			} else {
 				heartbeatFeatures = append(heartbeatFeatures, api.FeatureAreaForwarding)
 				areaForwardingDeclared = true
+				// DECISION: area transit is checked for the whole run,
+				// whatever border says (per the author, #274). The pull's
+				// border is the active state, marked and declared, so a
+				// Node that dropped its report once border turned false
+				// would flap in and out of the border order. The accept
+				// has no effect on a Node that forwards nothing between
+				// peers: its TransitBlock drop and a lowered switch still
+				// stop transit. The path stays until the drain's Close.
+				if guard != nil {
+					guard.Add(hostfw.Path{
+						Kind: api.ForwardingPathAreaTransit,
+						In:   cfg.WireGuard.InterfaceName,
+						Out:  cfg.WireGuard.InterfaceName,
+					})
+				}
 			}
 		}
 	}
 	heartbeat.SetBuildRequest(func() api.HeartbeatRequest {
-		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), heartbeatFeatures)
+		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), heartbeatFeatures, blockedOf(guard))
 	})
 
 	// 9. Create the integrity verifier. The executor uses it for hook
@@ -1813,6 +1864,19 @@ func runAgent(ctx context.Context) error {
 		}()
 	}
 
+	// 17g. Start the host firewall guard. It runs beside the heartbeat,
+	// which carries what it reports. Its start check sweeps the accepts a
+	// killed run left and covers the paths steps 5e and 8 handed it; later
+	// checks follow changes of its paths, nftables change events and the
+	// heartbeat interval. The drain's Close stops it.
+	if guard != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = guard.Run(ctx)
+		}()
+	}
+
 	// 18. Start reconciler. The state stored by the last successful pull is
 	// applied first, before the first pull, so a node that restarts while
 	// the control plane is unreachable comes back with the peers and the
@@ -2073,6 +2137,15 @@ func runAgent(ctx context.Context) error {
 	if bridgeMgr != nil {
 		if err := bridgeMgr.Teardown(); err != nil {
 			logger.Error("bridge teardown error", "error", err)
+		}
+	}
+	// The host firewall guard closes after the managers handed their paths
+	// back and before the enforcer goes: Close stops Run and sweeps every
+	// plexd accept while plexd's own forward chain, which filters what
+	// such an accept lets through, still exists.
+	if guard != nil {
+		if err := guard.Close(); err != nil {
+			logger.Error("host firewall teardown error", "error", err)
 		}
 	}
 	if err := enforcer.Teardown(); err != nil {
@@ -2622,19 +2695,32 @@ func (c *controlPlaneSessionConnector) OpenSessionConnection(ctx context.Context
 // the contract requires nat_summary as an object, and a nil map marshals
 // to null, which the server rejects as malformed. features are the abilities
 // the node declares; nil or empty leaves the features member off.
-func buildHeartbeatRequest(checksum, version string, natInfo *nat.DiscoveryResult, features []string) api.HeartbeatRequest {
+// forwardingBlocked is what the host firewall guard reports as blocked
+// (blockedOf); nil or empty leaves the forwarding_blocked member off, so it
+// only appears while a path is blocked.
+func buildHeartbeatRequest(checksum, version string, natInfo *nat.DiscoveryResult, features []string, forwardingBlocked []api.ForwardingBlocked) api.HeartbeatRequest {
 	summary := map[string]any{}
 	if natInfo != nil {
 		summary["endpoint"] = natInfo.Endpoint
 		summary["nat_type"] = natInfo.NATType.Wire()
 	}
 	return api.HeartbeatRequest{
-		ClientNow:      time.Now().UTC(),
-		BinaryChecksum: checksum,
-		BinaryVersion:  version,
-		NATSummary:     summary,
-		Features:       features,
+		ClientNow:         time.Now().UTC(),
+		BinaryChecksum:    checksum,
+		BinaryVersion:     version,
+		NATSummary:        summary,
+		Features:          features,
+		ForwardingBlocked: forwardingBlocked,
 	}
+}
+
+// blockedOf returns the directions guard reports as blocked, and nil without
+// a guard, as off Linux, so the heartbeat never carries the member there.
+func blockedOf(guard hostFirewallGuard) []api.ForwardingBlocked {
+	if guard == nil {
+		return nil
+	}
+	return guard.Blocked()
 }
 
 // signingKeyRotatedHandler returns the SSE handler for signing_key_rotated
