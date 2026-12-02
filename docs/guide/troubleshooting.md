@@ -84,15 +84,15 @@ A fault on the control plane side refuses the credential the same way and parks 
 plexd logs | grep 'agent: heartbeat'   # The heartbeat's lines
 ```
 
-A plexd release after v0.39.0 declares on its heartbeat what the node can do, in the member `features`. A control plane that predates the member decodes the heartbeat with unknown fields refused and answers every heartbeat that carries it with `400 malformed_heartbeat_request`. plexd logs one Error line per heartbeat:
+A plexd release after v0.39.0 declares on its heartbeat what the node can do, in the member `features`, and a release after v0.43.0 reports in the member `forwarding_blocked` each path the host firewall drops and plexd did not open. A control plane that predates a member decodes the heartbeat with unknown fields refused and answers every heartbeat that carries it with `400 malformed_heartbeat_request`. plexd logs one Error line per heartbeat:
 
 ```
-agent: heartbeat: rejected as malformed, a control plane that predates the features member refuses it; upgrade the control plane
+agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane
 ```
 
 Its `error` starts with `api: HTTP 400 (malformed_heartbeat_request):`. The control plane records none of these heartbeats, so it shows the node as `unreachable` and then `offline` (see [Heartbeat Protocol](agent-lifecycle.md#heartbeat-protocol)), and the node receives no `reconcile` or `rotate_keys` hint from it. The refusal does not count toward the [credential park](#node-removed-from-the-control-plane), and plexd sends the next heartbeat unchanged.
 
-plexd has no fallback: it does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first, then the agents. Only a node that declares a feature is refused. plexd declares `mesh_readdress` when the node can follow a move to another mesh address: its WireGuard interface came up with the Domain mesh CIDR and its controller can replace an address. It declares `area_routes` whenever its WireGuard interface came up with an IPv4 mesh IP, a node with a host `/32` as its mesh prefix included, and on Linux `area_forwarding` as well when the node can forward between Areas (see [Declaring the features](../reference/networking/wireguard.md#declaring-the-features)). A node that declares nothing, because its WireGuard interface did not come up, sends no `features` and is accepted. The same code on a heartbeat without the member logs `agent: heartbeat: send failed` instead, and points at another cause. No plexd release through v0.39.0 sends the member, so rolling the agent back to one also ends the refusals: it keeps the mesh address its `identity.json` holds and is not moved again. See [Upgrade order](../reference/core/heartbeat-service.md#upgrade-order).
+plexd has no fallback: it does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first, then the agents. Only a node that declares a feature, or reports a blocked path, is refused. plexd declares `mesh_readdress` when the node can follow a move to another mesh address: its WireGuard interface came up with the Domain mesh CIDR and its controller can replace an address. It declares `area_routes` whenever its WireGuard interface came up with an IPv4 mesh IP, a node with a host `/32` as its mesh prefix included, and on Linux `area_forwarding` as well when the node can forward between Areas (see [Declaring the features](../reference/networking/wireguard.md#declaring-the-features)). A node that declares nothing, because its WireGuard interface did not come up, sends no `features` and is accepted. A Linux node sends `forwarding_blocked` only while its host firewall drops a path the guard checks and plexd did not open it, the Area transit of every node that declares `area_forwarding` included, border Node or not, so against a control plane that knows `features` and predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) only such a node is refused, and its heartbeats are accepted again once nothing is blocked (see [A bridge or border Node forwards nothing through the host firewall](#a-bridge-or-border-node-forwards-nothing-through-the-host-firewall)). The same code on a heartbeat that carries neither member logs `agent: heartbeat: send failed` instead, and points at another cause. No plexd release through v0.39.0 sends `features`, so rolling the agent back to one also ends the refusals: it keeps the mesh address its `identity.json` holds and is not moved again. See [Upgrade order](../reference/core/heartbeat-service.md#upgrade-order).
 
 ## No peers connected
 
@@ -233,6 +233,7 @@ plexd logs | grep -E 'failure detection|endpoint selection'      # The time held
 sudo wg show plexd0 allowed-ips                                  # Linux: the border Node that carries each prefix
 sudo nft list chain inet plexd plexd-mesh-forward                # Linux border Node: the transit rule and its counter
 sysctl net.ipv4.conf.plexd0.forwarding                           # Linux border Node: the forwarding switch
+plexd logs | grep 'host firewall'                                # Linux border Node: what the host firewall drops and what plexd opened
 ```
 
 In a Domain with Areas a node holds tunnels to the nodes of its own Area, and a border Node also to the border Nodes of the other Areas. Its state pull carries one route per other Area in the `area` block: the prefixes of that Area and the border Nodes to send them through, `via`. plexd keeps the prefixes of each route on the allowed IPs of one border Node, routes those outside the mesh through the mesh interface, and moves the route to the next live border Node once its border Node's path has been dead for the Domain's failure-detection time, 14 to 15 s after the last packet at the default 15 s. A border Node forwards between its peers with the source unchanged, so the destination's policy judges the original sender. `wg show plexd0 allowed-ips` lists each prefix beside exactly one peer, the border Node the node sends it through. No report names that border Node: the log lines show it. See [Area routes](../reference/networking/wireguard.md#area-routes).
@@ -250,13 +251,54 @@ Common causes: the node does not apply Areas, the pull carries no route for the 
 On the border Node itself, the lines of the Area forwarder say whether it forwards:
 
 - `area forwarding enabled` with `interface` and `area_id` says the node forwards between its peers: its pull marks it a border Node, it raised the forwarding switch of the mesh interface where the switch read `0`, and its forward chain holds the transit accept, `meta nfproto ipv4 iifname "plexd0" oifname "plexd0" counter accept comment "plexd transit"`, whose counter grows with what it forwards. `area forwarding disabled` says it stopped, with the `area_id` it forwarded for. A node that applies Areas and is no border Node holds the transit drop, `iifname "plexd0" oifname "plexd0" counter drop`, instead, and forwards nothing between peers.
+- `host firewall drops forwarded traffic` at Warn with `path=area_transit` means a forward chain of another table, such as Docker's `ip filter FORWARD`, drops what the node forwards between its peers, and plexd did not open it. The transit accept ends only plexd's own chain, so the node forwards nothing although it logged `area forwarding enabled`. The line's `reason` says why plexd did not open the path, and its `rule` is the rule to add; see [A bridge or border Node forwards nothing through the host firewall](#a-bridge-or-border-node-forwards-nothing-through-the-host-firewall). `host firewall opened for forwarding` with `path=area_transit` says plexd put its accept into such a chain itself.
 - `area forwarding requested but not declared` at Warn means the pull marks the node a border Node while its heartbeat does not declare `area_forwarding`, so it forwards nothing. The start of `plexd up` said why: `area forwarding disabled by wireguard.area_forwarding` means the host opted out with `wireguard.area_forwarding: false`, and `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`, with `error`, means plexd cannot write `/proc/sys/net/ipv4/conf/plexd0/forwarding`, as in a container with `CAP_NET_ADMIN` and a read-only `/proc/sys`. Remove the key, or give the container a writable `/proc/sys`, and restart plexd, which computes its heartbeat's features once per start. The line comes once per run of such pulls.
 - A failed step returns `area forwarding: raise forwarding:`, `area forwarding: restore forwarding:` or `area forwarding: set transit rules:` with the cause, which the reconciler logs as `handler failed`, and the next cycle tries again.
-- A border Node with `policy.enabled: false` holds no transit rule: the host's own firewall decides what it forwards, and nothing drops the ICMP redirects its kernel sends for a forwarded flow while `send_redirects` reads `1` on `all` or on `plexd0`. Kernel WireGuard turns both off whenever the device comes up, so only a later write, by the operator or a sysctl configuration, makes the kernel send them.
+- A border Node with `policy.enabled: false` holds no transit rule: the host's own firewall decides what it forwards, plexd opens nothing in it and reports a path it drops with reason `policy_disabled`, and nothing drops the ICMP redirects its kernel sends for a forwarded flow while `send_redirects` reads `1` on `all` or on `plexd0`. Kernel WireGuard turns both off whenever the device comes up, so only a later write, by the operator or a sysctl configuration, makes the kernel send them.
 - A forwarded connection is not logged, because no rule with `log: true` admits it, and the policy's drop counters do not count the transit drop. The destination's policy decides as for a direct connection from the original sender: a rule there has to allow the sender's address.
 - A macOS or Windows Node does not forward between Areas. One an admin marks reads `inactive` in `plexctl node list` and follows its Area as an ordinary node (see [Platform Support](platform-support.md#known-limitations)).
 
 After a kill, the forwarding switch a border Node raised stays raised; the next start reads `1`, leaves it as it is, and its rules decide what the kernel forwards. `sudo sysctl -w net.ipv4.conf.plexd0.forwarding=0` lowers it by hand on a node that is no bridge.
+
+## A bridge or border Node forwards nothing through the host firewall
+
+```bash
+plexd logs | grep 'host firewall'                 # What the guard opened, removed and reports
+sudo nft -a list ruleset                          # Every table; plexd's accepts carry the comment "plexd forward <in> <out>"
+sudo iptables -L FORWARD -v -n                    # Docker's FORWARD through iptables-nft: its policy and what it dropped
+sudo iptables-legacy -S FORWARD                   # The legacy filter table, on a host that still uses it
+```
+
+On Linux a border Node forwards between its peers, and a bridge forwards its access routes, user access and site-to-site tunnels, through the kernel's forward hook. nftables passes a packet only when every base chain on that hook accepts it, so the accept in plexd's own chain, `inet plexd`, ends only that chain. A forward base chain of another table can still drop the packet: Docker's `ip filter FORWARD` has policy drop, and ufw with a forward policy of drop and firewalld do the same. The node then forwards nothing, connections through it time out, and `area forwarding enabled` and the bridge's status reports still read healthy.
+
+plexd's [host firewall guard](../reference/networking/host-firewall.md) finds such a chain and, with the defaults, inserts an accept for each direction plexd forwards, at the head of `DOCKER-USER` when the chain jumps there, otherwise at the head of the chain that drops. It logs `host firewall opened for forwarding` with `path`, `in`, `out`, `table`, `chain` and `trigger`, and there is nothing to do. Where it may not or cannot open a direction, it logs at Warn:
+
+```
+level=WARN msg="host firewall drops forwarded traffic" component=hostfw path=area_transit in=plexd0 out=plexd0 backend=nftables table="ip filter" chain=FORWARD reason=opening_disabled rule="nft insert rule ip filter DOCKER-USER iifname \"plexd0\" oifname \"plexd0\" accept"
+```
+
+The heartbeat reports the same direction in `forwarding_blocked`, so a control plane that reads the member can stop counting the node as an active border Node and show the cause. The `reason` says why plexd did not open it:
+
+| `reason` | Cause | What to do |
+|---|---|---|
+| `opening_disabled` | `policy.open_host_firewall: false` | Add the rule the line names, or remove the key and restart plexd |
+| `policy_disabled` | `policy.enabled: false`: without plexd's chain behind the accept, nothing of plexd's would filter what passes, so plexd opens nothing | Add the rule the line names, or turn policy enforcement on |
+| `legacy_backend` | The legacy iptables `filter` table drops the direction, and plexd only reads that table | Run the `iptables-legacy` command the line names |
+| `open_failed` | plexd's insert failed; the line carries the `error`, such as `hostfw: insert into ip filter DOCKER-USER: no such file or directory` | The next check tries again; fix what the error names |
+
+On a Docker host add the accept to `DOCKER-USER`, the chain Docker leaves to its operator and runs first in `FORWARD`. For a border Node:
+
+```bash
+sudo nft insert rule ip filter DOCKER-USER iifname "plexd0" oifname "plexd0" accept
+# or, on a host without nft:
+sudo iptables -I DOCKER-USER -i plexd0 -o plexd0 -j ACCEPT
+```
+
+A bridge needs one rule per direction of each path, such as `plexd0` to the access interface and back. Write the rule with interfaces alone. The guard recognizes such an accept, then opens nothing and reports nothing, and logs `host firewall no longer drops forwarded traffic` once the direction leaves the report. A rule that also matches addresses, connection state or marks is not recognized: plexd adds its own accept beside it, or, with opening off, keeps reporting the direction. A rule added with `nft` or `iptables` lives in the kernel only, so a reboot or a reload of the firewall that owns the table removes it; keep it in the host's firewall configuration.
+
+A reload of firewalld or ufw that rewrites the table removes plexd's own accept too. The guard watches nftables and puts it back about 1 s after the change, and at the latest at the next `heartbeat.interval`; a legacy table is checked at that interval alone. Other lines point at the guard itself: `host firewall check failed` at Warn means plexd could not list the nftables ruleset and keeps its last report, `host firewall legacy iptables unreadable` that it could not read the legacy table, and `host firewall change watch unavailable` that it repairs only at the interval. See [Log Lines](../reference/networking/host-firewall.md#log-lines).
+
+A control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries `forwarding_blocked`; see [Every heartbeat refused after an agent upgrade](#every-heartbeat-refused-after-an-agent-upgrade).
 
 ## A Linux relay forwards in the process
 

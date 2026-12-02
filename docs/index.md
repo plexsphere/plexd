@@ -111,6 +111,7 @@ Developer and contributor reference for plexd subsystem internals.
 - [Peer Endpoint Exchange](reference/networking/peer-endpoint-exchange.md) — Peer endpoint discovery and exchange
 - [Network Policy Enforcement](reference/networking/network-policy.md) — Network policy rules and enforcement
 - [nftables Firewall Controller](reference/networking/nftables-firewall.md) — nftables-based firewall management
+- [Host Firewall Guard](reference/networking/host-firewall.md): opens the paths plexd forwards in the host firewall on Linux, and reports what it may not open
 - [pf & WFP Firewall Controllers](reference/networking/pf-wfp-firewall.md) — Firewall enforcement on macOS and Windows
 - [Secure Access Tunneling](reference/networking/secure-access-tunneling.md) — Secure tunnel access for services
 

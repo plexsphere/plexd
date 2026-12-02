@@ -146,7 +146,18 @@ Sent at `heartbeat.interval` (default 30s).
   "binary_checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "binary_version": "1.2.3",
   "nat_summary": { "endpoint": "203.0.113.7:51820", "nat_type": "full_cone" },
-  "features": ["mesh_readdress", "area_routes", "area_forwarding"]
+  "features": ["mesh_readdress", "area_routes", "area_forwarding"],
+  "forwarding_blocked": [
+    {
+      "path": "area_transit",
+      "in": "plexd0",
+      "out": "plexd0",
+      "backend": "nftables",
+      "table": "ip filter",
+      "chain": "FORWARD",
+      "reason": "opening_disabled"
+    }
+  ]
 }
 ```
 
@@ -155,6 +166,16 @@ Sent at `heartbeat.interval` (default 30s).
 - `binary_version` — build version (`dev` when unset); never empty.
 - `nat_summary` — **always** a JSON object: `{}` before NAT discovery has produced a result, otherwise `{ "endpoint": <public endpoint>, "nat_type": <wire enum> }`. A `null` value is rejected.
 - `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` alone. The list is fixed for the run. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `forwarding_blocked`: each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, absent while nothing is blocked (`omitempty`). Only Linux sends it, from the last check of the [host firewall guard](../networking/host-firewall.md); macOS and Windows never do. An entry names the first blocker plexd did not open, with these members:
+  - `path`: `area_transit`, `bridge_access`, `user_access` or `site_to_site`.
+  - `id`: the provider ID of a `user_access` path and the tunnel ID of a `site_to_site` path, absent for the other two.
+  - `in` and `out`: the interface the packet arrives on and the one it leaves through.
+  - `backend`: `nftables` or `iptables_legacy`.
+  - `table`: `<family> <name>` as nft prints it, such as `ip filter`, for `nftables`, and `filter` for `iptables_legacy`.
+  - `chain`: the base chain whose verdict drops the direction, such as `FORWARD`.
+  - `reason`: `policy_disabled`, `opening_disabled`, `legacy_backend` or `open_failed` (see [Reasons](../networking/host-firewall.md#reasons)).
+
+  The entries are sorted by `path`, `id`, `in` and `out`, at most 1,027 (`api.MaxForwardingBlocked`). No plexd release through v0.43.0 sends the member, and a control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 
 **Response** (`200 OK`):
 
@@ -173,7 +194,7 @@ Sent at `heartbeat.interval` (default 30s).
 | Status | Problem `code` | Meaning |
 |---|---|---|
 | `200 OK` | — | Heartbeat acknowledged |
-| `400 Bad Request` | `malformed_heartbeat_request` | Strict-decode failure, or `nat_summary` absent, `null`, or not an object. A control plane that predates `features` answers it for every heartbeat that carries the member, and plexd logs `agent: heartbeat: rejected as malformed, a control plane that predates the features member refuses it; upgrade the control plane` (see [A Control Plane That Predates features](heartbeat-service.md#a-control-plane-that-predates-features)) |
+| `400 Bad Request` | `malformed_heartbeat_request` | Strict-decode failure, or `nat_summary` absent, `null`, or not an object. A control plane that predates `features` or `forwarding_blocked` answers it for every heartbeat that carries the member, and plexd logs `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` (see [A Control Plane That Predates features or forwarding_blocked](heartbeat-service.md#a-control-plane-that-predates-features-or-forwarding-blocked)) |
 | `400 Bad Request` | `invalid_features` | `features` holds more than 16 names, or a name that does not match `^[a-z][a-z0-9_]{0,31}$` |
 | `400 Bad Request` | `clock_skew` | `client_now` more than 60s from server time |
 | `400 Bad Request` | `binary_checksum_empty` | `binary_checksum` missing or not a valid SHA-256 encoding |

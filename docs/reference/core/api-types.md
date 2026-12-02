@@ -88,14 +88,16 @@ SSE `peer_*` events.
 | `BinaryVersion`  | `string`         | `"binary_version"`  | Build version (`dev` when unset); never empty |
 | `NATSummary`     | `map[string]any` | `"nat_summary"`     | Always a JSON object: `{}` before discovery, else `{"endpoint", "nat_type"}` |
 | `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
+| `ForwardingBlocked` | `[]ForwardingBlocked` | `"forwarding_blocked,omitempty"` | Each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, at most `MaxForwardingBlocked` entries sorted by `Path`, `ID`, `In` and `Out`; a nil or empty list leaves the member off |
 
 `nat_summary` is a `map[string]any` rather than a nil-able pointer so it always
 marshals to an object: a nil map would emit `null`, which the control plane
 rejects with `malformed_heartbeat_request`.
 
-`features` is the only member with `omitempty`, so a node that declares nothing
-sends the four members a control plane that predates `features` accepts. Such a
-control plane refuses a heartbeat that carries the member with
+`features` and `forwarding_blocked` are the only members with `omitempty`, so a
+node that declares nothing and has nothing blocked sends the four members a
+control plane that predates both accepts. Such a control plane refuses a
+heartbeat that carries either member with
 `malformed_heartbeat_request` (see
 [Upgrade order](heartbeat-service.md#upgrade-order)). The constant
 `FeatureMeshReaddress` is `"mesh_readdress"`: a node declares it when it
@@ -112,6 +114,45 @@ heartbeat declared it (see
 
 `plexd up` declares the three in this order, each only when the node can do it
 (see [Declaring the features](../networking/wireguard.md#declaring-the-features)).
+
+**ForwardingBlocked**
+
+One direction of a path the node forwards that a forward chain outside plexd
+drops and plexd did not open. It names the first blocker plexd did not open:
+nftables chains come first, by family, table and chain name, then the legacy
+iptables `filter` table. Only the Linux
+[host firewall guard](../networking/host-firewall.md#the-heartbeat-report)
+fills it.
+
+| Field     | Type     | JSON Tag            | Description |
+|-----------|----------|---------------------|-------------|
+| `Path`    | `string` | `"path"`            | The kind of path, one of the `ForwardingPath` constants |
+| `ID`      | `string` | `"id,omitempty"`    | The provider ID of a `user_access` path and the tunnel ID of a `site_to_site` path; absent for the other two |
+| `In`      | `string` | `"in"`              | The interface the packet arrives on |
+| `Out`     | `string` | `"out"`             | The interface the packet leaves through |
+| `Backend` | `string` | `"backend"`         | The firewall that drops the direction, one of the `ForwardingBackend` constants |
+| `Table`   | `string` | `"table"`           | `"<family> <name>"` as nft prints it (`"ip filter"`) for `nftables`, and `"filter"` for `iptables_legacy` |
+| `Chain`   | `string` | `"chain"`           | The base chain whose verdict drops the direction (`"FORWARD"`) |
+| `Reason`  | `string` | `"reason"`          | Why plexd did not open the direction, one of the `ForwardingBlocked` reason constants |
+
+| Constant | Value | Description |
+|---|---|---|
+| `ForwardingPathAreaTransit` | `"area_transit"` | A border Node's transit between peers of an Area: the mesh interface to itself |
+| `ForwardingPathBridgeAccess` | `"bridge_access"` | Bridge mode's access routes: the mesh interface to `bridge.access_interface`, and back |
+| `ForwardingPathUserAccess` | `"user_access"` | A user access provider: the mesh interface to the provider's interface, and back |
+| `ForwardingPathSiteToSite` | `"site_to_site"` | A site-to-site tunnel: the mesh interface to the tunnel's link, and back |
+| `ForwardingBackendNftables` | `"nftables"` | A base chain on the forward hook of an nftables table of family `ip` or `inet` |
+| `ForwardingBackendIptablesLegacy` | `"iptables_legacy"` | `FORWARD` of the legacy iptables `filter` table |
+| `ForwardingBlockedPolicyDisabled` | `"policy_disabled"` | `policy.enabled` is false, so plexd opens nothing |
+| `ForwardingBlockedOpeningDisabled` | `"opening_disabled"` | `policy.open_host_firewall` is false |
+| `ForwardingBlockedLegacyBackend` | `"legacy_backend"` | The legacy iptables `filter` table drops the direction, and plexd only reads that table |
+| `ForwardingBlockedOpenFailed` | `"open_failed"` | plexd's insert of its accept failed |
+
+`MaxForwardingBlocked` is the most entries `ForwardingBlocked` carries:
+`1 + 2 + 2*MaxUserAccessStatusProviders + 2*MaxSiteToSiteStatusTunnels`, one
+`area_transit` direction, two `bridge_access` directions, and two directions per
+user access provider and per site-to-site tunnel a status report can hold,
+1,027 in all.
 
 The in-memory NAT discovery result that feeds `nat_summary` is
 [`nat.DiscoveryResult`](../networking/nat-traversal.md#discoveryresult); it is

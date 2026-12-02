@@ -39,7 +39,17 @@ Heartbeat payload:
 - `area_routes`, when the WireGuard interface came up with an IPv4 mesh IP and a route controller, on Linux, macOS and Windows: the node then follows its Area, and the control plane gives it the peers of its own Area and routes to the other Areas through border Nodes (see [Areas](#areas)).
 - `area_forwarding`, on Linux alone, when the node also declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written: a Node the Domain admin marks as a border Node then forwards between Areas.
 
-The list is fixed for the run, and a node that declares nothing leaves the member off. A control plane that predates the member refuses every heartbeat that carries it, and plexd has no fallback, so upgrade the control plane before the agents. The control plane responds with `accepted_at` (its receive time, used to estimate clock skew) plus the directive flags below:
+The list is fixed for the run, and a node that declares nothing leaves the member off. A control plane that predates the member refuses every heartbeat that carries it, and plexd has no fallback, so upgrade the control plane before the agents.
+
+A Linux node also sends `forwarding_blocked` while the host's firewall drops a path the guard checks and plexd did not open it: transit between peers of an Area, which every Linux node that declares `area_forwarding` checks whether or not it is a border Node, bridge mode's access routes, a user access provider or a site-to-site tunnel. Each entry names one direction, the chain that drops it and why plexd did not open it:
+
+```json
+"forwarding_blocked": [
+  {"path": "area_transit", "in": "plexd0", "out": "plexd0", "backend": "nftables", "table": "ip filter", "chain": "FORWARD", "reason": "opening_disabled"}
+]
+```
+
+The member is absent while nothing is blocked, and macOS and Windows never send it. A control plane that predates it refuses every heartbeat that carries it, as it does for `features`, so the same upgrade order holds (see [Host Firewall Guard](../reference/networking/host-firewall.md)). The control plane responds with `accepted_at` (its receive time, used to estimate clock skew) plus the directive flags below:
 
 | Response | Meaning |
 |---|---|
@@ -47,7 +57,7 @@ The list is fixed for the run, and a node that declares nothing leaves the membe
 | `200 OK` + `{ "reconcile": true }` | Trigger immediate reconciliation (out-of-band hint) |
 | `200 OK` + `{ "rotate_keys": true }` | Trigger the mesh-key rotation flow: generate, stage, submit, swap (redundant with SSE, serves as fallback) |
 | `400 Bad Request` + `{ "code": "clock_skew" }` | `client_now` drifted more than 60s from the control plane; sync the system clock via NTP |
-| `400 Bad Request` + `{ "code": "malformed_heartbeat_request" }` | The control plane cannot read the heartbeat. One that predates `features` answers this to every heartbeat that carries the member, so it records none of them; upgrade the control plane (see [Troubleshooting](/guide/troubleshooting#every-heartbeat-refused-after-an-agent-upgrade)) |
+| `400 Bad Request` + `{ "code": "malformed_heartbeat_request" }` | The control plane cannot read the heartbeat. One that predates `features` or `forwarding_blocked` answers this to every heartbeat that carries the member, so it records none of them; upgrade the control plane (see [Troubleshooting](/guide/troubleshooting#every-heartbeat-refused-after-an-agent-upgrade)) |
 | `401 Unauthorized` + `{ "code": "nsk_invalid" }` (or `nsk_revoked`, `unauthorized`) | The node's credential is refused. Three refused heartbeats with no accepted one between them park the agent: it stops calling the control plane and keeps probing with the heartbeat (see [Credential Park](../reference/core/heartbeat-service.md#credential-park)) |
 
 If a node misses **3 consecutive heartbeats** (i.e. no heartbeat received for `3 x heartbeat.interval`), the control plane marks the node as `unreachable` and notifies peer nodes. After **10 consecutive missed heartbeats**, the node is marked `offline` and its peers remove it from their active tunnel configuration. The node re-establishes tunnels automatically when it comes back online and resumes heartbeats.

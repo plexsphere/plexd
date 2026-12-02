@@ -35,11 +35,23 @@ The heartbeat request is built by an optional `buildRequest` function. If not se
 
 ```go
 type HeartbeatRequest struct {
-    ClientNow      time.Time      `json:"client_now"`
-    BinaryChecksum string         `json:"binary_checksum"`
-    BinaryVersion  string         `json:"binary_version"`
-    NATSummary     map[string]any `json:"nat_summary"`
-    Features       []string       `json:"features,omitempty"`
+    ClientNow         time.Time           `json:"client_now"`
+    BinaryChecksum    string              `json:"binary_checksum"`
+    BinaryVersion     string              `json:"binary_version"`
+    NATSummary        map[string]any      `json:"nat_summary"`
+    Features          []string            `json:"features,omitempty"`
+    ForwardingBlocked []ForwardingBlocked `json:"forwarding_blocked,omitempty"`
+}
+
+type ForwardingBlocked struct {
+    Path    string `json:"path"`
+    ID      string `json:"id,omitempty"`
+    In      string `json:"in"`
+    Out     string `json:"out"`
+    Backend string `json:"backend"`
+    Table   string `json:"table"`
+    Chain   string `json:"chain"`
+    Reason  string `json:"reason"`
 }
 
 const FeatureMeshReaddress = "mesh_readdress"
@@ -57,9 +69,8 @@ before NAT discovery has a result, otherwise `{"endpoint", "nat_type"}`. A
 `Features` lists the features the node declares. A nil or empty list leaves the
 member off, so a node that declares nothing sends the four members a control
 plane that predates `features` accepts. `plexd up` computes the list once per
-run, after WireGuard setup, and its builder,
-`buildHeartbeatRequest(checksum, version, natInfo, features)`, sends it on every
-heartbeat. The list holds, in this order:
+run, after WireGuard setup, and its builder, `buildHeartbeatRequest`, sends it
+on every heartbeat. The list holds, in this order:
 
 1. `mesh_readdress` (`api.FeatureMeshReaddress`), when the WireGuard interface
    came up and `wgMgr.CanReaddress()` is true. The control plane moves a node
@@ -87,6 +98,23 @@ A node that can do all three sends `["mesh_readdress","area_routes","area_forwar
 and one whose WireGuard interface did not come up sends no `features` member.
 The list is fixed for the run. See
 [Declaring the features](../networking/wireguard.md#declaring-the-features).
+
+`ForwardingBlocked` lists each direction of a path the node forwards that a
+forward chain outside plexd drops and plexd did not open. On every heartbeat
+`buildHeartbeatRequest` takes the last report of the Linux
+[host firewall guard](../networking/host-firewall.md), its `Blocked()`, so the
+member reflects the guard's last check, not a check of its own. A nil or empty
+report leaves the member off, so it appears only while a path is blocked. macOS
+and Windows build no guard and never send it. An entry looks like this:
+
+```json
+{"path":"area_transit","in":"plexd0","out":"plexd0","backend":"nftables","table":"ip filter","chain":"FORWARD","reason":"opening_disabled"}
+```
+
+The entries are sorted by `path`, `id`, `in` and `out`, and there are at most
+`api.MaxForwardingBlocked` (1,027) of them. See
+[The Heartbeat Report](../networking/host-firewall.md#the-heartbeat-report) for
+the members and their values.
 
 ## Response Handling
 
@@ -121,9 +149,9 @@ A refusal below `CredentialRefusedThreshold` (3) logs a Warn with the count. Thr
 
 When the heartbeat is rejected with the `clock_skew` problem code — the control plane found `client_now` more than 60s from its own time — the service logs at **error** level, instructing the operator to synchronize the system clock via NTP. There is no extra retry; the next attempt is the next 30s tick, or the next probe while parked.
 
-### A Control Plane That Predates features
+### A Control Plane That Predates features or forwarding_blocked
 
-A control plane that predates the `features` member decodes the heartbeat with unknown members refused, and answers `400 malformed_heartbeat_request` for every heartbeat that carries it. When a heartbeat that carried `Features` is rejected with that code, the service logs `agent: heartbeat: rejected as malformed, a control plane that predates the features member refuses it; upgrade the control plane` at **error** level, with `error`. The next heartbeat is sent unchanged, `features` included: there is no fallback that leaves the member off (see [Upgrade order](#upgrade-order)). The same code for a heartbeat without `Features` is logged as any other failed send.
+A control plane that predates the `features` member, or the `forwarding_blocked` member, decodes the heartbeat with unknown members refused, and answers `400 malformed_heartbeat_request` for every heartbeat that carries it. When a heartbeat that carried `Features` or `ForwardingBlocked` is rejected with that code, the service logs `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` at **error** level, with `error`. The next heartbeat is sent unchanged, both members included: there is no fallback that leaves a member off (see [Upgrade order](#upgrade-order)). The same code for a heartbeat that carries neither member is logged as any other failed send.
 
 ### Other Errors
 
@@ -187,7 +215,7 @@ Every heartbeat line carries `component=heartbeat`.
 | Debug | `agent: heartbeat: probe refused` | A probe is refused while parked; carries `error` and `next_probe` |
 | Info  | `agent: heartbeat: node credential accepted again, control-plane calls resumed` | A probe is accepted and the service unparks |
 | Error | `agent: heartbeat: rejected for clock skew, synchronize the system clock via NTP` | `400 clock_skew`; carries `error` |
-| Error | `agent: heartbeat: rejected as malformed, a control plane that predates the features member refuses it; upgrade the control plane` | `400 malformed_heartbeat_request` for a heartbeat that carried `features`; carries `error` |
+| Error | `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` | `400 malformed_heartbeat_request` for a heartbeat that carried `features` or `forwarding_blocked`; carries `error` |
 | Error | `agent: heartbeat: send failed` | Any other failed send but a `401`; carries `error` |
 
 ## Callbacks
@@ -265,7 +293,9 @@ A pair measures each other only when both nodes run a plexd with the probe. A pe
 
 No plexd release through v0.38.0 sends `shared_subnets` either, and a control plane that predates the member refuses a report that carries it with `400 malformed_handshake_report`, as an unknown member, and records nothing of that report. The reporter has no fallback for it either, as it has none for `rtt_microseconds`, and needs none: it sends the member only for a subnet a pull named in `shared_subnets`, which such a control plane never does. During a rolling deploy of a control plane that gains the member, a report with the member can reach a replica that refuses it. The reporter logs `agent: handshake report: send failed` for that tick, and the next tick builds a fresh report. A node on v0.38.0 or older beside upgraded nodes reports no `shared_subnets` and routes each shared subnet through its carrier.
 
-The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates features](#a-control-plane-that-predates-features)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member and is not affected. A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
+The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates features or forwarding_blocked](#a-control-plane-that-predates-features-or-forwarding-blocked)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member and is not affected. A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
+
+No plexd release through v0.43.0 sends the heartbeat's `forwarding_blocked` member, and the same rule holds for it. A control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`, and the service logs the same Error line. The member is `omitempty`, so only a Linux node whose host firewall drops a path it forwards, and which plexd did not open, sends it: a node that declares `area_forwarding` or runs a bridge, on a host whose firewall plexd may not or cannot open, such as one with `policy.open_host_firewall: false`, `policy.enabled: false` or a legacy iptables table that drops the path (see [Host Firewall Guard](../networking/host-firewall.md)). There is no fallback for it either. Upgrade the control plane first.
 
 ### Logging
 
