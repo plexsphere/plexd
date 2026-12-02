@@ -1,6 +1,10 @@
 package policy
 
-import "testing"
+import (
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 // boolPtr returns a pointer to b, for setting Config.Enabled explicitly.
 func boolPtr(b bool) *bool { return &b }
@@ -107,5 +111,50 @@ func TestConfig_ValidateAcceptsCustomValues(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("Validate() = %v, want nil", err)
+	}
+}
+
+// TestConfig_OpenHostFirewallEnabled proves that an unset open_host_firewall
+// reads as enabled, and that an explicit false survives ApplyDefaults.
+func TestConfig_OpenHostFirewallEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want bool
+	}{
+		{"unset", Config{}, true},
+		{"explicit true", Config{OpenHostFirewall: boolPtr(true)}, true},
+		{"explicit false", Config{OpenHostFirewall: boolPtr(false)}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.ApplyDefaults()
+			if got := tt.cfg.OpenHostFirewallEnabled(); got != tt.want {
+				t.Errorf("OpenHostFirewallEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfig_OpenHostFirewallYAML proves that the key open_host_firewall
+// parses from YAML: false survives parsing and ApplyDefaults, and true and
+// an absent key leave opening on.
+func TestConfig_OpenHostFirewallYAML(t *testing.T) {
+	for _, tt := range []struct {
+		doc  string
+		want bool
+	}{
+		{"open_host_firewall: false\n", false},
+		{"open_host_firewall: true\n", true},
+		{"enabled: true\n", true},
+	} {
+		var cfg Config
+		if err := yaml.Unmarshal([]byte(tt.doc), &cfg); err != nil {
+			t.Fatalf("yaml.Unmarshal(%q): %v", tt.doc, err)
+		}
+		cfg.ApplyDefaults()
+		if got := cfg.OpenHostFirewallEnabled(); got != tt.want {
+			t.Errorf("OpenHostFirewallEnabled() for %q = %v, want %v", tt.doc, got, tt.want)
+		}
 	}
 }
