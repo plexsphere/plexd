@@ -60,12 +60,17 @@ const (
 // killed leaves a raised switch on the interface; the next run reads 1,
 // cannot tell it from a switch the host or bridge mode raised, and never
 // lowers it, so its rules decide what is forwarded.
+//
+// Whether the heartbeat declares area_forwarding is read on every Apply, so
+// a Node that withdrew the feature, because its switch can no longer be
+// written and reads 0, takes the block state with the next pull that marks
+// it a border Node, and one that declared it again forwards with the next.
 type AreaForwarder struct {
 	flag        TransitFlag
 	rules       TransitRules
 	iface       string
 	policyIface string
-	declared    bool
+	declared    func() bool
 	logger      *slog.Logger
 
 	// mu guards every field below. Apply and Close hold it across their
@@ -94,9 +99,10 @@ type AreaForwarder struct {
 // block therefore makes no call. flag is the forwarding switch of iface,
 // the mesh interface, and rules the policy backend whose rules are built for
 // policyIface, the interface Sync and Withdraw take. declared tells whether
-// plexd declared area_forwarding in its heartbeat; without it a pull's
-// border true makes no border Node. Its log lines carry component=area.
-func NewAreaForwarder(flag TransitFlag, rules TransitRules, iface, policyIface string, declared bool, logger *slog.Logger) *AreaForwarder {
+// plexd declares area_forwarding in its heartbeat; Apply calls it once per
+// call, and while it returns false, or when it is nil, a pull's border true
+// makes no border Node. Its log lines carry component=area.
+func NewAreaForwarder(flag TransitFlag, rules TransitRules, iface, policyIface string, declared func() bool, logger *slog.Logger) *AreaForwarder {
 	return &AreaForwarder{
 		flag:        flag,
 		rules:       rules,
@@ -113,7 +119,7 @@ func NewAreaForwarder(flag TransitFlag, rules TransitRules, iface, policyIface s
 //   - area is nil: RestoreTransit(iface), then SetTransit(policyIface,
 //     TransitUnset). The Areas do not shape the Node, and its rules decide
 //     what it forwards, as before Areas.
-//   - area.Border is true and the forwarder was declared:
+//   - area.Border is true and declared returns true:
 //     SetTransit(policyIface, TransitForward), then RaiseTransit(iface). The
 //     rule goes first, so the kernel never forwards under the compiled rules
 //     alone.
@@ -137,8 +143,8 @@ func NewAreaForwarder(flag TransitFlag, rules TransitRules, iface, policyIface s
 // Entering the forward state logs "area forwarding enabled" at Info with
 // interface and area_id, and leaving it "area forwarding disabled" with the
 // area_id it was entered with; an Apply that repairs the state recorded
-// logs neither. A pull with border true on a forwarder that was not
-// declared logs "area forwarding requested but not declared" at Warn with
+// logs neither. A pull with border true while declared returns false logs
+// "area forwarding requested but not declared" at Warn with
 // interface and area_id, once per run of such pulls; a pull without border
 // true ends the run. After Close, Apply makes no call.
 //
@@ -157,14 +163,15 @@ func (f *AreaForwarder) Apply(area *api.NodeStateArea) error {
 		return nil
 	}
 
+	declared := f.declared != nil && f.declared()
 	want := areaBlock
 	switch {
 	case area == nil:
 		want = areaUnset
-	case area.Border && f.declared:
+	case area.Border && declared:
 		want = areaForward
 	}
-	if area != nil && area.Border && !f.declared {
+	if area != nil && area.Border && !declared {
 		if !f.warned {
 			f.warned = true
 			f.logger.Warn("area forwarding requested but not declared",

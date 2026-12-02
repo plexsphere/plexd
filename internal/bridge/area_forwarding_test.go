@@ -78,7 +78,7 @@ func newTestAreaForwarder(declared bool) (*AreaForwarder, *areaRecorder, *bytes.
 	rec := &areaRecorder{}
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	return NewAreaForwarder(rec, rec, "plexd0", "wg-os", declared, logger), rec, &buf
+	return NewAreaForwarder(rec, rec, "plexd0", "wg-os", func() bool { return declared }, logger), rec, &buf
 }
 
 // borderArea returns an area block of Area id with border set as given.
@@ -165,6 +165,55 @@ func TestAreaForwarder_UndeclaredBorder(t *testing.T) {
 	applyExpect(t, f, rec, "nil", nil, callsUnset)
 	if strings.Contains(buf.String(), "area forwarding enabled") {
 		t.Errorf("an undeclared forwarder logged that it forwards:\n%s", buf.String())
+	}
+}
+
+// The forwarder reads the declaration on every Apply: the same pull with
+// border true makes no border Node while declared returns false, a border
+// Node once it returns true, and none again once it returns false, each time
+// with a new Warn. A nil declared counts as not declared.
+func TestAreaForwarder_FollowsTheDeclaration(t *testing.T) {
+	const warn = `level=WARN msg="area forwarding requested but not declared" component=area interface=plexd0 area_id=area-a`
+	const enabled = `level=INFO msg="area forwarding enabled" component=area interface=plexd0 area_id=area-a`
+	const disabled = `level=INFO msg="area forwarding disabled" component=area interface=plexd0 area_id=area-a`
+	rec := &areaRecorder{}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	declared := false
+	f := NewAreaForwarder(rec, rec, "plexd0", "wg-os", func() bool { return declared }, logger)
+	border := borderArea("area-a", true)
+
+	applyExpect(t, f, rec, "border while not declared", border, callsBlock)
+	if n := strings.Count(buf.String(), warn); n != 1 {
+		t.Errorf("while not declared the log holds %q %d times, want once:\n%s", warn, n, buf.String())
+	}
+
+	declared = true
+	applyExpect(t, f, rec, "border once declared", border, callsForward)
+	if n := strings.Count(buf.String(), enabled); n != 1 {
+		t.Errorf("once declared the log holds %q %d times, want once:\n%s", enabled, n, buf.String())
+	}
+
+	declared = false
+	applyExpect(t, f, rec, "border once withdrawn", border, callsBlock)
+	if n := strings.Count(buf.String(), disabled); n != 1 {
+		t.Errorf("once withdrawn the log holds %q %d times, want once:\n%s", disabled, n, buf.String())
+	}
+	if n := strings.Count(buf.String(), warn); n != 2 {
+		t.Errorf("once withdrawn the log holds %q %d times in all, want twice:\n%s", warn, n, buf.String())
+	}
+
+	rec = &areaRecorder{}
+	buf.Reset()
+	f = NewAreaForwarder(rec, rec, "plexd0", "wg-os", nil, logger)
+	if err := f.Apply(border); err != nil {
+		t.Fatalf("Apply() with a nil declared error = %v", err)
+	}
+	if calls := rec.take(); slices.Contains(calls, "RaiseTransit plexd0") {
+		t.Errorf("with a nil declared the calls = %q, want no RaiseTransit", calls)
+	}
+	if n := strings.Count(buf.String(), warn); n != 1 {
+		t.Errorf("with a nil declared the log holds %q %d times, want once:\n%s", warn, n, buf.String())
 	}
 }
 
