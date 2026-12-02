@@ -213,7 +213,7 @@ Periodic heartbeat reporting to the control plane.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. |
+| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. |
 
 > `node_id` is set at runtime from the registration identity. It does not appear in the YAML.
 
@@ -484,6 +484,7 @@ Network policy enforcement and firewall rules. See [Network Policy Enforcement](
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable policy enforcement. An omitted key means enabled; an explicit `false` is preserved. Also settable as [`PLEXD_POLICY_ENABLED`](environment-variables.md#plexd-up-variables), which is how a deployment without a config file reaches the opt-out below. |
 | `chain_name` | string | `plexd-mesh` | On Linux the prefix of the three nftables base chains in table `inet plexd`, `<chain_name>-input` on the input hook, `<chain_name>-forward` on the forward hook and `<chain_name>-output` on the output hook; on macOS the chain's comment line in the pf anchor, on Windows the prefix of the WFP filter names |
+| `open_host_firewall` | bool | `true` | On Linux, let plexd open the paths it forwards in a forward chain of the host firewall that drops them, such as Docker's `ip filter FORWARD`: the [host firewall guard](../networking/host-firewall.md) inserts an accept for each blocked direction where that firewall takes its operator's rules. An omitted key means on; an explicit `false` is preserved and makes the guard only log and report the blocked directions, with reason `opening_disabled`. With `enabled: false` plexd opens nothing whatever this says. macOS and Windows build no guard, so there the key only logs the Info line below |
 
 Policy enforcement needs `CAP_NET_ADMIN`. On Linux it also needs `nf_tables` with the `inet` family and connection tracking, whose modules the kernel loads itself (see [Host Requirements](../networking/nftables-firewall.md#host-requirements)). On macOS it needs root and a pf main ruleset that references `anchor "com.apple/*"`, which Apple's `/etc/pf.conf` does; on Windows it needs Administrator. With enforcement on, `plexd up` probes the backend **before it registers** and exits if the probe fails — a node that cannot install the deny-by-default baseline must not spend a redemption of its bootstrap token first. The failure names the capability and this opt-out:
 
@@ -593,6 +594,23 @@ Grant the capability (see [Kubernetes Deployment](../../how-to/kubernetes-deploy
 > knows the output chain is clean, after a crash too: it flushes and rewrites the three
 > chains when it applies its ruleset, the sets go with the flush, and nothing of this
 > release stays. See [Rule Sets](../networking/nftables-firewall.md#rule-sets).
+
+A node with `open_host_firewall: false` logs `host firewall opening disabled by policy.open_host_firewall` at Info when `plexd up` starts, on every platform.
+
+> **Migration:** On Linux plexd now opens the paths it forwards in the host firewall. An
+> existing deployment sets no `open_host_firewall`, so after the upgrade a Linux host whose
+> firewall drops a path, such as a Docker host whose `ip filter FORWARD` has policy drop,
+> gets plexd's accept in that firewall without a configuration change: a rule with the
+> comment `plexd forward <in> <out>` at the head of `DOCKER-USER`, or of the base chain that
+> drops the path. plexd adds it only while it forwards the path with `policy.enabled` on,
+> and removes it when the path stops and when it shuts down. Set
+> `open_host_firewall: false` before rolling the binary forward to leave the host firewall
+> as it is; plexd then logs each blocked direction with the rule to add. A blocked
+> direction plexd does not open goes into the heartbeat's `forwarding_blocked` member,
+> which a control plane that predates plexsphere/plexsphere#1228 refuses, so upgrade the
+> control plane first. A rollback after a clean stop finds no accept left. After a crash the accepts stay,
+> and an earlier binary does not know them; see
+> [Downgrade](../networking/host-firewall.md#downgrade).
 
 Source: `internal/policy/config.go`
 
@@ -851,6 +869,7 @@ peer_exchange:
 policy:
   enabled: true              # needs CAP_NET_ADMIN (Linux), root (macOS) or Administrator (Windows); false to run unenforced
   chain_name: plexd-mesh
+  # open_host_firewall: true # default on (Linux); false only logs and reports what the host firewall drops
 
 tunnel:
   enabled: true

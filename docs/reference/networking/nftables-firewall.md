@@ -187,6 +187,8 @@ sudo nft list chain inet plexd plexd-mesh-forward
 
 The controller keeps the modes, so every later apply carries them: `Sync`, `ApplyFirewallRules` and `Withdraw`, whose default deny alone keeps the transit rules of the held mode. An apply that renders a new mode replaces the chains, as every apply does, and restarts the counters. With `policy.enabled: false` plexd installs no chain and so no transit rule: the host's own firewall decides what a border Node forwards, and the redirects are not dropped. Each flow the node forwards costs one connection tracking entry, as a flow a bridge forwards does. A connection the transit accept passes is not logged, because no rule with `log: true` admits it.
 
+An accept in a base chain ends that chain only. nftables passes a packet only when every base chain on its hook accepts it, so the transit accept, like every accept of the forward chain, passes nothing a forward base chain of another table drops: Docker's `ip filter FORWARD` with policy drop, ufw with a forward policy of drop, or firewalld still drop what the border Node forwards, while the transit accept's counter grows when plexd's chain runs first. The [host firewall guard](./host-firewall.md) finds such chains and opens each path plexd forwards with an accept of its own in them, or reports the path when it may not or cannot.
+
 ## Rule Translation
 
 Each `FirewallRule` is converted to a sequence of nftables expressions. A rule that joins a run becomes an element of a set instead; see [Rule Sets](#rule-sets). The tables below describe the rules that stay rules: logged rules, denies, rules without an address, and every rule of a controller that fell back to the list. Every address goes through `parseRuleAddr`, which the three backends share, so a rejected address reads the same on every platform.
@@ -390,6 +392,8 @@ A message of another type, one without one of the three attributes, or a payload
 - For the [rule sets](#rule-sets): interval concatenations, the `nft_set_pipapo` set back end, in mainline since Linux 5.6. A kernel that refuses a batch with sets gets the rules as a list behind the same guard, and plexd logs `policy rule sets unavailable, rules are installed as a list` at Warn; see [ApplyRules](#applyrules). What a kernel before 5.6 answers was not measured, so the fallback is tied to no error number.
 - For [connection logging](#connection-logging): `nfnetlink_log` and NFLOG group 28772. The kernel loads `nfnetlink_log` itself when plexd binds the group, and `nft_log` when the first log rule arrives. The bind needs `CAP_NET_ADMIN`, which plexd already holds. A kernel that cannot load `nfnetlink_log` fails the reader's open, not the batch. Only one process can bind a group: when another process, such as ulogd, holds group 28772, the bind fails with `operation not permitted` (`EPERM`), and plexd's connection logging is off. plexd then logs `policy connection logging unavailable, logged rules are enforced without it` at Warn on every apply that holds a logged rule, and writes the rules without their log rules, so the other process never receives plexd's records.
 
+plexd's chains decide only what they see. Another table's base chain on the same hook, such as Docker's `ip filter FORWARD` with policy drop, drops what plexd's forward chain accepts, so a node that forwards needs every forward base chain of the host to accept its paths. On Linux the [host firewall guard](./host-firewall.md) writes that accept with `policy.open_host_firewall` on, and needs nothing beyond `CAP_NET_ADMIN` for it, plus `CAP_NET_RAW` to read a legacy iptables table.
+
 Traffic the node sends to its own mesh address leaves through and arrives on `lo`, which the chains do not match. A local client of a service bound to the mesh IP, such as the [mesh DNS resolver](./mesh-dns.md) or a tcp tunnel listener, is therefore not filtered. A mesh peer's traffic to the same service is, and needs a rule.
 
 ## Downgrade
@@ -403,6 +407,8 @@ sudo nft delete table inet plexd
 ```
 
 The command deletes the whole table, so it also removes the output chain an older plexd does not know.
+
+The command leaves the accepts of the [host firewall guard](./host-firewall.md) alone, which live in tables plexd does not own; see [Downgrade](./host-firewall.md#downgrade) for those.
 
 ## Error Prefixes
 

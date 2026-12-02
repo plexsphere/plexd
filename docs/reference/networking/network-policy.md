@@ -26,11 +26,13 @@ The merged policy flows from the control plane via `NodeStateSnapshot.Policy`. [
 |-------------|----------|------------------|------------------------------------------|
 | `Enabled`   | `*bool`  | `true` (nil)     | Whether policy enforcement is active     |
 | `ChainName` | `string` | `plexd-mesh`     | Prefix of the three Linux base chains, `<ChainName>-input`, `<ChainName>-forward` and `<ChainName>-output`; the chain's comment line in the pf anchor on macOS, the prefix of the WFP filter names on Windows |
+| `OpenHostFirewall` | `*bool` | `true` (nil) | Whether the Linux [host firewall guard](./host-firewall.md) opens the paths plexd forwards in a forward chain of the host firewall that drops them; with false it only logs and reports them. With `Enabled` false the guard opens nothing whatever this says. Read through `OpenHostFirewallEnabled()` |
 
 ```go
 cfg := policy.Config{}
 cfg.ApplyDefaults()  // ChainName="plexd-mesh"; Enabled stays nil
 cfg.IsEnabled()      // true
+cfg.OpenHostFirewallEnabled() // true; OpenHostFirewall stays nil
 if err := cfg.Validate(); err != nil {
     log.Fatal(err)
 }
@@ -41,6 +43,8 @@ if err := cfg.Validate(); err != nil {
 `Enabled` is a `*bool` and `ApplyDefaults` never writes to it: `nil` means unset, which `IsEnabled()` reads as enabled. Read the effective setting through `IsEnabled()`, never through the field.
 
 The pointer is what keeps an operator's `enabled: false` distinguishable from an omitted key. Enforcement is the deny-by-default posture and a node that cannot install it aborts startup, so `enabled: false` is the only way to run a node without it — and defaulting a `false` back to `true` would swallow exactly that instruction.
+
+`OpenHostFirewall` is a `*bool` for the same reason, and `OpenHostFirewallEnabled()` reads nil as enabled. An existing deployment sets nothing, so the switch is on after an upgrade, and an operator's `open_host_firewall: false` survives `ApplyDefaults` as written. `Validate` does not look at it.
 
 ### Validation Rules
 
