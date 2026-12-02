@@ -71,7 +71,7 @@ jobs:
         run: go test -race -count=1 ./...
 
       # Creating network namespaces and loading nftables rules need root, so
-      # twelve of the thirteen Linux tests against the real kernel skip in the
+      # thirteen of the fourteen Linux tests against the real kernel skip in the
       # unprivileged run above. They build their namespaces, links and TUN
       # devices themselves and leave the runner's own links and ruleset alone.
       # The traffic test TestNftablesController_RealTraffic runs the same
@@ -136,10 +136,29 @@ jobs:
       # that a border block forwards with the source unchanged and no ICMP
       # redirect ahead of the default deny, that border false stops it and
       # lowers the switch the block raised, and that a switch raised before
-      # stays raised.
+      # stays raised. Its last case adds a foreign ip filter FORWARD with
+      # policy drop and proves that the transit stays dropped under border
+      # true until a host firewall guard has opened the path.
+      # The host firewall guard test TestGuard_Real in ./internal/hostfw/
+      # shares the gate. It builds three namespaces whose middle one routes
+      # between two neighbours, adds a forward base chain of another table
+      # there that drops what it forwards, and runs the guard in that
+      # namespace. With a probe between the neighbours it proves that the
+      # guard opens Docker's chains in DOCKER-USER, the head of a FORWARD
+      # without it and an inet table with meta nfproto ipv4, repairs a
+      # recreated table from its change events alone, reports
+      # opening_disabled, adds nothing beside an operator's own accept, and
+      # leaves no accept after Close. Its legacy case runs iptables-legacy
+      # inside that namespace: a legacy FORWARD drop is reported as
+      # legacy_backend while iptables-legacy-save prints the same table
+      # before and after a check, and the rule the report names clears its
+      # direction. A last case proves that a check never makes the kernel
+      # create a legacy filter table. The legacy case fails rather than
+      # skips without the binary, so the step installs the iptables package
+      # first when iptables-legacy is missing.
       # The absolute go path is resolved before sudo resets PATH, and the two
       # cache variables let root reuse what the step above downloaded and
-      # built. The step fails unless all thirteen tests passed: a skip would
+      # built. The step fails unless all fourteen tests passed: a skip would
       # pass as well otherwise, so it greps the -v output for each PASS line.
       # The space after each name keeps one test's line from matching
       # another's.
@@ -147,6 +166,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
+          command -v iptables-legacy >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends iptables; }
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_NFTABLES=1 \
             "$(command -v go)" test -race -count=1 -v -run '^TestNftablesController_Real(Traffic|ConnLog)?$' ./internal/policy/ \
             | tee "$RUNNER_TEMP/real-nftables.txt"
@@ -154,7 +174,7 @@ jobs:
           grep -q -- '--- PASS: TestNftablesController_RealTraffic ' "$RUNNER_TEMP/real-nftables.txt"
           grep -q -- '--- PASS: TestNftablesController_RealConnLog ' "$RUNNER_TEMP/real-nftables.txt"
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_LINKS=1 \
-            "$(command -v go)" test -race -count=1 -v -run '^(TestNetlinkVPNController_RealLinks|TestNetlinkRouteController_RealRoutes|TestRTTProbe_RealAnswersOnlyTheMeshInterface|TestSession_RealAcceptsOnlyMeshAndLocal|TestServer_RealAnswersNoOtherNetwork|TestNetlinkController_RealReplaceAddress|TestNetlinkController_RealClampMSS|TestRelay_SocketBuffers|TestRelayKernel_Real|TestAreaForwarding_Real)$' ./internal/bridge/ ./internal/wireguard/ ./internal/tunnel/ ./internal/meshdns/ \
+            "$(command -v go)" test -race -count=1 -v -run '^(TestNetlinkVPNController_RealLinks|TestNetlinkRouteController_RealRoutes|TestRTTProbe_RealAnswersOnlyTheMeshInterface|TestSession_RealAcceptsOnlyMeshAndLocal|TestServer_RealAnswersNoOtherNetwork|TestNetlinkController_RealReplaceAddress|TestNetlinkController_RealClampMSS|TestRelay_SocketBuffers|TestRelayKernel_Real|TestAreaForwarding_Real|TestGuard_Real)$' ./internal/bridge/ ./internal/wireguard/ ./internal/tunnel/ ./internal/meshdns/ ./internal/hostfw/ \
             | tee "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestNetlinkVPNController_RealLinks ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestNetlinkRouteController_RealRoutes ' "$RUNNER_TEMP/real-links.txt"
@@ -166,6 +186,7 @@ jobs:
           grep -q -- '--- PASS: TestRelay_SocketBuffers ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestRelayKernel_Real ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestAreaForwarding_Real ' "$RUNNER_TEMP/real-links.txt"
+          grep -q -- '--- PASS: TestGuard_Real ' "$RUNNER_TEMP/real-links.txt"
 
       # Creating a utun device needs root, and so do altering the routing table
       # and the forwarding sysctl, so the eleven macOS tests against the real
