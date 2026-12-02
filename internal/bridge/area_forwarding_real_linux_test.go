@@ -5,11 +5,13 @@ package bridge
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/hostfw"
 	"github.com/plexsphere/plexd/internal/nettest"
 	"github.com/plexsphere/plexd/internal/policy"
 )
@@ -59,6 +62,9 @@ type afLab struct {
 	enforcer *policy.Enforcer
 	fwd      *AreaForwarder
 	logs     *bytes.Buffer
+	// logger writes to logs; a host firewall guard of M logs through it
+	// too.
+	logger *slog.Logger
 }
 
 // newAFLab builds the namespaces and links, starts B's listener, installs
@@ -124,6 +130,7 @@ func newAFLab(t *testing.T, raised bool) *afLab {
 	l.listen(t)
 
 	logger := slog.New(slog.NewTextHandler(&lockedBuffer{buf: l.logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	l.logger = logger
 	route := NewNetlinkRouteController(logger)
 	nft := policy.NewNftablesController(logger)
 	l.enforcer = policy.NewEnforcer(policy.NewPolicyEngine(logger), nft, policy.Config{}, logger)
@@ -400,12 +407,87 @@ func (l *afLab) transitRuleCounted(t *testing.T, step string, want expr.VerdictK
 	}
 }
 
+// foreignFilter is the table of the foreign forward chain a case adds to M,
+// where Docker and iptables-nft keep their chains.
+func foreignFilter() *nftables.Table {
+	return &nftables.Table{Family: nftables.TableFamilyIPv4, Name: "filter"}
+}
+
+// addForeignDrop adds table ip filter to M with a FORWARD base chain whose
+// policy drops what M forwards, as Docker's does, and deletes the table when
+// the test ends.
+func (l *afLab) addForeignDrop(t *testing.T) {
+	t.Helper()
+	if err := l.m.Do(func() error {
+		conn, err := nftables.New()
+		if err != nil {
+			return err
+		}
+		table := conn.AddTable(foreignFilter())
+		drop := nftables.ChainPolicyDrop
+		conn.AddChain(&nftables.Chain{
+			Name:     "FORWARD",
+			Table:    table,
+			Type:     nftables.ChainTypeFilter,
+			Hooknum:  nftables.ChainHookForward,
+			Priority: nftables.ChainPriorityFilter,
+			Policy:   &drop,
+		})
+		return conn.Flush()
+	}); err != nil {
+		t.Fatalf("namespace %s: add the foreign table ip filter: %v", l.m.Name, err)
+	}
+	t.Cleanup(func() {
+		if err := l.m.Do(func() error {
+			conn, err := nftables.New()
+			if err != nil {
+				return err
+			}
+			conn.DelTable(foreignFilter())
+			return conn.Flush()
+		}); err != nil {
+			t.Errorf("namespace %s: delete the foreign table ip filter: %v", l.m.Name, err)
+		}
+	})
+}
+
+// foreignAccepts returns the comments of the rules of ip filter FORWARD in
+// M that carry a "plexd forward " comment: the accepts of a host firewall
+// guard.
+func (l *afLab) foreignAccepts(t *testing.T) []string {
+	t.Helper()
+	var comments []string
+	if err := l.m.Do(func() error {
+		conn, err := nftables.New()
+		if err != nil {
+			return err
+		}
+		table := foreignFilter()
+		rules, err := conn.GetRules(table, &nftables.Chain{Name: "FORWARD", Table: table})
+		if err != nil {
+			return err
+		}
+		for _, rule := range rules {
+			if comment, ok := userdata.GetString(rule.UserData, userdata.TypeComment); ok && strings.HasPrefix(comment, "plexd forward ") {
+				comments = append(comments, comment)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("namespace %s: list ip filter FORWARD: %v", l.m.Name, err)
+	}
+	return comments
+}
+
 // TestAreaForwarding_Real runs the AreaForwarder over the real
 // NetlinkRouteController, NftablesController and Enforcer in a network
 // namespace whose bridge stands for the mesh interface. A border block makes
 // the Node forward between its neighbours with the source unchanged and no
 // ICMP redirect, ahead of the default deny; border false stops it and puts
 // back the switch it raised; a switch that was raised before stays raised.
+// A forward base chain of another table that drops what the Node forwards
+// stops the transit despite plexd's accept, until a host firewall guard
+// opens the path.
 func TestAreaForwarding_Real(t *testing.T) {
 	if os.Getenv("PLEXD_TEST_REAL_LINKS") != "1" {
 		t.Skip("set PLEXD_TEST_REAL_LINKS=1 to forward between test network namespaces")
@@ -459,5 +541,55 @@ func TestAreaForwarding_Real(t *testing.T) {
 
 		l.close(t)
 		l.switchReads(t, "after Close", "1")
+	})
+
+	t.Run("a foreign forward drop is opened", func(t *testing.T) {
+		l := newAFLab(t, false)
+		l.addForeignDrop(t)
+		l.apply(t, "border", border)
+		l.switchReads(t, "border", "1")
+		// plexd's transit accept ends only its own chain, so the foreign
+		// FORWARD still drops what M forwards between the neighbours.
+		l.unanswered(t, "border, before the guard")
+
+		guard := hostfw.New(hostfw.Config{PolicyEnabled: true, Open: true, InNetns: l.m.Do}, l.logger)
+		guard.Add(hostfw.Path{Kind: api.ForwardingPathAreaTransit, In: afBridge, Out: afBridge})
+		ctx, cancel := context.WithCancel(context.Background())
+		runErr := make(chan error, 1)
+		go func() { runErr <- guard.Run(ctx) }()
+		t.Cleanup(func() {
+			if err := guard.Close(); err != nil {
+				t.Errorf("guard Close() error = %v", err)
+			}
+			cancel()
+		})
+
+		// The guard's check puts its accept at the head of FORWARD.
+		want := []string{"plexd forward " + afBridge + " " + afBridge}
+		deadline := time.Now().Add(10 * time.Second)
+		for got := l.foreignAccepts(t); !slices.Equal(got, want); got = l.foreignAccepts(t) {
+			if time.Now().After(deadline) {
+				t.Fatalf("ip filter FORWARD holds the plexd accepts %q 10s after the guard started, want %q", got, want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		l.answered(t, "border, after the guard's check")
+
+		if err := guard.Close(); err != nil {
+			t.Fatalf("guard Close() error = %v, want nil", err)
+		}
+		select {
+		case err := <-runErr:
+			if err != nil {
+				t.Errorf("guard Run() after Close = %v, want nil", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the guard's Run did not return within 10s of Close")
+		}
+		if got := l.foreignAccepts(t); len(got) != 0 {
+			t.Errorf("ip filter FORWARD holds the plexd accepts %q after the guard's Close, want none", got)
+		}
+		l.unanswered(t, "border, after the guard's Close")
+		l.close(t)
 	})
 }
