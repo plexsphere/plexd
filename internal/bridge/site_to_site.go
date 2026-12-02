@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
 // The reasons a site-to-site tunnel is down for. Each is the reason of the
@@ -127,7 +128,12 @@ type SiteToSiteDeps struct {
 	// the node has none, which leaves an ipsec tunnel down with
 	// setup_failed.
 	MeshCIDR string
-	Logger   *slog.Logger
+	// ForwardPaths is the host firewall guard's set of forwarded paths
+	// (internal/hostfw): a tunnel that comes up adds both directions between
+	// the mesh interface and its link, with its id, and removes them when it
+	// is torn down. nil, as on a platform without a guard, does nothing.
+	ForwardPaths hostfw.Paths
+	Logger       *slog.Logger
 }
 
 // SiteToSiteManager serves the site-to-site tunnels of the state pull's
@@ -161,6 +167,10 @@ type SiteToSiteManager struct {
 
 	// releaseForwarding is SiteToSiteDeps.ReleaseForwarding.
 	releaseForwarding bool
+	// forwardPaths is SiteToSiteDeps.ForwardPaths. It is safe for concurrent
+	// use and never blocks on the firewall, so the manager calls it under
+	// mu.
+	forwardPaths hostfw.Paths
 
 	// mu protects the fields below from concurrent access by the reconcile
 	// loop, Teardown and the status readers.
@@ -225,6 +235,11 @@ type siteToSiteTunnel struct {
 	// utunN behind a wireguard tunnel's interface on macOS, and iface itself
 	// everywhere else.
 	osIface string
+	// forwarded holds the two directions bringUpLocked handed the host
+	// firewall guard while the tunnel is up. They are kept as handed over,
+	// because an Apply that keeps the tunnel may list its id in another
+	// case, and stopTunnel has to remove the paths the guard holds.
+	forwarded []hostfw.Path
 }
 
 // siteToSiteAttempt is one attempt to bring a tunnel up past the checks that
@@ -266,6 +281,7 @@ func NewSiteToSiteManager(deps SiteToSiteDeps) *SiteToSiteManager {
 		changed:   make(chan struct{}, 1),
 
 		releaseForwarding: deps.ReleaseForwarding,
+		forwardPaths:      deps.ForwardPaths,
 	}
 }
 
@@ -1060,7 +1076,10 @@ func (m *SiteToSiteManager) attemptFailed(a *siteToSiteAttempt, reason string, e
 // tunnel's peer, with a NATExempter the link's exemption from the host's NAT,
 // forwarding into the mesh, the source rewrite, a route for each allowed
 // subnet, and the provider's side of an ipsec or openvpn tunnel. A failure
-// undoes what the attempt added, in reverse. The caller holds mu.
+// undoes what the attempt added, in reverse. Once all of it is set up, both
+// directions between the mesh interface and the link go to the host firewall
+// guard, with the tunnel's id; undo runs before that and has none to remove.
+// The caller holds mu.
 func (m *SiteToSiteManager) bringUpLocked(ctx context.Context, a *siteToSiteAttempt, addr netip.Addr, secret string) {
 	t, e := a.t, a.entry
 	name := siteToSiteInterfaceName(e.Kind, a.key)
@@ -1175,6 +1194,10 @@ func (m *SiteToSiteManager) bringUpLocked(ctx context.Context, a *siteToSiteAtte
 	}
 
 	t.iface, t.osIface = name, osIface
+	t.forwarded = meshPaths(api.ForwardingPathSiteToSite, t.entry.ID, m.meshIface, osIface)
+	if m.forwardPaths != nil {
+		m.forwardPaths.Add(t.forwarded...)
+	}
 	t.publicKey = publicKey
 	t.version = a.version
 	m.upLocked(t)
@@ -1213,10 +1236,10 @@ func (m *SiteToSiteManager) createProviderTunnel(ctx context.Context, a *siteToS
 }
 
 // stopTunnel tears down what t serves on: the provider's side of an ipsec or
-// openvpn tunnel, a route for each allowed subnet, the source rewrite, with
-// ReleaseForwarding the forwarding claim, with a NATExempter the link's
-// exemption from the host's NAT, and the link. A tunnel that is down holds
-// nothing. t reads down afterwards.
+// openvpn tunnel, a route for each allowed subnet, the source rewrite, its
+// paths in the host firewall guard, with ReleaseForwarding the forwarding
+// claim, with a NATExempter the link's exemption from the host's NAT, and the
+// link. A tunnel that is down holds nothing. t reads down afterwards.
 func (m *SiteToSiteManager) stopTunnel(t *siteToSiteTunnel) error {
 	if !t.up {
 		return nil
@@ -1239,6 +1262,9 @@ func (m *SiteToSiteManager) stopTunnel(t *siteToSiteTunnel) error {
 	if err := m.rewriter.RemoveMeshSourceRewrite(t.osIface, m.meshIface); err != nil {
 		errs = append(errs, fmt.Errorf("bridge: site-to-site: remove mesh source rewrite %s: %w", t.osIface, err))
 	}
+	if m.forwardPaths != nil {
+		m.forwardPaths.Remove(t.forwarded...)
+	}
 	if err := m.disableForwarding(t.osIface); err != nil {
 		errs = append(errs, err)
 	}
@@ -1252,6 +1278,7 @@ func (m *SiteToSiteManager) stopTunnel(t *siteToSiteTunnel) error {
 	}
 	t.up = false
 	t.iface, t.osIface, t.publicKey, t.version = "", "", "", 0
+	t.forwarded = nil
 	return errors.Join(errs...)
 }
 

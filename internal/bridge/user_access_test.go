@@ -707,6 +707,126 @@ func TestUserAccessManager_ReleaseForwarding(t *testing.T) {
 	})
 }
 
+// TestUserAccessManager_ForwardPaths checks that a wireguard and a vendor
+// provider hand both directions between the mesh interface and their
+// interface to the host firewall guard, with the provider's id, once
+// forwarding and the source rewrite are on; that a bring-up failing at either
+// hands over nothing; and that tearing a provider down hands its paths back,
+// also when a later Apply kept it under another case of its id.
+func TestUserAccessManager_ForwardPaths(t *testing.T) {
+	withPaths := func(paths *recordingForwardPaths) func(*UserAccessDeps) {
+		return func(d *UserAccessDeps) { d.ForwardPaths = paths }
+	}
+
+	for _, tc := range []struct {
+		name  string
+		entry api.UserAccessProvider
+		iface string
+	}{
+		{"wireguard", fieldTeam, uaIface1},
+		{"tailscale", vendorProvider(uaID2, "tailnet", api.UserAccessKindTailscale, "ts-join"), "tailscale0"},
+		{"netbird", vendorProvider(uaID3, "netbird", api.UserAccessKindNetbird, "ts-join"), "wt0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := &recordingForwardPaths{}
+			fx := newUAFixture(t, withPaths(paths))
+			paths.snapshot = fx.calls
+			fx.secrets.set("ts-join", 1, "join-key")
+			fx.mgr.SyncSecretInventory(t.Context(), inventoryOf("ts-join", 1))
+			fx.mgr.Apply(t.Context(), uaBlock(tc.entry))
+			requireUp(t, fx.mgr, tc.entry.ID)
+
+			want := meshPathsOf(api.ForwardingPathUserAccess, tc.entry.ID, uaMesh, tc.iface)
+			requireForwardPathCalls(t, paths, forwardPathsCall{op: "Add", paths: want})
+			before := paths.recorded()[0].before
+			for _, step := range []string{"routes.EnableForwarding", "rewriter.AddMeshSourceRewrite"} {
+				if !slices.Contains(before, step) {
+					t.Errorf("calls before the paths were added = %q, want %s among them", before, step)
+				}
+			}
+
+			fx.mgr.Apply(t.Context(), uaBlock())
+			requireForwardPathCalls(t, paths,
+				forwardPathsCall{op: "Add", paths: want},
+				forwardPathsCall{op: "Remove", paths: want})
+			if got := paths.held(); got != nil {
+				t.Errorf("held paths = %+v after the provider was removed, want none", got)
+			}
+		})
+	}
+
+	t.Run("a failed bring-up hands over nothing", func(t *testing.T) {
+		errBoom := errors.New("boom")
+		for _, tc := range []struct {
+			name   string
+			entry  api.UserAccessProvider
+			inject func(*uaFixture)
+		}{
+			{"wireguard forwarding", fieldTeam, func(fx *uaFixture) { fx.routes.enableForwardingErr = errBoom }},
+			{"wireguard rewrite", fieldTeam, func(fx *uaFixture) { fx.rewriter.addMeshSourceRewriteErr = errBoom }},
+			{"vendor forwarding", vendorProvider(uaID2, "tailnet", api.UserAccessKindTailscale, "ts-join"), func(fx *uaFixture) { fx.routes.enableForwardingErr = errBoom }},
+			{"vendor rewrite", vendorProvider(uaID2, "tailnet", api.UserAccessKindTailscale, "ts-join"), func(fx *uaFixture) { fx.rewriter.addMeshSourceRewriteErr = errBoom }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				paths := &recordingForwardPaths{}
+				fx := newUAFixture(t, withPaths(paths))
+				tc.inject(fx)
+				fx.secrets.set("ts-join", 1, "join-key")
+				fx.mgr.SyncSecretInventory(t.Context(), inventoryOf("ts-join", 1))
+				fx.mgr.Apply(t.Context(), uaBlock(tc.entry))
+
+				requireDown(t, fx.mgr, tc.entry.ID, UserAccessReasonSetupFailed)
+				if got := paths.recorded(); len(got) != 0 {
+					t.Errorf("forward path calls = %s, want none", formatForwardPathCalls(got))
+				}
+			})
+		}
+	})
+
+	t.Run("Teardown hands every provider's paths back", func(t *testing.T) {
+		paths := &recordingForwardPaths{}
+		fx := newUAFixture(t, withPaths(paths))
+		fx.secrets.set("ts-join", 1, "join-key")
+		fx.mgr.SyncSecretInventory(t.Context(), inventoryOf("ts-join", 1))
+		fx.mgr.Apply(t.Context(), uaBlock(fieldTeam, vendorProvider(uaID2, "tailnet", api.UserAccessKindTailscale, "ts-join")))
+		if got := paths.held(); len(got) != 4 {
+			t.Fatalf("held paths = %+v, want both directions of both providers", got)
+		}
+
+		if err := fx.mgr.Teardown(); err != nil {
+			t.Fatalf("Teardown() error = %v, want nil", err)
+		}
+		requireForwardPathCalls(t, paths,
+			forwardPathsCall{op: "Add", paths: meshPathsOf(api.ForwardingPathUserAccess, uaID1, uaMesh, uaIface1)},
+			forwardPathsCall{op: "Add", paths: meshPathsOf(api.ForwardingPathUserAccess, uaID2, uaMesh, "tailscale0")},
+			forwardPathsCall{op: "Remove", paths: meshPathsOf(api.ForwardingPathUserAccess, uaID1, uaMesh, uaIface1)},
+			forwardPathsCall{op: "Remove", paths: meshPathsOf(api.ForwardingPathUserAccess, uaID2, uaMesh, "tailscale0")})
+		if got := paths.held(); got != nil {
+			t.Errorf("held paths = %+v after Teardown, want none", got)
+		}
+	})
+
+	// The id is matched in either case, so an Apply that lists it in another
+	// case keeps the provider up. Its removal hands back the paths it added.
+	t.Run("a provider kept under another case of its id", func(t *testing.T) {
+		paths := &recordingForwardPaths{}
+		fx := newUAFixture(t, withPaths(paths))
+		upper := wgProvider(strings.ToUpper(uaID1), "field-team", 51821, "10.99.0.0/24", alice, bob)
+		fx.mgr.Apply(t.Context(), uaBlock(upper))
+		fx.mgr.Apply(t.Context(), uaBlock(fieldTeam))
+		requireUp(t, fx.mgr, uaID1)
+		fx.mgr.Apply(t.Context(), uaBlock())
+
+		added := meshPathsOf(api.ForwardingPathUserAccess, upper.ID, uaMesh, uaIface1)
+		requireForwardPathCalls(t, paths,
+			forwardPathsCall{op: "Add", paths: added},
+			forwardPathsCall{op: "Remove", paths: added})
+		if got := paths.held(); got != nil {
+			t.Errorf("held paths = %+v after the provider was removed, want none", got)
+		}
+	})
+}
+
 // TestUserAccessManager_ApplyDiffsDevicesAndRebuilds checks that an unchanged
 // block calls nothing, that devices are diffed by public key on the running
 // interface, and that a changed listen_port or address_pool rebuilds the

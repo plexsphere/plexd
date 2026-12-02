@@ -1311,6 +1311,128 @@ func TestSiteToSiteManager_ApplyBringsUpIPsecAndOpenVPNTunnels(t *testing.T) {
 	}
 }
 
+// TestSiteToSiteManager_ForwardPaths checks that a tunnel of each kind hands
+// both directions between the mesh interface and its link to the host
+// firewall guard, with the tunnel's id, once its whole bring-up succeeded;
+// that a bring-up failing at forwarding or after it hands over nothing; and
+// that tearing a tunnel down hands its paths back, also when a later Apply
+// kept it under another case of its id.
+func TestSiteToSiteManager_ForwardPaths(t *testing.T) {
+	withPaths := func(paths *recordingForwardPaths) func(*SiteToSiteDeps) {
+		return func(d *SiteToSiteDeps) { d.ForwardPaths = paths }
+	}
+
+	for _, tc := range []struct {
+		entry api.SiteToSiteTunnel
+		link  string
+	}{
+		{branchBerlin, s2sWGIface},
+		{dcEast, s2sXfrmIface},
+		{office, s2sTunIface},
+	} {
+		t.Run(tc.entry.Kind, func(t *testing.T) {
+			paths := &recordingForwardPaths{}
+			fx := newS2SFixture(t, withPaths(paths))
+			paths.snapshot = fx.calls
+			fx.mgr.Apply(t.Context(), s2sBlock(tc.entry))
+			// The bring-up's calls, before the status read asks whether the
+			// remote site answers.
+			bringUp := fx.calls()
+			requireTunnelUp(t, fx.mgr, tc.entry.ID)
+
+			want := meshPathsOf(api.ForwardingPathSiteToSite, tc.entry.ID, s2sMesh, tc.link)
+			requireForwardPathCalls(t, paths, forwardPathsCall{op: "Add", paths: want})
+			// Every call of the bring-up came before the paths were added.
+			if got := paths.recorded()[0].before; !slices.Equal(got, bringUp) {
+				t.Errorf("calls before the paths were added = %q, want the whole bring-up %q", got, bringUp)
+			}
+
+			fx.mgr.Apply(t.Context(), s2sBlock())
+			requireForwardPathCalls(t, paths,
+				forwardPathsCall{op: "Add", paths: want},
+				forwardPathsCall{op: "Remove", paths: want})
+			if got := paths.held(); got != nil {
+				t.Errorf("held paths = %+v after the tunnel was removed, want none", got)
+			}
+		})
+	}
+
+	t.Run("a failed bring-up hands over nothing", func(t *testing.T) {
+		errBoom := errors.New("boom")
+		for _, tc := range []struct {
+			name   string
+			entry  api.SiteToSiteTunnel
+			inject func(*s2sFixture)
+		}{
+			{"forwarding error", branchBerlin, func(fx *s2sFixture) { fx.routes.enableForwardingErr = errBoom }},
+			{"rewrite error", dcEast, func(fx *s2sFixture) { fx.rewriter.addMeshSourceRewriteErr = errBoom }},
+			{"route error", branchBerlin, func(fx *s2sFixture) {
+				fx.routes.addRouteErrFor = map[string]error{"10.21.0.0/16": errBoom}
+			}},
+			{"provider error", office, func(fx *s2sFixture) { fx.openvpn.createErr = errBoom }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				paths := &recordingForwardPaths{}
+				fx := newS2SFixture(t, withPaths(paths))
+				tc.inject(fx)
+				fx.mgr.Apply(t.Context(), s2sBlock(tc.entry))
+
+				requireTunnelDown(t, fx.mgr, tc.entry.ID, SiteToSiteReasonSetupFailed)
+				if got := paths.recorded(); len(got) != 0 {
+					t.Errorf("forward path calls = %s, want none", formatForwardPathCalls(got))
+				}
+			})
+		}
+	})
+
+	t.Run("Teardown hands every tunnel's paths back", func(t *testing.T) {
+		paths := &recordingForwardPaths{}
+		fx := newS2SFixture(t, withPaths(paths))
+		fx.mgr.Apply(t.Context(), s2sBlock(branchBerlin, dcEast, office))
+		if got := paths.held(); len(got) != 6 {
+			t.Fatalf("held paths = %+v, want both directions of all three tunnels", got)
+		}
+
+		if err := fx.mgr.Teardown(); err != nil {
+			t.Fatalf("Teardown() error = %v, want nil", err)
+		}
+		wg := meshPathsOf(api.ForwardingPathSiteToSite, s2sID1, s2sMesh, s2sWGIface)
+		ipsec := meshPathsOf(api.ForwardingPathSiteToSite, s2sID2, s2sMesh, s2sXfrmIface)
+		openvpn := meshPathsOf(api.ForwardingPathSiteToSite, s2sID3, s2sMesh, s2sTunIface)
+		requireForwardPathCalls(t, paths,
+			forwardPathsCall{op: "Add", paths: wg},
+			forwardPathsCall{op: "Add", paths: ipsec},
+			forwardPathsCall{op: "Add", paths: openvpn},
+			forwardPathsCall{op: "Remove", paths: wg},
+			forwardPathsCall{op: "Remove", paths: ipsec},
+			forwardPathsCall{op: "Remove", paths: openvpn})
+		if got := paths.held(); got != nil {
+			t.Errorf("held paths = %+v after Teardown, want none", got)
+		}
+	})
+
+	// The id is matched in either case, so an Apply that lists it in another
+	// case keeps the tunnel up. Its removal hands back the paths it added.
+	t.Run("a tunnel kept under another case of its id", func(t *testing.T) {
+		paths := &recordingForwardPaths{}
+		fx := newS2SFixture(t, withPaths(paths))
+		upper := branchBerlin
+		upper.ID = strings.ToUpper(s2sID1)
+		fx.mgr.Apply(t.Context(), s2sBlock(upper))
+		fx.mgr.Apply(t.Context(), s2sBlock(branchBerlin))
+		requireTunnelUp(t, fx.mgr, s2sID1)
+		fx.mgr.Apply(t.Context(), s2sBlock())
+
+		added := meshPathsOf(api.ForwardingPathSiteToSite, upper.ID, s2sMesh, s2sWGIface)
+		requireForwardPathCalls(t, paths,
+			forwardPathsCall{op: "Add", paths: added},
+			forwardPathsCall{op: "Remove", paths: added})
+		if got := paths.held(); got != nil {
+			t.Errorf("held paths = %+v after the tunnel was removed, want none", got)
+		}
+	})
+}
+
 // TestSiteToSiteManager_ApplyKeepsAndRebuilds checks that an unchanged block
 // calls nothing, that a changed slug is taken over in place, and that a
 // changed remote_port, allowed_subnets order or auth_secret_name each tear

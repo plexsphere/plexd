@@ -1,11 +1,14 @@
 package bridge
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
 func TestManager_Setup_Enabled(t *testing.T) {
@@ -250,6 +253,122 @@ func TestManager_Teardown(t *testing.T) {
 	if len(disableCalls) != 1 {
 		t.Fatalf("expected 1 DisableForwarding call, got %d", len(disableCalls))
 	}
+}
+
+// TestManager_ForwardPaths checks that Setup hands both directions of the
+// access routes to the host firewall guard once forwarding is on, and that a
+// Setup that rolls back and Teardown hand them back before forwarding goes
+// off, so the guard holds nothing for a bridge that forwards nothing.
+func TestManager_ForwardPaths(t *testing.T) {
+	errBoom := errors.New("boom")
+	access := []hostfw.Path{
+		{Kind: api.ForwardingPathBridgeAccess, In: "wg0", Out: "eth1"},
+		{Kind: api.ForwardingPathBridgeAccess, In: "eth1", Out: "wg0"},
+	}
+	tests := []struct {
+		name     string
+		ctrl     *mockRouteController
+		nat      bool
+		teardown bool
+		wantErr  bool
+		// wantRemoved is what the route controller was called with when the
+		// paths were handed back, nil when they stay added.
+		wantRemoved []string
+	}{
+		{
+			name: "Setup adds both directions once forwarding is on",
+			ctrl: &mockRouteController{},
+		},
+		{
+			name:        "a failing route removes them",
+			ctrl:        &mockRouteController{addRouteErrFor: map[string]error{"192.168.1.0/24": errBoom}},
+			wantErr:     true,
+			wantRemoved: []string{"EnableForwarding", "AddRoute", "AddRoute", "RemoveRoute"},
+		},
+		{
+			name:        "a failing NAT masquerade removes them",
+			ctrl:        &mockRouteController{addNATMasqueradeErr: errBoom},
+			nat:         true,
+			wantErr:     true,
+			wantRemoved: []string{"EnableForwarding", "AddRoute", "AddRoute", "AddNATMasquerade", "RemoveRoute", "RemoveRoute"},
+		},
+		{
+			name:        "Teardown removes them",
+			ctrl:        &mockRouteController{},
+			nat:         true,
+			teardown:    true,
+			wantRemoved: []string{"EnableForwarding", "AddRoute", "AddRoute", "AddNATMasquerade", "RemoveRoute", "RemoveRoute", "RemoveNATMasquerade"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mgr := NewManager(tt.ctrl, Config{
+				Enabled:         true,
+				AccessInterface: "eth1",
+				AccessSubnets:   []string{"10.0.0.0/24", "192.168.1.0/24"},
+				EnableNAT:       BoolPtr(tt.nat),
+			}, discardLogger())
+			paths := &recordingForwardPaths{snapshot: tt.ctrl.methods}
+			mgr.SetForwardPaths(paths)
+
+			if err := mgr.Setup("wg0"); (err != nil) != tt.wantErr {
+				t.Fatalf("Setup() error = %v, want an error: %v", err, tt.wantErr)
+			}
+			if tt.teardown {
+				if err := mgr.Teardown(); err != nil {
+					t.Fatalf("Teardown() error = %v, want nil", err)
+				}
+			}
+
+			if tt.wantRemoved == nil {
+				requireForwardPathCalls(t, paths, forwardPathsCall{op: "Add", paths: access})
+				if got := paths.held(); len(got) != 2 {
+					t.Errorf("held paths = %+v, want both directions", got)
+				}
+			} else {
+				requireForwardPathCalls(t, paths,
+					forwardPathsCall{op: "Add", paths: access},
+					forwardPathsCall{op: "Remove", paths: access})
+				if got := paths.recorded()[1].before; !slices.Equal(got, tt.wantRemoved) {
+					t.Errorf("route calls before the paths were removed = %q, want %q", got, tt.wantRemoved)
+				}
+				// Forwarding goes off right after the paths were handed back.
+				if got, want := tt.ctrl.methods(), append(slices.Clone(tt.wantRemoved), "DisableForwarding"); !slices.Equal(got, want) {
+					t.Errorf("route calls = %q, want %q", got, want)
+				}
+				if got := paths.held(); got != nil {
+					t.Errorf("held paths = %+v, want none", got)
+				}
+			}
+			if got := paths.recorded()[0].before; !slices.Equal(got, []string{"EnableForwarding"}) {
+				t.Errorf("route calls before the paths were added = %q, want [EnableForwarding]", got)
+			}
+		})
+	}
+
+	// Without a guard, as off Linux, Setup, its rollback and Teardown run as
+	// they did before there was one.
+	t.Run("a nil ForwardPaths does nothing", func(t *testing.T) {
+		for _, ctrl := range []*mockRouteController{
+			{},
+			{addRouteErrFor: map[string]error{"192.168.1.0/24": errBoom}},
+		} {
+			mgr := NewManager(ctrl, Config{
+				Enabled:         true,
+				AccessInterface: "eth1",
+				AccessSubnets:   []string{"10.0.0.0/24", "192.168.1.0/24"},
+				EnableNAT:       BoolPtr(false),
+			}, discardLogger())
+			mgr.SetForwardPaths(nil)
+			setupErr := mgr.Setup("wg0")
+			if err := mgr.Teardown(); err != nil {
+				t.Errorf("Teardown() error = %v, want nil", err)
+			}
+			if got := ctrl.callsFor("DisableForwarding"); len(got) != 1 {
+				t.Errorf("DisableForwarding calls = %d after Setup() = %v, want 1", len(got), setupErr)
+			}
+		}
+	})
 }
 
 func TestManager_Teardown_Idempotent(t *testing.T) {
