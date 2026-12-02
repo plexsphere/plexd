@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
 // Manager manages bridge mode routing between the mesh and access-side interfaces.
@@ -19,6 +20,10 @@ type Manager struct {
 	// relayStatus exists with or without local consent: a bridge without it
 	// reports stopped or not_consented. It is safe for concurrent use.
 	relayStatus *RelayStatusTracker
+
+	// forwardPaths is the host firewall guard's set of forwarded paths; nil
+	// where no guard runs. See SetForwardPaths.
+	forwardPaths hostfw.Paths
 
 	// tracked state
 	active        bool
@@ -46,6 +51,32 @@ func NewManager(ctrl RouteController, cfg Config, logger *slog.Logger) *Manager 
 	}
 }
 
+// SetForwardPaths hands the manager the set of paths the host firewall guard
+// keeps open (internal/hostfw). Setup adds both directions of the access
+// routes, between the mesh interface and bridge.access_interface, once
+// forwarding is on, and a failed Setup and Teardown remove them where they
+// switch forwarding off. A nil p, as on a platform without a guard, does
+// nothing. plexd up calls it before Setup.
+func (m *Manager) SetForwardPaths(p hostfw.Paths) {
+	m.forwardPaths = p
+}
+
+// accessPaths returns both directions of the access routes as the guard
+// keys them: into the access network from the mesh, and back.
+func (m *Manager) accessPaths() []hostfw.Path {
+	return meshPaths(api.ForwardingPathBridgeAccess, "", m.meshIface, m.cfg.AccessInterface)
+}
+
+// meshPaths returns both directions of a path of kind between the mesh
+// interface and iface, as the host firewall guard keys them: id is the
+// provider or tunnel the path serves, empty for bridge mode's access routes.
+func meshPaths(kind, id, meshIface, iface string) []hostfw.Path {
+	return []hostfw.Path{
+		{Kind: kind, ID: id, In: meshIface, Out: iface},
+		{Kind: kind, ID: id, In: iface, Out: meshIface},
+	}
+}
+
 // Setup configures bridge mode routing: enables forwarding, adds routes, and
 // optionally configures NAT masquerading. When bridge mode is disabled this is a no-op.
 // On partial route failure, previously added routes in this call are rolled back.
@@ -59,6 +90,11 @@ func (m *Manager) Setup(meshIface string) error {
 	// Enable IP forwarding.
 	if err := m.ctrl.EnableForwarding(meshIface, m.cfg.AccessInterface); err != nil {
 		return fmt.Errorf("bridge: setup: enable forwarding: %w", err)
+	}
+	// From here on the access routes are forwarded, so the guard opens or
+	// reports a host firewall that drops them.
+	if m.forwardPaths != nil {
+		m.forwardPaths.Add(m.accessPaths()...)
 	}
 
 	// Add routes with rollback on failure.
@@ -108,8 +144,9 @@ func (m *Manager) Setup(meshIface string) error {
 	return nil
 }
 
-// rollbackSetup removes the given routes and disables forwarding, logging any errors.
-// Used during Setup to undo partial progress on failure.
+// rollbackSetup removes the given routes, hands the access paths back to the
+// host firewall guard and disables forwarding, logging any errors. Used during
+// Setup to undo partial progress on failure.
 func (m *Manager) rollbackSetup(subnets []string) {
 	for i := len(subnets) - 1; i >= 0; i-- {
 		if rerr := m.ctrl.RemoveRoute(subnets[i], m.cfg.AccessInterface); rerr != nil {
@@ -119,6 +156,9 @@ func (m *Manager) rollbackSetup(subnets []string) {
 				"error", rerr,
 			)
 		}
+	}
+	if m.forwardPaths != nil {
+		m.forwardPaths.Remove(m.accessPaths()...)
 	}
 	if derr := m.ctrl.DisableForwarding(m.meshIface, m.cfg.AccessInterface); derr != nil {
 		m.logger.Error("bridge: setup: rollback disable forwarding failed",
@@ -138,7 +178,8 @@ func subnetsFromSet(set map[string]struct{}) []string {
 }
 
 // Teardown removes all bridge-specific routing rules, NAT masquerading, and
-// disables forwarding. Idempotent: calling Teardown when inactive returns nil.
+// disables forwarding, and hands the access paths back to the host firewall
+// guard. Idempotent: calling Teardown when inactive returns nil.
 // Errors are aggregated via errors.Join; cleanup continues even on failure.
 func (m *Manager) Teardown() error {
 	if !m.active {
@@ -172,7 +213,11 @@ func (m *Manager) Teardown() error {
 		m.natConfigured = false
 	}
 
-	// Disable forwarding.
+	// Disable forwarding. The access routes are no longer forwarded, so the
+	// guard stops opening them, whether or not the switch went back.
+	if m.forwardPaths != nil {
+		m.forwardPaths.Remove(m.accessPaths()...)
+	}
 	if err := m.ctrl.DisableForwarding(m.meshIface, m.cfg.AccessInterface); err != nil {
 		m.logger.Error("bridge: teardown: disable forwarding failed",
 			"component", "bridge",

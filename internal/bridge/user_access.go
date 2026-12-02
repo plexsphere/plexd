@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
 // The reasons a user access provider is down for. Each is the reason of the
@@ -113,7 +114,13 @@ type UserAccessDeps struct {
 	// a route; empty when the node has none, which leaves a tailscale
 	// provider down with setup_failed.
 	MeshCIDR string
-	Logger   *slog.Logger
+	// ForwardPaths is the host firewall guard's set of forwarded paths
+	// (internal/hostfw): a provider that forwards into the mesh adds both
+	// directions between the mesh interface and its interface, with its id,
+	// and removes them when it is torn down. nil, as on a platform without a
+	// guard, does nothing.
+	ForwardPaths hostfw.Paths
+	Logger       *slog.Logger
 }
 
 // UserAccessManager serves the user access providers of the state pull's
@@ -140,6 +147,10 @@ type UserAccessManager struct {
 
 	// releaseForwarding is UserAccessDeps.ReleaseForwarding.
 	releaseForwarding bool
+	// forwardPaths is UserAccessDeps.ForwardPaths. It is safe for
+	// concurrent use and never blocks on the firewall, so the manager calls
+	// it under mu.
+	forwardPaths hostfw.Paths
 
 	// mu protects the fields below from concurrent access by the reconcile
 	// loop, Teardown and the status readers.
@@ -201,6 +212,12 @@ type userAccessProvider struct {
 	// forwarding and the source rewrite take: the utunN behind a wireguard
 	// provider's interface on macOS, and iface itself everywhere else.
 	osIface string
+	// forwarded holds the two directions forwardIntoMesh handed the host
+	// firewall guard while the provider is up. They are kept as handed
+	// over, because an Apply that keeps the provider may list its id in
+	// another case, and stopProvider has to remove the paths the guard
+	// holds.
+	forwarded []hostfw.Path
 
 	// A wireguard provider while it is up: the public key of its interface,
 	// its pool and the interface's address in it, the devices configured on
@@ -256,6 +273,7 @@ func NewUserAccessManager(deps UserAccessDeps) *UserAccessManager {
 		changed:   make(chan struct{}, 1),
 
 		releaseForwarding: deps.ReleaseForwarding,
+		forwardPaths:      deps.ForwardPaths,
 	}
 }
 
@@ -784,7 +802,10 @@ func (m *UserAccessManager) bringUpWireGuardLocked(p *userAccessProvider) {
 // of p by the operating system's name, and the mesh interface, and rewrites
 // the source of what osIface forwards into the mesh. A failed rewrite gives
 // the forwarding claim back; a failure to do so is logged, and the rewrite's
-// error is returned.
+// error is returned. Once both steps succeeded, both directions between the
+// mesh interface and osIface go to the host firewall guard, with p's id,
+// and p keeps them for stopProvider. A wireguard and a vendor provider both
+// come up through here.
 func (m *UserAccessManager) forwardIntoMesh(p *userAccessProvider, iface, osIface string) error {
 	if err := m.routes.EnableForwarding(m.meshIface, osIface); err != nil {
 		return fmt.Errorf("enable forwarding: %w", err)
@@ -799,6 +820,10 @@ func (m *UserAccessManager) forwardIntoMesh(p *userAccessProvider, iface, osIfac
 			)
 		}
 		return fmt.Errorf("add mesh source rewrite: %w", err)
+	}
+	p.forwarded = meshPaths(api.ForwardingPathUserAccess, p.entry.ID, m.meshIface, osIface)
+	if m.forwardPaths != nil {
+		m.forwardPaths.Add(p.forwarded...)
 	}
 	return nil
 }
@@ -1014,8 +1039,9 @@ func (m *UserAccessManager) stopClient(j *userAccessJoin) {
 
 // stopProvider tears down what p serves on: a vendor provider's client is
 // stopped, a wireguard provider's interface removed, and the source rewrite of
-// either removed, and with ReleaseForwarding its forwarding claim is given
-// back. A provider that is down holds nothing. p reads down afterwards.
+// either removed, its paths handed back to the host firewall guard, and with
+// ReleaseForwarding its forwarding claim is given back. A provider that is
+// down holds nothing. p reads down afterwards.
 func (m *UserAccessManager) stopProvider(p *userAccessProvider) error {
 	if !p.up {
 		return nil
@@ -1031,11 +1057,15 @@ func (m *UserAccessManager) stopProvider(p *userAccessProvider) error {
 	if err := m.rewriter.RemoveMeshSourceRewrite(p.osIface, m.meshIface); err != nil {
 		errs = append(errs, fmt.Errorf("bridge: user access: remove mesh source rewrite %s: %w", p.osIface, err))
 	}
+	if m.forwardPaths != nil {
+		m.forwardPaths.Remove(p.forwarded...)
+	}
 	if err := m.disableForwarding(p.osIface); err != nil {
 		errs = append(errs, err)
 	}
 	p.up = false
 	p.iface, p.osIface, p.publicKey, p.client = "", "", "", nil
+	p.forwarded = nil
 	p.devices, p.skipped = nil, nil
 	return errors.Join(errs...)
 }
