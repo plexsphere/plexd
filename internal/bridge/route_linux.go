@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -38,7 +39,8 @@ const meshNATChainName = "postrouting"
 // NetlinkRouteController implements RouteController using Linux netlink for
 // route management, sysctl for IP forwarding, and nftables for NAT masquerade.
 // It implements MeshSourceRewriter through nftables as well, and TransitFlag
-// through the same per-interface forwarding sysctl as EnableForwarding.
+// through the same per-interface forwarding sysctl as EnableForwarding, which
+// ProbeTransit reads when it cannot write it.
 type NetlinkRouteController struct {
 	logger *slog.Logger
 
@@ -119,32 +121,63 @@ func setSysctl(iface, value string) error {
 	return nil
 }
 
+// procSysIPv4Conf is the directory of the per-interface IPv4 sysctls. It is
+// a variable so a test can point it at a directory of its own.
+var procSysIPv4Conf = "/proc/sys/net/ipv4/conf"
+
 // forwardingPath returns the path of the IPv4 forwarding sysctl of iface,
 // net.ipv4.conf.<iface>.forwarding. The kernel resolves /proc/sys/net in the
 // network namespace of the calling thread.
 func forwardingPath(iface string) string {
-	return fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/forwarding", iface)
+	return fmt.Sprintf("%s/%s/forwarding", procSysIPv4Conf, iface)
 }
 
-// ProbeTransit reports whether the forwarding switch of iface can be
-// written, and changes nothing. It implements TransitFlag. It validates the
-// name and opens the sysctl file for writing without writing to it: the open
-// alone fails on a read-only /proc/sys, without the privilege the kernel
-// asks for the write, and for an interface that does not exist. plexd up
-// declares area_forwarding only when it returns nil. Errors read
-// "bridge: transit forwarding: ...".
-func (c *NetlinkRouteController) ProbeTransit(iface string) error {
-	if err := validateIfaceName(iface); err != nil {
-		return fmt.Errorf("bridge: transit forwarding: %w", err)
-	}
-	f, err := os.OpenFile(forwardingPath(iface), os.O_WRONLY, 0)
+// readSwitch reads the forwarding switch at path as an integer. It returns
+// the error of the read or of the parse unwrapped.
+func readSwitch(path string) (int, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("bridge: transit forwarding: %w", err)
+		return 0, err
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("bridge: transit forwarding: %w", err)
+	return strconv.Atoi(strings.TrimSpace(string(data)))
+}
+
+// ProbeTransit reports whether iface can forward what arrives on it, and
+// changes nothing. It implements TransitFlag. It validates the name and
+// opens the sysctl file for writing without writing to it: a successful open
+// answers TransitWritable. The open fails on a read-only /proc/sys, as in a
+// container, without the privilege the kernel asks for the write, and for an
+// interface that does not exist. A missing file is returned as an error
+// without a read. After any other failed open it reads the switch: a value
+// other than 0 answers TransitAlreadyOn, since the switch already forwards
+// and RaiseTransit would write nothing, and 0 or a failed read is returned
+// as an error, so plexd never declares forwarding it cannot deliver. It
+// records no raise. Errors read "bridge: transit forwarding: ...", and one
+// after a failed open ends with ", and the switch reads 0" or ", and sysctl
+// <path>: <cause>".
+func (c *NetlinkRouteController) ProbeTransit(iface string) (TransitProbe, error) {
+	if err := validateIfaceName(iface); err != nil {
+		return 0, fmt.Errorf("bridge: transit forwarding: %w", err)
 	}
-	return nil
+	path := forwardingPath(iface)
+	f, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+	if openErr == nil {
+		if err := f.Close(); err != nil {
+			return 0, fmt.Errorf("bridge: transit forwarding: %w", err)
+		}
+		return TransitWritable, nil
+	}
+	if errors.Is(openErr, fs.ErrNotExist) {
+		return 0, fmt.Errorf("bridge: transit forwarding: %w", openErr)
+	}
+	value, readErr := readSwitch(path)
+	if readErr != nil {
+		return 0, fmt.Errorf("bridge: transit forwarding: %w, and sysctl %s: %w", openErr, path, readErr)
+	}
+	if value == 0 {
+		return 0, fmt.Errorf("bridge: transit forwarding: %w, and the switch reads 0", openErr)
+	}
+	return TransitAlreadyOn, nil
 }
 
 // RaiseTransit makes iface forward what arrives on it. It implements
@@ -169,11 +202,7 @@ func (c *NetlinkRouteController) RaiseTransit(iface string) error {
 	defer c.mu.Unlock()
 
 	path := forwardingPath(iface)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("bridge: transit forwarding: sysctl %s: %w", path, err)
-	}
-	value, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	value, err := readSwitch(path)
 	if err != nil {
 		return fmt.Errorf("bridge: transit forwarding: sysctl %s: %w", path, err)
 	}
