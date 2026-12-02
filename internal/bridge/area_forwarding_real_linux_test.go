@@ -149,7 +149,7 @@ func newAFLab(t *testing.T, raised bool) *afLab {
 	}); err != nil {
 		t.Fatalf("namespace %s: install the default deny: %v", l.m.Name, err)
 	}
-	l.fwd = NewAreaForwarder(route, l.enforcer, afBridge, afBridge, true, logger)
+	l.fwd = NewAreaForwarder(route, l.enforcer, afBridge, afBridge, func() bool { return true }, logger)
 	return l
 }
 

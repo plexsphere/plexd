@@ -1512,7 +1512,7 @@ func runAgent(ctx context.Context) error {
 		// makes it no border Node, and its policy backend renders no transit
 		// rule.
 		if areaFlag != nil {
-			areaForwarder = bridge.NewAreaForwarder(areaFlag, enforcer, cfg.WireGuard.InterfaceName, policyIface, areaForwardingDeclared, logger)
+			areaForwarder = bridge.NewAreaForwarder(areaFlag, enforcer, cfg.WireGuard.InterfaceName, policyIface, func() bool { return areaForwardingDeclared }, logger)
 			reconciler.RegisterHandler(bridge.AreaForwardingReconcileHandler(areaForwarder))
 		}
 	} else {
