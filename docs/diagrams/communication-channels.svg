@@ -52,7 +52,7 @@
 <text x="445" y="816.3" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/heartbeat</text>
 <text x="445" y="835.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">{client_now, binary_checksum,</text>
 <text x="445" y="854.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">binary_version, nat_summary,</text>
-<text x="445" y="873.9" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">features}</text>
+<text x="445" y="873.9" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">features, forwarding_blocked}</text>
 <polyline points="170,884 711,884" fill="none" stroke="#2457C5" stroke-width="2.5"/>
 <polygon points="720,884 707,890 707,878" fill="#2457C5"/>
 <text x="445" y="919.2" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">200 OK</text>

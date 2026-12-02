@@ -77,7 +77,7 @@ func communicationChannels() *Figure {
 	done()
 
 	done = commPhase(f, s, x0, x1, "3", "Heartbeat (every 30s)")
-	s.msg(call, 0, 1, code("POST /v1/nodes/{id}/heartbeat"), code("{client_now, binary_checksum,"), code("binary_version, nat_summary,"), code("features}"))
+	s.msg(call, 0, 1, code("POST /v1/nodes/{id}/heartbeat"), code("{client_now, binary_checksum,"), code("binary_version, nat_summary,"), code("features, forwarding_blocked}"))
 	s.msg(reply, 1, 0, code("200 OK"), body("accepted_at; optional reconcile,"), body("rotate_keys flags"))
 	done()
 
