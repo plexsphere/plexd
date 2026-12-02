@@ -109,7 +109,83 @@ type HeartbeatRequest struct {
 	// node that declares nothing sends the four members a control plane
 	// predating the member accepts.
 	Features []string `json:"features,omitempty"`
+	// ForwardingBlocked lists each direction of a path the node forwards
+	// that a forward chain outside plexd drops and plexd did not open, at
+	// most MaxForwardingBlocked entries sorted by Path, ID, In and Out. A
+	// nil or empty list leaves the member off, so it only appears while a
+	// path is blocked.
+	ForwardingBlocked []ForwardingBlocked `json:"forwarding_blocked,omitempty"`
 }
+
+// ForwardingBlocked is one direction of a path the node forwards that a
+// forward chain outside plexd drops and plexd did not open. It names the
+// first blocker plexd did not open: nftables chains come first, by family,
+// table and chain name, then the legacy iptables filter table.
+type ForwardingBlocked struct {
+	// Path is the kind of path, one of the ForwardingPath constants.
+	Path string `json:"path"`
+	// ID is the provider ID of a user_access path and the tunnel ID of a
+	// site_to_site path, and absent for the other two.
+	ID string `json:"id,omitempty"`
+	// In is the interface the packet arrives on.
+	In string `json:"in"`
+	// Out is the interface the packet leaves through.
+	Out string `json:"out"`
+	// Backend is the firewall that drops the direction, one of the
+	// ForwardingBackend constants.
+	Backend string `json:"backend"`
+	// Table is "<family> <name>" as nft prints it ("ip filter") for
+	// nftables, and "filter" for iptables_legacy.
+	Table string `json:"table"`
+	// Chain is the base chain whose verdict drops the direction
+	// ("FORWARD").
+	Chain string `json:"chain"`
+	// Reason says why plexd did not open the direction, one of the
+	// ForwardingBlocked reason constants.
+	Reason string `json:"reason"`
+}
+
+// The kinds of path a node forwards through the kernel's forward hook.
+const (
+	// ForwardingPathAreaTransit is a border Node's transit between peers of
+	// an Area: the mesh interface to itself.
+	ForwardingPathAreaTransit = "area_transit"
+	// ForwardingPathBridgeAccess is bridge mode's access routes: the mesh
+	// interface to bridge.access_interface, and back.
+	ForwardingPathBridgeAccess = "bridge_access"
+	// ForwardingPathUserAccess is a user access provider: the mesh
+	// interface to the provider's interface, and back.
+	ForwardingPathUserAccess = "user_access"
+	// ForwardingPathSiteToSite is a site-to-site tunnel: the mesh interface
+	// to the tunnel's link, and back.
+	ForwardingPathSiteToSite = "site_to_site"
+)
+
+// The firewalls whose forward chain can drop a path.
+const (
+	ForwardingBackendNftables       = "nftables"
+	ForwardingBackendIptablesLegacy = "iptables_legacy"
+)
+
+// The reasons plexd did not open a blocked direction.
+const (
+	// ForwardingBlockedPolicyDisabled: policy.enabled is false, so plexd
+	// opens nothing.
+	ForwardingBlockedPolicyDisabled = "policy_disabled"
+	// ForwardingBlockedOpeningDisabled: policy.open_host_firewall is false.
+	ForwardingBlockedOpeningDisabled = "opening_disabled"
+	// ForwardingBlockedLegacyBackend: the legacy iptables filter table drops
+	// the direction, and plexd only reads that table.
+	ForwardingBlockedLegacyBackend = "legacy_backend"
+	// ForwardingBlockedOpenFailed: plexd's insert of its accept failed.
+	ForwardingBlockedOpenFailed = "open_failed"
+)
+
+// MaxForwardingBlocked is the most entries HeartbeatRequest.ForwardingBlocked
+// carries: one area_transit direction, two bridge_access directions, and two
+// directions per user access provider and per site-to-site tunnel a status
+// report can hold, 1,027 in all.
+const MaxForwardingBlocked = 1 + 2 + 2*MaxUserAccessStatusProviders + 2*MaxSiteToSiteStatusTunnels
 
 type HeartbeatResponse struct {
 	AcceptedAt time.Time `json:"accepted_at"`
