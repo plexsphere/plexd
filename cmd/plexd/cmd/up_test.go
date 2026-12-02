@@ -2274,15 +2274,17 @@ func (g *recordingHostFirewallGuard) lifecycle() (runs, returned, closes int) {
 }
 
 // recordingTransitFlag is a forwarding switch that touches no sysctl.
-// ProbeTransit answers probeErr, and every call is recorded as its method's
-// name and the interface it named. probeErr is set before the flag is handed
-// over and only read afterwards; mu guards calls, which the daemon's
-// goroutines append to while the test reads them.
+// ProbeTransit answers probe and probeErr: a zero probe with a nil error
+// answers bridge.TransitWritable, so a flag built without either is a switch
+// plexd can write. Every call is recorded as its method's name and the
+// interface it named. mu guards the answer, which a test may change with set
+// while the daemon runs, and calls, which the daemon's goroutines append to
+// while the test reads them.
 type recordingTransitFlag struct {
+	mu       sync.Mutex
+	probe    bridge.TransitProbe
 	probeErr error
-
-	mu    sync.Mutex
-	calls []string
+	calls    []string
 }
 
 var _ bridge.TransitFlag = (*recordingTransitFlag)(nil)
@@ -2293,12 +2295,24 @@ func (f *recordingTransitFlag) record(method, iface string) {
 	f.calls = append(f.calls, method+" "+iface)
 }
 
+// set changes what ProbeTransit answers from its next call on.
+func (f *recordingTransitFlag) set(probe bridge.TransitProbe, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probe, f.probeErr = probe, err
+}
+
 func (f *recordingTransitFlag) ProbeTransit(iface string) (bridge.TransitProbe, error) {
-	f.record("ProbeTransit", iface)
-	if f.probeErr != nil {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "ProbeTransit "+iface)
+	switch {
+	case f.probeErr != nil:
 		return 0, f.probeErr
+	case f.probe == 0:
+		return bridge.TransitWritable, nil
 	}
-	return bridge.TransitWritable, nil
+	return f.probe, nil
 }
 
 func (f *recordingTransitFlag) RaiseTransit(iface string) error {
@@ -7533,13 +7547,45 @@ func (cp *heartbeatCapture) firstHeartbeat(t *testing.T) []byte {
 	}
 }
 
+// heartbeatMatching blocks until a heartbeat at index from or later arrives
+// whose request match accepts, and returns its index. It fails the test,
+// naming what it waited for, when none does within d.
+func (cp *heartbeatCapture) heartbeatMatching(t *testing.T, from int, d time.Duration, what string, match func(api.HeartbeatRequest) bool) int {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		cp.mu.Lock()
+		bodies := slices.Clone(cp.bodies)
+		cp.mu.Unlock()
+		for i := from; i < len(bodies); i++ {
+			var hb api.HeartbeatRequest
+			if err := json.Unmarshal(bodies[i], &hb); err != nil {
+				t.Fatalf("decoding heartbeat %d: %v (body: %s)", i, err, bodies[i])
+			}
+			if match(hb) {
+				return i
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no heartbeat from index %d on was %s within %s; %d arrived in all", from, what, d, len(bodies))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 const (
 	// areaForwardingOffMsg is the Info line of a Linux node whose
 	// wireguard.area_forwarding is false.
 	areaForwardingOffMsg = "area forwarding disabled by wireguard.area_forwarding"
 	// areaForwardingUnavailableMsg is the Info line of a Linux node whose
-	// forwarding switch cannot be written.
+	// first check of the forwarding switch does not declare area_forwarding.
 	areaForwardingUnavailableMsg = "area forwarding unavailable, the forwarding switch of the mesh interface cannot be written"
+	// areaForwardingDeclaredMsg is the Info line of a check that declares
+	// area_forwarding, first or after one that did not.
+	areaForwardingDeclaredMsg = "area forwarding declared"
+	// areaForwardingWithdrawnMsg is the Warn line of a check that does not
+	// declare area_forwarding after one that did.
+	areaForwardingWithdrawnMsg = "area forwarding withdrawn, the forwarding switch of the mesh interface cannot be written"
 )
 
 // The heartbeat declares, in this order, mesh_readdress when the node can
@@ -7547,18 +7593,22 @@ const (
 // and the interface carries the Domain mesh CIDR), area_routes when WireGuard
 // came up with a peer router, and area_forwarding when area_routes is
 // declared, wireguard.area_forwarding is not false, the platform has a
-// forwarding switch and the switch of the mesh interface can be written. An
-// Info line says why a node with a switch that declares area_routes does not
-// declare area_forwarding, and a node without a switch logs nothing. A node
-// whose WireGuard setup failed declares nothing and sends no features key. A
-// node whose identity has no domain_mesh_cidr, so that its interface carries
-// the host /32, cannot follow a move but routes Areas.
+// forwarding switch and the switch of the mesh interface can be written or
+// already reads a value other than 0. The node logs "area forwarding
+// declared" with the switch it found, or an Info line that says why a node
+// with a switch that declares area_routes does not declare area_forwarding,
+// and a node without a switch logs nothing. Only a node that may declare
+// area_forwarding probes its switch, once at start and once per heartbeat,
+// and the opt-out wins over a switch that is on. A node whose WireGuard
+// setup failed declares nothing and sends no features key. A node whose
+// identity has no domain_mesh_cidr, so that its interface carries the host
+// /32, cannot follow a move but routes Areas.
 //
 // The route controller and the forwarding switch are doubles, so the table
 // runs the same on Linux, macOS and Windows.
 func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 	errUnwritable := errors.New("bridge: transit forwarding: open /proc/sys/net/ipv4/conf/" + readdressTestInterface + "/forwarding: read-only file system")
-	probed := []string{"ProbeTransit " + readdressTestInterface}
+	const probed = "ProbeTransit " + readdressTestInterface
 	tests := []struct {
 		name       string
 		ctrl       wireguard.WGController
@@ -7575,6 +7625,9 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 		// declared, empty for neither, and wantInfoError its error.
 		wantInfo      string
 		wantInfoError string
+		// wantSwitch is the switch key of the one "area forwarding
+		// declared" line, empty for no such line.
+		wantSwitch string
 		// wantProbe is whether the switch of the mesh interface was probed.
 		wantProbe bool
 	}{
@@ -7585,14 +7638,28 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 			routes:     fakeBridgeKernel{},
 			flag:       &recordingTransitFlag{},
 			want:       `["mesh_readdress","area_routes","area_forwarding"]`,
+			wantSwitch: "writable",
 			wantProbe:  true,
 		},
 		{
+			// A container on a forwarding host: the switch reads 1 and
+			// cannot be written, so plexd declares the feature anyway.
+			name:       "a forwarding switch that is on and cannot be written",
+			ctrl:       &statsWGController{},
+			domainCIDR: "100.64.0.0/10",
+			routes:     fakeBridgeKernel{},
+			flag:       &recordingTransitFlag{probe: bridge.TransitAlreadyOn},
+			want:       `["mesh_readdress","area_routes","area_forwarding"]`,
+			wantSwitch: "on",
+			wantProbe:  true,
+		},
+		{
+			// The opt-out wins over a switch that is on.
 			name:          "wireguard.area_forwarding: false",
 			ctrl:          &statsWGController{},
 			domainCIDR:    "100.64.0.0/10",
 			routes:        fakeBridgeKernel{},
-			flag:          &recordingTransitFlag{},
+			flag:          &recordingTransitFlag{probe: bridge.TransitAlreadyOn},
 			wireguardYAML: "  area_forwarding: false\n",
 			want:          `["mesh_readdress","area_routes"]`,
 			wantInfo:      areaForwardingOffMsg,
@@ -7636,12 +7703,13 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 			// Areas, because its address routes no other address into the
 			// mesh interface, so it now declares area_routes, and with a
 			// writable switch area_forwarding.
-			name:      "an identity without domain_mesh_cidr",
-			ctrl:      &statsWGController{},
-			routes:    fakeBridgeKernel{},
-			flag:      &recordingTransitFlag{},
-			want:      `["area_routes","area_forwarding"]`,
-			wantProbe: true,
+			name:       "an identity without domain_mesh_cidr",
+			ctrl:       &statsWGController{},
+			routes:     fakeBridgeKernel{},
+			flag:       &recordingTransitFlag{},
+			want:       `["area_routes","area_forwarding"]`,
+			wantSwitch: "writable",
+			wantProbe:  true,
 		},
 	}
 	for _, tt := range tests {
@@ -7693,8 +7761,9 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 				t.Errorf("heartbeat features = %s, want %s (body: %s)", got, tt.want, body)
 			}
 
-			// The features are computed before the heartbeat starts, so
-			// both lines are logged, or not, by the time it arrives.
+			// The first check runs before the heartbeat starts, so every
+			// line is logged, or not, by the time it arrives, and later
+			// checks find the same switch and log nothing.
 			for _, msg := range []string{areaForwardingOffMsg, areaForwardingUnavailableMsg} {
 				want := 0
 				if msg == tt.wantInfo {
@@ -7709,15 +7778,34 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 					t.Errorf("Info %q attrs = %v, want error %q", tt.wantInfo, attrs, tt.wantInfoError)
 				}
 			}
+			wantDeclared := 0
+			if tt.wantSwitch != "" {
+				wantDeclared = 1
+			}
+			if n := logs.count(slog.LevelInfo, areaForwardingDeclaredMsg); n != wantDeclared {
+				t.Errorf("Info %q logged %d times, want %d", areaForwardingDeclaredMsg, n, wantDeclared)
+			}
+			if tt.wantSwitch != "" {
+				if attrs := logs.attrsOf(slog.LevelInfo, areaForwardingDeclaredMsg); attrs["interface"] != readdressTestInterface || attrs["switch"] != tt.wantSwitch {
+					t.Errorf("Info %q attrs = %v, want interface %s and switch %s", areaForwardingDeclaredMsg, attrs, readdressTestInterface, tt.wantSwitch)
+				}
+			}
 			if tt.flag != nil {
 				// The pulls carry no area block, so the forwarder makes no
-				// call while the daemon runs; only the probe can be here.
-				var want []string
-				if tt.wantProbe {
-					want = probed
+				// call while the daemon runs; only the probes of the start
+				// and of each heartbeat can be here.
+				got := tt.flag.recorded()
+				switch {
+				case tt.wantProbe && len(got) == 0:
+					t.Errorf("forwarding switch calls = none, want at least one %q", probed)
+				case !tt.wantProbe && len(got) != 0:
+					t.Errorf("forwarding switch calls = %q, want none", got)
 				}
-				if got := tt.flag.recorded(); !reflect.DeepEqual(got, want) {
-					t.Errorf("forwarding switch calls = %q, want %q", got, want)
+				for _, call := range got {
+					if call != probed {
+						t.Errorf("forwarding switch calls = %q, want only %q", got, probed)
+						break
+					}
 				}
 			}
 		})
@@ -7728,29 +7816,28 @@ func TestRunUp_DeclaresMeshReaddress(t *testing.T) {
 // node with a forwarding switch that declared area_forwarding raises the
 // switch of the configured mesh interface for a pull that makes it a border
 // Node, and the drain puts the switch back. A node whose
-// wireguard.area_forwarding is false raises nothing for the same pull and
-// warns that the control plane asked for a border Node it did not declare.
-// The switch is a double, so the test runs the same on every platform.
+// wireguard.area_forwarding is false raises nothing for the same pull, never
+// probes the switch, and warns that the control plane asked for a border
+// Node it did not declare. The declared node probes the switch at start and
+// for each heartbeat, at times of the heartbeat's own, so the calls of the
+// forwarder are compared without the probes. The switch is a double, so the
+// test runs the same on every platform.
 func TestRunUp_AreaForwarderFollowsThePull(t *testing.T) {
 	const areaID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
 	state := `{"area":{"id":"` + areaID + `","border":true,"routes":[]}}`
 	tests := []struct {
 		name          string
 		wireguardYAML string
-		// wantRunning are the switch calls once the pull was applied, and
-		// wantDrained the calls after the drain.
+		// wantRunning are the switch calls other than the probes once the
+		// pull was applied, and wantDrained those calls after the drain.
 		wantRunning []string
 		wantDrained []string
 		wantEnabled bool
 	}{
 		{
-			name: "declared",
-			wantRunning: []string{
-				"ProbeTransit " + readdressTestInterface,
-				"RaiseTransit " + readdressTestInterface,
-			},
+			name:        "declared",
+			wantRunning: []string{"RaiseTransit " + readdressTestInterface},
 			wantDrained: []string{
-				"ProbeTransit " + readdressTestInterface,
 				"RaiseTransit " + readdressTestInterface,
 				"RestoreTransit " + readdressTestInterface,
 			},
@@ -7786,17 +7873,25 @@ func TestRunUp_AreaForwarderFollowsThePull(t *testing.T) {
 				"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n"+tt.wireguardYAML)
 			seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
 
+			probe := "ProbeTransit " + readdressTestInterface
+			withoutProbes := func(calls []string) []string {
+				return slices.DeleteFunc(calls, func(call string) bool { return call == probe })
+			}
 			shutdown := startRunUp(t)
 			waitUntil(t, "the first pull's area block to reach the forwarder", func() bool {
-				return len(flag.recorded()) >= len(tt.wantRunning)
+				return len(withoutProbes(flag.recorded())) >= len(tt.wantRunning)
 			})
-			if got := flag.recorded(); !reflect.DeepEqual(got, tt.wantRunning) {
-				t.Errorf("forwarding switch calls while running = %q, want %q", got, tt.wantRunning)
+			if got := withoutProbes(flag.recorded()); !reflect.DeepEqual(got, tt.wantRunning) {
+				t.Errorf("forwarding switch calls other than %q while running = %q, want %q", probe, got, tt.wantRunning)
 			}
 			shutdown()
 
-			if got := flag.recorded(); !reflect.DeepEqual(got, tt.wantDrained) {
-				t.Errorf("forwarding switch calls after the drain = %q, want %q", got, tt.wantDrained)
+			calls := flag.recorded()
+			if got := withoutProbes(slices.Clone(calls)); !reflect.DeepEqual(got, tt.wantDrained) {
+				t.Errorf("forwarding switch calls other than %q after the drain = %q, want %q", probe, got, tt.wantDrained)
+			}
+			if probed := slices.Contains(calls, probe); probed != tt.wantEnabled {
+				t.Errorf("forwarding switch calls = %q, probed %t, want %t: only a node that may declare area_forwarding probes", calls, probed, tt.wantEnabled)
 			}
 			enabled := logs.attrsOf(slog.LevelInfo, "area forwarding enabled")
 			switch {
@@ -7818,11 +7913,15 @@ func TestRunUp_AreaForwarderFollowsThePull(t *testing.T) {
 
 // A node that declares area_forwarding hands its host firewall guard the
 // area transit, from the configured mesh interface back into it, before the
-// heartbeat starts, whatever border says, and never takes it back: the
-// drain's Close sweeps it. A node that does not declare area_forwarding
-// hands over nothing. The guard runs beside the heartbeat and closes in the
-// drain. The guard, the route controller and the forwarding switch are
-// doubles, so the table runs the same on Linux, macOS and Windows.
+// heartbeat starts and again with each heartbeat that declares it, whatever
+// border says, and never takes it back: the drain's Close sweeps it. The
+// real guard's set ignores a path it holds, so the paths handed over are
+// compared without repeats. A switch that is on and cannot be written
+// declares the feature as a writable one does. A node that does not declare
+// area_forwarding hands over nothing. The guard runs beside the heartbeat
+// and closes in the drain. The guard, the route controller and the
+// forwarding switch are doubles, so the table runs the same on Linux, macOS
+// and Windows.
 func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
 	errUnwritable := errors.New("bridge: transit forwarding: open /proc/sys/net/ipv4/conf/" + readdressTestInterface + "/forwarding: read-only file system")
 	transit := []hostfw.Path{{Kind: api.ForwardingPathAreaTransit, In: readdressTestInterface, Out: readdressTestInterface}}
@@ -7834,6 +7933,7 @@ func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
 		want          []hostfw.Path
 	}{
 		{name: "a node that declares area_forwarding", flag: &recordingTransitFlag{}, want: transit},
+		{name: "a forwarding switch that is on and cannot be written", flag: &recordingTransitFlag{probe: bridge.TransitAlreadyOn}, want: transit},
 		{name: "wireguard.area_forwarding: false", flag: &recordingTransitFlag{}, wireguardYAML: "  area_forwarding: false\n"},
 		{name: "a forwarding switch that cannot be written", flag: &recordingTransitFlag{probeErr: errUnwritable}},
 		{name: "a platform without a forwarding switch"},
@@ -7881,8 +7981,8 @@ func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
 			if !reflect.DeepEqual(hb.ForwardingBlocked, blocked) {
 				t.Errorf("the first heartbeat's forwarding_blocked = %+v, want the guard's report %+v", hb.ForwardingBlocked, blocked)
 			}
-			if added, _ := guard.recordedPaths(); !reflect.DeepEqual(added, tt.want) {
-				t.Errorf("paths added to the guard = %+v, want %+v", added, tt.want)
+			if added, _ := guard.recordedPaths(); !reflect.DeepEqual(slices.Compact(added), tt.want) {
+				t.Errorf("paths added to the guard = %+v, want %+v without repeats", added, tt.want)
 			}
 			waitUntil(t, "the guard's Run to start", func() bool {
 				runs, _, _ := guard.lifecycle()
@@ -7891,8 +7991,8 @@ func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
 			stop()
 
 			added, removed := guard.recordedPaths()
-			if !reflect.DeepEqual(added, tt.want) {
-				t.Errorf("paths added to the guard after the drain = %+v, want %+v", added, tt.want)
+			if !reflect.DeepEqual(slices.Compact(added), tt.want) {
+				t.Errorf("paths added to the guard after the drain = %+v, want %+v without repeats", added, tt.want)
 			}
 			if removed != nil {
 				t.Errorf("paths removed from the guard = %+v, want none: Close sweeps them", removed)
@@ -7902,6 +8002,115 @@ func TestRunUp_HostFirewallGuardHoldsTheAreaTransit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A node that may declare area_forwarding checks the forwarding switch on
+// every heartbeat. A switch that is on and cannot be written, as in a
+// container on a forwarding host, declares the feature; once it reads 0 the
+// next heartbeat withdraws it with one Warn, and once it is on again the
+// next heartbeat declares it again with a second Info. The host firewall
+// guard keeps the area transit through the withdrawal, and a node that
+// starts on a switch it cannot use gets the path with its first heartbeat
+// that declares the feature. The heartbeat runs every second; the guard,
+// the route controller and the forwarding switch are doubles, so the test
+// runs the same on Linux, macOS and Windows.
+func TestRunUp_AreaForwardingFollowsTheSwitch(t *testing.T) {
+	errLowered := errors.New("bridge: transit forwarding: open /proc/sys/net/ipv4/conf/" + readdressTestInterface + "/forwarding: read-only file system, and the switch reads 0")
+	transit := []hostfw.Path{{Kind: api.ForwardingPathAreaTransit, In: readdressTestInterface, Out: readdressTestInterface}}
+	declares := func(hb api.HeartbeatRequest) bool { return slices.Contains(hb.Features, api.FeatureAreaForwarding) }
+	withdraws := func(hb api.HeartbeatRequest) bool { return !declares(hb) }
+	anyHeartbeat := func(api.HeartbeatRequest) bool { return true }
+
+	// start runs the daemon over flag with a recording guard and log.
+	start := func(t *testing.T, flag *recordingTransitFlag) (*heartbeatCapture, *recordingHostFirewallGuard, *recordingHandler) {
+		t.Helper()
+		// Outside a cluster no PlexdHook list runs; an ambient
+		// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+		cp, apiBase := newHeartbeatCapture(t)
+		useWGController(t, &statsWGController{})
+		useRouteController(t, fakeBridgeKernel{})
+		useAreaForwardingFlag(t, flag)
+		guard := &recordingHostFirewallGuard{}
+		useHostFirewallGuard(t, guard)
+		logs := useRecordingDaemonLog(t)
+		dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t)+
+			"heartbeat:\n  interval: 1s\n"+
+			"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n")
+		seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
+		t.Cleanup(startRunUp(t))
+		return cp, guard, logs
+	}
+
+	// holdsTransit fails the test unless the guard holds the area transit
+	// and never had a path removed.
+	holdsTransit := func(t *testing.T, guard *recordingHostFirewallGuard) {
+		t.Helper()
+		added, removed := guard.recordedPaths()
+		if !reflect.DeepEqual(slices.Compact(added), transit) {
+			t.Errorf("paths added to the guard = %+v, want %+v without repeats", added, transit)
+		}
+		if removed != nil {
+			t.Errorf("paths removed from the guard = %+v, want none: a withdrawal keeps the area transit", removed)
+		}
+	}
+
+	t.Run("a switch that is on, lowered and raised again", func(t *testing.T) {
+		flag := &recordingTransitFlag{probe: bridge.TransitAlreadyOn}
+		cp, guard, logs := start(t, flag)
+
+		i := cp.heartbeatMatching(t, 0, 10*time.Second, "declaring area_forwarding", declares)
+		flag.set(0, errLowered)
+		i = cp.heartbeatMatching(t, i+1, 10*time.Second, "without area_forwarding once the switch read 0", withdraws)
+		i = cp.heartbeatMatching(t, i+1, 10*time.Second, "the first after the withdrawal", anyHeartbeat)
+		i = cp.heartbeatMatching(t, i+1, 10*time.Second, "the second after the withdrawal", anyHeartbeat)
+		if n := logs.count(slog.LevelWarn, areaForwardingWithdrawnMsg); n != 1 {
+			t.Errorf("Warn %q logged %d times over three heartbeats with the switch at 0, want once", areaForwardingWithdrawnMsg, n)
+		}
+		if attrs := logs.attrsOf(slog.LevelWarn, areaForwardingWithdrawnMsg); attrs["interface"] != readdressTestInterface || attrs["error"] != errLowered.Error() {
+			t.Errorf("Warn %q attrs = %v, want interface %s and error %q", areaForwardingWithdrawnMsg, attrs, readdressTestInterface, errLowered)
+		}
+
+		flag.set(bridge.TransitAlreadyOn, nil)
+		cp.heartbeatMatching(t, i+1, 10*time.Second, "declaring area_forwarding again once the switch read 1", declares)
+		if n := logs.count(slog.LevelInfo, areaForwardingDeclaredMsg); n != 2 {
+			t.Errorf("Info %q logged %d times, want twice: at start and once declared again", areaForwardingDeclaredMsg, n)
+		}
+		if n := logs.count(slog.LevelInfo, areaForwardingUnavailableMsg); n != 0 {
+			t.Errorf("Info %q logged %d times, want none: the first check declared", areaForwardingUnavailableMsg, n)
+		}
+		holdsTransit(t, guard)
+	})
+
+	t.Run("a switch that reads 0 at start and is raised", func(t *testing.T) {
+		flag := &recordingTransitFlag{probeErr: errLowered}
+		cp, guard, logs := start(t, flag)
+
+		var first api.HeartbeatRequest
+		if err := json.Unmarshal(cp.firstHeartbeat(t), &first); err != nil {
+			t.Fatalf("decoding the first heartbeat: %v", err)
+		}
+		if declares(first) {
+			t.Errorf("the first heartbeat declares %q, want no area_forwarding while the switch reads 0", first.Features)
+		}
+		if added, _ := guard.recordedPaths(); added != nil {
+			t.Errorf("paths added to the guard before the switch is on = %+v, want none", added)
+		}
+		if n := logs.count(slog.LevelInfo, areaForwardingUnavailableMsg); n != 1 {
+			t.Errorf("Info %q logged %d times, want once", areaForwardingUnavailableMsg, n)
+		}
+
+		flag.set(bridge.TransitAlreadyOn, nil)
+		cp.heartbeatMatching(t, 1, 10*time.Second, "declaring area_forwarding once the switch read 1", declares)
+		holdsTransit(t, guard)
+		if attrs := logs.attrsOf(slog.LevelInfo, areaForwardingDeclaredMsg); attrs["interface"] != readdressTestInterface || attrs["switch"] != "on" {
+			t.Errorf("Info %q attrs = %v, want interface %s and switch on", areaForwardingDeclaredMsg, attrs, readdressTestInterface)
+		}
+		if n := logs.count(slog.LevelWarn, areaForwardingWithdrawnMsg); n != 0 {
+			t.Errorf("Warn %q logged %d times, want none: nothing was declared before", areaForwardingWithdrawnMsg, n)
+		}
+	})
 }
 
 // Only Linux builds a host firewall guard; macOS, Windows and every other
