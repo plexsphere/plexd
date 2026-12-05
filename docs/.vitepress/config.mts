@@ -106,6 +106,7 @@ export default defineConfig({
               { text: 'Network Policy', link: '/reference/networking/network-policy' },
               { text: 'nftables Firewall', link: '/reference/networking/nftables-firewall' },
               { text: 'Host Firewall Guard', link: '/reference/networking/host-firewall' },
+              { text: 'Uplink Node', link: '/reference/networking/uplink-node' },
               { text: 'pf & WFP Firewall Controllers', link: '/reference/networking/pf-wfp-firewall' },
               { text: 'Secure Access Tunneling', link: '/reference/networking/secure-access-tunneling' },
               { text: 'Mesh DNS', link: '/reference/networking/mesh-dns' },

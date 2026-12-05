@@ -34,6 +34,8 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 22 | `PUT` | `/v1/nodes/{node_id}/policy-status` | Policy status report |
 | 23 | `PUT` | `/v1/nodes/{node_id}/ingress-status` | Ingress status report, with the state of each ingress rule (bridges) |
 | 24 | `PUT` | `/v1/nodes/{node_id}/site-to-site-status` | Site-to-site status report, with the state of each site-to-site tunnel (bridges) |
+| 25 | `PUT` | `/v1/nodes/{node_id}/uplink-status` | Uplink status report (nodes the pull assigns the uplink role) |
+| 26 | `GET` | `/v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}` | Uplink access key (NSK-encrypted octet-stream) |
 
 ## Registration & Identity
 
@@ -1532,6 +1534,71 @@ the pass: it would meet every remaining peer the same way, and the fetches run
 before the reconcile handlers, so a control plane that hangs costs one request
 timeout per pull rather than one per peer.
 
+## Uplink Status
+
+### PUT /v1/nodes/{node_id}/uplink-status {#put-uplink-status}
+
+Reports the state of the node's uplink listener, so the control plane lists only uplink Nodes that serve in its Areas' `uplinks`. See [The Status Report](../networking/uplink-node.md#the-status-report) for when plexd sends it.
+
+**Request body** (`UplinkStatusRequest`, at most 4 KiB) takes one of four shapes:
+
+```json
+{ "state": "running", "listen_port": 8443, "bound_seconds": 30,
+  "fingerprint": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=", "addresses": ["192.168.10.5"] }
+```
+
+```json
+{ "state": "stopped" }
+```
+
+```json
+{ "state": "bind_failed", "listen_port": 8443 }
+```
+
+```json
+{ "state": "not_consented" }
+```
+
+- `state`: required, one of `running`, `stopped`, `bind_failed` and `not_consented` (the constants `UplinkStateRunning`, `UplinkStateStopped`, `UplinkStateBindFailed` and `UplinkStateNotConsented`).
+- `listen_port`: 1..65535. Required for `running` and `bind_failed`, forbidden otherwise.
+- `bound_seconds`: whole seconds since the listener was bound, 0..315360000. Required for `running`, forbidden otherwise. The server anchors it on its own receive time.
+- `fingerprint`: the SHA-256 of the listener key's public key in PKIX DER, 44 characters of padded standard base64. Required for `running`, forbidden otherwise.
+- `addresses`: 1 to 8 distinct addresses a client can dial: not unspecified, loopback, multicast or link-local, without a zone. Required for `running`, forbidden otherwise.
+
+The control plane refuses a body over 4 KiB with `413 uplink_status_body_too_large`, an unknown member, a `null`, a value outside its range or a malformed fingerprint or address with `400 malformed_uplink_status`, and a member the state requires or forbids, an address count outside 1..8, an address a client cannot dial or a repeated one with `400 invalid_uplink_status`. A path id other than the caller is `403 node_id_mismatch`. `ReportUplinkStatus` validates nothing, because plexd builds only these four shapes and clamps `bound_seconds` to 315360000.
+
+**Response** (`200 OK`, `UplinkStatusResponse`):
+
+```json
+{ "accepted_at": "2026-12-05T10:15:30.123Z" }
+```
+
+`IsUplinkStatusNotServed` is true for a `404` whose code is not `uplink_status_node_gone`, and for `501 uplink_status_not_provisioned`: a control plane that does not serve the operation. `404 uplink_status_node_gone` means the node was removed.
+
+## Uplink Access Keys
+
+### GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id} {#get-uplink-access-key}
+
+Returns the secret of the access key `{key_id}` of the uplink Node `{uplink_node_id}`, sealed under the calling node's NSK. An uplink Node fetches the keys its own `serve` member names with its own id as `{uplink_node_id}`. The request has no body.
+
+**Response** (`200 OK`) is `Content-Type: application/octet-stream`: the AES-256-GCM envelope `<12-byte nonce> || <secret ciphertext> || <16-byte GCM tag>`, 60 to 284 bytes (`MinUplinkAccessKeyEnvelopeSize` and `MaxUplinkAccessKeyEnvelopeSize`), for a secret of 32 to 256 bytes. The header `X-Plexsphere-Uplink-Access-Key-Name` names the key, the user-id a client sends with the secret in `Proxy-Authorization: Basic`, and `Cache-Control` is `no-store`. `FetchUplinkAccessKey` returns an error wrapping `ErrUplinkAccessKeyEnvelope` for a body outside those bounds or a missing name header, and no error quotes the body.
+
+plexd opens the envelope under its NSK with this additional authenticated data:
+
+```text
+plexsphere/tenancy/uplink-access-key/v1|<node_id>|<uplink_node_id>|<key_id>
+```
+
+The three ids are lowercase. A plaintext that is not 32 to 256 bytes of 0x21 to 0x7E is refused as an envelope that does not open.
+
+| Status | Code | Meaning |
+|---|---|---|
+| `403` | `node_id_mismatch` | The path id is not the caller |
+| `404` | `uplink_access_key_not_found` | The uplink Node serves no such key to the caller |
+| `503` | `uplink_access_key_unavailable` | The key cannot be delivered now; plexd tries again with the next pull |
+
+`IsUplinkAccessKeyNotServed` is true for a `404` whose code is not `uplink_access_key_not_found`, and for `501 uplink_access_key_not_provisioned`. See [Access Keys](../networking/uplink-node.md#access-keys).
+
 ## Reconciliation & State
 
 ### GET /v1/nodes/{node_id}/state
@@ -1701,6 +1768,15 @@ absence.
   },
   "state_freshness": {
     "max_age_seconds": 86400
+  },
+  "uplink": {
+    "serve": {
+      "listen_port": 8443,
+      "allowed_sources": ["192.168.10.0/24"],
+      "access_keys": [{"id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", "name": "site-a"}],
+      "destinations": [{"host": "releases.example.com", "port": 443}]
+    },
+    "uplinks": []
   }
 }
 ```
@@ -2377,6 +2453,8 @@ the floor raises is logged at Warn as
 and `applied`, and a limit that changes what plexd applies at Info as
 `state freshness limit set` with `max_age`. See
 [State freshness](reconciliation.md#state-freshness).
+
+`uplink` carries the node's uplink role and its Area's serving uplink Nodes, as the "Uplink Nodes" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. `serve` is the role the node is assigned, `null` for none: the TCP `listen_port` of its listener, the `allowed_sources` that may connect (1 to 32 prefixes), the `access_keys` a client presents (at most 8, by `id` and `name`; the secret is fetched with [`GET .../access-keys/{key_id}`](#get-uplink-access-key)), and the `destinations` the listener connects to beside the control plane's own address. `uplinks` lists the Area's serving uplink Nodes, each with its `node_id`, `addresses`, `port`, `priority`, `fingerprint` and `access_key`; plexd decodes the list and does not use it yet. A control plane that predates the role never sends the key, and an absent key or `null` changes nothing: the node keeps the role it holds. A value of another JSON type fails the pull's decode. plexd serves the role only with `uplink.enabled: true`, applies the block on every successful pull with a dispatch handler, compares no drift, and does not store it with the [stored state](reconciliation.md#stored-state). See [Uplink Node](../networking/uplink-node.md).
 
 ## Secrets
 

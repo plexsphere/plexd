@@ -213,7 +213,7 @@ Periodic heartbeat reporting to the control plane.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. |
+| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. On a node the pull assigns the uplink role, it is also the interval of the [uplink status report](../networking/uplink-node.md#the-status-report) (`PUT /v1/nodes/{node_id}/uplink-status`), which plexd sends on every tick and when the state changes. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. |
 
 > `node_id` is set at runtime from the registration identity. It does not appear in the YAML.
 
@@ -730,6 +730,22 @@ Source: `internal/meshdns/config.go`
 
 ---
 
+## uplink
+
+Consent to serve the uplink role the state pull assigns, and the local bounds of that role. See [Uplink Node](../networking/uplink-node.md).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `false` | Consent to serve a role the pull assigns. Without it plexd serves no role and reports `not_consented` when the pull assigns one, with a Warn. With it, a pull that assigns a role makes plexd bind a TLS `CONNECT` listener on the role's port that reaches only the control plane and the role's destinations. |
+| `allowed_sources` | list | `[]` | At most 32 prefixes without host bits. The listener admits only the part of the pull's ranges that lies inside them. Empty applies no local bound. |
+| `access_keys` | list | `[]` | At most 8 keys the listener accepts beside the pull's, each a `name` (the user-id a client sends: not empty, no `:`, not used twice) and a `secret_file`. With `enabled: true`, `plexd up` reads each file once at start and stops when one cannot be read or holds a secret that is not 32 to 256 bytes of 0x21 to 0x7E. No secret is written inline. |
+
+With `enabled: false` the section changes nothing and the secret files are not read. The listener's TLS key is `<data_dir>/uplink-tls.key`, generated at first use with mode 0600. On Linux, plexd up hands the listener's port and effective sources to the [host firewall guard](../networking/host-firewall.md#the-input-port), which opens them under `policy.open_host_firewall`.
+
+Source: `internal/uplink/config.go`
+
+---
+
 ## Complete Annotated Example
 
 ```yaml
@@ -883,6 +899,14 @@ tunnel:
 dns:
   enabled: true              # mesh DNS resolver (Linux, macOS, Windows); false answers no mesh name, forwards nothing and registers nothing
   listen_port: 5354          # UDP and TCP on the node's mesh IP (127.0.0.1 on macOS); Windows defaults to 53 on 127.0.0.1 and registers no other port
+
+# uplink:                    # consent to serve the uplink role the pull assigns
+#   enabled: true
+#   allowed_sources:          # empty = the pull's ranges alone
+#     - 192.168.10.0/24
+#   access_keys:              # keys accepted beside the pull's
+#     - name: site-local
+#       secret_file: /etc/plexd/uplink-site-local.key
 
 # bridge:                    # uncomment for bridge mode
 #   enabled: true

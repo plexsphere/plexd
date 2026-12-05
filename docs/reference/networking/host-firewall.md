@@ -69,9 +69,9 @@ The set is keyed by all four fields, so two kinds that forward between the same 
 
 ## Foreign Chains
 
-A check reads the chains of other tables, never plexd's own. A foreign chain is a base chain on the forward hook in a table of family `ip` or `inet` whose name is not `plexd` and does not start with `plexd-`. That rule, `ownTable`, covers every table plexd writes: `inet plexd`, `ip plexd-nat`, `ip plexd-mesh-nat` and `ip plexd-mss`. ip6 and the other families never see the IPv4 the paths carry, and base chains on other hooks are left out, because no walk from the forward hook reaches them.
+A check reads the chains of other tables, never plexd's own. A foreign chain is a base chain on the forward hook in a table of family `ip` or `inet` whose name is not `plexd` and does not start with `plexd-`. That rule, `ownTable`, covers every table plexd writes: `inet plexd`, `ip plexd-nat`, `ip plexd-mesh-nat` and `ip plexd-mss`. ip6 and the other families never see the IPv4 the paths carry, and base chains on other hooks are left out of the paths' walk, because no walk from the forward hook reaches them. For the [input port](#the-input-port) a check also reads the filter base chains on the input hook of foreign tables of family `ip`, `ip6` and `inet`.
 
-`listForeign` lists them with one `ListChains` and one `GetRules` for each forward base chain and each regular chain of a foreign table. It skips a table without a forward base chain, and orders the tables by family and name and the base chains by name. Each rule carrying a comment that starts with `plexd forward ` is one of plexd's own accepts, and the check keeps it for the [write pass](#where-the-accept-goes).
+`listForeign` lists them with one `ListChains` and one `GetRules` for each forward base chain and each regular chain of a foreign table. It skips a table without a forward base chain, and orders the tables by family and name and the base chains by name. Each rule carrying a comment that starts with `plexd forward `, or `plexd uplink ` for the input port, is one of plexd's own accepts, and the check keeps it for the [write pass](#where-the-accept-goes).
 
 The legacy iptables `filter` table is read beside them, through the kernel, and its `FORWARD` chain evaluated last (see [Legacy iptables](#legacy-iptables)).
 
@@ -93,7 +93,7 @@ A rule matches only when every one of its expressions before its verdict is a co
 | `reject` and the xt target `REJECT` | Drop |
 | The xt targets `LOG` and `NFLOG` | No verdict: the walk goes on |
 
-Anything else makes the rule never match: payload, `ct`, `lookup`, `bitwise`, `range`, `limit`, any other meta key, a meta set, an immediate into a data register, a `cmp` other than `eq` and `neq`, another xt match or target, and a verdict map. A rule whose comment starts with `plexd forward ` is skipped, so plexd's own accept never hides the block it opened.
+Anything else makes the rule never match: payload, `ct`, `lookup`, `bitwise`, `range`, `limit`, any other meta key, a meta set, an immediate into a data register, a `cmp` other than `eq` and `neq`, another xt match or target, and a verdict map. The [input port](#the-input-port)'s walk reads a few payload and `bitwise` forms besides, which never hold for a path. A rule whose comment starts with `plexd forward ` or `plexd uplink ` is skipped, so plexd's own accept never hides the block it opened.
 
 The guard recognizes rules that match on interfaces alone. A rule with addresses, connection tracking, marks or sets never matches, so the walk only enters a chain, accepts or drops through a rule whose conditions certainly hold for the direction. Such a rule makes the guard add a redundant accept, or report a block the operator already handled with a rule the guard cannot read. A drop behind such a condition goes unseen: the guard neither opens nor reports the direction it drops. Operators write their accept with interfaces alone:
 
@@ -172,6 +172,47 @@ The blockers of a direction are ordered nftables chains first, by family, table 
 
 With `policy.enabled: false` the host firewall decides what the node forwards, as before the guard: the guard only detects and reports, with reason `policy_disabled`.
 
+## The Input Port
+
+The [uplink listener](./uplink-node.md) is a listener plexd serves to hosts outside the mesh, and a host firewall's input chain can drop its connections as a forward chain drops a path. The guard holds one input port and opens it the way it opens a path:
+
+```go
+type InputPort struct {
+    Port    uint16
+    Sources []netip.Prefix
+    In      []string
+}
+
+type InputPorts interface {
+    SetInputPort(p *InputPort)
+}
+```
+
+`Port` is the listener's TCP port, `Sources` the prefixes it admits, and `In` the interfaces that carry the addresses it reports. `SetInputPort` stores a copy, each source masked and duplicates dropped, and makes `Run` check with trigger `paths` when it changed. A nil port, or one without a source or an interface, opens nothing and logs nothing, and the next check deletes the accepts of the port it replaced. After `Close` it does nothing. Like `Add`, it never waits on the firewall. On Linux `plexd up` hands the guard to the uplink server as its `InputPorts`; nil stands in for it on macOS and Windows.
+
+A check walks, for each filter base chain on the input hook of a foreign table, each source of the table's families (`ip` IPv4, `ip6` IPv6, `inet` both) and each interface of `In`, a TCP SYN from the source to the port. For that walk the evaluator also reads:
+
+| Expression | Reads as |
+|---|---|
+| `meta l4proto`, then a `cmp` with 1 byte | Holds for TCP |
+| `meta nfproto`, then a `cmp` with 1 byte | Holds for the source's family |
+| A payload load of the transport destination port, then a `cmp` with 2 bytes | The port, compared as a value |
+| A payload load of the IPv4 or the IPv6 source address, a `bitwise` mask or none, then a `cmp` | A prefix: `eq` holds when the walked source lies inside it, `neq` when the two are disjoint. A partial overlap holds neither way, nor does a mask that is not a prefix or an address of the other family |
+
+A path's direction carries no protocol, so these conditions never hold for it, and the paths' results stay as they were. Sets, ranges and `ct` still never match, so `ct state established,related accept` does not pass the SYN.
+
+With both switches on, a source that a chain drops gets one accept at the head of the walk's target, whatever interface the walk took: in an `inet` table `meta nfproto` of the prefix's family first, then `meta l4proto tcp`, the source address under the prefix's mask (no mask for a single address), the transport destination port, `counter` and `accept`, the rule nft writes for `ip saddr <prefix> tcp dport <port> accept`. Its comment is `plexd uplink <port> <prefix>`. The write pass deletes every `plexd uplink ` rule the input port no longer wants, so a changed port or prefix leaves no stale accept. Otherwise the [reasons](#reasons) of a path apply: `policy_disabled`, `opening_disabled`, or `open_failed` for an insert that failed.
+
+Input blocks never enter `Blocked()`, because the heartbeat's `forwarding_blocked` has no kind for them. They are logged:
+
+| Level | Message | Keys | When |
+|---|---|---|---|
+| Info | `host firewall opened for uplink connections` | `port`, `source`, `table`, `chain`, `trigger` | For each inserted accept |
+| Warn | `host firewall drops uplink connections` | `port`, `source`, `in` (the first interface the chain drops), `backend=nftables`, `table`, `chain`, `reason`, `rule`, and `error` for `open_failed` | A source enters the report or its entry changes |
+| Info | `host firewall no longer drops uplink connections` | `port`, `source` | A source leaves the report while the input port still holds it |
+
+`rule` is `nft insert rule <family> <table> <chain> ip saddr <prefix> tcp dport <port> accept`, with `ip6 saddr` for an IPv6 prefix. The legacy iptables `INPUT` chain is not read.
+
 ## Triggers
 
 `Run` checks the firewall until its context ends or `Close` is called. Each check carries a trigger, which `host firewall opened for forwarding` logs:
@@ -183,9 +224,9 @@ With `policy.enabled: false` the host firewall decides what the node forwards, a
 | `nftables_change` | 1 s after the first relevant nftables change event of a burst; later events within that second fold into the same check. Also at once when the event channel closes |
 | `interval` | Every `Config.Interval`, which `plexd up` sets to `heartbeat.interval`, 30 s by default. It also catches changes of the legacy table, which raise no nftables event |
 
-While the set is empty no check runs, except the start check and the one right after the set became empty, which deletes the accepts no path wants any more.
+While the set is empty and no input port is set, no check runs, except the start check and the one right after the set became empty, which deletes the accepts no path wants any more.
 
-`Run` subscribes to nftables change events with `Conn.AddMonitor`, for all actions and objects, and keeps only table, chain and rule events of families `ip` and `inet` whose table is not plexd's own. An event whose object could not be decoded counts, since a check costs little. plexd's own policy applies rewrite `inet plexd` on every pull that changes it, and never trigger a check. The monitor asks for everything and `Run` filters by type, because github.com/google/nftables v0.3.0 tests a message against a narrower filter as `(monitorFlags&1)<<msgType`, so a filter without new tables delivers nothing.
+`Run` subscribes to nftables change events with `Conn.AddMonitor`, for all actions and objects, and keeps only table, chain and rule events of families `ip`, `ip6` and `inet` whose table is not plexd's own. An event whose object could not be decoded counts, since a check costs little. plexd's own policy applies rewrite `inet plexd` on every pull that changes it, and never trigger a check. The monitor asks for everything and `Run` filters by type, because github.com/google/nftables v0.3.0 tests a message against a narrower filter as `(monitorFlags&1)<<msgType`, so a filter without new tables delivers nothing.
 
 A failed subscribe logs `host firewall change watch unavailable` at Warn with `error`, once per run of failures, and is tried again at each interval tick, so the guard then repairs at the interval alone. A closed event channel means the watch ended, after an overflow for instance, and changes may have been missed: it logs `host firewall change watch stopped` at Warn, checks at once with trigger `nftables_change`, and subscribes again at the next tick.
 
@@ -219,7 +260,7 @@ The guard's lines carry `component=hostfw` and are logged on transitions only. `
 | Level | Message | Keys | When |
 |---|---|---|---|
 | Info | `host firewall opened for forwarding` | `path`, `id`, `in`, `out`, `table`, `chain` (where the accept went), `trigger` | For each path an inserted accept opens |
-| Info | `host firewall accept removed` | `in`, `out`, `table`, `chain` | For each plexd accept a check or `Close` deleted |
+| Info | `host firewall accept removed` | `in`, `out`, or `port` and `source` for an accept of the input port, then `table`, `chain` | For each plexd accept a check or `Close` deleted |
 | Warn | `host firewall accept removal failed` | `in`, `out`, `table`, `chain`, `error` | A delete of a check failed; the next check tries again |
 | Warn | `host firewall drops forwarded traffic` | `path`, `id`, `in`, `out`, `backend`, `table`, `chain`, `reason`, `rule`, and `error` for `open_failed` | A direction enters the report or its entry changes: its backend, table, chain or reason |
 | Info | `host firewall no longer drops forwarded traffic` | `path`, `id`, `in`, `out` | A direction leaves the report while its path is still in the set |
@@ -235,7 +276,7 @@ The guard's lines carry `component=hostfw` and are logged on transitions only. `
 level=WARN msg="host firewall drops forwarded traffic" component=hostfw path=area_transit in=plexd0 out=plexd0 backend=nftables table="ip filter" chain=FORWARD reason=opening_disabled rule="nft insert rule ip filter DOCKER-USER iifname \"plexd0\" oifname \"plexd0\" accept"
 ```
 
-`plexd up` logs two lines of its own: `host firewall opening disabled by policy.open_host_firewall` at Info once at start when the switch is off, and `host firewall teardown error` with `error` when `Close` fails at shutdown.
+The [input port](#the-input-port) has three lines of its own. `plexd up` logs two lines of its own: `host firewall opening disabled by policy.open_host_firewall` at Info once at start when the switch is off, and `host firewall teardown error` with `error` when `Close` fails at shutdown.
 
 ## The Heartbeat Report
 
@@ -255,13 +296,13 @@ A control plane that predates [plexsphere/plexsphere#1228](https://github.com/pl
 
 ## Wiring in plexd up
 
-`newHostFirewallGuard` builds the guard on Linux (`up_linux.go`) with `PolicyEnabled` from `policy.enabled`, `Open` from `policy.open_host_firewall` and `Interval` from `heartbeat.interval`, and returns nil on macOS and Windows. `plexd up` holds it as an interface, `hostfw.Paths` with `Run`, `Blocked` and `Close`, behind an indirection variable the tests replace. It builds the guard right before the bridge block, in every mode, and hands it to the bridge manager with `SetForwardPaths` before `Setup`, and to the user access and site-to-site managers as `ForwardPaths`. Every check that declares `area_forwarding`, at start and with each heartbeat, adds `{area_transit, "", <mesh interface>, <mesh interface>}`, the interface `wireguard.interface_name` names; the set ignores a path it holds already, and a withdrawal removes nothing. `Run` starts as a goroutine of its own beside the heartbeat (see [Startup Sequence](../../concepts.md#startup-sequence-plexd-up)).
+`newHostFirewallGuard` builds the guard on Linux (`up_linux.go`) with `PolicyEnabled` from `policy.enabled`, `Open` from `policy.open_host_firewall` and `Interval` from `heartbeat.interval`, and returns nil on macOS and Windows. `plexd up` holds it as an interface, `hostfw.Paths` and `hostfw.InputPorts` with `Run`, `Blocked` and `Close`, behind an indirection variable the tests replace, and hands it to the [uplink server](./uplink-node.md#host-firewall) as its `InputPorts`. It builds the guard right before the bridge block, in every mode, and hands it to the bridge manager with `SetForwardPaths` before `Setup`, and to the user access and site-to-site managers as `ForwardPaths`. Every check that declares `area_forwarding`, at start and with each heartbeat, adds `{area_transit, "", <mesh interface>, <mesh interface>}`, the interface `wireguard.interface_name` names; the set ignores a path it holds already, and a withdrawal removes nothing. `Run` starts as a goroutine of its own beside the heartbeat (see [Startup Sequence](../../concepts.md#startup-sequence-plexd-up)).
 
 ## Shutdown
 
 `Close` makes `Run` return, waits for it, then deletes every plexd accept in one final pass and logs `host firewall accept removed` for each. A failure there is returned as `hostfw: close: <cause>`. After `Close`, `Add` and `Remove` do nothing, and a second `Close` returns nil. `Run` returns the context's error when its context ends, and nil after `Close`. A second `Run`, and a `Run` after `Close`, return nil at once.
 
-`plexd up` calls `Close` after `bridgeMgr.Teardown` and before `enforcer.Teardown`, so the forwarding has stopped and plexd's own forward chain still stands behind each accept until the accept is gone (see [Shutdown Sequence](../../concepts.md#shutdown-sequence)).
+`plexd up` calls `Close` after `bridgeMgr.Teardown` and the uplink server's `Stop`, and before `enforcer.Teardown`, so the forwarding has stopped and plexd's own forward chain still stands behind each accept until the accept is gone (see [Shutdown Sequence](../../concepts.md#shutdown-sequence)).
 
 ## Error Prefixes
 
@@ -276,9 +317,9 @@ A control plane that predates [plexsphere/plexsphere#1228](https://github.com/pl
 
 ## Limits
 
-- The guard recognizes accepts that match on interfaces alone. A rule with addresses, connection tracking, marks or sets is treated as not matching, so the guard adds a redundant accept beside an operator's accept of that kind, or keeps reporting a direction such an accept already passes. A drop of that kind goes unseen: the guard neither opens nor reports the direction it drops.
+- The guard recognizes accepts that match on interfaces alone, and for the input port on protocol, source prefix and destination port too. A rule with addresses, connection tracking, marks or sets is treated as not matching, so the guard adds a redundant accept beside an operator's accept of that kind, or keeps reporting a direction such an accept already passes. A drop of that kind goes unseen: the guard neither opens nor reports the direction it drops.
 - The guard reads only what github.com/google/nftables v0.3.0 lists. When it lists a rule, the library drops every expression its listing has no Go type for (`exprFromName` in `expr/expr.go`) and keeps the others. The listing maps no type to `rt`, `socket`, `tproxy`, `dup` and `byteorder`, which the library can write, and the library has no type at all for the kernel's `osf`, `xfrm` and `tunnel`. A condition on one of them loses the expression that loads its register and keeps its `cmp`, which then compares a register nothing in the rule loaded, so the rule never matches, as one with an address never does: a drop on such a condition goes unseen. Only when an earlier `meta` of the same rule loaded that register does the `cmp` compare that key instead.
-- IPv4 only: the four paths carry IPv4, plexd reads tables of family `ip` and `inet` alone, and its accept in an `inet` table matches `meta nfproto ipv4`.
+- The paths are IPv4 only: they carry IPv4, plexd reads their chains in tables of family `ip` and `inet` alone, and its accept in an `inet` table matches `meta nfproto ipv4`. The input port is read for IPv4 and IPv6 sources, in `ip`, `ip6` and `inet` tables.
 - Linux only. macOS and Windows build no guard.
 - A reload of firewalld or ufw that rewrites the table removes plexd's accept. The change watch adds it back about 1 s after the change, or the next interval check when the watch is down, and the path drops in between.
 - The legacy table is read and reported, never written, and its changes are seen at the interval alone.
@@ -287,10 +328,10 @@ A control plane that predates [plexsphere/plexsphere#1228](https://github.com/pl
 
 ## Downgrade
 
-A clean stop deletes every accept the guard wrote. A plexd that is killed, or that crashes, leaves its accepts in the host firewall, and the next start of a plexd with the guard keeps those a path wants and deletes the others. An older release does not know them, so after a kill followed by an older release the `plexd forward` rules stay, and keep the host firewall open for their directions. Find them with their handles and delete each by handle:
+A clean stop deletes every accept the guard wrote. A plexd that is killed, or that crashes, leaves its accepts in the host firewall, and the next start of a plexd with the guard keeps those a path wants and deletes the others. An older release does not know them, so after a kill followed by an older release the `plexd forward` and `plexd uplink` rules stay, and keep the host firewall open for their directions and the uplink port. Find them with their handles and delete each by handle:
 
 ```bash
-sudo nft -a list ruleset | grep 'plexd forward'           # Each accept and its handle
+sudo nft -a list ruleset | grep 'plexd forward\|plexd uplink'  # Each accept and its handle
 sudo nft -a list chain ip filter DOCKER-USER              # The chain one of them sits in
 sudo nft delete rule ip filter DOCKER-USER handle 4       # Delete it by the handle the listing shows
 ```
@@ -326,11 +367,11 @@ The guard needs `CAP_NET_ADMIN` for nftables and for the legacy getsockopt, and 
 
 ## Tests
 
-The unit tests need no privilege. `eval_test.go` has no build tag and runs on every platform: an empty base chain evaluates to its policy (drop, accept, and accept for no policy); Docker's chain set gives `drop` with target `DOCKER-USER` for `plexd0` to `plexd0`, and `accept` once `DOCKER-USER` holds an interface accept in either encoding; a NUL-free prefix, `neq` and an `iif` index condition; a rule with a `ct`, payload, `lookup`, `limit` or non-comment xt match never matches, and neither does a jump to a missing chain; `reject` and the xt `REJECT` target drop and the xt `LOG` target goes on; `goto` returns past its caller, `return` in a base chain applies the policy, nesting beyond 16 gives `unknown`, and a rule commented `plexd forward` is skipped.
+The unit tests need no privilege. `eval_test.go` has no build tag and runs on every platform: an empty base chain evaluates to its policy (drop, accept, and accept for no policy); Docker's chain set gives `drop` with target `DOCKER-USER` for `plexd0` to `plexd0`, and `accept` once `DOCKER-USER` holds an interface accept in either encoding; a NUL-free prefix, `neq` and an `iif` index condition; a rule with a `ct`, payload, `lookup`, `limit` or non-comment xt match never matches, and neither does a jump to a missing chain; `reject` and the xt `REJECT` target drop and the xt `LOG` target goes on; `goto` returns past its caller, `return` in a base chain applies the policy, nesting beyond 16 gives `unknown`, and a rule commented `plexd forward` is skipped. For the input port it checks `meta l4proto`, the destination port and the source prefix under `eq` and `neq`, with a mask or none and in both families, a partial overlap that holds neither way, a forward direction that none of these conditions holds for, and a rule commented `plexd uplink` that is skipped.
 
-`nftables_linux_test.go` pins the accept of an `ip` and an `inet` table, expression by expression with the comment TLV, and `ownTable`. `legacy_linux_test.go` feeds the reader byte fixtures through its `names` file and `getsockopt` seam: no getsockopt without a `filter` line, Docker's `FORWARD` and `DOCKER-USER` in a blob, an interface accept, a rule with a source mask, a cut blob that wraps `ErrLegacyMalformed`, and an `EPERM` from getsockopt. `guard_linux_test.go` runs the guard against an in-memory ruleset behind its `nftConn` seam, with fakes for the change watch, the legacy table and the interfaces: the reasons and their precedence, one insert across three checks over an unchanged ruleset, the start sweep, `Remove` and `Close`, a failing listing, the sort and the truncation at 1,030 directions, the Warn line's `rule`, the event filter and the 1 s settle, a closed event channel and a failed subscribe.
+`nftables_linux_test.go` pins the accept of an `ip` and an `inet` table, expression by expression with the comment TLV, and `ownTable`, and the input port's accept for both families, its `rule` command, the reading back of its comment and the listing of input base chains. `legacy_linux_test.go` feeds the reader byte fixtures through its `names` file and `getsockopt` seam: no getsockopt without a `filter` line, Docker's `FORWARD` and `DOCKER-USER` in a blob, an interface accept, a rule with a source mask, a cut blob that wraps `ErrLegacyMalformed`, and an `EPERM` from getsockopt. `guard_linux_test.go` runs the guard against an in-memory ruleset behind its `nftConn` seam, with fakes for the change watch, the legacy table and the interfaces: the reasons and their precedence, one insert across three checks over an unchanged ruleset, the start sweep, `Remove` and `Close`, a failing listing, the sort and the truncation at 1,030 directions, the Warn line's `rule`, the event filter and the 1 s settle, a closed event channel and a failed subscribe. For the input port it covers an `inet` input chain, the families of `ip`, `ip6` and `inet` tables, an operator's accept, a changed port and a removed one, a port without sources or interfaces, the three reasons with their Warn lines, `Close`, the start sweep and an accept that a later drop shadows.
 
-`TestGuard_Real` (`guard_real_linux_test.go`) drives the real kernel. It runs only with `PLEXD_TEST_REAL_LINKS=1` and an effective uid of 0, as `TestAreaForwarding_Real` does. It builds network namespaces A, M and B with veth pairs `hfa`-`hfma` and `hfmb`-`hfb` and forwarding on in M, creates foreign tables in M with google/nftables, and runs the guard with `InNetns` pointed at M and the paths `hfma` to `hfmb` and back. A TCP probe from A to B shows whether traffic passes. It covers a foreign `ip filter` FORWARD drop with `DOCKER-USER`, which one check opens at the head of `DOCKER-USER`; the head of `FORWARD` without `DOCKER-USER`; an `inet` table, whose accept starts with `meta nfproto ipv4`; a deleted and recreated table repaired within 3 s under an interval of 1 h; `Open: false`, which reports `opening_disabled` and leaves the probe unanswered; an operator's interface accept, which makes the guard insert and report nothing; `Close`, which leaves no `plexd forward` rule; and a legacy `FORWARD` with policy drop, which reports `legacy_backend` while `iptables-legacy-save` prints the same table before and after, until an `iptables-legacy -I FORWARD -i hfma -o hfmb -j ACCEPT` clears that direction; and a check in a namespace without a legacy `filter` table, whose `ip_tables_names` lists none before and after it, so the legacy read never creates the table. The legacy subtest runs `iptables-legacy` inside M and fails, rather than skips, when the binary is missing under the gate. The links and tables live in the test's own namespaces, never in the host's, which may run a live plexd.
+`TestGuard_Real` (`guard_real_linux_test.go`) drives the real kernel. It runs only with `PLEXD_TEST_REAL_LINKS=1` and an effective uid of 0, as `TestAreaForwarding_Real` does. It builds network namespaces A, M and B with veth pairs `hfa`-`hfma` and `hfmb`-`hfb` and forwarding on in M, creates foreign tables in M with google/nftables, and runs the guard with `InNetns` pointed at M and the paths `hfma` to `hfmb` and back. A TCP probe from A to B shows whether traffic passes. It covers a foreign `ip filter` FORWARD drop with `DOCKER-USER`, which one check opens at the head of `DOCKER-USER`; the head of `FORWARD` without `DOCKER-USER`; an `inet` table, whose accept starts with `meta nfproto ipv4`; a deleted and recreated table repaired within 3 s under an interval of 1 h; `Open: false`, which reports `opening_disabled` and leaves the probe unanswered; an operator's interface accept, which makes the guard insert and report nothing; `Close`, which leaves no `plexd forward` rule; and a legacy `FORWARD` with policy drop, which reports `legacy_backend` while `iptables-legacy-save` prints the same table before and after, until an `iptables-legacy -I FORWARD -i hfma -o hfmb -j ACCEPT` clears that direction; and a check in a namespace without a legacy `filter` table, whose `ip_tables_names` lists none before and after it, so the legacy read never creates the table. Two subtests serve a TCP port in M behind an `inet fw` input chain with policy drop: with `Open` on, `SetInputPort` makes one check insert the accept at the head of that chain and the port answers from A, a recreated table is repaired from its change events, and `Close` leaves the chain empty; with `Open: false` the guard logs the Warn with the `nft insert rule` command and the port stays closed. The legacy subtest runs `iptables-legacy` inside M and fails, rather than skips, when the binary is missing under the gate. The links and tables live in the test's own namespaces, never in the host's, which may run a live plexd.
 
 `TestAreaForwarding_Real` in `./internal/bridge/` has a subtest, `a foreign forward drop is opened`, that adds a foreign `ip filter` FORWARD drop in the forwarding namespace and wants the probe answered only after the guard's check (see [Tests of the Area routes](./wireguard.md#tests-of-the-area-routes)).
 
