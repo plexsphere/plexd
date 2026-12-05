@@ -105,9 +105,10 @@ type HeartbeatRequest struct {
 	BinaryVersion  string         `json:"binary_version"`
 	NATSummary     map[string]any `json:"nat_summary"`
 	// Features are the features the node declares, such as
-	// FeatureMeshReaddress. A nil or empty list leaves the member off, so a
-	// node that declares nothing sends the four members a control plane
-	// predating the member accepts.
+	// FeatureMeshReaddress. A nil or empty list leaves the member off. A
+	// request whose four optional members, Features, ForwardingBlocked,
+	// Platform and ControlPlanePath, are all unset sends the four members
+	// a control plane predating them accepts.
 	Features []string `json:"features,omitempty"`
 	// ForwardingBlocked lists each direction of a path the node forwards
 	// that a forward chain outside plexd drops and plexd did not open, at
@@ -115,6 +116,12 @@ type HeartbeatRequest struct {
 	// nil or empty list leaves the member off, so it only appears while a
 	// path is blocked.
 	ForwardingBlocked []ForwardingBlocked `json:"forwarding_blocked,omitempty"`
+	// Platform is the platform the node runs on. A nil Platform leaves the
+	// member off.
+	Platform *NodePlatform `json:"platform,omitempty"`
+	// ControlPlanePath is the path the node reaches the control plane on.
+	// A nil ControlPlanePath leaves the member off.
+	ControlPlanePath *ControlPlanePath `json:"control_plane_path,omitempty"`
 }
 
 // ForwardingBlocked is one direction of a path the node forwards that a
@@ -179,6 +186,37 @@ const (
 	ForwardingBlockedLegacyBackend = "legacy_backend"
 	// ForwardingBlockedOpenFailed: plexd's insert of its accept failed.
 	ForwardingBlockedOpenFailed = "open_failed"
+)
+
+// NodePlatform is the heartbeat's platform member (the contract's
+// NodePlatform): the GOOS and GOARCH of the running binary, the kernel
+// release and the operating system's name. An empty Kernel or Distribution
+// leaves its key off.
+type NodePlatform struct {
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	Kernel       string `json:"kernel,omitempty"`
+	Distribution string `json:"distribution,omitempty"`
+}
+
+// The most bytes NodePlatform.Kernel and NodePlatform.Distribution hold.
+const (
+	MaxPlatformKernelBytes       = 64
+	MaxPlatformDistributionBytes = 128
+)
+
+// ControlPlanePath is the heartbeat's control_plane_path member: the path
+// the agent reaches the control plane on. It never carries an address.
+type ControlPlanePath struct {
+	Kind         string `json:"kind"`
+	UplinkNodeID string `json:"uplink_node_id,omitempty"`
+}
+
+// The kinds of control-plane path the contract names.
+const (
+	ControlPlanePathDirect = "direct"
+	ControlPlanePathProxy  = "proxy"
+	ControlPlanePathUplink = "uplink"
 )
 
 // MaxForwardingBlocked is the most entries HeartbeatRequest.ForwardingBlocked
