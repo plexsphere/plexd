@@ -23,7 +23,7 @@ Validates that plexd runs correctly as a systemd service by deploying it inside 
 | `plexd-e2e-site` | `plexd-ingress-target:e2e` | `test/e2e/meshpeer/Dockerfile` | The same image; started by phase 18 with `NET_ADMIN`, the remote site of a `wireguard` site-to-site tunnel on a `wg0` of its own at `10.40.0.1/16`, listens on UDP 51940 and on TCP 7201, and runs the probe to the mesh node |
 | `plexd-e2e-area` | `plexd-ingress-target:e2e` | `test/e2e/meshpeer/Dockerfile` | The same image; started by phase 19 with `NET_ADMIN`, the fixture's peer `...a0b1` on a `wg0` of its own at `10.99.0.2`, holds `10.62.0.1`, an address of another Area, and listens on TCP 7301 |
 
-Phases 17, 18 and 19 also run short-lived containers of the same image with `--network container:plexd-e2e-systemd` and `NET_ADMIN`, which share the systemd container's network namespace: the systemd image carries neither `ip` nor `wg` nor `nft`, so they read the kernel state of `plexd0`, of the provider's interface and of the tunnel's interface and its route, and the table `ip plexd-mss`, and phase 19 writes and reads the host firewall table `ip filter` through them. They are removed as they exit.
+Phases 17, 18 and 19 also run short-lived containers of the same image with `--network container:plexd-e2e-systemd` and `NET_ADMIN`, which share the systemd container's network namespace: the systemd image carries neither `ip` nor `wg` nor `nft`, so they read the kernel state of `plexd0`, of the provider's interface and of the tunnel's interface and its route, and the table `ip plexd-mss`, and phase 19 writes and reads the host firewall table `ip filter` through them, and phase 21 the table `inet filter`. Phase 21 also runs one on the suite's network for each curl client of the uplink listener. They are removed as they exit.
 
 The systemd image installs `dbus` and `systemd-resolved` next to `systemd`, `systemd-sysv`, `curl`, `ca-certificates`, `jq`, `openssh-client`, and `sshpass`. Both install enabled, so the container boots with a system bus and its own systemd-resolved, which plexd registers its mesh DNS resolver with. Docker mounts its own `/etc/resolv.conf` (`nameserver 127.0.0.11`) over the one the package would link, so systemd-resolved runs in foreign mode with Docker's DNS as its global server, `nsswitch.conf` keeps `hosts: files dns`, and the mesh DNS phases ask systemd-resolved directly with `resolvectl`. Every `resolvectl` call runs inside the container through `docker exec` and reaches the container's systemd-resolved, never the host's.
 
@@ -43,7 +43,7 @@ Builds the mock-api image, the systemd container image, and cross-compiles the p
 
 ### 4. Network and container startup
 
-Creates a Docker bridge network and starts the mock API and the systemd container on it; phase 16 starts the ingress target and Pebble on the same network, phase 17 the mesh node and the device, phase 18 the site, and phase 19 the area node. The mock API runs with `-addr :8080 -dns-addr :53 -api-tls-addr :8444 -proxy-addr :8445 -proxy-tls-addr :8446 -proxy-target mock-api:8444 -proxy-credentials e2e:proxy-secret`, so it also serves its DNS stub (see [the mock API server](mock-api-server.md)) on UDP and TCP port 53, which step 5b of the mesh DNS phase forwards to, and the control plane API over TLS on port 8444, which phase 21 reaches through the [CONNECT proxies](mock-api-server.md#get-test-proxy) on ports 8445 and 8446 and phase 22 reaches directly. The image runs as uid 65534, and Docker sets `net.ipv4.ip_unprivileged_port_start` to `0` in the container, so the port binds. The systemd container runs with `--privileged`, `--cgroupns=host`, and cgroup volume mounts for full systemd functionality.
+Creates a Docker bridge network and starts the mock API and the systemd container on it; phase 16 starts the ingress target and Pebble on the same network, phase 17 the mesh node and the device, phase 18 the site, and phase 19 the area node. The mock API runs with `-addr :8080 -dns-addr :53 -api-tls-addr :8444 -proxy-addr :8445 -proxy-tls-addr :8446 -proxy-target mock-api:8444 -proxy-credentials e2e:proxy-secret`, so it also serves its DNS stub (see [the mock API server](mock-api-server.md)) on UDP and TCP port 53, which step 5b of the mesh DNS phase forwards to, and the control plane API over TLS on port 8444, which phase 22 reaches through the [CONNECT proxies](mock-api-server.md#get-test-proxy) on ports 8445 and 8446 and phase 23 reaches directly. The image runs as uid 65534, and Docker sets `net.ipv4.ip_unprivileged_port_start` to `0` in the container, so the port binds. The systemd container runs with `--privileged`, `--cgroupns=host`, and cgroup volume mounts for full systemd functionality.
 
 ### 5. Service installation
 
@@ -111,7 +111,7 @@ plexd answers the `dns` block of its state pull on its own mesh IP, `10.99.0.1:5
    4. **No member.** It counts the `dns block carries no forwarding member, keeping the forwarding held` lines, removes the `forwarding` member from the block, and requires the served block to lack it. It reads a `state_count` baseline after the splice, whose own `GET` the count includes, so every pull past the baseline serves the block without the member. It polls `state_count` every 2 seconds for up to 90 seconds until two such pulls have come, and waits 2 more seconds for plexd to handle the second. `resolvectl domain plexd0` must be unchanged, `~.` included, and the journal must hold exactly one more `keeping the forwarding held` line.
    5. **Two empty lists.** It sets both lists empty. `resolvectl domain plexd0` must list exactly step 5's domains, and `resolvectl status plexd0` must show `-DefaultRoute`. After `resolvectl flush-caches`, `plexd-e2e-mockapi.plexd-systemd-e2e` must answer the address step 4 checks without naming `plexd0`, and `host.fwd.e2e.test` must fail. The step leaves the block this way, so step 6 and the phases after it find step 5's registration.
 6. **A paused control plane.** It runs `docker pause plexd-e2e-mockapi` for 20 seconds. After 10 seconds it runs `resolvectl flush-caches` in the container. `db-1.app.e2e.internal` must then answer `10.99.0.2` and `db.e2e.internal` must answer `192.0.2.20`, each on `plexd0` with the line `-- Data from: network`, so the answers came from plexd and not from systemd-resolved's cache. After `docker unpause` it waits 2 seconds, so a request plexd sent into the paused mock and that completes once it runs again is not counted, reads `heartbeat_count` and `state_count`, and polls for up to 60 seconds until both have grown: plexd sent a heartbeat and the pull its `reconcile: true` answer asks for. While the mock is paused, `MOCK_PAUSED` is set, and `fail` and the `EXIT` trap both run `docker unpause` first.
-7. **A moved mesh address.** `POST /test/readdress` moves the node from `10.99.0.1` to `10.99.0.9` under the tag `dns-move`, and then back under the tag `dns-move-back`. Each move must answer `200` with the new `mesh_ip` and the old `previous_mesh_ip` (see [the mock's route](mock-api-server.md#post-test-readdress)), and a `node_state_updated` event whose id carries the tag makes plexd pull now, as in phase 17. For each move the step polls every 2 seconds for up to 60 seconds until three facts hold together: the running process (`plexd[<MainPID>]:`) logged `mesh address changed from state pull` with the move's `previous_mesh_ip` and `mesh_ip`, `resolvectl status plexd0` exits 0 with a `DNS Servers:` line that is exactly `<new address>:5354`, and its `Current Scopes:` line holds the word `DNS`. On the timeout it prints the status output and fails with `[<tag>] 60s after the nudge`, the journal fact, the listed servers and the scopes. It then runs `resolvectl flush-caches`: `node-1.app.e2e.internal` must answer the new address on `plexd0`, because the mock serves the node's own host entry at its current address, and `db-1.app.e2e.internal` must answer `10.99.0.2` on `plexd0`. systemd-resolved keeps a link's addresses without their prefix length, so the link keeps its scope only because plexd ends the replace by announcing the new address (see [Replacing the address on each platform](../networking/wireguard.md#replacing-the-address-on-each-platform)). The check lives in this phase and not in phase 17, whose moves come after phase 15 appended `dns: {enabled: false}` to the config for good: from then on `plexd0` has no DNS server, and `Current Scopes` reads `none` whatever plexd does. The move back leaves the address, the registration `10.99.0.1:5354` and `identity.json` as phases 14 to 21 expect them.
+7. **A moved mesh address.** `POST /test/readdress` moves the node from `10.99.0.1` to `10.99.0.9` under the tag `dns-move`, and then back under the tag `dns-move-back`. Each move must answer `200` with the new `mesh_ip` and the old `previous_mesh_ip` (see [the mock's route](mock-api-server.md#post-test-readdress)), and a `node_state_updated` event whose id carries the tag makes plexd pull now, as in phase 17. For each move the step polls every 2 seconds for up to 60 seconds until three facts hold together: the running process (`plexd[<MainPID>]:`) logged `mesh address changed from state pull` with the move's `previous_mesh_ip` and `mesh_ip`, `resolvectl status plexd0` exits 0 with a `DNS Servers:` line that is exactly `<new address>:5354`, and its `Current Scopes:` line holds the word `DNS`. On the timeout it prints the status output and fails with `[<tag>] 60s after the nudge`, the journal fact, the listed servers and the scopes. It then runs `resolvectl flush-caches`: `node-1.app.e2e.internal` must answer the new address on `plexd0`, because the mock serves the node's own host entry at its current address, and `db-1.app.e2e.internal` must answer `10.99.0.2` on `plexd0`. systemd-resolved keeps a link's addresses without their prefix length, so the link keeps its scope only because plexd ends the replace by announcing the new address (see [Replacing the address on each platform](../networking/wireguard.md#replacing-the-address-on-each-platform)). The check lives in this phase and not in phase 17, whose moves come after phase 15 appended `dns: {enabled: false}` to the config for good: from then on `plexd0` has no DNS server, and `Current Scopes` reads `none` whatever plexd does. The move back leaves the address, the registration `10.99.0.1:5354` and `identity.json` as phases 14 to 22 expect them.
 
 ### 14. Start after a reboot
 
@@ -274,7 +274,35 @@ The phase checks the [stored state](../core/reconciliation.md#stored-state) and 
 6. **No limit.** `rs_freshness` serves `{}`. Within 60 seconds the process must log `state freshness limit removed`, and within 30 seconds the stored state must carry no `max_age_seconds`. The phase pauses the mock again and runs `systemctl restart plexd`. Within 60 seconds the new process must log `stored state restored`, `plexd0` must list the peer, and `wg show plexd0 preshared-keys` must give the peer a key other than `(none)`: the stored edge PSK.
 7. **The fixture again.** `unpause_mock`, and `rs_freshness` serves `null`, which the mock must then serve.
 
-### 21. Control plane through an HTTP proxy
+### 21. Serving as an uplink Node
+
+The phase serves the [uplink role](../networking/uplink-node.md) on the unit's plexd and drives the listener with curl 8.14.1, which enforces a proxy pin, from a fresh container of `plexd-ingress-target:e2e` on the suite's network per run, with `--max-time 20`. It runs after every other phase that runs the unit and before the proxy phase, whose joins must come last. `UL_IP` is the systemd container's address on the network and `UL_NET` the network's subnet. Before the first step the phase configures the pull key `site-e2e`, id `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1`, with a 40-character secret for the node through `POST /test/configure-uplink-keys`. A splice serves the `uplink` block in the live snapshot and nudges plexd with a `node_state_updated` event, through the Areas phase's `area_splice`. The role serves port 8443, the sources `[UL_NET]`, the key `site-e2e` and the destination `plexd-e2e-mockapi:8444`. A report check waits until the mock's `uplink_status_count` has grown past a count taken before and the last `uplink-status` body matches. A restart stops the unit, takes that count 2 seconds later and starts it again, so no report of the old process counts for the new one.
+
+1. **No consent.** The splice serves the role. Within 90 seconds the last report must be `{"state":"not_consented"}` and the journal must hold a new `uplink: the control plane assigns the uplink role, but uplink.enabled is false` with `listen_port=8443`.
+2. **Consent.** The phase writes `/etc/plexd/uplink-local.key` with mode 0600 and a second 40-character secret, fails if the config has an `uplink:` line, appends the block below and restarts. Within 90 seconds the last report must be `running` on 8443 with a 44-character fingerprint, kept as `UL_FP`, and `addresses` must hold `UL_IP` and not the node's mesh IP. `/var/lib/plexd/uplink-tls.key` must have mode 600.
+3. **The pull key.** `curl -sS -p --proxy https://UL_IP:8443 --proxy-insecure --proxy-pinnedpubkey sha256//UL_FP --proxy-user site-e2e:<secret> http://plexd-e2e-mockapi:8080/v1/health` must exit 0 with the body the mock's `/v1/health` gives directly, and within 10 seconds the process must log a new `uplink: tunnel closed` with `destination=plexd-e2e-mockapi:8080` and `key=site-e2e`.
+4. **The local key.** The same with `site-local` and its secret must exit 0.
+5. **Refused credentials.** A wrong secret and no `--proxy-user` must each exit 56, and `-w '%{http_connect}'` must print `407`.
+6. **A wrong pin.** A pin of 44 `A`s must exit 90, and 2 seconds later the journal must hold no new `uplink: tunnel closed`: curl stops before it sends the `CONNECT`.
+7. **A destination outside the role.** `http://plexd-e2e-mockapi:8081/` must exit 56 with `http_connect` `403`.
+8. **A destination of the role.** The phase writes the CA from `GET /test/tls-ca` to a host directory, which each client container mounts at `/ul`. The pinned curl with `--cacert /ul/ca.pem` against `https://plexd-e2e-mockapi:8444/v1/health` must exit 0, so the inner TLS session ran from curl to the mock's listener through the tunnel.
+9. **No source allowed by both.** The splice serves `allowed_sources` `["192.0.2.0/24"]`. Within 90 seconds a client run must exit non-zero while the journal holds a new `uplink: connection refused` with `reason=source`. The splice then serves `[UL_NET]` again, and within 90 seconds a client run must exit 0.
+10. **The host firewall.** `nft list tables` through `bridge_netns` must hold no `table inet filter`. The phase creates `table inet filter { chain input { type filter hook input priority filter; policy drop; ct state established,related accept; iifname "lo" accept; } }`. Within 10 seconds `nft list chain inet filter input` must hold the comment `plexd uplink 8443 UL_NET` exactly once, and the journal must hold a new `host firewall opened for uplink connections` with `port=8443`, `source=UL_NET`, `table="inet filter"` and `chain=input`. A client run must then exit 0. The phase deletes the table.
+11. **The key survives a restart.** After a restart the next report must be `running` with the fingerprint `UL_FP`.
+12. **The role withdrawn.** The splice serves `serve` `null`. Within 90 seconds the last report must be `{"state":"stopped"}`, and a client run must exit 7: nothing listens on port 8443.
+13. **Back to the start.** The phase checks that the config ends with the block it appended, removes those seven lines, and wants the config as it read before step 2. It deletes the local key file, posts `{"keys":[]}`, serves `{"serve":null,"uplinks":[]}` and restarts the unit. 5 seconds later `systemctl is-active plexd` must print `active` with the same `MainPID`. The phase then runs `systemctl reset-failed plexd`. Its three starts and the two restarts of the phase before it can fill the unit's start limit of 5 starts in 60 seconds on a fast runner, and systemd would refuse the proxy phase's first start with `start-limit-hit`.
+
+```yaml
+uplink:
+  enabled: true
+  allowed_sources:
+    - <UL_NET>
+  access_keys:
+    - name: site-local
+      secret_file: /etc/plexd/uplink-local.key
+```
+
+### 22. Control plane through an HTTP proxy
 
 The phase runs plexd through the mock's two [CONNECT proxies](mock-api-server.md#get-test-proxy), a plain one on port 8445 and a TLS one on port 8446. They ask for the credentials `e2e:proxy-secret`, admit a tunnel to `mock-api:8444` alone, and connect it to the mock's TLS listener. The mock's leaf names `mock-api`, and the suite's network does not resolve that name, so only a client that uses a proxy reaches `https://mock-api:8444`. The phase reads the proxies' counters from `GET /test/proxy` and fails on a body that lacks one, and it does the same with the assertion counters it compares.
 
@@ -294,7 +322,7 @@ PLEXD_API_PROXY_CA_FILE=/etc/plexd/mock-ca.pem
 PLEXD_API_PROXY_PASSWORD_FILE=/etc/plexd/proxy-password
 ```
 
-Part two runs `plexd join` seven times outside the unit, with the helper `ca_join` that phase 22 describes, against `https://mock-api:8444` and with `tls_ca_file: /etc/plexd/mock-ca.pem`. A join that must fail has to exit non-zero and leave `registration_count` unchanged. A join that must register has to exit `0`, print `node_id:`, and raise `registration_count` by exactly 1.
+Part two runs `plexd join` seven times outside the unit, with the helper `ca_join` that phase 23 describes, against `https://mock-api:8444` and with `tls_ca_file: /etc/plexd/mock-ca.pem`. A join that must fail has to exit non-zero and leave `registration_count` unchanged. A join that must register has to exit `0`, print `node_id:`, and raise `registration_count` by exactly 1.
 
 1. **`direct`.** Without a proxy, and with `HTTPS_PROXY=http://plexd-e2e-mockapi:8445` in the environment of the `docker exec`, join must fail. Its stderr must contain `lookup mock-api` and `HTTPS_PROXY is set but the control plane client does not read it`, and neither proxy's counters may change.
 2. **`http-base-url`.** With `base_url: http://plexd-e2e-mockapi:8080` and the plain proxy, join must fail with `api: config: proxy_url needs an https base_url`, and neither proxy's counters may change.
@@ -306,7 +334,7 @@ Part two runs `plexd join` seven times outside the unit, with the helper `ca_joi
 
 Part one comes first because a join that registers replaces the public key the mock compares key rotations against, which the unit must not see.
 
-### 22. Custom CA for the control plane
+### 23. Custom CA for the control plane
 
 The phase runs `plexd join` four times as root through `docker exec` in the systemd container, outside the unit, against `https://plexd-e2e-mockapi:8444`, the mock's TLS listener for the control plane API. Its leaf names `mock-api`, `localhost` and `plexd-e2e-mockapi`, the mock's CA signed it, and no trust store of the container holds that CA. Each run works in `/tmp/plexd-ca-join/<case>` with a `config.yaml` of the shape below, whose `api` section each case changes, and its own copy of the bootstrap token of phase 5, because a join that registers removes the token file it read. The phase reads `registration_count` from `GET /test/assertions` before and after each run. It redirects the run's stdout and stderr to two files on the host, with no pipe after the command, so the exit code it records is the one of `plexd join`.
 
@@ -326,13 +354,13 @@ registration:
 3. **Both options.** With the CA file and `tls_insecure_skip_verify: true`, join must exit non-zero and its stderr must contain `tls_ca_file and tls_insecure_skip_verify are mutually exclusive`.
 4. **The CA file.** With the CA file alone, join must exit `0`, its stdout must contain `node_id:`, and `registration_count` must grow by exactly 1.
 
-The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 21 included. Like the joins of phase 21, its registration replaces the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit. Every phase but 21 and 22 reaches the control plane over plain HTTP on port 8080.
+The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 22 included. Like the joins of phase 22, its registration replaces the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit. Every phase but 22 and 23 reaches the control plane over plain HTTP on port 8080.
 
-### 23. Shutdown verification
+### 24. Shutdown verification
 
 Stops the service with `systemctl stop plexd`, verifies `inactive` state and exit code 0, checks `journalctl -u plexd` for absence of crash indicators (`core dumped`, `segfault`, `SIGABRT`, `SIGKILL`), and verifies the shutdown message was logged. The crash check leaves out the lines `plexd.service: Sent signal SIGKILL to main process <pid> (plexd) on client request.` with which systemd records the deliberate kills of step 7 of phase 17 and step 7 of phase 18, and checks every other line. It runs with the opt-out of phase 15, the bridge mode, environment file and ingress opt-out of phase 16, the user access opt-out of phase 17 and the site-to-site opt-out of phase 18 in place, so it stops a bridge that opts out of public ingress, of user access and of site-to-site tunnels.
 
-### 24. Cleanup
+### 25. Cleanup
 
 The `cleanup` function runs on `EXIT` trap (both success and failure). It unpauses the mock API if the mesh DNS phase left it paused, prints diagnostics on failure, then removes the eight containers and the Docker network.
 
@@ -411,7 +439,7 @@ audit_fwd:
     tls_ca_file: /etc/plexd/mock-ca.pem
 ```
 
-The bootstrap token is written to `/etc/plexd/bootstrap-token` (mode 0600) before the service starts, and the mock's CA to `/etc/plexd/mock-ca.pem` (mode 0644) before the config. No environment file exists until phase 16 writes `/etc/plexd/environment` with `SSL_CERT_FILE=/etc/plexd/pebble.minica.pem`, which the unit reads through `EnvironmentFile=-/etc/plexd/environment`. Phase 21 appends its proxy variables to that file for its first part and then restores it.
+The bootstrap token is written to `/etc/plexd/bootstrap-token` (mode 0600) before the service starts, and the mock's CA to `/etc/plexd/mock-ca.pem` (mode 0644) before the config. No environment file exists until phase 16 writes `/etc/plexd/environment` with `SSL_CERT_FILE=/etc/plexd/pebble.minica.pem`, which the unit reads through `EnvironmentFile=-/etc/plexd/environment`. Phase 22 appends its proxy variables to that file for its first part and then restores it.
 
 The config sets no `dns` key, so the mesh DNS resolver runs with its defaults, enabled on port 5354, until phase 15 appends:
 
@@ -427,7 +455,7 @@ policy:
   open_host_firewall: false
 ```
 
-Step 5e of the same phase removes the block again.
+Step 5e of the same phase removes the block again. Step 2 of phase 21 appends the `uplink` block shown there, and step 13 removes it.
 
 ## Configuration Variables
 

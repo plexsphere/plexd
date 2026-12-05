@@ -945,6 +945,58 @@ plexd's epoch floor never refuses one.
 
 **Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `GET`.
 
+### `PUT /v1/nodes/{id}/uplink-status`
+
+Enforces the uplink status report contract (`PutNodeUplinkStatus` and `tenancy.ParseUplinkReport` of the control plane, read at plexsphere `main` on 2026-12-05) in the control plane's order. `handleUplinkStatus` captures the body under `uplink-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/uplink-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct that tells a missing member from one sent as `null`, as the control plane's does.
+
+**Validation order.** The handler returns at the first failure:
+
+1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
+2. **Body size** → `413` `uplink_status_body_too_large` if the body exceeds 4 KiB (4,096 bytes), read through `http.MaxBytesReader`.
+3. **Body decode** → `400` `malformed_uplink_status` for an empty body, a body that is not one JSON object, an unknown member, data after the report, or a member of the wrong JSON type, such as a fractional `listen_port`.
+4. **Members on their own** → `400` `malformed_uplink_status` for a missing or `null` `state` or one other than `running`, `stopped`, `bind_failed` and `not_consented`; any other member sent as `null`; a `listen_port` outside 1 to 65535; a `bound_seconds` outside 0 to 315360000; a `fingerprint` that is not 44 characters of padded standard base64 of 32 bytes; and an `addresses` entry that is not an IP literal.
+5. **Members against the state** → `400` `invalid_uplink_status`: `running` requires `listen_port`, `bound_seconds`, `fingerprint` and `addresses`; `bind_failed` requires `listen_port` and allows nothing else; `stopped` and `not_consented` allow no member. A `running` report's `addresses` must hold 1 to 8 entries, none unspecified, loopback, multicast or link-local (an IPv4-mapped address judged by its IPv4 address), none with a zone, and none twice.
+
+**Request body:**
+
+```json
+{
+  "state": "running",
+  "listen_port": 8443,
+  "bound_seconds": 12,
+  "fingerprint": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+  "addresses": ["192.0.2.10", "2001:db8::10"]
+}
+```
+
+**Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}`. The mock keeps no report: the state fixture serves whatever block `POST /test/configure-state` configured.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`). Every answer carries `Cache-Control: no-store`.
+
+**Counter:** Increments `uplink_status_count` only when every check passes.
+
+**Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`.
+
+### `GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}`
+
+Serves the uplink access keys [`POST /test/configure-uplink-keys`](#post-test-configure-uplink-keys) configured, the way the control plane does: the key's secret sealed under the mock NSK, the `nsk` that registration returns, with the contract's additional authenticated data, as the raw response body. `uplink_access_key_count` increments only on a `200`.
+
+**Answer order.** The handler returns at the first refusal:
+
+1. `403` `node_id_mismatch` if `id` is not the registered node.
+2. `404` `uplink_access_key_not_found` if the pair of `uplink_node_id` and `key_id`, compared lowercase, was not configured.
+3. `503` `uplink_access_key_unavailable` if the entry was configured with `unavailable: true`.
+
+**Response:** `200 OK`, an `application/octet-stream` body of `<12-byte nonce> || <secret + 16-byte GCM tag>`, with a fresh random nonce per response, and the headers `X-Plexsphere-Uplink-Access-Key-Name` (the configured name) and `Cache-Control: no-store`. The envelope is sealed with this additional authenticated data:
+
+```text
+plexsphere/tenancy/uplink-access-key/v1|0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3|<uplink_node_id>|<key_id>
+```
+
+**Counter:** Increments `uplink_access_key_count` only on a `200`.
+
+**Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `GET`.
+
 ### `GET /v1/nodes/{id}/hooks/{name}/versions/{version}`
 
 Serves the published hook versions that
@@ -1053,6 +1105,7 @@ address.
 | `shared_subnets` | `[]`: the fixture has no shared subnet. `GET /v1/nodes/{id}/state` serves a nil list as `[]`, never `null`, as the contract never sends `null` for the block. The Docker suite's phase `12e` splices an entry in its step `(h1)`. See [Shared subnets](../networking/wireguard.md#shared-subnets) |
 | `area` | `null`, what the control plane serves a node in a Domain without Areas, or one that does not declare `area_routes`: the Areas do not shape the node. A block `POST /test/configure-state` stores is served as configured, and a block with a member `api.NodeStateArea` does not know is refused with `400`. The Docker suite's phase `12i` and the systemd suite's Area section splice blocks of their own. See [Area routes](../networking/wireguard.md#area-routes) |
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
+| `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 21 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
 
 The `dns` block names the node at its current mesh address, the one
 `POST /v1/register` assigns it and `mesh_ip` carries, and each peer at the mesh
@@ -1318,7 +1371,8 @@ answers `applied`.
   "failure_detection": {"detect_after_seconds": 15},
   "shared_subnets": [],
   "area": null,
-  "state_freshness": null
+  "state_freshness": null,
+  "uplink": {"serve": null, "uplinks": []}
 }
 ```
 
@@ -2126,6 +2180,40 @@ configured, which is what the `hooks` block names, so a test splices it in:
 
 **Error:** Returns `400` with an `error` for a body that is not valid JSON, an unknown field, a negative `fail_next`, or an entry with a name off the grammar, a version below 1, a pair configured before it, a `script_base64` that is not standard base64, or an unknown `tamper`, the last five naming the entry as `versions[<i>]`. A `400` changes nothing. Returns `405` if the HTTP method is not `POST`.
 
+### `POST /test/configure-uplink-keys`
+
+Replaces the set of uplink access keys that
+[`GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}`](#get-v1-nodes-id-uplinks-uplink-node-id-access-keys-key-id)
+serves.
+
+**Request body:** strict-decoded: an unknown field anywhere is a `400`.
+
+```json
+{
+  "keys": [
+    {
+      "uplink_node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3",
+      "key_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+      "name": "site-e2e",
+      "secret": "<32 to 256 bytes of 0x21 to 0x7E>",
+      "unavailable": false
+    }
+  ]
+}
+```
+
+**Response:** `204 No Content`.
+
+**Behavior:**
+
+- One POST replaces the whole set, so `{"keys":[]}` serves none.
+- `uplink_node_id` and `key_id` must be lowercase UUIDs, and a pair may be configured once per call.
+- `name` must not be empty and must hold no `:`.
+- `secret` must be 32 to 256 bytes of 0x21 to 0x7E, the bounds of the control plane's keys, unless `unavailable` is true: such an entry answers `503` and its secret is never served.
+- Request body is captured and retrievable via `GET /test/last-request/configure_uplink_keys`.
+
+**Error:** Returns `400` with an `error` for a body that is not valid JSON, an unknown field, or an entry that breaks a rule above, naming it as `keys[<i>]`. A `400` changes nothing. Returns `405` if the HTTP method is not `POST`.
+
 ### `POST /test/configure-events`
 
 Flips the event stream between `streaming` (the default) and `descoped`. Descoping
@@ -2443,6 +2531,8 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `user_access_status_count` | `PUT /v1/nodes/{id}/user-access-status` (accepted reports only, `200`) |
 | `site_to_site_status_count` | `PUT /v1/nodes/{id}/site-to-site-status` (accepted reports only, `200`) |
 | `edge_psk_count` | `GET /v1/nodes/{id}/peers/{peer_node_id}/psk` (served `200` envelopes only) |
+| `uplink_status_count` | `PUT /v1/nodes/{id}/uplink-status` (accepted reports only, `200`) |
+| `uplink_access_key_count` | `GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}` (served `200` envelopes only) |
 | `hook_fetch_count` | `GET /v1/nodes/{id}/hooks/{name}/versions/{version}` (served `200` versions only) |
 | `inject_event_count` | `POST /test/inject-event` |
 | `events_request_count` | `GET /v1/nodes/{id}/events` (every request, including descoped `501` and `400`) |

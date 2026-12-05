@@ -213,7 +213,7 @@ control plane on. It never carries an address. `ControlPlane.Path()` returns it
 
 The desired-state envelope. Every block key is **always present on the wire**: a
 `null` value means "block not populated", never "field absent", so the differ
-distinguishes a nil pointer from a populated block. None of the seventeen fields
+distinguishes a nil pointer from a populated block. None of the eighteen fields
 carry `omitempty`.
 
 | Field          | Type                   | JSON Tag         | Description                                              |
@@ -235,8 +235,9 @@ carry `omitempty`.
 | `SharedSubnets` | `[]NodeStateSharedSubnet` | `"shared_subnets"` | Per shared site subnet of the node's Project, the bridges it may be routed through, the carrier first; the control plane sends `[]` when there is none, never `null`. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) and `[]` both mean no shared subnet. Typed, as `Peers` is, so a value of another JSON type fails the pull's decode; the WireGuard manager validates the entries (see `NodeStateSharedSubnet` below) |
 | `Area` | `*NodeStateArea` | `"area"` | The node's Area and its routes to the other Areas, sent only to a node whose latest heartbeat declared `area_routes`. A `nil` value (the wire's `null`, or a pull from a control plane that predates Areas and omits it) means the Areas do not shape the node: it holds no Area route and forwards nothing between peers. Unlike `Hooks` and `SigningKey`, `null` is a state here, not "keep what you hold". Typed, as `Peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds (see `NodeStateArea` below) |
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
+| `Uplink` | `*NodeStateUplink` | `"uplink"` | The node's uplink role and its Area's serving uplink Nodes. A `nil` value (the wire's `null`, or a pull from a control plane that predates the role and omits it) keeps the role the node holds. Typed, as `Area` is, so a value of another JSON type fails the pull's decode (see `NodeStateUplink` below) |
 
-Nine members are consumed on the dispatch seam rather than by the differ.
+Ten members are consumed on the dispatch seam rather than by the differ.
 `mesh_ip` is not desired state the differ converges on: the mesh address
 dispatch handler applies it to the mesh interface and its holders on every
 successful pull, and persists it into `identity.json` (see
@@ -258,6 +259,8 @@ pull (see `NodeStateDNS` below).
 `failure_detection` is never diffed either: the WireGuard manager's
 `FailureDetectionDispatchHandler` decodes it on every successful pull and hands
 the time to the manager (see `NodeStateFailureDetection` below).
+`uplink` is never diffed either: the uplink `DispatchHandler` applies the role
+on every successful pull (see `NodeStateUplink` below).
 `peers` goes to both: the differ drives the WireGuard reconcile handler
 from it, and the edge PSK store reads it on the dispatch seam.
 `policy` goes to both as well: the differ reports a new fingerprint as policy
@@ -925,6 +928,61 @@ with a Warn.
 | Constant          | Value | Description                                          |
 |-------------------|-------|------------------------------------------------------|
 | `MaxAreaRouteVia` | `8`   | The most via entries of one route a node keeps, counted after the drops |
+
+**NodeStateUplink**
+
+The `uplink` block of the state pull, as the "Uplink Nodes" section of
+plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in
+plexsphere/plexsphere) describes it. A nil block keeps the role the node holds.
+The differ does not compare it, and the [stored state](reconciliation.md#stored-state)
+does not keep it: a restarted node serves nothing until its first pull. See
+[Uplink Node](../networking/uplink-node.md).
+
+| Field     | Type                     | JSON Tag    | Description                                         |
+|-----------|--------------------------|-------------|-----------------------------------------------------|
+| `Serve`   | `*NodeStateUplinkServe`  | `"serve"`   | The uplink role the node is assigned. `nil`, the wire's `null`, means none: plexd stops its listener and reports `stopped` |
+| `Uplinks` | `[]NodeStateUplinkEntry` | `"uplinks"` | The serving uplink Nodes of the node's Area, in the order a node tries them. plexd decodes the list and does not use it yet |
+
+**NodeStateUplinkServe**
+
+The uplink role a node serves. `uplink.ValidateServe` checks the bounds below
+before the role is applied; a block it refuses keeps the role the node holds
+and is logged at Warn.
+
+| Field            | Type                   | JSON Tag            | Description                                         |
+|------------------|------------------------|---------------------|-----------------------------------------------------|
+| `ListenPort`     | `int`                  | `"listen_port"`     | The listener's TCP port, 1 to 65535 |
+| `AllowedSources` | `[]string`             | `"allowed_sources"` | 1 to 32 prefixes without host bits that may connect. plexd intersects them with `uplink.allowed_sources` |
+| `AccessKeys`     | `[]UplinkAccessKeyRef` | `"access_keys"`     | At most 8 keys a client may present. An empty list, with no local key either, admits a client without credentials |
+| `Destinations`   | `[]UplinkDestination`  | `"destinations"`    | Destinations the listener connects to beside the host and port of the node's own `api.base_url` |
+
+**UplinkAccessKeyRef**
+
+| Field  | Type     | JSON Tag | Description                                         |
+|--------|----------|----------|-----------------------------------------------------|
+| `ID`   | `string` | `"id"`   | The key's lowercase UUID, which the node fetches the secret by with `FetchUplinkAccessKey` |
+| `Name` | `string` | `"name"` | The user-id a client sends with the secret in `Proxy-Authorization: Basic`; not empty and without a `:` |
+
+**UplinkDestination**
+
+| Field  | Type     | JSON Tag | Description                                         |
+|--------|----------|----------|-----------------------------------------------------|
+| `Host` | `string` | `"host"` | A DNS host name or an IP literal, compared without case |
+| `Port` | `int`    | `"port"` | A TCP port, 1 to 65535 |
+
+**NodeStateUplinkEntry**
+
+One serving uplink Node of the node's Area, for the client side, which plexd
+does not implement yet.
+
+| Field         | Type                  | JSON Tag        | Description                                         |
+|---------------|-----------------------|-----------------|-----------------------------------------------------|
+| `NodeID`      | `string`              | `"node_id"`     | The uplink Node's id |
+| `Addresses`   | `[]string`            | `"addresses"`   | The addresses to dial, in order |
+| `Port`        | `int`                 | `"port"`        | The listener's TCP port |
+| `Priority`    | `int`                 | `"priority"`    | Lower first |
+| `Fingerprint` | `string`              | `"fingerprint"` | The SHA-256 of the listener key's public key, padded standard base64 |
+| `AccessKey`   | `*UplinkAccessKeyRef` | `"access_key"`  | The key to present, `nil` when the role holds none |
 
 ### Supporting types
 
@@ -1607,6 +1665,69 @@ receive time, so plexd builds a fresh request for every attempt.
 | `RelayStateBindFailed`       | `"bind_failed"`   | The relay socket could not be bound on `ListenPort`  |
 | `RelayStateNotConsented`     | `"not_consented"` | The pull enables a relay that `bridge.relay_enabled` does not consent to |
 | `MaxRelayStatusBoundSeconds` | `315360000`       | The contract's ceiling on `bound_seconds`, 3650 days |
+
+## Uplink Status
+
+### `PUT /v1/nodes/{node_id}/uplink-status`
+
+The state of the node's uplink listener. See
+[Control Plane API Endpoints](api-endpoints.md#put-uplink-status) for the wire
+examples and error taxonomy, and
+[The Status Report](../networking/uplink-node.md#the-status-report) for when
+plexd sends it.
+
+**UplinkStatusRequest**
+
+| Field          | Type       | JSON Tag                    | Description                                    |
+|----------------|------------|-----------------------------|------------------------------------------------|
+| `State`        | `string`   | `"state"`                   | One of the `UplinkState*` constants            |
+| `ListenPort`   | `int`      | `"listen_port,omitempty"`   | The listener's TCP port, 1..65535; set for `running` and `bind_failed`, left 0 and so omitted otherwise |
+| `BoundSeconds` | `*int64`   | `"bound_seconds,omitempty"` | Whole seconds since the listener was bound, 0 to `MaxRelayStatusBoundSeconds`; set for `running`. A pointer for the reason `RelayStatusRequest.BoundSeconds` is one |
+| `Fingerprint`  | `string`   | `"fingerprint,omitempty"`   | SHA-256 of the listener key's public key in PKIX DER, 44 characters of padded standard base64; set for `running` |
+| `Addresses`    | `[]string` | `"addresses,omitempty"`     | The 1 to 8 IP addresses the listener is reachable on; set for `running` |
+
+`ReportUplinkStatus` checks none of the rules and sends the request as passed.
+The server anchors `BoundSeconds` on its receive time, so plexd builds a fresh
+request for every attempt.
+
+**UplinkStatusResponse** (`200 OK`)
+
+| Field        | Type        | JSON Tag        | Description                                    |
+|--------------|-------------|-----------------|------------------------------------------------|
+| `AcceptedAt` | `time.Time` | `"accepted_at"` | Server receive time `BoundSeconds` was anchored on |
+
+**Constants**
+
+| Constant                  | Value             | Description                                          |
+|---------------------------|-------------------|------------------------------------------------------|
+| `UplinkStateRunning`      | `"running"`       | The listener is bound on `ListenPort` and serves     |
+| `UplinkStateStopped`      | `"stopped"`       | The listener does not run: the pull names no role, the TLS key is unusable, or plexd shuts down |
+| `UplinkStateBindFailed`   | `"bind_failed"`   | The listener could not be bound on `ListenPort`      |
+| `UplinkStateNotConsented` | `"not_consented"` | The pull names a role that `uplink.enabled: false` does not consent to |
+
+## Uplink Access Key
+
+### `GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}`
+
+**UplinkAccessKeyEnvelope**
+
+The secret of an uplink access key, sealed under the calling node's NSK with
+AES-256-GCM. Like `EdgePSKEnvelope` it carries no JSON tags. `Data` is key
+material and is never logged. See
+[Control Plane API Endpoints](api-endpoints.md#get-uplink-access-key) for the
+additional authenticated data.
+
+| Field  | Type     | Source                                       | Description                                          |
+|--------|----------|----------------------------------------------|------------------------------------------------------|
+| `Data` | `[]byte` | Response body (`application/octet-stream`)   | `<12-byte nonce> \|\| <secret + 16-byte GCM tag>`, `MinUplinkAccessKeyEnvelopeSize` to `MaxUplinkAccessKeyEnvelopeSize` bytes |
+| `Name` | `string` | `X-Plexsphere-Uplink-Access-Key-Name` header | The key's name; required |
+
+**Constants**
+
+| Constant                         | Value | Description                                    |
+|----------------------------------|-------|------------------------------------------------|
+| `MinUplinkAccessKeyEnvelopeSize` | `60`  | 12-byte nonce, 32-byte secret, 16-byte GCM tag  |
+| `MaxUplinkAccessKeyEnvelopeSize` | `284` | 12-byte nonce, 256-byte secret, 16-byte GCM tag |
 
 ## Ingress Status
 
