@@ -41,6 +41,8 @@ type HeartbeatRequest struct {
     NATSummary        map[string]any      `json:"nat_summary"`
     Features          []string            `json:"features,omitempty"`
     ForwardingBlocked []ForwardingBlocked `json:"forwarding_blocked,omitempty"`
+    Platform          *NodePlatform       `json:"platform,omitempty"`
+    ControlPlanePath  *ControlPlanePath   `json:"control_plane_path,omitempty"`
 }
 
 type ForwardingBlocked struct {
@@ -60,6 +62,24 @@ const (
     FeatureAreaRoutes     = "area_routes"
     FeatureAreaForwarding = "area_forwarding"
 )
+
+type NodePlatform struct {
+    OS           string `json:"os"`
+    Arch         string `json:"arch"`
+    Kernel       string `json:"kernel,omitempty"`
+    Distribution string `json:"distribution,omitempty"`
+}
+
+type ControlPlanePath struct {
+    Kind         string `json:"kind"`
+    UplinkNodeID string `json:"uplink_node_id,omitempty"`
+}
+
+const (
+    ControlPlanePathDirect = "direct"
+    ControlPlanePathProxy  = "proxy"
+    ControlPlanePathUplink = "uplink"
+)
 ```
 
 `NATSummary` is always a non-nil map so it marshals as a JSON object: `{}`
@@ -67,8 +87,8 @@ before NAT discovery has a result, otherwise `{"endpoint", "nat_type"}`. A
 `null` value is rejected by the control plane.
 
 `Features` lists the features the node declares. A nil or empty list leaves the
-member off, so a node that declares nothing sends the four members a control
-plane that predates `features` accepts. `plexd up` computes the list once per
+member off, so a node that declares nothing sends no `features` member.
+`plexd up` computes the list once per
 run, after WireGuard setup, and its builder, `buildHeartbeatRequest`, sends it
 on every heartbeat. The list holds, in this order:
 
@@ -122,6 +142,80 @@ The entries are sorted by `path`, `id`, `in` and `out`, and there are at most
 [The Heartbeat Report](../networking/host-firewall.md#the-heartbeat-report) for
 the members and their values.
 
+`Platform` and `ControlPlanePath` are pointers, and `buildHeartbeatRequest`
+sets both on every heartbeat, so every heartbeat `plexd up` sends carries the
+`platform` and `control_plane_path` members, whatever the node declares. The
+control plane shows both on the Node read, in plexctl and in the Console.
+
+`Platform` is the platform the node runs on. `plexd up` reads it once per run
+with `hostinfo.Read`, after the binary checksum and before step 8 creates the
+heartbeat service: the kernel release and the distribution change only with a
+reboot or an upgrade, and either one restarts plexd. `OS` and `Arch` are
+`runtime.GOOS` and `runtime.GOARCH` of the running binary. The other two come
+from these sources:
+
+| OS | `Kernel` | `Distribution` |
+|----|----------|----------------|
+| Linux | The release `uname` gives, as `uname -r` prints it (`6.8.0-147-generic`) | The `PRETTY_NAME` of `/etc/os-release`, read up to 64 KiB and unquoted by the rules of os-release(5). A missing file means no distribution, and `/usr/lib/os-release` is not read |
+| macOS | Darwin's release from `uname` (`25.1.0`) | `macOS` and the version `sysctl kern.osproductversion` gives (`macOS 26.1`) |
+| Windows | `major.minor.build` from `RtlGetVersion` (`10.0.26100`) | `ProductName` and `DisplayVersion` of `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, joined by a space (`Windows Server 2025 Datacenter 24H2`). Windows 11 keeps `Windows 10` in `ProductName`, so a product that starts with `Windows 10` becomes `Windows 11` from build 22000 on |
+
+A containerized plexd reads its own image's `/etc/os-release`. plexd's images
+are `gcr.io/distroless/static-debian12`, whose `PRETTY_NAME` is `Distroless`,
+so a Kubernetes or Docker node reports the distribution `Distroless` beside the
+host's kernel release. plexd adds no hostPath mount, RBAC rule or API-server
+call for it. The contract names the `PRETTY_NAME` of `/etc/os-release` as the
+distribution.
+[plexsphere/plexsphere#1284](https://github.com/plexsphere/plexsphere/issues/1284)
+brings its text in line for macOS and Windows, and the control plane accepts
+their values unchanged.
+
+The control plane refuses the whole heartbeat with `400 invalid_platform` when
+`platform` breaks one of the rules of
+[Platform and control-plane path](https://github.com/plexsphere/plexsphere/blob/main/docs/reference/api/plexd-agent-contract.md#platform-and-control-plane-path),
+and the node then reads `stale`. `os` and `arch` must match
+`^[a-z0-9][a-z0-9_]{0,31}$`, which every `GOOS` and `GOARCH` of a plexd build
+does. `kernel` holds 1 to 64 bytes and `distribution` 1 to 128 bytes, each
+valid UTF-8 with no rune below U+0020 and no U+007F; U+0080 to U+009F are
+allowed, and an empty string means absent. `hostinfo.Read` holds each value to
+these rules before it returns it, so a source that fails or gives a value the
+control plane refuses costs the node that key, never its heartbeat. A kernel
+release that breaks them is left off and never cut, since a cut release would
+name another one. A distribution that is not UTF-8 or holds a control
+character is left off, and one longer than `api.MaxPlatformDistributionBytes`
+(128) bytes is cut at the last whole UTF-8 character within 128 bytes.
+`hostinfo.Read` logs what it leaves off, never the refused value, and its lines
+carry `component=hostinfo`:
+
+| Level | Message | When |
+|-------|---------|------|
+| Warn  | `node platform: kernel release not read` | The kernel release cannot be read; carries `error` |
+| Warn  | `node platform: kernel release left off, it is not 1 to 64 bytes of UTF-8 without control characters` | The kernel release is longer than `api.MaxPlatformKernelBytes` (64) bytes, is not UTF-8 or holds a control character; carries `bytes`, its length |
+| Debug | `node platform: no distribution` | No `/etc/os-release` or no `kern.osproductversion`, a registry that names no product, or an empty value |
+| Warn  | `node platform: distribution not read` | Any other read error of the distribution; carries `error` |
+| Warn  | `node platform: distribution left off, it is not UTF-8 without control characters` | The distribution is not UTF-8 or holds a control character; carries `bytes`, its length |
+| Debug | `node platform: distribution cut` | The distribution was longer than 128 bytes and was cut at the last whole UTF-8 character within them; carries `bytes`, its length before the cut |
+
+After the read, `plexd up` logs once at Info
+`heartbeat reports the node platform and control-plane path` with `os`, `arch`,
+`kernel`, `distribution` and `control_plane_path`, the path's kind. This line
+carries no `component` key.
+
+`ControlPlanePath` is the path the node reaches the control plane on. The
+request builder reads it from the client for every heartbeat with
+`client.Path()`, which costs one field read. `ControlPlane.Path()` returns
+`{"kind":"proxy"}` when the client was built with a `ProxyURL` (`api.proxy_url`,
+`--api-proxy` or `PLEXD_API_PROXY`), since every connection then goes through
+the proxy, and `{"kind":"direct"}` otherwise (see
+[HTTP Proxy](control-plane-client.md#http-proxy)). It never names the proxy, so
+no URL, host or credentials reach the heartbeat. plexd sends no `uplink` kind
+and no `uplink_node_id` yet:
+[#263](https://github.com/plexsphere/plexd/issues/263) adds them by changing
+what `Path` returns. The control plane refuses a `kind` that does not match
+`^[a-z][a-z0-9_]{0,31}$`, an `uplink_node_id` on another kind than `uplink`,
+and for `uplink` an `uplink_node_id` that is missing, is not a UUID of 36
+characters or is the Node's own id, with `400 invalid_control_plane_path`.
+
 ## Response Handling
 
 The control plane returns a `HeartbeatResponse` with directive flags:
@@ -155,9 +249,9 @@ A refusal below `CredentialRefusedThreshold` (3) logs a Warn with the count. Thr
 
 When the heartbeat is rejected with the `clock_skew` problem code — the control plane found `client_now` more than 60s from its own time — the service logs at **error** level, instructing the operator to synchronize the system clock via NTP. There is no extra retry; the next attempt is the next 30s tick, or the next probe while parked.
 
-### A Control Plane That Predates features or forwarding_blocked
+### A Control Plane That Predates a Heartbeat Member
 
-A control plane that predates the `features` member, or the `forwarding_blocked` member, decodes the heartbeat with unknown members refused, and answers `400 malformed_heartbeat_request` for every heartbeat that carries it. When a heartbeat that carried `Features` or `ForwardingBlocked` is rejected with that code, the service logs `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` at **error** level, with `error`. The next heartbeat is sent unchanged, both members included: there is no fallback that leaves a member off (see [Upgrade order](#upgrade-order)). The same code for a heartbeat that carries neither member is logged as any other failed send.
+A control plane that predates the `features`, `forwarding_blocked`, `platform` or `control_plane_path` member decodes the heartbeat with unknown members refused, and answers `400 malformed_heartbeat_request` for every heartbeat that carries it. When a heartbeat that carried `Features`, `ForwardingBlocked`, `Platform` or `ControlPlanePath` is rejected with that code, the service logs `agent: heartbeat: rejected as malformed, a control plane that predates the features, forwarding_blocked, platform or control_plane_path member refuses it; upgrade the control plane` at **error** level, with `error`. The next heartbeat is sent unchanged, every member included: there is no fallback that leaves a member off (see [Upgrade order](#upgrade-order)). `plexd up` sends `platform` and `control_plane_path` on every heartbeat, so against a control plane without [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) every heartbeat of a release after v0.44.0 logs this line, whatever the node declares. The same code for a heartbeat that carries none of the four members is logged as any other failed send.
 
 ### Other Errors
 
@@ -221,7 +315,7 @@ Every heartbeat line carries `component=heartbeat`.
 | Debug | `agent: heartbeat: probe refused` | A probe is refused while parked; carries `error` and `next_probe` |
 | Info  | `agent: heartbeat: node credential accepted again, control-plane calls resumed` | A probe is accepted and the service unparks |
 | Error | `agent: heartbeat: rejected for clock skew, synchronize the system clock via NTP` | `400 clock_skew`; carries `error` |
-| Error | `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` | `400 malformed_heartbeat_request` for a heartbeat that carried `features` or `forwarding_blocked`; carries `error` |
+| Error | `agent: heartbeat: rejected as malformed, a control plane that predates the features, forwarding_blocked, platform or control_plane_path member refuses it; upgrade the control plane` | `400 malformed_heartbeat_request` for a heartbeat that carried `features`, `forwarding_blocked`, `platform` or `control_plane_path`; carries `error` |
 | Error | `agent: heartbeat: send failed` | Any other failed send but a `401`; carries `error` |
 
 ## Callbacks
@@ -299,9 +393,11 @@ A pair measures each other only when both nodes run a plexd with the probe. A pe
 
 No plexd release through v0.38.0 sends `shared_subnets` either, and a control plane that predates the member refuses a report that carries it with `400 malformed_handshake_report`, as an unknown member, and records nothing of that report. The reporter has no fallback for it either, as it has none for `rtt_microseconds`, and needs none: it sends the member only for a subnet a pull named in `shared_subnets`, which such a control plane never does. During a rolling deploy of a control plane that gains the member, a report with the member can reach a replica that refuses it. The reporter logs `agent: handshake report: send failed` for that tick, and the next tick builds a fresh report. A node on v0.38.0 or older beside upgraded nodes reports no `shared_subnets` and routes each shared subnet through its carrier.
 
-The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates features or forwarding_blocked](#a-control-plane-that-predates-features-or-forwarding-blocked)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member and is not affected. A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
+The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates a Heartbeat Member](#a-control-plane-that-predates-a-heartbeat-member)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member, so with a release through v0.44.0 it is not affected; a later release is refused for its `platform` and `control_plane_path` members (see below). A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
 
 No plexd release through v0.43.0 sends the heartbeat's `forwarding_blocked` member, and the same rule holds for it. A control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`, and the service logs the same Error line. The member is `omitempty`, so only a Linux node whose host firewall drops a path it forwards, and which plexd did not open, sends it: a node that declares `area_forwarding` or runs a bridge, on a host whose firewall plexd may not or cannot open, such as one with `policy.open_host_firewall: false`, `policy.enabled: false` or a legacy iptables table that drops the path (see [Host Firewall Guard](../networking/host-firewall.md)). There is no fallback for it either. Upgrade the control plane first.
+
+No plexd release through v0.44.0 sends the heartbeat's `platform` or `control_plane_path` member, and the same rule holds for both. Unlike `features` and `forwarding_blocked`, they are not left off for any node: every heartbeat of a release after v0.44.0 carries both (see [Request Payload](#request-payload)). A control plane without [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) therefore refuses every heartbeat of every node of such a release with `400 malformed_heartbeat_request`, whatever the node declares, so a node that declares nothing or has nothing blocked is refused too. The service logs the same Error line on every heartbeat and has no fallback for these members either. Upgrade the control plane first.
 
 ### Logging
 
@@ -327,6 +423,7 @@ In `plexd up`, the heartbeat service is wired as follows:
 HeartbeatService
 ├── client: ControlPlane (sends heartbeat RPCs)
 ├── reconcileTrigger: Reconciler (triggers state reconciliation)
+├── buildRequest: buildHeartbeatRequest (the platform from hostinfo.Read, read once per run; the path from client.Path(), read for every heartbeat)
 ├── onCredentialRefused: credentialRefusedPublisher (marks the shared client refused, then the node-API cache and the health listener; set at step 12, once the node API server exists)
 └── onRotateKeys: starts a mesh key rotation (rotator.Rotate) in its own goroutine; the Domain signing key arrives with the state pull's signing_key block instead
 ```

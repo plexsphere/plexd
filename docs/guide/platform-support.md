@@ -22,6 +22,7 @@ The tables below say what each operating system does, feature by feature. Every 
 | `plexd logs` | `journalctl -u plexd` | tails the log file, 100 lines | `Get-WinEvent` through PowerShell; `--follow` is refused | [plexd logs](../reference/core/cli.md) |
 | `service.upgrade` | yes | yes | yes; the running image is renamed to `plexd.exe.old` first | [Remote actions](../reference/actions/remote-actions-hooks.md) |
 | Kubernetes DaemonSet, cloud-init, OpenWRT | yes | no | no | [Kubernetes](../reference/deployment/kubernetes-deployment.md), [cloud-init](../reference/deployment/cloud-init-deployment.md) |
+| Platform on the heartbeat | the kernel release `uname -r` prints, and the `PRETTY_NAME` of `/etc/os-release` as the distribution, or none without that file; in a container plexd reads its own image's file, so a Kubernetes or Docker node reports `Distroless` beside the host's kernel release | Darwin's release from `uname`, such as `25.1.0`, and `macOS` with `kern.osproductversion`, such as `macOS 26.1` | major.minor.build from `RtlGetVersion`, such as `10.0.26100`, and `ProductName` and `DisplayVersion` from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, such as `Windows Server 2025 Datacenter 24H2`; a `ProductName` that starts with `Windows 10` reads `Windows 11` from build 22000 on | [Request payload](../reference/core/heartbeat-service.md#request-payload) |
 
 ## Data plane
 
