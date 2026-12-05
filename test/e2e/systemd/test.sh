@@ -574,6 +574,38 @@ if [ "${HB_NAT_SUMMARY_TYPE}" != "object" ]; then
 fi
 echo "  PASS: heartbeat body nat_summary is a JSON object"
 
+# platform and control_plane_path go out on every heartbeat. plexd runs on the
+# container's distribution and architecture, on the host's kernel, which a
+# container shares, and reaches the mock directly.
+HB_OS=$(echo "${HB_BODY}" | jq -r '.platform.os // empty')
+if [ "${HB_OS}" != "linux" ]; then
+    fail "heartbeat platform.os='${HB_OS}', want 'linux'"
+fi
+echo "  PASS: heartbeat platform.os='${HB_OS}'"
+HB_ARCH=$(echo "${HB_BODY}" | jq -r '.platform.arch // empty')
+WANT_ARCH=$(docker exec "${SYSTEMD_CONTAINER}" dpkg --print-architecture)
+if [ "${HB_ARCH}" != "${WANT_ARCH}" ]; then
+    fail "heartbeat platform.arch='${HB_ARCH}', want the container's dpkg architecture '${WANT_ARCH}'"
+fi
+echo "  PASS: heartbeat platform.arch='${HB_ARCH}' is the container's dpkg architecture"
+HB_KERNEL=$(echo "${HB_BODY}" | jq -r '.platform.kernel // empty')
+WANT_KERNEL=$(uname -r)
+if [ "${HB_KERNEL}" != "${WANT_KERNEL}" ]; then
+    fail "heartbeat platform.kernel='${HB_KERNEL}', want the host's uname -r '${WANT_KERNEL}'"
+fi
+echo "  PASS: heartbeat platform.kernel='${HB_KERNEL}' is the host's uname -r"
+HB_DISTRIBUTION=$(echo "${HB_BODY}" | jq -r '.platform.distribution // empty')
+WANT_DISTRIBUTION=$(docker exec "${SYSTEMD_CONTAINER}" sh -c '. /etc/os-release && printf %s "$PRETTY_NAME"')
+if [ -z "${HB_DISTRIBUTION}" ] || [ "${HB_DISTRIBUTION}" != "${WANT_DISTRIBUTION}" ]; then
+    fail "heartbeat platform.distribution='${HB_DISTRIBUTION}', want the container's PRETTY_NAME '${WANT_DISTRIBUTION}'"
+fi
+echo "  PASS: heartbeat platform.distribution='${HB_DISTRIBUTION}' is the container's PRETTY_NAME"
+HB_PATH=$(echo "${HB_BODY}" | jq -c '.control_plane_path')
+if [ "${HB_PATH}" != '{"kind":"direct"}' ]; then
+    fail "heartbeat control_plane_path=${HB_PATH}, want {\"kind\":\"direct\"}"
+fi
+echo "  PASS: heartbeat control_plane_path=${HB_PATH}"
+
 # Capability manifest: the contract's flat envelope, with a binary_checksum that
 # decodes to 32 bytes (hex decodes to 48 and is refused) and no nested `binary`
 # object, which the handler rejects as unknown. builtin_actions carries the
@@ -620,6 +652,13 @@ if grep -q "token file emptied, it could not be removed" <<< "${PLEXD_JOURNAL}";
     echo "  PASS: plexd logged that it emptied the token file"
 else
     fail "journal has no 'token file emptied, it could not be removed' line"
+fi
+# journal_has is defined further down, so the one line that carries the
+# message and os=linux is matched here as the neighbouring checks match.
+if grep -Eq 'msg="heartbeat reports the node platform and control-plane path".* os=linux( |$)' <<< "${PLEXD_JOURNAL}"; then
+    echo "  PASS: plexd logged 'heartbeat reports the node platform and control-plane path' with os=linux"
+else
+    fail "journal has no 'heartbeat reports the node platform and control-plane path' line with os=linux"
 fi
 for line in "failed to delete token file" "hook watcher stopped"; do
     if grep -q "${line}" <<< "${PLEXD_JOURNAL}"; then
@@ -6463,6 +6502,20 @@ px_check_stats() {
     echo "  PASS: [${tag}] ${what}"
 }
 
+# px_check_path <tag> <path> fails unless the last heartbeat's
+# control_plane_path is <path>, compared as compact JSON. It leaves the body in
+# PX_HB_BODY.
+px_check_path() {
+    local got
+    PX_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>/dev/null) \
+        || fail "[$1] could not read the last heartbeat"
+    got=$(jq -c '.control_plane_path' <<< "${PX_HB_BODY}")
+    if [ "${got}" != "$2" ]; then
+        fail "[$1] the last heartbeat's control_plane_path is ${got}, want $2"
+    fi
+    echo "  PASS: [$1] the last heartbeat's control_plane_path is $2"
+}
+
 # px_counters <tag> reads the assertion counters the phase compares. Like
 # px_stats it refuses a response that lacks one.
 px_counters() {
@@ -6565,6 +6618,13 @@ if [ "${PX_REGISTRATIONS}" -ne "${PX_REGISTRATIONS_BEFORE}" ]; then
     fail "[unit] registration_count went from ${PX_REGISTRATIONS_BEFORE} to ${PX_REGISTRATIONS}, want it unchanged"
 fi
 echo "  PASS: [unit] registration_count stayed at ${PX_REGISTRATIONS_BEFORE}"
+# The heartbeat names the path and nothing of the proxy: not its host, which
+# is the mock's container.
+px_check_path "unit" '{"kind":"proxy"}'
+if [[ "${PX_HB_BODY}" == *"${MOCKAPI_CONTAINER}"* ]]; then
+    fail "[unit] the last heartbeat holds the proxy's host ${MOCKAPI_CONTAINER}: ${PX_HB_BODY}"
+fi
+echo "  PASS: [unit] the last heartbeat does not hold the proxy's host ${MOCKAPI_CONTAINER}"
 
 # Step 4: one mediated ssh login. plexd opens the session's WebSocket only
 # after the mock publishes session_connect, so the login also proves that the
@@ -6645,6 +6705,7 @@ while [ "${PX_HEARTBEATS}" -le "${PX_HEARTBEATS_BEFORE}" ]; do
     px_counters "direct unit"
 done
 echo "  PASS: [direct unit] heartbeat_count grew from ${PX_HEARTBEATS_BEFORE} to ${PX_HEARTBEATS}"
+px_check_path "direct unit" '{"kind":"direct"}'
 px_journal "direct unit"
 if journal_has "${PX_JOURNAL}" "${PX_INFO}"; then
     fail "[direct unit] plexd logged ${PX_INFO} after ${PX_ENV} was restored"

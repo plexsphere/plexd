@@ -60,12 +60,12 @@ Uses `GET /test/last-request/{endpoint}` to verify the content of request payloa
 | Endpoint | Validated Fields |
 |----------|-----------------|
 | `register` | `bootstrap_token`, `project_id`, `resource_handle`, `nonce` (each non-empty) |
-| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object) |
+| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object); `platform.os` is `linux`, `platform.arch` is the container's `dpkg --print-architecture`, `platform.kernel` is the host's `uname -r`, since a container shares the kernel, `platform.distribution` is the container's `PRETTY_NAME` (`. /etc/os-release && printf %s "$PRETTY_NAME"`), and `control_plane_path` is `{"kind":"direct"}` |
 | `capabilities` | `binary_version` (non-empty), `binary_checksum` (32-byte base64 digest), eleven `builtin_actions`; `binary` and `plexd_hooks` absent |
 
 ### 8. Spent token cleanup
 
-The unit keeps `/etc` read-only and grants write access to `/etc/plexd/bootstrap-token` alone, so plexd cannot unlink the token it spent and empties the file instead. The phase fails unless `stat -c %s /etc/plexd/bootstrap-token` prints `0`, `journalctl -u plexd` contains `token file emptied, it could not be removed`, and the journal contains neither `failed to delete token file` nor `hook watcher stopped`.
+The unit keeps `/etc` read-only and grants write access to `/etc/plexd/bootstrap-token` alone, so plexd cannot unlink the token it spent and empties the file instead. The phase fails unless `stat -c %s /etc/plexd/bootstrap-token` prints `0`, `journalctl -u plexd` contains `token file emptied, it could not be removed`, and the journal contains neither `failed to delete token file` nor `hook watcher stopped`. One journal line must also carry `msg="heartbeat reports the node platform and control-plane path"` and `os=linux`, the Info line plexd logs once when it reads the platform.
 
 ### 9. Periodic loop verification
 
@@ -282,9 +282,9 @@ Part one runs the unit's plexd, configured through `/etc/plexd/environment`:
 
 1. **Control.** `getent hosts mock-api` must exit 2 in the systemd container, the status for a name it does not find.
 2. **Through the TLS proxy.** The phase copies `/etc/plexd/environment`, which phase 16 wrote, or notes that there is none, and appends the lines below. `/etc/plexd/proxy-password` has mode 0600 and holds `proxy-secret` and a newline. The phase stops the unit, reads the counters 2 seconds later, and starts the unit again, so nothing the old process sent counts for the new one. Within 60 seconds the new process must log `control plane reached through an HTTP proxy` with `proxy=https://e2e:xxxxx@plexd-e2e-mockapi:8446`.
-3. **Heartbeat, pull and event stream.** Within 90 seconds of the start, `heartbeat_count`, `state_count` and `events_request_count` must each have grown, and `registration_count` must not have changed.
+3. **Heartbeat, pull and event stream.** Within 90 seconds of the start, `heartbeat_count`, `state_count` and `events_request_count` must each have grown, and `registration_count` must not have changed. The last heartbeat's `control_plane_path` must be `{"kind":"proxy"}`, and its body must not contain `plexd-e2e-mockapi`, the proxy's host.
 4. **A terminal session.** The phase configures an ssh session of its own for `root`, waits for its `session_started` row, and logs in once with the helpers of phase 12. `id -un` must print `root`, and `session_connection_count` must grow by exactly 1. plexd opens the session's WebSocket only after the mock publishes `session_connect`, so the login also proves that the event stream delivers through the proxy. `GET /test/proxy` must then show more tunnels for the TLS proxy than before the start, `["mock-api:8444"]` as its targets, no refused credentials, and no new tunnel for the plain proxy. The same process must still run, and no line of the unit's journal since the start may contain `proxy-secret`. The phase then removes the session and waits for its `session_ended` row, because the next start would begin it again.
-5. **The direct path again.** The phase restores the environment file, removes the password file, and stops and starts the unit as before. `heartbeat_count` must grow within 90 seconds. After that, the journal since the start must hold no `control plane reached through an HTTP proxy` line, and the counters of both proxies must not have changed.
+5. **The direct path again.** The phase restores the environment file, removes the password file, and stops and starts the unit as before. `heartbeat_count` must grow within 90 seconds, and the last heartbeat's `control_plane_path` must be `{"kind":"direct"}` again. After that, the journal since the start must hold no `control plane reached through an HTTP proxy` line, and the counters of both proxies must not have changed.
 
 ```bash
 PLEXD_API=https://mock-api:8444
