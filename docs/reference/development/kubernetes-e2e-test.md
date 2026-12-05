@@ -71,7 +71,7 @@ Uses `GET /test/last-request/{endpoint}` to verify the content of request payloa
 | Endpoint | Validated Fields |
 |----------|-----------------|
 | `register` | `bootstrap_token`, `project_id`, `resource_handle`, `nonce` (each non-empty) |
-| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object) |
+| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object); `platform.os` is `linux`, `platform.arch` is the Docker host's architecture, the `Server.Arch` that `docker version` reports, `platform.kernel` is the host's `uname -r`, since the pod shares the kernel, `platform.distribution` is `Distroless`, the `PRETTY_NAME` of plexd's distroless image, and `control_plane_path` is `{"kind":"direct"}` |
 | `capabilities` | `binary_version` and a 32-byte `binary_checksum`, no `binary` key, eleven `builtin_actions`, and exactly one `plexd_hooks` entry: `e2e-pinned` with its digest, `sandbox: true`, its two parameters, and no `timeout_seconds` |
 
 ### 8. Periodic loop verification

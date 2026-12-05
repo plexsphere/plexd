@@ -506,6 +506,48 @@ if [ "${HB_NAT_SUMMARY_TYPE}" != "object" ]; then
 fi
 echo "  PASS: heartbeat body nat_summary is a JSON object"
 
+# platform and control_plane_path go out on every heartbeat. The pod runs on
+# the kind node's architecture and the host's kernel, which a container
+# shares, and reads its own distroless image's /etc/os-release, whose
+# PRETTY_NAME is Distroless. It reaches the mock directly.
+HB_OS=$(echo "${HB_BODY}" | jq -r '.platform.os // empty')
+if [ "${HB_OS}" != "linux" ]; then
+    echo "FAIL: heartbeat platform.os='${HB_OS}', want 'linux'"
+    print_diagnostics
+    exit 1
+fi
+echo "  PASS: heartbeat platform.os='${HB_OS}'"
+HB_ARCH=$(echo "${HB_BODY}" | jq -r '.platform.arch // empty')
+WANT_ARCH=$(docker version --format '{{.Server.Arch}}')
+if [ "${HB_ARCH}" != "${WANT_ARCH}" ]; then
+    echo "FAIL: heartbeat platform.arch='${HB_ARCH}', want the Docker host's '${WANT_ARCH}'"
+    print_diagnostics
+    exit 1
+fi
+echo "  PASS: heartbeat platform.arch='${HB_ARCH}' is the Docker host's architecture"
+HB_KERNEL=$(echo "${HB_BODY}" | jq -r '.platform.kernel // empty')
+WANT_KERNEL=$(uname -r)
+if [ "${HB_KERNEL}" != "${WANT_KERNEL}" ]; then
+    echo "FAIL: heartbeat platform.kernel='${HB_KERNEL}', want the host's uname -r '${WANT_KERNEL}'"
+    print_diagnostics
+    exit 1
+fi
+echo "  PASS: heartbeat platform.kernel='${HB_KERNEL}' is the host's uname -r"
+HB_DISTRIBUTION=$(echo "${HB_BODY}" | jq -r '.platform.distribution // empty')
+if [ "${HB_DISTRIBUTION}" != "Distroless" ]; then
+    echo "FAIL: heartbeat platform.distribution='${HB_DISTRIBUTION}', want 'Distroless'"
+    print_diagnostics
+    exit 1
+fi
+echo "  PASS: heartbeat platform.distribution='${HB_DISTRIBUTION}'"
+HB_PATH=$(echo "${HB_BODY}" | jq -c '.control_plane_path')
+if [ "${HB_PATH}" != '{"kind":"direct"}' ]; then
+    echo "FAIL: heartbeat control_plane_path=${HB_PATH}, want {\"kind\":\"direct\"}"
+    print_diagnostics
+    exit 1
+fi
+echo "  PASS: heartbeat control_plane_path=${HB_PATH}"
+
 # Capability manifest: the contract's flat envelope, with a binary_checksum that
 # decodes to 32 bytes (hex decodes to 48 and is refused) and no nested `binary`
 # object, which the handler rejects as unknown. It carries both inventories: the
