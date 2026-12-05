@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"reflect"
@@ -53,6 +54,11 @@ const (
 	// hfRepairWait bounds the repair of a recreated table, which the change
 	// watch triggers 1 s after the first event of the burst.
 	hfRepairWait = 3 * time.Second
+	// hfUplinkPort is the port of M's own listener, the uplink listener of
+	// the input cases, and hfUplinkSource A's network, the source the
+	// guard opens it for.
+	hfUplinkPort   = 7303
+	hfUplinkSource = "10.72.1.0/24"
 )
 
 // hfPaths are the two directions between A and B, as Manager.Setup adds
@@ -126,17 +132,23 @@ func newHFLab(t *testing.T) *hfLab {
 	return l
 }
 
-// listen starts B's listener on hfAddrB:hfPort. It answers each line it
-// reads with "pong" and closes the connection.
+// listen starts B's listener on hfAddrB:hfPort.
 func (l *hfLab) listen(t *testing.T) {
 	t.Helper()
+	serve(t, l.b, net.JoinHostPort(hfAddrB, strconv.Itoa(hfPort)))
+}
+
+// serve starts a listener in ns on address until the test ends. It answers
+// each line it reads with "pong" and closes the connection.
+func serve(t *testing.T, ns *nettest.Netns, address string) {
+	t.Helper()
 	var ln net.Listener
-	if err := l.b.Do(func() error {
+	if err := ns.Do(func() error {
 		var err error
-		ln, err = net.Listen("tcp4", net.JoinHostPort(hfAddrB, strconv.Itoa(hfPort)))
+		ln, err = net.Listen("tcp4", address)
 		return err
 	}); err != nil {
-		t.Fatalf("namespace %s: listen: %v", l.b.Name, err)
+		t.Fatalf("namespace %s: listen: %v", ns.Name, err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
@@ -160,8 +172,14 @@ func (l *hfLab) listen(t *testing.T) {
 // probe dials B from A and exchanges one line. It fails when no answer
 // arrives within hfWait: a connection needs both directions through M.
 func (l *hfLab) probe() error {
+	return l.dial(net.JoinHostPort(hfAddrB, strconv.Itoa(hfPort)))
+}
+
+// dial dials address from A and exchanges one line. It fails when no
+// answer arrives within hfWait.
+func (l *hfLab) dial(address string) error {
 	return l.a.Do(func() error {
-		conn, err := net.DialTimeout("tcp4", net.JoinHostPort(hfAddrB, strconv.Itoa(hfPort)), hfWait)
+		conn, err := net.DialTimeout("tcp4", address, hfWait)
 		if err != nil {
 			return err
 		}
@@ -197,6 +215,48 @@ func (l *hfLab) unanswered(t *testing.T, step string) {
 	if err := l.probe(); err == nil {
 		t.Errorf("%s: the probe from %s to %s was answered, want no answer", step, hfAddrA, hfAddrB)
 	}
+}
+
+// uplinkReached checks that a probe from A to M's own listener on
+// hfUplinkPort is answered when want is set, and gets no answer otherwise.
+func (l *hfLab) uplinkReached(t *testing.T, step string, want bool) {
+	t.Helper()
+	err := l.dial(net.JoinHostPort(hfGatewayA, strconv.Itoa(hfUplinkPort)))
+	switch {
+	case want && err != nil:
+		t.Fatalf("%s: the probe from %s to M's port %d got no answer: %v", step, hfAddrA, hfUplinkPort, err)
+	case !want && err == nil:
+		t.Errorf("%s: the probe from %s to M's port %d was answered, want no answer", step, hfAddrA, hfUplinkPort)
+	}
+}
+
+// hfInputPort is the input port of M's listener for A's network, whose
+// connections arrive on hfPortA.
+func hfInputPort() *InputPort {
+	return &InputPort{Port: hfUplinkPort, Sources: []netip.Prefix{netip.MustParsePrefix(hfUplinkSource)}, In: []string{hfPortA}}
+}
+
+// inputDrop queues table inet fw with a filter base chain on the input hook
+// with policy drop, as a host firewall keeps one.
+func inputDrop(c *nftables.Conn) {
+	drop := nftables.ChainPolicyDrop
+	table := c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: "fw"})
+	c.AddChain(&nftables.Chain{
+		Name:     "input",
+		Table:    table,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookInput,
+		Priority: nftables.ChainPriorityFilter,
+		Policy:   &drop,
+	})
+}
+
+// uplinkAcceptHeads reports whether the first rule of inet fw input is
+// plexd's accept for the input port.
+func (l *hfLab) uplinkAcceptHeads(t *testing.T) bool {
+	t.Helper()
+	got := l.chainRules(t, "inet fw", "input")
+	return len(got) == 1 && got[0].comment == "plexd uplink "+strconv.Itoa(hfUplinkPort)+" "+hfUplinkSource
 }
 
 // nft runs fn with a connection in M and flushes what it queued, in one
@@ -850,5 +910,61 @@ func TestGuard_Real(t *testing.T) {
 		}
 		reportIs(t, "after the start check", g, none)
 		l.answered(t, "after the start check")
+	})
+
+	t.Run("the input port is opened in an inet input chain", func(t *testing.T) {
+		l := newHFLab(t)
+		serve(t, l.m, net.JoinHostPort("0.0.0.0", strconv.Itoa(hfUplinkPort)))
+		l.uplinkReached(t, "before the foreign table", true)
+		l.nft(t, "create inet fw", inputDrop)
+
+		g := l.startGuard(t, Config{PolicyEnabled: true, Open: true, Interval: time.Hour})
+		g.waitCheck(t, "start", triggerStart)
+		l.uplinkReached(t, "before SetInputPort", false)
+
+		g.SetInputPort(hfInputPort())
+		waitFor(t, "after SetInputPort", "uplink accept at the head of inet fw input", hfCheckWait, func() bool { return l.uplinkAcceptHeads(t) })
+		l.uplinkReached(t, "after SetInputPort", true)
+		if n := l.logged("host firewall opened for uplink connections", "port=7303", "source="+hfUplinkSource, `table="inet fw" chain=input`); n != 1 {
+			t.Errorf("the log holds %d lines %q, want 1", n, "host firewall opened for uplink connections")
+		}
+		reportIs(t, "after SetInputPort", g, none)
+
+		// One transaction deletes and recreates the table, as a firewall
+		// reload does; only the change watch can repair it.
+		l.nft(t, "recreate inet fw", func(c *nftables.Conn) {
+			c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: "fw"})
+			inputDrop(c)
+		})
+		recreated := time.Now()
+		waitFor(t, "after the recreate", "uplink accept at the head of inet fw input", hfRepairWait, func() bool { return l.uplinkAcceptHeads(t) })
+		t.Logf("the guard repaired the recreated table after %s", time.Since(recreated).Round(time.Millisecond))
+		l.uplinkReached(t, "after the repair", true)
+
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close() error = %v, want nil", err)
+		}
+		if got := l.chainRules(t, "inet fw", "input"); len(got) != 0 {
+			t.Errorf("after Close: inet fw input holds %+v, want no rule", got)
+		}
+		l.uplinkReached(t, "after Close", false)
+	})
+
+	t.Run("Open false leaves the input port closed", func(t *testing.T) {
+		l := newHFLab(t)
+		serve(t, l.m, net.JoinHostPort("0.0.0.0", strconv.Itoa(hfUplinkPort)))
+		l.nft(t, "create inet fw", inputDrop)
+
+		g := l.startGuard(t, Config{PolicyEnabled: true, Open: false, Interval: time.Hour})
+		g.waitCheck(t, "start", triggerStart)
+		g.SetInputPort(hfInputPort())
+		waitFor(t, "after SetInputPort", "Warn for the input port", hfCheckWait, func() bool {
+			return l.logged("host firewall drops uplink connections", "reason="+api.ForwardingBlockedOpeningDisabled,
+				`rule="nft insert rule inet fw input ip saddr 10.72.1.0/24 tcp dport 7303 accept"`) == 1
+		})
+		if got := l.chainRules(t, "inet fw", "input"); len(got) != 0 {
+			t.Errorf("after the check: inet fw input holds %+v, want no rule", got)
+		}
+		l.uplinkReached(t, "with Open false", false)
 	})
 }

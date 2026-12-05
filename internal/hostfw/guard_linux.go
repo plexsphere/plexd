@@ -10,8 +10,8 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +28,10 @@ const DefaultInterval = 30 * time.Second
 // event of a burst; later events within it fold into the same check.
 const settleDelay = time.Second
 
-// The triggers a check logs in "host firewall opened for forwarding".
+// The triggers a check logs in "host firewall opened for forwarding" and
+// "host firewall opened for uplink connections". A change of the input port
+// is a change of the set the guard keeps open, and checks with trigger
+// paths.
 const (
 	triggerStart    = "start"
 	triggerPaths    = "paths"
@@ -84,6 +87,15 @@ type Config struct {
 // the rule an operator would add, and Info "host firewall no longer drops
 // forwarded traffic" when it leaves the report while its path is still
 // wanted. They carry component=hostfw.
+//
+// The input port (SetInputPort) is checked the same way against every
+// foreign filter base chain on the input hook, for each of its sources the
+// chain's table sees and each of its interfaces, with one accept per source
+// at the head of each chain that drops it, commented "plexd uplink <port>
+// <prefix>". Its blocks are logged with Warn "host firewall drops uplink
+// connections", Info "host firewall opened for uplink connections" and
+// Info "host firewall no longer drops uplink connections", and never enter
+// Blocked: the heartbeat's report has no kind for them.
 type Guard struct {
 	cfg    Config
 	logger *slog.Logger
@@ -99,8 +111,11 @@ type Guard struct {
 	afterCheck func(trigger string)
 
 	// mu guards the fields below it.
-	mu      sync.Mutex
-	paths   map[Path]struct{}
+	mu    sync.Mutex
+	paths map[Path]struct{}
+	// input is the input port, nil without one. SetInputPort replaces it
+	// and never changes the one it replaced.
+	input   *InputPort
 	report  []api.ForwardingBlocked
 	closed  bool
 	running bool
@@ -113,17 +128,25 @@ type Guard struct {
 
 	// The fields below belong to the goroutine that runs the checks.
 	//
-	// logged is the entry each reported direction was last logged with.
-	logged map[Path]api.ForwardingBlocked
+	// logged is the entry each reported direction was last logged with,
+	// and inputLogged that of each source of the input port.
+	logged      map[Path]api.ForwardingBlocked
+	inputLogged map[inputSource]inputEntry
 	// checkFailing, legacyFailing, watchFailing and truncating are set
 	// while a run of such failures or truncations has been logged.
 	checkFailing  bool
 	legacyFailing bool
 	watchFailing  bool
 	truncating    bool
-	// lastEmpty is set when the last check ran with an empty set.
+	// lastEmpty is set when the last check ran with an empty set and no
+	// input port.
 	lastEmpty bool
 }
+
+var (
+	_ Paths      = (*Guard)(nil)
+	_ InputPorts = (*Guard)(nil)
+)
 
 // New returns a guard with an empty set; Run starts its checks. Its log
 // lines carry component=hostfw.
@@ -163,6 +186,8 @@ func newGuard(cfg Config, logger *slog.Logger, conn nftConn) *Guard {
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 		logged:    map[Path]api.ForwardingBlocked{},
+
+		inputLogged: map[inputSource]inputEntry{},
 	}
 }
 
@@ -211,6 +236,39 @@ func (g *Guard) Remove(paths ...Path) {
 	}
 }
 
+// SetInputPort sets the input port to a copy of p, with each source
+// masked, and makes Run check with trigger paths when it changed. A nil p,
+// or one without a source or an interface, opens nothing: the next check
+// deletes the accepts of the port it replaced. After Close, SetInputPort
+// does nothing.
+func (g *Guard) SetInputPort(p *InputPort) {
+	var next *InputPort
+	if p != nil && len(p.Sources) > 0 && len(p.In) > 0 {
+		next = &InputPort{Port: p.Port, In: slices.Clone(p.In)}
+		for _, source := range p.Sources {
+			if source = source.Masked(); !slices.Contains(next.Sources, source) {
+				next.Sources = append(next.Sources, source)
+			}
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed || equalInputPorts(g.input, next) {
+		return
+	}
+	g.input = next
+	g.signal()
+}
+
+// equalInputPorts reports whether a and b open the same port for the same
+// sources and interfaces, in the same order.
+func equalInputPorts(a, b *InputPort) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Port == b.Port && slices.Equal(a.Sources, b.Sources) && slices.Equal(a.In, b.In)
+}
+
 // signal notes a change of the set for Run. The caller holds mu.
 func (g *Guard) signal() {
 	select {
@@ -234,11 +292,11 @@ func (g *Guard) Blocked() []api.ForwardingBlocked {
 // trigger start, which sweeps the accepts a killed run left, then with
 // trigger paths after every change of the set, nftables_change 1 s after
 // the first nftables change event of a burst, and interval every
-// Config.Interval. While the set is empty no check runs, except the one
-// right after it became empty.
+// Config.Interval. While the set is empty and no input port is set no check
+// runs, except the one right after that began.
 //
 // It subscribes to nftables change events and keeps only table, chain and
-// rule events of families ip and inet whose table is not plexd's own, so
+// rule events of families ip, ip6 and inet whose table is not plexd's own, so
 // plexd's own policy applies never trigger a check. A failed subscribe logs
 // Warn "host firewall change watch unavailable", once per run of failures,
 // and is retried at each interval tick. A closed event channel, which also
@@ -298,9 +356,10 @@ func (g *Guard) Run(ctx context.Context) error {
 	}
 }
 
-// Close makes Run return, waits for it, then deletes every plexd accept in
-// one final pass. A failure there is returned as "hostfw: close: %w". After
-// Close, Add and Remove do nothing; a second Close returns nil.
+// Close makes Run return, waits for it, then deletes every plexd accept, of
+// the paths and of the input port, in one final pass. A failure there is
+// returned as "hostfw: close: %w". After Close, Add, Remove and
+// SetInputPort do nothing; a second Close returns nil.
 func (g *Guard) Close() error {
 	g.mu.Lock()
 	if g.closed {
@@ -402,8 +461,8 @@ func (g *Guard) monitor() (<-chan *nftables.MonitorEvent, func(), error) {
 }
 
 // relevantEvent reports whether ev is a table, chain or rule event of a
-// table of family ip or inet that is not plexd's own. An event whose object
-// could not be decoded counts, since a check costs little.
+// table of family ip, ip6 or inet that is not plexd's own. An event whose
+// object could not be decoded counts, since a check costs little.
 func relevantEvent(ev *nftables.MonitorEvent) bool {
 	var table *nftables.Table
 	switch ev.Type {
@@ -426,17 +485,18 @@ func relevantEvent(ev *nftables.MonitorEvent) bool {
 	return foreignFamily(table.Family) && !ownTable(table.Name)
 }
 
-// runCheck runs a check unless the set is empty and the last check already
-// ran with an empty set.
+// runCheck runs a check unless the set is empty, no input port is set, and
+// the last check already ran so.
 func (g *Guard) runCheck(trigger string) {
 	g.mu.Lock()
 	paths := slices.Collect(maps.Keys(g.paths))
+	input := g.input
 	g.mu.Unlock()
-	empty := len(paths) == 0
+	empty := len(paths) == 0 && input == nil
 	if empty && g.lastEmpty && trigger != triggerStart {
 		return
 	}
-	if g.check(trigger, paths) {
+	if g.check(trigger, paths, input) {
 		g.lastEmpty = empty
 	}
 	if g.afterCheck != nil {
@@ -452,17 +512,61 @@ type blocker struct {
 	chain, target string
 }
 
-// wantKey identifies one wanted accept: its table, chain and
-// interfaces.
+// wantKey identifies one wanted accept: its table and chain, and the
+// interfaces of a path's accept or the port and source of an input
+// port's.
 type wantKey struct {
 	table   *nftTable
 	chain   string
 	in, out string
+	port    uint16
+	source  netip.Prefix
 }
 
-// check runs one check of paths, and reports whether it could list the
-// firewall.
-func (g *Guard) check(trigger string, paths []Path) bool {
+// input reports whether k is an input port's accept.
+func (k wantKey) input() bool { return k.source.IsValid() }
+
+// comment is the comment of k's accept.
+func (k wantKey) comment() string {
+	if k.input() {
+		return uplinkComment(k.port, k.source)
+	}
+	return forwardComment(k.in, k.out)
+}
+
+// ruleKey is the accept r, one of the plexd rules of t, is.
+func ruleKey(t *nftTable, r *nftables.Rule) wantKey {
+	k := wantKey{table: t, chain: r.Chain.Name}
+	if port, source, ok := uplinkTarget(r); ok {
+		k.port, k.source = port, source
+	} else {
+		k.in, k.out = forwardInterfaces(r)
+	}
+	return k
+}
+
+// inputSource is one source of an input port.
+type inputSource struct {
+	port   uint16
+	source netip.Prefix
+}
+
+// inputBlocker is a base chain on the input hook that drops connections from
+// a source of the input port arriving on in.
+type inputBlocker struct {
+	blocker
+	in string
+}
+
+// inputEntry is the block of one source of the input port as logged.
+type inputEntry struct {
+	inputSource
+	in, table, chain, reason string
+}
+
+// check runs one check of paths and input, and reports whether it could
+// list the firewall.
+func (g *Guard) check(trigger string, paths []Path, input *InputPort) bool {
 	slices.SortFunc(paths, comparePaths)
 	var (
 		tables    []*nftTable
@@ -475,15 +579,19 @@ func (g *Guard) check(trigger string, paths []Path) bool {
 		if tables, err = listForeign(g.conn); err != nil {
 			return err
 		}
-		if len(paths) == 0 {
-			return nil
+		if len(paths) > 0 {
+			legacy, legacyErr = g.legacy()
 		}
-		legacy, legacyErr = g.legacy()
+		var names []string
 		for _, p := range paths {
-			for _, name := range []string{p.In, p.Out} {
-				if index, ok := g.ifindex(name); ok {
-					ifindex[name] = index
-				}
+			names = append(names, p.In, p.Out)
+		}
+		if input != nil {
+			names = append(names, input.In...)
+		}
+		for _, name := range names {
+			if index, ok := g.ifindex(name); ok {
+				ifindex[name] = index
 			}
 		}
 		return nil
@@ -543,7 +651,10 @@ func (g *Guard) check(trigger string, paths []Path) bool {
 		}
 	}
 
+	inputBlockers := g.blockInput(input, tables, ifindex, wanted, shadowed)
+
 	failed := g.write(trigger, tables, wanted, shadowed)
+	g.reportInput(input, inputBlockers, failed)
 
 	var report []api.ForwardingBlocked
 	for _, p := range paths {
@@ -598,11 +709,140 @@ func (g *Guard) check(trigger string, paths []Path) bool {
 	return true
 }
 
-// write deletes every plexd accept that is not wanted and the duplicates
-// of a wanted one, and inserts every wanted one that is missing. A wanted
-// accept in shadowed that is not at the head of its chain counts as
-// missing: it is deleted and inserted at the head again. It returns the
-// error of each insert that failed.
+// blockInput evaluates a TCP SYN to the port of input from each of its
+// sources on each of its interfaces against every input base chain of the
+// tables that see the source's family, and returns the chains that drop
+// each source, in the order of family, table and chain, with the first
+// interface they drop it on. With PolicyEnabled and Open it adds the accept
+// each of them wants to wanted, and to shadowed when a rule above plexd's
+// accepts drops the source.
+func (g *Guard) blockInput(input *InputPort, tables []*nftTable, ifindex map[string]int, wanted map[wantKey][]Path, shadowed map[wantKey]bool) map[netip.Prefix][]inputBlocker {
+	if input == nil {
+		return nil
+	}
+	blockers := map[netip.Prefix][]inputBlocker{}
+	for _, source := range input.Sources {
+		for _, t := range tables {
+			if !seesSource(t.table.Family, source) {
+				continue
+			}
+			for _, name := range t.inputs {
+				found := false
+				for _, in := range input.In {
+					d := inputDirection(source, input.Port, in, ifindex)
+					v, target := evaluateInput(t.chains, t.chains[name], d)
+					if v != verdictDrop {
+						continue
+					}
+					if !found {
+						blockers[source] = append(blockers[source], inputBlocker{blocker: blocker{table: t, chain: name, target: target}, in: in})
+						found = true
+					}
+					if !g.cfg.PolicyEnabled || !g.cfg.Open {
+						continue
+					}
+					k := wantKey{table: t, chain: target, port: input.Port, source: source}
+					wanted[k] = nil
+					if !reachedInput(t.chains, t.chains[name], d) {
+						shadowed[k] = true
+					}
+				}
+			}
+		}
+	}
+	return blockers
+}
+
+// reportInput logs the block of each source of input that blockers hold,
+// as check reports a path's: its first blocker with policy_disabled or
+// opening_disabled, or the first whose accept failed to insert with
+// open_failed. failed holds the error of each insert that failed.
+func (g *Guard) reportInput(input *InputPort, blockers map[netip.Prefix][]inputBlocker, failed map[wantKey]error) {
+	current := map[inputSource]bool{}
+	if input != nil {
+		for _, source := range input.Sources {
+			bs := blockers[source]
+			if len(bs) == 0 {
+				continue
+			}
+			var (
+				b      inputBlocker
+				reason string
+				err    error
+			)
+			switch {
+			case !g.cfg.PolicyEnabled:
+				b, reason = bs[0], api.ForwardingBlockedPolicyDisabled
+			case !g.cfg.Open:
+				b, reason = bs[0], api.ForwardingBlockedOpeningDisabled
+			default:
+				for _, c := range bs {
+					if ferr, ok := failed[wantKey{table: c.table, chain: c.target, port: input.Port, source: source}]; ok {
+						b, reason, err = c, api.ForwardingBlockedOpenFailed, ferr
+						break
+					}
+				}
+				if reason == "" {
+					continue
+				}
+			}
+			key := inputSource{port: input.Port, source: source}
+			g.logInputBlocked(inputEntry{
+				inputSource: key, in: b.in,
+				table: tableName(b.table.table), chain: b.chain, reason: reason,
+			}, b, err)
+			current[key] = true
+		}
+	}
+	g.logInputCleared(current, input)
+}
+
+// logInputBlocked logs Warn "host firewall drops uplink connections" for
+// entry when it is new or changed. err is the failed insert of an
+// open_failed entry.
+func (g *Guard) logInputBlocked(entry inputEntry, b inputBlocker, err error) {
+	if last, ok := g.inputLogged[entry.inputSource]; ok && last == entry {
+		return
+	}
+	g.inputLogged[entry.inputSource] = entry
+	attrs := []any{
+		"port", entry.port, "source", entry.source.String(), "in", entry.in,
+		"backend", api.ForwardingBackendNftables, "table", entry.table, "chain", entry.chain,
+		"reason", entry.reason, "rule", inputCommand(b.table.table, b.target, entry.port, entry.source),
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err)
+	}
+	g.logger.Warn("host firewall drops uplink connections", attrs...)
+}
+
+// logInputCleared logs Info "host firewall no longer drops uplink
+// connections" for each logged source current no longer holds, while it is
+// a source of input, the port the check ran with, and forgets every such
+// source.
+func (g *Guard) logInputCleared(current map[inputSource]bool, input *InputPort) {
+	var cleared []inputSource
+	for k := range g.inputLogged {
+		if !current[k] {
+			cleared = append(cleared, k)
+		}
+	}
+	slices.SortFunc(cleared, func(a, b inputSource) int {
+		return cmp.Or(cmp.Compare(a.port, b.port), a.source.Compare(b.source))
+	})
+	for _, k := range cleared {
+		delete(g.inputLogged, k)
+		if input != nil && k.port == input.Port && slices.Contains(input.Sources, k.source) {
+			g.logger.Info("host firewall no longer drops uplink connections", "port", k.port, "source", k.source.String())
+		}
+	}
+}
+
+// write deletes every plexd accept, of a path or of the input port, that is
+// not wanted and the duplicates of a wanted one, and inserts every wanted
+// one that is missing. A wanted accept in shadowed that is not at the head
+// of its chain counts as missing: it is deleted and inserted at the head
+// again. It returns the error of each insert that failed.
 //
 // DECISION: an accept that a rule above it shadows goes back to the head
 // (#274). The issue keeps an existing accept so a restart leaves no gap,
@@ -618,15 +858,13 @@ func (g *Guard) write(trigger string, tables []*nftTable, wanted map[wantKey][]P
 		kept := map[wantKey]bool{}
 		for _, t := range tables {
 			for _, r := range t.plexd {
-				in, out := forwardInterfaces(r)
-				k := wantKey{table: t, chain: r.Chain.Name, in: in, out: out}
-				if _, ok := wanted[k]; ok && !kept[k] && (!shadowed[k] || atHead(t.chains[k.chain], forwardComment(in, out))) {
+				k := ruleKey(t, r)
+				if _, ok := wanted[k]; ok && !kept[k] && (!shadowed[k] || atHead(t.chains[k.chain], k.comment())) {
 					kept[k] = true
 					continue
 				}
 				if err := deleteRule(g.conn, r); err != nil {
-					g.logger.Warn("host firewall accept removal failed",
-						"in", in, "out", out, "table", tableName(r.Table), "chain", r.Chain.Name, "error", err)
+					g.logger.Warn("host firewall accept removal failed", append(ruleAttrs(r), "error", err)...)
 					continue
 				}
 				g.logRemoved(r)
@@ -640,6 +878,15 @@ func (g *Guard) write(trigger string, tables []*nftTable, wanted map[wantKey][]P
 		}
 		slices.SortFunc(keys, compareWants)
 		for _, k := range keys {
+			if k.input() {
+				if err := insertInputAccept(g.conn, k.table.table, k.table.nft[k.chain], k.port, k.source); err != nil {
+					failed[k] = err
+					continue
+				}
+				g.logger.Info("host firewall opened for uplink connections",
+					"port", k.port, "source", k.source.String(), "table", tableName(k.table.table), "chain", k.chain, "trigger", trigger)
+				continue
+			}
 			if err := insertAccept(g.conn, k.table.table, k.table.nft[k.chain], k.in, k.out); err != nil {
 				failed[k] = err
 				continue
@@ -661,7 +908,7 @@ func atHead(c *fwChain, comment string) bool {
 		if r.Comment == comment {
 			return true
 		}
-		if !strings.HasPrefix(r.Comment, plexdCommentPrefix) {
+		if !plexdComment(r.Comment) {
 			return false
 		}
 	}
@@ -679,8 +926,21 @@ func pathAttrs(p Path) []any {
 
 // logRemoved logs a deleted plexd accept.
 func (g *Guard) logRemoved(r *nftables.Rule) {
-	in, out := forwardInterfaces(r)
-	g.logger.Info("host firewall accept removed", "in", in, "out", out, "table", tableName(r.Table), "chain", r.Chain.Name)
+	g.logger.Info("host firewall accept removed", ruleAttrs(r)...)
+}
+
+// ruleAttrs are the log attributes of r, one of plexd's accepts: port and
+// source of an input port's, in and out of a path's, then its table and
+// chain.
+func ruleAttrs(r *nftables.Rule) []any {
+	var attrs []any
+	if port, source, ok := uplinkTarget(r); ok {
+		attrs = []any{"port", port, "source", source.String()}
+	} else {
+		in, out := forwardInterfaces(r)
+		attrs = []any{"in", in, "out", out}
+	}
+	return append(attrs, "table", tableName(r.Table), "chain", r.Chain.Name)
 }
 
 // logBlocked logs Warn "host firewall drops forwarded traffic" for the
@@ -771,13 +1031,15 @@ func comparePaths(a, b Path) int {
 	)
 }
 
-// compareWants orders wanted accepts by family, table, chain and
-// interfaces, so the inserts of a check run in a fixed order.
+// compareWants orders wanted accepts by family, table, chain, interfaces,
+// port and source, so the inserts of a check run in a fixed order.
 func compareWants(a, b wantKey) int {
 	return cmp.Or(
 		cmp.Compare(tableName(a.table.table), tableName(b.table.table)),
 		cmp.Compare(a.chain, b.chain),
 		cmp.Compare(a.in, b.in),
 		cmp.Compare(a.out, b.out),
+		cmp.Compare(a.port, b.port),
+		a.source.Compare(b.source),
 	)
 }

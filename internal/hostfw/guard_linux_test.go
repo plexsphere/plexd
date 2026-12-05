@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,15 +85,19 @@ func guardLegacyDocker() map[string]*fwChain {
 
 // plexdRules lists every rule that carries a "plexd forward " comment as
 // "<family> <table> <chain>: <comment>", in the order of the chains and
-// their rules.
-func (f *nftFake) plexdRules() []string {
+// their rules, and uplinkRules every rule that carries a "plexd uplink "
+// one.
+func (f *nftFake) plexdRules() []string  { return f.commentedRules("plexd forward ") }
+func (f *nftFake) uplinkRules() []string { return f.commentedRules("plexd uplink ") }
+
+func (f *nftFake) commentedRules(prefix string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, c := range f.chains {
 		for _, r := range c.rules {
 			comment, _ := userdata.GetString(r.UserData, userdata.TypeComment)
-			if strings.HasPrefix(comment, "plexd forward ") {
+			if strings.HasPrefix(comment, prefix) {
 				out = append(out, nftFakeKey(c.family, c.table, c.name)+": "+comment)
 			}
 		}
@@ -1331,7 +1336,8 @@ func TestGuard_RelevantEvent(t *testing.T) {
 		{"ip plexd-mss rule", guardRuleEvent(guardIPv4, "plexd-mss"), false},
 		{"ip plexd-mesh-nat chain", &nftables.MonitorEvent{Type: nftables.MonitorEventTypeNewChain, Data: &nftables.Chain{Table: table(guardIPv4, "plexd-mesh-nat")}}, false},
 		{"inet plexd table", &nftables.MonitorEvent{Type: nftables.MonitorEventTypeNewTable, Data: table(guardINet, "plexd")}, false},
-		{"ip6 filter rule", guardRuleEvent(nftables.TableFamilyIPv6, "filter"), false},
+		// ip6 tables hold input chains that can drop the input port (#262).
+		{"ip6 filter rule", guardRuleEvent(nftables.TableFamilyIPv6, "filter"), true},
 		{"bridge filter rule", guardRuleEvent(nftables.TableFamilyBridge, "filter"), false},
 		{"ip filter set", &nftables.MonitorEvent{Type: nftables.MonitorEventTypeNewSet, Data: &nftables.Set{Table: table(guardIPv4, "filter")}}, false},
 		{"out of band", &nftables.MonitorEvent{Type: nftables.MonitorEventTypeOOB}, false},
@@ -1598,7 +1604,7 @@ func TestGuard_AcceptAtTheHeadIsNotMovedAgain(t *testing.T) {
 func TestGuard_ClearedFollowsTheCheckedSet(t *testing.T) {
 	h := newGuardHarness(t, Config{PolicyEnabled: true, Open: false, Interval: time.Hour}, guardDocker())
 	h.g.Add(guardTransit)
-	if !h.g.check(triggerStart, []Path{guardTransit}) {
+	if !h.g.check(triggerStart, []Path{guardTransit}, nil) {
 		t.Fatal("the first check could not list the firewall")
 	}
 	if n := h.count(slog.LevelWarn, guardDropsMsg); n != 1 {
@@ -1606,7 +1612,7 @@ func TestGuard_ClearedFollowsTheCheckedSet(t *testing.T) {
 	}
 
 	// A check that ran without the path, while the set holds it.
-	if !h.g.check(triggerPaths, nil) {
+	if !h.g.check(triggerPaths, nil, nil) {
 		t.Fatal("the second check could not list the firewall")
 	}
 	if n := h.count(slog.LevelInfo, guardClearedMsg); n != 0 {
@@ -1614,7 +1620,7 @@ func TestGuard_ClearedFollowsTheCheckedSet(t *testing.T) {
 	}
 
 	// The path is checked again and enters the report anew.
-	h.g.check(triggerPaths, []Path{guardTransit})
+	h.g.check(triggerPaths, []Path{guardTransit}, nil)
 	if n := h.count(slog.LevelWarn, guardDropsMsg); n != 2 {
 		t.Errorf("%q: got %d records, want 2", guardDropsMsg, n)
 	}
@@ -1650,5 +1656,370 @@ func TestGuard_DropWarnFollowsABackendChange(t *testing.T) {
 	}
 	if n := h.count(slog.LevelWarn, guardDropsMsg); n != 2 {
 		t.Errorf("%q after an unchanged check: got %d records, want 2", guardDropsMsg, n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The input port
+// ---------------------------------------------------------------------------
+
+const (
+	guardIPv6 = nftables.TableFamilyIPv6
+
+	guardUplinkOpenedMsg  = "host firewall opened for uplink connections"
+	guardUplinkDropsMsg   = "host firewall drops uplink connections"
+	guardUplinkClearedMsg = "host firewall no longer drops uplink connections"
+)
+
+var (
+	guardSource4 = netip.MustParsePrefix("10.0.0.0/8")
+	guardSource6 = netip.MustParsePrefix("2001:db8::/32")
+)
+
+// guardPort is the input port 8443 for sources, on eth0.
+func guardPort(port uint16, sources ...netip.Prefix) *InputPort {
+	return &InputPort{Port: port, Sources: sources, In: []string{"eth0"}}
+}
+
+// guardInputDrop returns a ruleset with one filter base chain on the input
+// hook with policy drop.
+func guardInputDrop(family nftables.TableFamily, table, chain string) *nftFake {
+	nft := newNftFake()
+	nft.addChain(family, table, chain, nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyDrop))
+	return nft
+}
+
+// nftTCPDport is tcp dport <port> as nft encodes it.
+func nftTCPDport(port uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{6}},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, port)},
+	}
+}
+
+// nftSaddr is ip saddr <prefix> for an IPv4 prefix that ends on a byte, as
+// nft encodes it: a load of the prefix's bytes and a cmp.
+func nftSaddr(prefix string) []expr.Any {
+	p := netip.MustParsePrefix(prefix)
+	size := uint32(p.Bits() / 8)
+	return []expr.Any{
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: size},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: p.Addr().AsSlice()[:size]},
+	}
+}
+
+func TestGuard_InputPortOpensAnInetInputChain(t *testing.T) {
+	h := newGuardHarness(t, guardOn, guardInputDrop(guardINet, "filter", "input"))
+	h.g.settle = guardPoke
+	h.run()
+	h.expect(triggerStart)
+	h.g.SetInputPort(guardPort(8443, guardSource4, guardSource6))
+
+	c := h.expect(triggerPaths)
+	if c.nft.inserts != 2 || c.nft.deletes != 0 {
+		t.Fatalf("got %d inserts and %d deletes, want 2 inserts", c.nft.inserts, c.nft.deletes)
+	}
+	guardWantBlocked(t, "the forwarding report", c.blocked, nil)
+	table := &nftables.Table{Name: "filter", Family: guardINet}
+	rules := h.nft.rules(guardINet, "filter", "input")
+	if len(rules) != 2 {
+		t.Fatalf("inet filter input: got %d rules, want 2", len(rules))
+	}
+	// Each source in its own batch, IPv4 first, so the IPv6 accept heads
+	// the chain.
+	for i, source := range []netip.Prefix{guardSource6, guardSource4} {
+		want := inputAcceptRule(table, &nftables.Chain{Name: "input"}, 8443, source)
+		if !reflect.DeepEqual(rules[i].Exprs, want.Exprs) || !reflect.DeepEqual(rules[i].UserData, want.UserData) {
+			t.Errorf("rule %d: got %s %q, want %s %q", i, nftDescribe(rules[i].Exprs), ruleComment(rules[i].UserData), nftDescribe(want.Exprs), ruleComment(want.UserData))
+		}
+	}
+	opened := h.records(slog.LevelInfo, guardUplinkOpenedMsg)
+	if len(opened) != 2 {
+		t.Fatalf("%q: got %v, want 2 records", guardUplinkOpenedMsg, opened)
+	}
+	guardWantAttrs(t, guardUplinkOpenedMsg, opened[0], map[string]string{
+		"component": "hostfw", "port": "8443", "source": "10.0.0.0/8", "table": "inet filter", "chain": "input", "trigger": "paths",
+	})
+	if opened[1]["source"] != "2001:db8::/32" {
+		t.Errorf("%q: got %v, want the second for 2001:db8::/32", guardUplinkOpenedMsg, opened[1])
+	}
+	if n := h.count(slog.LevelWarn, guardUplinkDropsMsg); n != 0 {
+		t.Errorf("%q: got %d records, want none", guardUplinkDropsMsg, n)
+	}
+
+	// With no path in the set, the input port alone keeps the checks
+	// running, and the next one finds the accepts and leaves them.
+	if c := h.poke(); c.nft.inserts != 2 || c.nft.deletes != 0 {
+		t.Errorf("next check: got %d inserts and %d deletes in all, want 2 and 0", c.nft.inserts, c.nft.deletes)
+	}
+	// The same port again signals nothing.
+	h.g.SetInputPort(guardPort(8443, guardSource4, guardSource6))
+	h.quiet(guardQuiet)
+}
+
+// An ip table sees only IPv4 and an ip6 table only IPv6, so each gets only
+// the accept of its family.
+func TestGuard_InputPortFamilies(t *testing.T) {
+	tests := []struct {
+		family nftables.TableFamily
+		want   string
+	}{
+		{guardIPv4, "ip filter INPUT: plexd uplink 8443 10.0.0.0/8"},
+		{guardIPv6, "ip6 filter INPUT: plexd uplink 8443 2001:db8::/32"},
+	}
+	for _, tt := range tests {
+		t.Run(familyName(tt.family), func(t *testing.T) {
+			h := newGuardHarness(t, guardOn, guardInputDrop(tt.family, "filter", "INPUT"))
+			h.g.SetInputPort(guardPort(8443, guardSource4, guardSource6))
+			h.run()
+			if c := h.expect(triggerStart); c.nft.inserts != 1 {
+				t.Fatalf("got %d inserts, want 1", c.nft.inserts)
+			}
+			if got := h.nft.uplinkRules(); !reflect.DeepEqual(got, []string{tt.want}) {
+				t.Errorf("uplink rules: got %q, want [%q]", got, tt.want)
+			}
+		})
+	}
+}
+
+// An operator's rule ahead of the drop that certainly accepts the port for
+// the source leaves nothing to add; one that is narrower, or that the
+// evaluator cannot read, does not.
+func TestGuard_InputPortOperatorRules(t *testing.T) {
+	lookup := append(nftSaddr("10.0.0.0/8")[:1:1], &expr.Lookup{SourceRegister: 1, SetName: "allowed"})
+	tests := []struct {
+		name    string
+		rule    []expr.Any
+		inserts int
+	}{
+		{"tcp dport 8443 accept", nftTCPDport(8443), 0},
+		{"ip saddr 10.0.0.0/8 tcp dport 8443 accept", slices.Concat(nftSaddr("10.0.0.0/8"), nftTCPDport(8443)), 0},
+		{`iifname "eth0" accept`, nftIfaces("eth0", "", expr.VerdictAccept)[:2], 0},
+		{"ip saddr 10.1.0.0/16 tcp dport 8443 accept", slices.Concat(nftSaddr("10.1.0.0/16"), nftTCPDport(8443)), 1},
+		{"tcp dport 9443 accept", nftTCPDport(9443), 1},
+		{"ct state established accept", []expr.Any{&expr.Ct{Register: 1, Key: expr.CtKeySTATE}, &expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte{0, 0, 0, 0}}}, 1},
+		{"ip saddr @allowed accept", lookup, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nft := guardInputDrop(guardIPv4, "filter", "INPUT")
+			nft.addRule(guardIPv4, "filter", "INPUT", nil, append(slices.Clone(tt.rule), &expr.Verdict{Kind: expr.VerdictAccept})...)
+			h := newGuardHarness(t, guardOn, nft)
+			h.g.SetInputPort(guardPort(8443, guardSource4))
+			h.run()
+			if c := h.expect(triggerStart); c.nft.inserts != tt.inserts {
+				t.Errorf("got %d inserts, want %d", c.nft.inserts, tt.inserts)
+			}
+		})
+	}
+}
+
+// A changed port deletes the accepts of the old one and inserts the new
+// ones; a nil port deletes them all, and the checks stop again.
+func TestGuard_InputPortChangeAndRemoval(t *testing.T) {
+	h := newGuardHarness(t, guardOn, guardInputDrop(guardINet, "filter", "input"))
+	h.g.settle = guardPoke
+	h.run()
+	h.expect(triggerStart)
+	h.g.SetInputPort(guardPort(8443, guardSource4, guardSource6))
+	if c := h.expect(triggerPaths); c.nft.inserts != 2 {
+		t.Fatalf("8443: got %d inserts, want 2", c.nft.inserts)
+	}
+
+	h.g.SetInputPort(guardPort(9443, guardSource4, guardSource6))
+	if c := h.expect(triggerPaths); c.nft.inserts != 4 || c.nft.deletes != 2 {
+		t.Fatalf("9443: got %d inserts and %d deletes in all, want 4 and 2", c.nft.inserts, c.nft.deletes)
+	}
+	want := []string{
+		"inet filter input: plexd uplink 9443 2001:db8::/32",
+		"inet filter input: plexd uplink 9443 10.0.0.0/8",
+	}
+	if got := h.nft.uplinkRules(); !reflect.DeepEqual(got, want) {
+		t.Errorf("uplink rules after the change: got %q, want %q", got, want)
+	}
+	removed := h.records(slog.LevelInfo, guardRemovedMsg)
+	if len(removed) != 2 {
+		t.Fatalf("%q: got %v, want 2 records", guardRemovedMsg, removed)
+	}
+	// In the order of the chain, which the IPv6 accept heads.
+	guardWantAttrs(t, guardRemovedMsg, removed[1], map[string]string{
+		"component": "hostfw", "port": "8443", "source": "10.0.0.0/8", "table": "inet filter", "chain": "input",
+	})
+
+	h.g.SetInputPort(nil)
+	if c := h.expect(triggerPaths); c.nft.deletes != 4 {
+		t.Fatalf("nil: got %d deletes in all, want 4", c.nft.deletes)
+	}
+	if got := h.nft.uplinkRules(); len(got) != 0 {
+		t.Errorf("uplink rules after nil: got %q, want none", got)
+	}
+	// Without a path or a port the checks stop, as with an empty set.
+	h.send(guardRuleEvent(guardIPv4, "filter"))
+	h.quiet(guardQuiet)
+}
+
+// A port without a source or an interface opens nothing and logs nothing,
+// and replaces the port it follows.
+func TestGuard_InputPortWithoutInOrSources(t *testing.T) {
+	h := newGuardHarness(t, guardOn, guardInputDrop(guardINet, "filter", "input"))
+	h.g.settle = guardPoke
+	h.g.SetInputPort(&InputPort{Port: 8443, In: []string{"eth0"}})
+	h.g.SetInputPort(&InputPort{Port: 8443, Sources: []netip.Prefix{guardSource4}})
+	h.run()
+	if c := h.expect(triggerStart); c.nft.inserts != 0 {
+		t.Fatalf("got %d inserts, want none", c.nft.inserts)
+	}
+	h.quiet(guardQuiet)
+
+	h.g.SetInputPort(guardPort(8443, guardSource4))
+	if c := h.expect(triggerPaths); c.nft.inserts != 1 {
+		t.Fatalf("got %d inserts, want 1", c.nft.inserts)
+	}
+	h.g.SetInputPort(&InputPort{Port: 8443, Sources: []netip.Prefix{guardSource4}})
+	if c := h.expect(triggerPaths); c.nft.deletes != 1 {
+		t.Fatalf("without In: got %d deletes, want 1", c.nft.deletes)
+	}
+	for _, msg := range []string{guardUplinkDropsMsg, guardUplinkClearedMsg} {
+		if n := h.count(slog.LevelWarn, msg) + h.count(slog.LevelInfo, msg); n != 0 {
+			t.Errorf("%q: got %d records, want none", msg, n)
+		}
+	}
+}
+
+func TestGuard_InputPortReportsWithoutOpening(t *testing.T) {
+	tests := []struct {
+		name   string
+		cfg    Config
+		reason string
+	}{
+		{"opening disabled", Config{PolicyEnabled: true, Open: false}, "opening_disabled"},
+		{"policy disabled", Config{PolicyEnabled: false, Open: true}, "policy_disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.Interval = time.Hour
+			h := newGuardHarness(t, tt.cfg, guardInputDrop(guardINet, "filter", "input"))
+			h.g.settle = guardPoke
+			h.run()
+			h.expect(triggerStart)
+			h.g.SetInputPort(guardPort(8443, guardSource4))
+			for i, c := range []guardCheck{h.expect(triggerPaths), h.poke()} {
+				if c.nft.inserts != 0 {
+					t.Errorf("check %d: got %d inserts, want none", i+1, c.nft.inserts)
+				}
+				guardWantBlocked(t, fmt.Sprintf("check %d", i+1), c.blocked, nil)
+			}
+			guardWantAttrs(t, guardUplinkDropsMsg, h.only(slog.LevelWarn, guardUplinkDropsMsg), map[string]string{
+				"component": "hostfw", "port": "8443", "source": "10.0.0.0/8", "in": "eth0",
+				"backend": "nftables", "table": "inet filter", "chain": "input", "reason": tt.reason,
+				"rule": "nft insert rule inet filter input ip saddr 10.0.0.0/8 tcp dport 8443 accept",
+			})
+		})
+	}
+}
+
+// A failed insert is reported with open_failed and its error, and the
+// insert that succeeds later clears it.
+func TestGuard_InputPortOpenFailed(t *testing.T) {
+	nft := guardInputDrop(guardINet, "filter", "input")
+	nft.setFlushErr("inet filter input", errors.New("refused"))
+	h := newGuardHarness(t, guardOn, nft)
+	h.g.settle = guardPoke
+	h.run()
+	h.expect(triggerStart)
+	h.g.SetInputPort(guardPort(8443, guardSource4))
+	c := h.expect(triggerPaths)
+	guardWantBlocked(t, "the forwarding report", c.blocked, nil)
+	guardWantAttrs(t, guardUplinkDropsMsg, h.only(slog.LevelWarn, guardUplinkDropsMsg), map[string]string{
+		"component": "hostfw", "port": "8443", "source": "10.0.0.0/8", "in": "eth0",
+		"backend": "nftables", "table": "inet filter", "chain": "input", "reason": "open_failed",
+		"rule":  "nft insert rule inet filter input ip saddr 10.0.0.0/8 tcp dport 8443 accept",
+		"error": "hostfw: insert into inet filter input: refused",
+	})
+
+	nft.setFlushErr("inet filter input", nil)
+	h.poke()
+	if got := h.nft.uplinkRules(); !reflect.DeepEqual(got, []string{"inet filter input: plexd uplink 8443 10.0.0.0/8"}) {
+		t.Errorf("uplink rules: got %q, want the accept", got)
+	}
+	guardWantAttrs(t, guardUplinkClearedMsg, h.only(slog.LevelInfo, guardUplinkClearedMsg), map[string]string{
+		"component": "hostfw", "port": "8443", "source": "10.0.0.0/8",
+	})
+	if n := h.count(slog.LevelInfo, guardUplinkOpenedMsg); n != 1 {
+		t.Errorf("%q: got %d records, want 1", guardUplinkOpenedMsg, n)
+	}
+}
+
+// Close deletes the input port's accepts beside the paths', and after it
+// SetInputPort does nothing.
+func TestGuard_CloseDeletesTheUplinkAccepts(t *testing.T) {
+	nft := guardDocker()
+	nft.addChain(guardINet, "filter", "input", nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyDrop))
+	h := newGuardHarness(t, guardOn, nft)
+	h.g.Add(guardTransit)
+	h.g.SetInputPort(guardPort(8443, guardSource4))
+	h.run()
+	if c := h.expect(triggerStart); c.nft.inserts != 2 {
+		t.Fatalf("got %d inserts, want 2", c.nft.inserts)
+	}
+	if err := h.g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := slices.Concat(h.nft.plexdRules(), h.nft.uplinkRules()); len(got) != 0 {
+		t.Errorf("plexd rules after Close: got %q, want none", got)
+	}
+	removed := h.records(slog.LevelInfo, guardRemovedMsg)
+	if len(removed) != 2 || removed[0]["port"] != "8443" || removed[1]["in"] != "plexd0" {
+		t.Errorf("%q: got %v, want the uplink accept and the forward accept", guardRemovedMsg, removed)
+	}
+
+	h.g.SetInputPort(guardPort(9443, guardSource4))
+	h.g.mu.Lock()
+	port := h.g.input.Port
+	h.g.mu.Unlock()
+	if port != 8443 {
+		t.Errorf("input port after Close: got %d, want 8443", port)
+	}
+}
+
+// A killed plexd leaves its uplink accept behind; the first check deletes
+// it while no input port is set.
+func TestGuard_StartDeletesALeftUplinkAccept(t *testing.T) {
+	nft := guardInputDrop(guardINet, "filter", "input")
+	left := inputAcceptRule(&nftables.Table{Name: "filter", Family: guardINet}, &nftables.Chain{Name: "input"}, 8443, guardSource4)
+	nft.addRule(guardINet, "filter", "input", left.UserData, left.Exprs...)
+	h := newGuardHarness(t, guardOn, nft)
+	h.run()
+	if c := h.expect(triggerStart); c.nft.deletes != 1 || c.nft.inserts != 0 {
+		t.Fatalf("got %d deletes and %d inserts, want 1 delete", c.nft.deletes, c.nft.inserts)
+	}
+	guardWantAttrs(t, guardRemovedMsg, h.only(slog.LevelInfo, guardRemovedMsg), map[string]string{
+		"component": "hostfw", "port": "8443", "source": "10.0.0.0/8", "table": "inet filter", "chain": "input",
+	})
+}
+
+// An operator's drop inserted above plexd's uplink accept moves the accept
+// back to the head, as for a path.
+func TestGuard_ShadowedUplinkAcceptMovesToTheHead(t *testing.T) {
+	h := newGuardHarness(t, guardOn, guardInputDrop(guardINet, "filter", "input"))
+	h.g.settle = guardPoke
+	h.run()
+	h.expect(triggerStart)
+	h.g.SetInputPort(guardPort(8443, guardSource4))
+	if c := h.expect(triggerPaths); c.nft.inserts != 1 {
+		t.Fatalf("got %d inserts, want 1", c.nft.inserts)
+	}
+	h.nft.insertHead(guardINet, "filter", "input", nil, append(nftTCPDport(8443), &expr.Verdict{Kind: expr.VerdictDrop})...)
+	if c := h.poke(); c.nft.inserts != 2 || c.nft.deletes != 1 {
+		t.Fatalf("after the drop: got %d inserts and %d deletes in all, want 2 and 1", c.nft.inserts, c.nft.deletes)
+	}
+	rules := h.nft.rules(guardINet, "filter", "input")
+	if len(rules) != 2 || ruleComment(rules[0].UserData) != "plexd uplink 8443 10.0.0.0/8" {
+		t.Fatalf("inet filter input: got %d rules, want plexd's accept ahead of the operator's drop", len(rules))
+	}
+	if c := h.poke(); c.nft.inserts != 2 || c.nft.deletes != 1 {
+		t.Errorf("next check: got %d inserts and %d deletes in all, want 2 and 1", c.nft.inserts, c.nft.deletes)
 	}
 }

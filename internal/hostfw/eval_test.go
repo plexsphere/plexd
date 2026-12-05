@@ -3,6 +3,8 @@ package hostfw
 import (
 	"encoding/binary"
 	"fmt"
+	"net"
+	"net/netip"
 	"slices"
 	"testing"
 )
@@ -875,5 +877,238 @@ func TestEvaluate_ReachedCountsPlexdAccepts(t *testing.T) {
 				t.Errorf("evaluate: got %s %q, want drop DOCKER-USER", verdictName(v), target)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The input direction
+// ---------------------------------------------------------------------------
+
+// The conditions an operator writes for the input port, as nft encodes
+// them: meta l4proto tcp, the transport destination port, and the source
+// address.
+func xL4Proto(proto byte, neq bool) []fwExpr { return xMetaCmp(metaL4Proto, neq, []byte{proto}) }
+func xNFProto(proto byte) []fwExpr           { return xMetaCmp(metaNFProto, false, []byte{proto}) }
+
+func xDport(port uint16) []fwExpr {
+	return []fwExpr{
+		{kind: exprPayload, field: payloadDport, size: 2, reg: 1},
+		{kind: exprCmp, reg: 1, data: binary.BigEndian.AppendUint16(nil, port)},
+	}
+}
+
+// xTCPDport is tcp dport <port>.
+func xTCPDport(port uint16) []fwExpr { return slices.Concat(xL4Proto(ipprotoTCP, false), xDport(port)) }
+
+// xSaddr is ip saddr <prefix>, or ip6 saddr for an IPv6 prefix, as
+// iptables-nft and older nft write it: a load of the whole address, a mask
+// unless the prefix is one address, and a cmp, neq with neq set.
+func xSaddr(prefix string, neq bool) []fwExpr {
+	p := netip.MustParsePrefix(prefix)
+	field, size := payloadSaddr4, 4
+	if p.Addr().Is6() {
+		field, size = payloadSaddr6, 16
+	}
+	x := []fwExpr{{kind: exprPayload, field: field, size: size, reg: 1}}
+	if p.Bits() < p.Addr().BitLen() {
+		x = append(x, fwExpr{kind: exprBitwise, src: 1, reg: 1, size: size, mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())})
+	}
+	return append(x, fwExpr{kind: exprCmp, reg: 1, neq: neq, data: p.Addr().AsSlice()})
+}
+
+// xSaddrBytes is ip saddr <prefix> for a prefix that ends on a byte, as nft
+// writes it: a load of only the prefix's bytes, and a cmp.
+func xSaddrBytes(prefix string) []fwExpr {
+	p := netip.MustParsePrefix(prefix)
+	size := p.Bits() / 8
+	return []fwExpr{
+		{kind: exprPayload, field: payloadSaddr4, size: size, reg: 1},
+		{kind: exprCmp, reg: 1, data: p.Addr().AsSlice()[:size]},
+	}
+}
+
+// inputCase is one walk of an input base chain, from its first chain, for
+// a TCP SYN from source, 10.0.0.0/8 when empty, to port 8443 that arrives
+// on eth0.
+type inputCase struct {
+	name   string
+	chains []*fwChain
+	source string
+	want   verdict
+}
+
+func runInputCases(t *testing.T, cases []inputCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := tc.source
+			if source == "" {
+				source = "10.0.0.0/8"
+			}
+			table := map[string]*fwChain{}
+			for _, c := range tc.chains {
+				table[c.Name] = c
+			}
+			d := inputDirection(netip.MustParsePrefix(source), 8443, "eth0", map[string]int{"eth0": 2})
+			got, target := evaluateInput(table, tc.chains[0], d)
+			wantTarget := ""
+			if tc.want == verdictDrop {
+				wantTarget = tc.chains[0].Name
+			}
+			if got != tc.want || target != wantTarget {
+				t.Errorf("got %s %q, want %s %q", verdictName(got), target, verdictName(tc.want), wantTarget)
+			}
+		})
+	}
+}
+
+// inputDropBut is an input chain with policy drop that accepts what parts
+// match.
+func inputDropBut(parts ...[]fwExpr) []*fwChain {
+	return []*fwChain{baseChain("input", verdictDrop, ruleOf(append(parts, xCounter(), xAccept())...))}
+}
+
+// inputAcceptBut is an input chain with policy accept that drops what parts
+// match.
+func inputAcceptBut(parts ...[]fwExpr) []*fwChain {
+	return []*fwChain{baseChain("input", verdictAccept, ruleOf(append(parts, xDrop())...))}
+}
+
+func TestEvaluateInput_Conditions(t *testing.T) {
+	const udp = 17
+	runInputCases(t, []inputCase{
+		{name: "policy drop", chains: []*fwChain{baseChain("input", verdictDrop)}, want: verdictDrop},
+		{name: "tcp dport 8443 accept", chains: inputDropBut(xTCPDport(8443)), want: verdictAccept},
+		{name: "tcp dport 9443 accept", chains: inputDropBut(xTCPDport(9443)), want: verdictDrop},
+		{name: "th dport 8443 accept", chains: inputDropBut(xDport(8443)), want: verdictAccept},
+		{name: "udp dport 8443 accept", chains: inputDropBut(xL4Proto(udp, false), xDport(8443)), want: verdictDrop},
+		{name: "meta l4proto != udp accept", chains: inputDropBut(xL4Proto(udp, true)), want: verdictAccept},
+		{name: "ip saddr 10.0.0.0/8 tcp dport 8443 accept", chains: inputDropBut(xSaddr("10.0.0.0/8", false), xTCPDport(8443)), want: verdictAccept},
+		{name: "ip saddr 10.0.0.0/8 loaded as one byte", chains: inputDropBut(xSaddrBytes("10.0.0.0/8"), xTCPDport(8443)), want: verdictAccept},
+		{name: "ip saddr 10.0.0.0/7, wider", chains: inputDropBut(xSaddr("10.0.0.0/7", false)), want: verdictAccept},
+		{name: "ip saddr 10.1.0.0/16, narrower", chains: inputDropBut(xSaddr("10.1.0.0/16", false), xTCPDport(8443)), want: verdictDrop},
+		{name: "ip saddr 192.168.0.0/16, disjoint", chains: inputDropBut(xSaddr("192.168.0.0/16", false)), want: verdictDrop},
+		{name: "ip saddr 10.0.0.1, one address of the source", chains: inputDropBut(xSaddr("10.0.0.1/32", false)), want: verdictDrop},
+		{name: "ip saddr 10.0.0.1 for the source 10.0.0.1/32", chains: inputDropBut(xSaddr("10.0.0.1/32", false)), source: "10.0.0.1/32", want: verdictAccept},
+		{name: "ip saddr != 192.168.0.0/16 drop, disjoint", chains: inputAcceptBut(xSaddr("192.168.0.0/16", true)), want: verdictDrop},
+		{name: "ip saddr != 10.1.0.0/16 drop, a partial overlap", chains: inputAcceptBut(xSaddr("10.1.0.0/16", true)), want: verdictAccept},
+		{name: "ip saddr != 10.0.0.0/8 drop, the source itself", chains: inputAcceptBut(xSaddr("10.0.0.0/8", true)), want: verdictAccept},
+		{name: "iifname eth0 accept", chains: inputDropBut(xIIFName16("eth0")), want: verdictAccept},
+		{name: "iifname eth1 accept", chains: inputDropBut(xIIFName16("eth1")), want: verdictDrop},
+		{name: "oifname eth0 accept: an input packet has no out", chains: inputDropBut(xOIFName16("eth0")), want: verdictDrop},
+		{name: "ct state established accept", chains: inputDropBut(xOther(), xTCPDport(8443)), want: verdictDrop},
+		{name: "ip saddr @allowed accept", chains: inputDropBut(xOther()), want: verdictDrop},
+		{name: "meta nfproto ipv4 ip saddr 10.0.0.0/8 accept", chains: inputDropBut(xNFProto(nfprotoIPv4), xSaddr("10.0.0.0/8", false)), want: verdictAccept},
+		{name: "meta nfproto ipv6 accept", chains: inputDropBut(xNFProto(nfprotoIPv6)), want: verdictDrop},
+		{name: "IPv6: ip6 saddr 2001:db8::/32 tcp dport 8443 accept", chains: inputDropBut(xSaddr("2001:db8::/32", false), xTCPDport(8443)), source: "2001:db8::/32", want: verdictAccept},
+		{name: "IPv6: ip6 saddr 2001:db8:1::/48, narrower", chains: inputDropBut(xSaddr("2001:db8:1::/48", false)), source: "2001:db8::/32", want: verdictDrop},
+		{name: "IPv6: meta nfproto ipv6 accept", chains: inputDropBut(xNFProto(nfprotoIPv6)), source: "2001:db8::/32", want: verdictAccept},
+		{name: "IPv6: an IPv4 source condition never holds", chains: inputDropBut(xSaddr("0.0.0.0/0", false)), source: "2001:db8::/32", want: verdictDrop},
+		{name: "IPv4: an IPv6 source condition never holds", chains: inputDropBut(xSaddr("::/0", false)), want: verdictDrop},
+		{
+			name: "a mask that is not a prefix",
+			chains: inputDropBut([]fwExpr{
+				{kind: exprPayload, field: payloadSaddr4, size: 4, reg: 1},
+				{kind: exprBitwise, src: 1, reg: 1, size: 4, mask: []byte{0xff, 0, 0xff, 0}},
+				{kind: exprCmp, reg: 1, data: []byte{10, 0, 0, 0}},
+			}),
+			want: verdictDrop,
+		},
+		{
+			name: "data that sets a bit the mask clears",
+			chains: inputDropBut([]fwExpr{
+				{kind: exprPayload, field: payloadSaddr4, size: 4, reg: 1},
+				{kind: exprBitwise, src: 1, reg: 1, size: 4, mask: []byte{0xff, 0, 0, 0}},
+				{kind: exprCmp, reg: 1, data: []byte{10, 1, 0, 0}},
+			}),
+			want: verdictDrop,
+		},
+		{
+			name: "a mask over an interface name",
+			chains: inputDropBut([]fwExpr{
+				{kind: exprMeta, key: metaIIFName, reg: 1},
+				{kind: exprBitwise, src: 1, reg: 1, size: 4, mask: []byte{0xff, 0xff, 0xff, 0xff}},
+				{kind: exprCmp, reg: 1, data: []byte("eth0")},
+			}),
+			want: verdictDrop,
+		},
+	})
+}
+
+// A forwarded packet carries no protocol the evaluator knows, so the input
+// conditions never hold for a forward direction, with eq or neq.
+func TestEvaluate_ForwardDirectionsIgnoreInputConditions(t *testing.T) {
+	forwardDrop := func(rules ...fwRule) []*fwChain { return []*fwChain{baseChain("FORWARD", verdictDrop, rules...)} }
+	without, withoutTarget := walk(t, forwardDrop(), "", "", nil)
+	with, withTarget := walk(t, forwardDrop(ruleOf(xL4Proto(ipprotoTCP, false), xAccept())), "", "", nil)
+	if with != without || withTarget != withoutTarget {
+		t.Errorf("with meta l4proto tcp accept ahead of the drop: got %s %q, want %s %q as without it",
+			verdictName(with), withTarget, verdictName(without), withoutTarget)
+	}
+	runEvalCases(t, []evalCase{
+		{name: "meta l4proto != tcp accept", chains: forwardDrop(ruleOf(xL4Proto(ipprotoTCP, true), xAccept())), want: verdictDrop, target: "FORWARD"},
+		{name: "tcp dport 8443 accept", chains: forwardDrop(ruleOf(xTCPDport(8443), xAccept())), want: verdictDrop, target: "FORWARD"},
+		{name: "ip saddr 0.0.0.0/0 accept", chains: forwardDrop(ruleOf(xSaddr("0.0.0.0/0", false), xAccept())), want: verdictDrop, target: "FORWARD"},
+		{name: "ip saddr != 10.0.0.0/8 accept", chains: forwardDrop(ruleOf(xSaddr("10.0.0.0/8", true), xAccept())), want: verdictDrop, target: "FORWARD"},
+	})
+}
+
+// The walk skips plexd's accepts for the input port as it skips those for
+// paths, and reachedInput counts them.
+func TestEvaluateInput_PlexdAccepts(t *testing.T) {
+	accept := commented("plexd uplink 8443 10.0.0.0/8", ruleOf(xL4Proto(ipprotoTCP, false), xSaddr("10.0.0.0/8", false), xDport(8443), xCounter(), xAccept()))
+	drop := ruleOf(xTCPDport(8443), xDrop())
+	d := inputDirection(netip.MustParsePrefix("10.0.0.0/8"), 8443, "eth0", nil)
+	tests := []struct {
+		name    string
+		chain   *fwChain
+		reached bool
+	}{
+		{name: "at the head", chain: baseChain("input", verdictDrop, accept), reached: true},
+		{name: "below an operator's drop", chain: baseChain("input", verdictDrop, drop, accept)},
+		{name: "above an operator's drop", chain: baseChain("input", verdictDrop, accept, drop), reached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chains := map[string]*fwChain{"input": tt.chain}
+			if v, target := evaluateInput(chains, tt.chain, d); v != verdictDrop || target != "input" {
+				t.Errorf("evaluateInput: got %s %q, want drop input", verdictName(v), target)
+			}
+			if got := reachedInput(chains, tt.chain, d); got != tt.reached {
+				t.Errorf("reachedInput: got %v, want %v", got, tt.reached)
+			}
+		})
+	}
+
+	// A forward walk skips an uplink accept too.
+	runEvalCases(t, []evalCase{{
+		name:   "a forward walk skips plexd uplink",
+		chains: []*fwChain{baseChain("FORWARD", verdictAccept, commented("plexd uplink 8443 10.0.0.0/8", ruleOf(xDrop())))},
+		want:   verdictAccept,
+	}})
+}
+
+func TestMaskOnes(t *testing.T) {
+	tests := []struct {
+		mask []byte
+		ones int
+		ok   bool
+	}{
+		{mask: []byte{0xff, 0xff, 0xff, 0xff}, ones: 32, ok: true},
+		{mask: []byte{0xff, 0, 0, 0}, ones: 8, ok: true},
+		{mask: []byte{0xff, 0xf0, 0, 0}, ones: 12, ok: true},
+		{mask: []byte{0x80, 0, 0, 0}, ones: 1, ok: true},
+		{mask: []byte{0, 0, 0, 0}, ones: 0, ok: true},
+		{mask: []byte{0xff, 0xfe}, ones: 15, ok: true},
+		{mask: []byte{0xff, 0, 0xff, 0}},
+		{mask: []byte{0xf0, 0x80}},
+		{mask: []byte{0x0f, 0, 0, 0}},
+		{mask: []byte{0xfd, 0, 0, 0}},
+	}
+	for _, tt := range tests {
+		ones, ok := maskOnes(tt.mask)
+		if ones != tt.ones || ok != tt.ok {
+			t.Errorf("maskOnes(%x): got %d %v, want %d %v", tt.mask, ones, ok, tt.ones, tt.ok)
+		}
 	}
 }
