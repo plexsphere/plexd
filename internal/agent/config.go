@@ -27,6 +27,7 @@ import (
 	"github.com/plexsphere/plexd/internal/registration"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/upgrade"
+	"github.com/plexsphere/plexd/internal/uplink"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -76,6 +77,7 @@ type AgentConfig struct {
 	NAT          nat.Config          `yaml:"nat"`
 	PeerExchange peerexchange.Config `yaml:"peer_exchange"`
 	Bridge       bridge.Config       `yaml:"bridge"`
+	Uplink       uplink.Config       `yaml:"uplink"`
 	Heartbeat    HeartbeatConfig     `yaml:"heartbeat"`
 }
 
@@ -178,6 +180,9 @@ func (c *AgentConfig) Validate() error {
 		return err
 	}
 	if err := c.Bridge.Validate(); err != nil {
+		return err
+	}
+	if err := c.Uplink.Validate(); err != nil {
 		return err
 	}
 	// Heartbeat is deliberately not validated here: its NodeID only exists

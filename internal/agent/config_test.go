@@ -642,6 +642,49 @@ bridge:
 	}
 }
 
+// TestParseConfig_UplinkSection parses the uplink section, and checks that
+// the agent's Validate validates it and that a file without it validates as
+// before.
+func TestParseConfig_UplinkSection(t *testing.T) {
+	const base = "api:\n  base_url: https://example.com\n"
+	cfg, _, err := ParseConfig(writeTemp(t, base+`
+uplink:
+  enabled: true
+  allowed_sources: ["10.0.0.0/8", "2001:db8::/32"]
+  access_keys:
+    - name: site-local
+      secret_file: /etc/plexd/uplink-site-local.key
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if !cfg.Uplink.Enabled || len(cfg.Uplink.AllowedSources) != 2 || len(cfg.Uplink.AccessKeys) != 1 || cfg.Uplink.AccessKeys[0].Name != "site-local" {
+		t.Errorf("Uplink = %+v, want the section as written", cfg.Uplink)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() = %v, want nil", err)
+	}
+
+	cfg, _, err = ParseConfig(writeTemp(t, base))
+	if err != nil {
+		t.Fatalf("ParseConfig without the section: %v", err)
+	}
+	if cfg.Uplink.Enabled || cfg.Uplink.AllowedSources != nil || cfg.Uplink.AccessKeys != nil {
+		t.Errorf("Uplink without the section = %+v, want the zero value", cfg.Uplink)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() without the section = %v, want nil", err)
+	}
+
+	cfg, _, err = ParseConfig(writeTemp(t, base+"uplink:\n  access_keys:\n    - name: a:b\n      secret_file: /k\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig with a bad key name: %v", err)
+	}
+	if err := cfg.Validate(); err == nil || err.Error() != `uplink: config: access_keys[0]: name "a:b" holds a ':'` {
+		t.Errorf("Validate() = %v, want the uplink section's error", err)
+	}
+}
+
 func TestParseConfig_AbsentFile(t *testing.T) {
 	// The DaemonSet mounts the config as optional, so a missing file must yield
 	// a defaulted config that flags and environment overrides can complete.
