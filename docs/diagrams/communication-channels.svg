@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1166" height="1519" viewBox="0 0 1166 1519" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="The channels plexd opens to the control plane">
+<svg xmlns="http://www.w3.org/2000/svg" width="1166" height="1538" viewBox="0 0 1166 1538" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="The channels plexd opens to the control plane">
 <title>The channels plexd opens to the control plane</title>
-<rect width="1166" height="1519" fill="#F6F5F1"/>
-<rect x="40" y="1291" width="1086" height="188" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
-<rect x="40" y="1012" width="1086" height="253" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
-<rect x="40" y="747" width="1086" height="239" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<rect width="1166" height="1538" fill="#F6F5F1"/>
+<rect x="40" y="1310" width="1086" height="188" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<rect x="40" y="1031" width="1086" height="253" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<rect x="40" y="747" width="1086" height="258" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
 <rect x="40" y="462" width="1086" height="259" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
 <rect x="40" y="129" width="1086" height="307" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
 <rect x="121" y="40" width="98" height="65" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
@@ -12,8 +12,8 @@
 <rect x="639" y="40" width="162" height="65" rx="8" fill="#FDFCF9" stroke="#2457C5" stroke-width="2"/>
 <text x="720" y="69.3" font-size="20" font-weight="700" fill="#1D47A6" text-anchor="middle">Plexsphere</text>
 <text x="720" y="90.45" font-size="17" fill="#55606E" text-anchor="middle">Control Plane</text>
-<polyline points="170,105 170,1479" fill="none" stroke="#7D8794" stroke-width="1.5" stroke-dasharray="6 4.5"/>
-<polyline points="720,105 720,1479" fill="none" stroke="#7D8794" stroke-width="1.5" stroke-dasharray="6 4.5"/>
+<polyline points="170,105 170,1498" fill="none" stroke="#7D8794" stroke-width="1.5" stroke-dasharray="6 4.5"/>
+<polyline points="720,105 720,1498" fill="none" stroke="#7D8794" stroke-width="1.5" stroke-dasharray="6 4.5"/>
 <text x="463" y="162" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Registration (one-time)</text>
 <ellipse cx="309" cy="155" rx="14" ry="14" fill="#17202B"/>
 <text x="309" y="160.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">1</text>
@@ -49,42 +49,43 @@
 <text x="463" y="780" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Heartbeat (every 30s)</text>
 <ellipse cx="317" cy="773" rx="14" ry="14" fill="#17202B"/>
 <text x="317" y="778.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">3</text>
-<text x="445" y="816.3" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/heartbeat</text>
-<text x="445" y="835.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">{client_now, binary_checksum,</text>
-<text x="445" y="854.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">binary_version, nat_summary,</text>
-<text x="445" y="873.9" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">features, forwarding_blocked}</text>
-<polyline points="170,884 711,884" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="720,884 707,890 707,878" fill="#2457C5"/>
-<text x="445" y="919.2" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">200 OK</text>
-<text x="445" y="939.35" font-size="17" fill="#55606E" text-anchor="middle">accepted_at; optional reconcile,</text>
-<text x="445" y="959.75" font-size="17" fill="#55606E" text-anchor="middle">rotate_keys flags</text>
-<polyline points="720,970 170,970" fill="none" stroke="#3A4452" stroke-width="2.5" stroke-dasharray="7.5 5"/>
-<polyline points="183,964 170,970 183,976" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<text x="463" y="1045" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Reconciliation (every 60s)</text>
-<ellipse cx="294.5" cy="1038" rx="14" ry="14" fill="#17202B"/>
-<text x="294.5" y="1043.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">4</text>
-<text x="445" y="1081.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">GET /v1/nodes/{id}/state</text>
-<polyline points="170,1092 711,1092" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="720,1092 707,1098 707,1086" fill="#2457C5"/>
-<text x="445" y="1127.3" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">{mesh_ip, peers, reachability,</text>
-<text x="445" y="1146.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">policy, bridge, state, reports,</text>
-<text x="445" y="1165.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">executions, sessions, secrets,</text>
-<text x="445" y="1184.9" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">signing_key, hooks, dns}</text>
-<polyline points="720,1195 170,1195" fill="none" stroke="#3A4452" stroke-width="2.5" stroke-dasharray="7.5 5"/>
-<polyline points="183,1189 170,1195 183,1201" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polyline points="170,1219 206,1219 206,1247 179,1247" fill="none" stroke="#3A4452" stroke-width="2.5"/>
-<polygon points="170,1247 183,1241 183,1253" fill="#3A4452"/>
-<text x="216" y="1238.95" font-size="17" fill="#55606E">Diff by presence and apply corrections</text>
-<text x="463" y="1324" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Observability (periodic)</text>
-<ellipse cx="308" cy="1317" rx="14" ry="14" fill="#17202B"/>
-<text x="308" y="1322.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">5</text>
-<text x="445" y="1360.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/metrics</text>
-<polyline points="170,1371 711,1371" fill="none" stroke="#B38A00" stroke-width="2.5"/>
-<polygon points="720,1371 707,1377 707,1365" fill="#B38A00"/>
-<text x="445" y="1406.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/logs</text>
-<polyline points="170,1417 711,1417" fill="none" stroke="#B38A00" stroke-width="2.5"/>
-<polygon points="720,1417 707,1423 707,1411" fill="#B38A00"/>
-<text x="445" y="1452.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/audit</text>
-<polyline points="170,1463 711,1463" fill="none" stroke="#B38A00" stroke-width="2.5"/>
-<polygon points="720,1463 707,1469 707,1457" fill="#B38A00"/>
+<text x="445" y="816.2" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/heartbeat</text>
+<text x="445" y="835.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">{client_now, binary_checksum,</text>
+<text x="445" y="854.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">binary_version, nat_summary,</text>
+<text x="445" y="873.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">features, forwarding_blocked,</text>
+<text x="445" y="893" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">platform, control_plane_path}</text>
+<polyline points="170,903 711,903" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="720,903 707,909 707,897" fill="#2457C5"/>
+<text x="445" y="938.2" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">200 OK</text>
+<text x="445" y="958.35" font-size="17" fill="#55606E" text-anchor="middle">accepted_at; optional reconcile,</text>
+<text x="445" y="978.75" font-size="17" fill="#55606E" text-anchor="middle">rotate_keys flags</text>
+<polyline points="720,989 170,989" fill="none" stroke="#3A4452" stroke-width="2.5" stroke-dasharray="7.5 5"/>
+<polyline points="183,983 170,989 183,995" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<text x="463" y="1064" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Reconciliation (every 60s)</text>
+<ellipse cx="294.5" cy="1057" rx="14" ry="14" fill="#17202B"/>
+<text x="294.5" y="1062.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">4</text>
+<text x="445" y="1100.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">GET /v1/nodes/{id}/state</text>
+<polyline points="170,1111 711,1111" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="720,1111 707,1117 707,1105" fill="#2457C5"/>
+<text x="445" y="1146.3" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">{mesh_ip, peers, reachability,</text>
+<text x="445" y="1165.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">policy, bridge, state, reports,</text>
+<text x="445" y="1184.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">executions, sessions, secrets,</text>
+<text x="445" y="1203.9" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">signing_key, hooks, dns}</text>
+<polyline points="720,1214 170,1214" fill="none" stroke="#3A4452" stroke-width="2.5" stroke-dasharray="7.5 5"/>
+<polyline points="183,1208 170,1214 183,1220" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polyline points="170,1238 206,1238 206,1266 179,1266" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="170,1266 183,1260 183,1272" fill="#3A4452"/>
+<text x="216" y="1257.95" font-size="17" fill="#55606E">Diff by presence and apply corrections</text>
+<text x="463" y="1343" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Observability (periodic)</text>
+<ellipse cx="308" cy="1336" rx="14" ry="14" fill="#17202B"/>
+<text x="308" y="1341.25" font-size="15" font-weight="700" fill="#FBFAF7" text-anchor="middle">5</text>
+<text x="445" y="1379.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/metrics</text>
+<polyline points="170,1390 711,1390" fill="none" stroke="#B38A00" stroke-width="2.5"/>
+<polygon points="720,1390 707,1396 707,1384" fill="#B38A00"/>
+<text x="445" y="1425.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/logs</text>
+<polyline points="170,1436 711,1436" fill="none" stroke="#B38A00" stroke-width="2.5"/>
+<polygon points="720,1436 707,1442 707,1430" fill="#B38A00"/>
+<text x="445" y="1471.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">POST /v1/nodes/{id}/audit</text>
+<polyline points="170,1482 711,1482" fill="none" stroke="#B38A00" stroke-width="2.5"/>
+<polygon points="720,1482 707,1488 707,1476" fill="#B38A00"/>
 </svg>
