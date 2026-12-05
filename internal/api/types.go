@@ -239,7 +239,7 @@ type HeartbeatResponse struct {
 // GET /v1/nodes/{node_id}/state. Every block key is always present on the wire:
 // a null value means "block not populated", never "field absent". The differ
 // therefore distinguishes a nil pointer from a populated block, so none of the
-// seventeen fields carry omitempty.
+// eighteen fields carry omitempty.
 type NodeStateSnapshot struct {
 	// MeshIP is the mesh address the node must use, read from the Node row on
 	// every pull. A control plane that predates the member leaves the key out,
@@ -320,6 +320,61 @@ type NodeStateSnapshot struct {
 	// the member never wrote, means the control plane did not say this time,
 	// and the node keeps the limit it holds.
 	StateFreshness json.RawMessage `json:"state_freshness"`
+	// Uplink is the pull's uplink block. A nil value, the wire's null or a
+	// key a control plane predating the role never wrote, means no change:
+	// the node keeps the role it holds. The member is typed, as Area is, so
+	// a value of another JSON type fails the pull's decode.
+	Uplink *NodeStateUplink `json:"uplink"`
+}
+
+// NodeStateUplink is the uplink block of the state pull, as the "Uplink
+// Nodes" section of plexsphere's agent contract
+// (docs/reference/api/plexd-agent-contract.md) describes it. Serve is the
+// node's own uplink role, nil when it holds none. Uplinks are the other
+// uplink Nodes of the node's Area that serve, in the order a node tries them.
+type NodeStateUplink struct {
+	Serve   *NodeStateUplinkServe  `json:"serve"`
+	Uplinks []NodeStateUplinkEntry `json:"uplinks"`
+}
+
+// NodeStateUplinkServe is the uplink role a node serves: the TCP port its
+// listener binds, the source prefixes that may connect, the access keys a
+// client presents, by id and name and never with the secret, and the
+// destinations the listener connects to beside the node's own control-plane
+// address.
+type NodeStateUplinkServe struct {
+	ListenPort     int                  `json:"listen_port"`
+	AllowedSources []string             `json:"allowed_sources"`
+	AccessKeys     []UplinkAccessKeyRef `json:"access_keys"`
+	Destinations   []UplinkDestination  `json:"destinations"`
+}
+
+// UplinkAccessKeyRef names an uplink access key: ID is the key's lowercase
+// UUID, which the node fetches its secret by, and Name the user-id a client
+// sends with the secret in Proxy-Authorization: Basic.
+type UplinkAccessKeyRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// UplinkDestination is a destination an uplink listener connects to: a DNS
+// host name or an IP literal, and a TCP port.
+type UplinkDestination struct {
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+// NodeStateUplinkEntry is one serving uplink Node of the node's Area: its
+// node id, the addresses to dial in order, the listener's port, its priority
+// (lower first), the fingerprint of its listener key, and the access key to
+// present, nil when the role holds none.
+type NodeStateUplinkEntry struct {
+	NodeID      string              `json:"node_id"`
+	Addresses   []string            `json:"addresses"`
+	Port        int                 `json:"port"`
+	Priority    int                 `json:"priority"`
+	Fingerprint string              `json:"fingerprint"`
+	AccessKey   *UplinkAccessKeyRef `json:"access_key"`
 }
 
 // NodeStateFreshness is the state_freshness block of the state pull.

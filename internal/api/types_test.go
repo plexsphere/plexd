@@ -794,13 +794,13 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 	data, got := roundTrip(t, orig)
 	requireEqual(t, orig, got)
 
-	// Exactly the seventeen contract keys must appear.
+	// Exactly the eighteen contract keys must appear.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 17 {
-		t.Errorf("expected exactly 17 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 18 {
+		t.Errorf("expected exactly 18 JSON keys, got %d: %v", len(raw), raw)
 	}
 	if got := string(raw["mesh_ip"]); got != `"10.42.0.9"` {
 		t.Errorf("mesh_ip = %s, want \"10.42.0.9\"", got)
@@ -817,7 +817,7 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 	if got, want := string(raw["area"]), `{"id":"area-1","border":true,"routes":[{"area_id":"area-2","prefixes":["10.42.8.0/22","10.61.0.0/16"],"via":["n-002","n-003"]}]}`; got != want {
 		t.Errorf("area = %s, want %s", got, want)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("expected JSON key %q", key)
 		}
@@ -860,8 +860,8 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 		t.Error("policy:{} should decode to a non-nil pointer, distinct from null")
 	}
 
-	// Marshalling nil blocks emits literal null with all seventeen keys
-	// PRESENT, area among them.
+	// Marshalling nil blocks emits literal null with all eighteen keys
+	// PRESENT, area and uplink among them.
 	out, err := json.Marshal(NodeStateSnapshot{})
 	if err != nil {
 		t.Fatalf("marshal zero value: %v", err)
@@ -870,10 +870,10 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 17 {
-		t.Errorf("expected exactly 17 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 18 {
+		t.Errorf("expected exactly 18 JSON keys, got %d: %v", len(raw), raw)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink"} {
 		v, ok := raw[key]
 		if !ok {
 			t.Errorf("key %q absent, want present with null value", key)
@@ -1008,6 +1008,68 @@ func TestNodeStateSnapshot_AreaBlock(t *testing.T) {
 			t.Errorf("UnmarshalTypeError.Field = %q, want %q", typeErr.Field, "area")
 		}
 	})
+}
+
+// TestNodeStateSnapshot_UplinkBlock decodes the contract's serve example and
+// one uplinks entry with every member, and pins that an absent key and null
+// both decode to a nil block, which the node reads as "keep the role you
+// hold".
+func TestNodeStateSnapshot_UplinkBlock(t *testing.T) {
+	const body = `{"peers":[],"uplink":{
+		"serve":{
+			"listen_port":8443,
+			"allowed_sources":["10.20.8.0/24","2001:db8:20:8::/64"],
+			"access_keys":[{"id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1","name":"site-2026"}],
+			"destinations":[{"host":"api.plexsphere.example.com","port":443}]
+		},
+		"uplinks":[{
+			"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f1",
+			"addresses":["192.0.2.10","2001:db8::10"],
+			"port":8443,
+			"priority":100,
+			"fingerprint":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+			"access_key":{"id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1","name":"site-2026"}
+		}]
+	}}`
+	var snap NodeStateSnapshot
+	if err := json.Unmarshal([]byte(body), &snap); err != nil {
+		t.Fatalf("unmarshal: %v, want nil", err)
+	}
+	key := UplinkAccessKeyRef{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", Name: "site-2026"}
+	want := &NodeStateUplink{
+		Serve: &NodeStateUplinkServe{
+			ListenPort:     8443,
+			AllowedSources: []string{"10.20.8.0/24", "2001:db8:20:8::/64"},
+			AccessKeys:     []UplinkAccessKeyRef{key},
+			Destinations:   []UplinkDestination{{Host: "api.plexsphere.example.com", Port: 443}},
+		},
+		Uplinks: []NodeStateUplinkEntry{{
+			NodeID:      "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f1",
+			Addresses:   []string{"192.0.2.10", "2001:db8::10"},
+			Port:        8443,
+			Priority:    100,
+			Fingerprint: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+			AccessKey:   &key,
+		}},
+	}
+	if !reflect.DeepEqual(snap.Uplink, want) {
+		t.Errorf("Uplink = %+v, want %+v", snap.Uplink, want)
+	}
+
+	for _, tc := range []struct{ name, body string }{
+		{"absent", `{"peers":[]}`},
+		{"null", `{"peers":[],"uplink":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var snap NodeStateSnapshot
+			if err := json.Unmarshal([]byte(tc.body), &snap); err != nil {
+				t.Fatalf("unmarshal %s: %v, want nil", tc.body, err)
+			}
+			if snap.Uplink != nil {
+				t.Errorf("Uplink = %+v, want nil", snap.Uplink)
+			}
+		})
+	}
 }
 
 // TestNodeStateSnapshot_SigningKeyBlock pins the shapes the signing_key block
