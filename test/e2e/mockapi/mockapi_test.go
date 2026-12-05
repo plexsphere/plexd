@@ -1246,6 +1246,160 @@ func TestHeartbeat_RefusesInvalidForwardingBlocked(t *testing.T) {
 	}
 }
 
+// heartbeatBodyWith builds a contract-valid heartbeat body changed by
+// mutate, marshaled through the api struct as the agent marshals it.
+func heartbeatBodyWith(t *testing.T, mutate func(*api.HeartbeatRequest)) string {
+	t.Helper()
+	req := api.HeartbeatRequest{
+		ClientNow:      time.Now().UTC(),
+		BinaryChecksum: validHexChecksum,
+		BinaryVersion:  "1.2.3",
+		NATSummary:     map[string]any{},
+	}
+	mutate(&req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal heartbeat: %v", err)
+	}
+	return string(body)
+}
+
+// TestHeartbeat_PlatformAndPath pins the platform and control_plane_path
+// checks. A heartbeat whose platform breaks a rule is refused with 400
+// invalid_platform, and one whose path breaks a rule with 400
+// invalid_control_plane_path, each with a detail that states the rule and
+// never the value, and changes nothing: it does not count, and the
+// declaration of the heartbeat before it stays. forwarding_blocked is
+// checked before platform, and platform before control_plane_path. A
+// heartbeat that keeps every rule is counted, and GET
+// /test/last-request/heartbeat serves each member as the agent sent it.
+func TestHeartbeat_PlatformAndPath(t *testing.T) {
+	const (
+		ruleOS           = "platform os must match ^[a-z0-9][a-z0-9_]{0,31}$"
+		ruleArch         = "platform arch must match ^[a-z0-9][a-z0-9_]{0,31}$"
+		ruleKernelLen    = "platform kernel must hold 1 to 64 bytes"
+		ruleKernelText   = "platform kernel must be UTF-8 without control characters"
+		ruleDistLen      = "platform distribution must hold 1 to 128 bytes"
+		ruleDistText     = "platform distribution must be UTF-8 without control characters"
+		ruleKind         = "control_plane_path kind must match ^[a-z][a-z0-9_]{0,31}$"
+		ruleUplinkAbsent = "control_plane_path uplink_node_id must be absent for every kind but uplink"
+		ruleUplinkNeeded = "control_plane_path uplink_node_id is required for uplink"
+		ruleUplinkUUID   = "control_plane_path uplink_node_id must be a UUID of 36 characters"
+		ruleUplinkSelf   = "control_plane_path uplink_node_id must not be the Node's own id"
+		otherNodeID      = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0aa"
+	)
+	// platform returns a valid platform changed by mutate.
+	platform := func(mutate func(*api.NodePlatform)) *api.NodePlatform {
+		p := &api.NodePlatform{OS: "linux", Arch: "amd64", Kernel: "6.8.0-147-generic", Distribution: "Ubuntu 24.04.1 LTS"}
+		mutate(p)
+		return p
+	}
+	path := func(kind, uplink string) *api.ControlPlanePath {
+		return &api.ControlPlanePath{Kind: kind, UplinkNodeID: uplink}
+	}
+	direct := path(api.ControlPlanePathDirect, "")
+
+	_, ts := newTestServer(t)
+	declareFeatures(t, ts.URL, []string{api.FeatureMeshReaddress})
+
+	for _, tt := range []struct {
+		name     string
+		platform *api.NodePlatform
+		path     *api.ControlPlanePath
+		blocked  []api.ForwardingBlocked
+		code     string
+		detail   string
+		value    string // the refused value, which the detail never holds
+	}{
+		{name: "os Linux", platform: platform(func(p *api.NodePlatform) { p.OS = "Linux" }), path: direct, code: "invalid_platform", detail: ruleOS, value: "Linux"},
+		{name: "os empty", platform: platform(func(p *api.NodePlatform) { p.OS = "" }), path: direct, code: "invalid_platform", detail: ruleOS},
+		{name: "arch x86-64", platform: platform(func(p *api.NodePlatform) { p.Arch = "x86-64" }), path: direct, code: "invalid_platform", detail: ruleArch, value: "x86-64"},
+		{name: "kernel of 65 bytes", platform: platform(func(p *api.NodePlatform) { p.Kernel = strings.Repeat("k", 65) }), path: direct, code: "invalid_platform", detail: ruleKernelLen, value: strings.Repeat("k", 65)},
+		{name: "kernel with a newline", platform: platform(func(p *api.NodePlatform) { p.Kernel = "6.8.0\nrefused" }), path: direct, code: "invalid_platform", detail: ruleKernelText, value: "refused"},
+		{name: "distribution of 129 bytes", platform: platform(func(p *api.NodePlatform) { p.Distribution = strings.Repeat("d", 129) }), path: direct, code: "invalid_platform", detail: ruleDistLen, value: strings.Repeat("d", 129)},
+		{name: "distribution with DEL", platform: platform(func(p *api.NodePlatform) { p.Distribution = "Ubuntu\x7frefused" }), path: direct, code: "invalid_platform", detail: ruleDistText, value: "refused"},
+		{name: "kind Direct", platform: platform(func(*api.NodePlatform) {}), path: path("Direct", ""), code: "invalid_control_plane_path", detail: ruleKind, value: "Direct"},
+		{name: "kind empty", path: path("", ""), code: "invalid_control_plane_path", detail: ruleKind},
+		{name: "direct with an uplink_node_id", path: path(api.ControlPlanePathDirect, otherNodeID), code: "invalid_control_plane_path", detail: ruleUplinkAbsent, value: otherNodeID},
+		{name: "uplink without an uplink_node_id", path: path(api.ControlPlanePathUplink, ""), code: "invalid_control_plane_path", detail: ruleUplinkNeeded},
+		{name: "uplink with not-a-uuid", path: path(api.ControlPlanePathUplink, "not-a-uuid"), code: "invalid_control_plane_path", detail: ruleUplinkUUID, value: "not-a-uuid"},
+		{name: "uplink with the Node's own id in upper case", path: path(api.ControlPlanePathUplink, strings.ToUpper(testMockNodeID)), code: "invalid_control_plane_path", detail: ruleUplinkSelf, value: testMockNodeID},
+		{
+			name:     "forwarding_blocked and platform both broken",
+			platform: platform(func(p *api.NodePlatform) { p.OS = "Linux" }),
+			blocked:  []api.ForwardingBlocked{{Path: "relay", In: "plexd0", Out: "plexd0", Backend: api.ForwardingBackendNftables, Table: "ip filter", Chain: "FORWARD", Reason: api.ForwardingBlockedOpeningDisabled}},
+			code:     "malformed_heartbeat_request",
+			detail:   "every path in forwarding_blocked must be one of area_transit, bridge_access, user_access, site_to_site",
+		},
+		{name: "platform and control_plane_path both broken", platform: platform(func(p *api.NodePlatform) { p.OS = "Linux" }), path: path("Direct", ""), code: "invalid_platform", detail: ruleOS},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := getAssertions(t, ts.URL).HeartbeatCount
+			body := heartbeatBodyWith(t, func(req *api.HeartbeatRequest) {
+				req.Platform, req.ControlPlanePath, req.ForwardingBlocked = tt.platform, tt.path, tt.blocked
+			})
+			status, code, detail := answerProblem(t, http.MethodPost, ts.URL+"/v1/nodes/node-1/heartbeat", body)
+			if status != http.StatusBadRequest || code != tt.code {
+				t.Errorf("answer = %d %q, want %d %q", status, code, http.StatusBadRequest, tt.code)
+			}
+			if detail != tt.detail {
+				t.Errorf("detail = %q, want %q", detail, tt.detail)
+			}
+			if tt.value != "" && strings.Contains(strings.ToLower(detail), strings.ToLower(tt.value)) {
+				t.Errorf("detail %q holds the refused value %q", detail, tt.value)
+			}
+			if got := getAssertions(t, ts.URL).HeartbeatCount; got != before {
+				t.Errorf("heartbeat_count = %d, want %d (the refused heartbeat does not count)", got, before)
+			}
+		})
+	}
+	if status, code := answerStatusAndCode(t, http.MethodPost, ts.URL+"/test/readdress", `{"mesh_ip":"10.99.0.9"}`); status != http.StatusOK {
+		t.Errorf("readdress after the refused heartbeats = %d %q, want %d (mesh_readdress still declared)", status, code, http.StatusOK)
+	}
+
+	for _, tt := range []struct {
+		name     string
+		platform *api.NodePlatform
+		path     *api.ControlPlanePath
+	}{
+		{name: "os and arch with a direct path", platform: &api.NodePlatform{OS: "linux", Arch: "amd64"}, path: direct},
+		{name: "kernel and distribution at their limits", platform: platform(func(p *api.NodePlatform) {
+			p.Kernel, p.Distribution = strings.Repeat("k", 64), strings.Repeat("d", 128)
+		})},
+		{name: "a kind the contract does not name", path: path("relay_tcp", "")},
+		{name: "uplink through another Node", path: path(api.ControlPlanePathUplink, otherNodeID)},
+		{name: "neither member"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := getAssertions(t, ts.URL).HeartbeatCount
+			body := heartbeatBodyWith(t, func(req *api.HeartbeatRequest) {
+				req.Platform, req.ControlPlanePath = tt.platform, tt.path
+			})
+			status, code, detail := answerProblem(t, http.MethodPost, ts.URL+"/v1/nodes/node-1/heartbeat", body)
+			if status != http.StatusOK {
+				t.Fatalf("answer = %d %q (%s), want %d", status, code, detail, http.StatusOK)
+			}
+			if got := getAssertions(t, ts.URL).HeartbeatCount; got != before+1 {
+				t.Errorf("heartbeat_count = %d, want %d", got, before+1)
+			}
+
+			raw := getCapturedBody(t, ts.URL, "heartbeat")
+			var served api.HeartbeatRequest
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&served); err != nil {
+				t.Fatalf("decode last heartbeat body: %v", err)
+			}
+			if !reflect.DeepEqual(served.Platform, tt.platform) {
+				t.Errorf("served platform = %+v, want %+v (body %s)", served.Platform, tt.platform, raw)
+			}
+			if !reflect.DeepEqual(served.ControlPlanePath, tt.path) {
+				t.Errorf("served control_plane_path = %+v, want %+v (body %s)", served.ControlPlanePath, tt.path, raw)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // GET /v1/nodes/{id}/state
 // ---------------------------------------------------------------------------
