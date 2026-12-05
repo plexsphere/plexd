@@ -5,6 +5,7 @@ package hostfw
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -50,12 +51,13 @@ type nftFakeCounts struct {
 }
 
 // nftFakeChain is one chain of the fake. A regular chain has neither hook
-// nor policy.
+// nor policy nor type.
 type nftFakeChain struct {
 	family nftables.TableFamily
 	table  string
 	name   string
 	hook   *nftables.ChainHook
+	typ    nftables.ChainType
 	policy *nftables.ChainPolicy
 	rules  []*nftables.Rule
 }
@@ -103,10 +105,22 @@ func nftIfaces(in, out string, v expr.VerdictKind) []expr.Any {
 	}
 }
 
+// addChain adds a chain; a base chain, one with a hook, is of type filter.
 func (f *nftFake) addChain(family nftables.TableFamily, table, name string, hook *nftables.ChainHook, policy *nftables.ChainPolicy) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.chains = append(f.chains, &nftFakeChain{family: family, table: table, name: name, hook: hook, policy: policy})
+	c := &nftFakeChain{family: family, table: table, name: name, hook: hook, policy: policy}
+	if hook != nil {
+		c.typ = nftables.ChainTypeFilter
+	}
+	f.chains = append(f.chains, c)
+}
+
+// setChainType sets the type of a chain.
+func (f *nftFake) setChainType(family nftables.TableFamily, table, name string, typ nftables.ChainType) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.find(family, table, name).typ = typ
 }
 
 // addRule appends a rule to a chain and returns its handle.
@@ -193,6 +207,7 @@ func (f *nftFake) ListChains() ([]*nftables.Chain, error) {
 			Name:    c.name,
 			Table:   &nftables.Table{Name: c.table, Family: c.family},
 			Hooknum: c.hook,
+			Type:    c.typ,
 			Policy:  c.policy,
 		})
 	}
@@ -449,6 +464,183 @@ func TestNftCommand(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// plexd's accept for the input port
+// ---------------------------------------------------------------------------
+
+// nftPayload is a payload load of len bytes at offset of base into
+// register 1.
+func nftPayload(base expr.PayloadBase, offset, length uint32) *expr.Payload {
+	return &expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: base, Offset: offset, Len: length}
+}
+
+func TestInputAcceptRule(t *testing.T) {
+	tcp8443 := []expr.Any{
+		nftPayload(expr.PayloadBaseTransportHeader, 2, 2),
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0x20, 0xfb}},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	}
+	l4tcp := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+	}
+	nfproto := func(v byte) []expr.Any {
+		return []expr.Any{
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{v}},
+		}
+	}
+	tests := []struct {
+		name   string
+		family nftables.TableFamily
+		source string
+		want   []expr.Any
+	}{
+		{
+			name:   "inet, IPv4",
+			family: nftables.TableFamilyINet,
+			source: "10.0.0.0/8",
+			want: slices.Concat(nfproto(unix.NFPROTO_IPV4), l4tcp, []expr.Any{
+				nftPayload(expr.PayloadBaseNetworkHeader, 12, 4),
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: []byte{0xff, 0, 0, 0}, Xor: []byte{0, 0, 0, 0}},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{10, 0, 0, 0}},
+			}, tcp8443),
+		},
+		{
+			name:   "inet, IPv6",
+			family: nftables.TableFamilyINet,
+			source: "2001:db8::/32",
+			want: slices.Concat(nfproto(unix.NFPROTO_IPV6), l4tcp, []expr.Any{
+				nftPayload(expr.PayloadBaseNetworkHeader, 8, 16),
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 16, Mask: netip.MustParsePrefix("ffff:ffff::/128").Addr().AsSlice(), Xor: make([]byte, 16)},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: netip.MustParseAddr("2001:db8::").AsSlice()},
+			}, tcp8443),
+		},
+		{
+			// No nfproto in an ip table, and no mask for one address.
+			name:   "ip, one address",
+			family: nftables.TableFamilyIPv4,
+			source: "192.0.2.7/32",
+			want: slices.Concat(l4tcp, []expr.Any{
+				nftPayload(expr.PayloadBaseNetworkHeader, 12, 4),
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{192, 0, 2, 7}},
+			}, tcp8443),
+		},
+		{
+			name:   "ip6",
+			family: nftables.TableFamilyIPv6,
+			source: "2001:db8::/32",
+			want: slices.Concat(l4tcp, []expr.Any{
+				nftPayload(expr.PayloadBaseNetworkHeader, 8, 16),
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 16, Mask: netip.MustParsePrefix("ffff:ffff::/128").Addr().AsSlice(), Xor: make([]byte, 16)},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: netip.MustParseAddr("2001:db8::").AsSlice()},
+			}, tcp8443),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			table := &nftables.Table{Name: "filter", Family: tt.family}
+			chain := &nftables.Chain{Name: "input", Table: table}
+			source := netip.MustParsePrefix(tt.source)
+			r := inputAcceptRule(table, chain, 8443, source)
+			if !reflect.DeepEqual(r.Exprs, tt.want) {
+				t.Errorf("exprs: got %s, want %s", nftDescribe(r.Exprs), nftDescribe(tt.want))
+			}
+			wantComment := "plexd uplink 8443 " + tt.source
+			if got := ruleComment(r.UserData); got != wantComment {
+				t.Errorf("comment: got %q, want %q", got, wantComment)
+			}
+			if r.Table != table || r.Chain != chain || r.Position != 0 || r.Handle != 0 {
+				t.Errorf("table, chain, position and handle: got %v %v %d %d, want the table and chain, 0 and 0", r.Table, r.Chain, r.Position, r.Handle)
+			}
+			if port, got, ok := uplinkTarget(r); !ok || port != 8443 || got != source {
+				t.Errorf("uplinkTarget: got %d %s %v, want 8443 %s true", port, got, ok, source)
+			}
+		})
+	}
+}
+
+// TestInputAcceptRule_OpensOnlyItsSourceAndPort evaluates plexd's accept as
+// an operator's rule without plexd's comment: it accepts connections from
+// within its prefix to its port, and no other.
+func TestInputAcceptRule_OpensOnlyItsSourceAndPort(t *testing.T) {
+	table := &nftables.Table{Name: "filter", Family: nftables.TableFamilyINet}
+	tests := []struct {
+		rule, source string
+		port         uint16
+		want         verdict
+	}{
+		{"10.0.0.0/8", "10.0.0.0/8", 8443, verdictAccept},
+		{"10.0.0.0/8", "10.1.0.0/16", 8443, verdictAccept},
+		{"10.0.0.0/8", "10.0.0.0/7", 8443, verdictDrop},
+		{"10.0.0.0/8", "10.0.0.0/8", 9443, verdictDrop},
+		{"10.0.0.0/8", "2001:db8::/32", 8443, verdictDrop},
+		{"2001:db8::/32", "2001:db8::/32", 8443, verdictAccept},
+		{"2001:db8::/32", "10.0.0.0/8", 8443, verdictDrop},
+		{"192.0.2.7/32", "192.0.2.7/32", 8443, verdictAccept},
+		{"192.0.2.7/32", "192.0.2.0/24", 8443, verdictDrop},
+	}
+	for _, tt := range tests {
+		r := inputAcceptRule(table, &nftables.Chain{Name: "input"}, 8443, netip.MustParsePrefix(tt.rule))
+		input := &fwChain{Name: "input", Base: true, Policy: verdictDrop, Rules: []fwRule{{Exprs: convertExprs(r.Exprs)}}}
+		d := inputDirection(netip.MustParsePrefix(tt.source), tt.port, "eth0", nil)
+		if got, _ := evaluateInput(map[string]*fwChain{"input": input}, input, d); got != tt.want {
+			t.Errorf("accept for %s, a SYN from %s to %d: got verdict %d, want %d", tt.rule, tt.source, tt.port, got, tt.want)
+		}
+	}
+}
+
+func TestInputCommand(t *testing.T) {
+	tests := []struct {
+		family nftables.TableFamily
+		source string
+		want   string
+	}{
+		{nftables.TableFamilyINet, "10.0.0.0/8", "nft insert rule inet filter input ip saddr 10.0.0.0/8 tcp dport 8443 accept"},
+		{nftables.TableFamilyINet, "2001:db8::/32", "nft insert rule inet filter input ip6 saddr 2001:db8::/32 tcp dport 8443 accept"},
+		{nftables.TableFamilyIPv4, "10.0.0.0/8", "nft insert rule ip filter input ip saddr 10.0.0.0/8 tcp dport 8443 accept"},
+		{nftables.TableFamilyIPv6, "2001:db8::/32", "nft insert rule ip6 filter input ip6 saddr 2001:db8::/32 tcp dport 8443 accept"},
+	}
+	for _, tt := range tests {
+		table := &nftables.Table{Name: "filter", Family: tt.family}
+		if got := inputCommand(table, "input", 8443, netip.MustParsePrefix(tt.source)); got != tt.want {
+			t.Errorf("got %s, want %s", got, tt.want)
+		}
+	}
+}
+
+func TestUplinkTarget(t *testing.T) {
+	comment := func(c string) []byte { return userdata.AppendString(nil, userdata.TypeComment, c) }
+	tests := []struct {
+		name     string
+		userData []byte
+		port     uint16
+		source   string
+		ok       bool
+	}{
+		{"IPv4", comment("plexd uplink 8443 10.0.0.0/8"), 8443, "10.0.0.0/8", true},
+		{"IPv6", comment("plexd uplink 443 2001:db8::/32"), 443, "2001:db8::/32", true},
+		{"a port out of range", comment("plexd uplink 65536 10.0.0.0/8"), 0, "", false},
+		{"no prefix", comment("plexd uplink 8443 10.0.0.1"), 0, "", false},
+		{"one field", comment("plexd uplink 8443"), 0, "", false},
+		{"a forward accept", forwardTag("plexd0", "eth0"), 0, "", false},
+		{"no user data", nil, 0, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port, source, ok := uplinkTarget(&nftables.Rule{UserData: tt.userData})
+			var want netip.Prefix
+			if tt.source != "" {
+				want = netip.MustParsePrefix(tt.source)
+			}
+			if port != tt.port || source != want || ok != tt.ok {
+				t.Errorf("got %d %s %v, want %d %s %v", port, source, ok, tt.port, want, tt.ok)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Conversion into the evaluator's model
 // ---------------------------------------------------------------------------
 
@@ -464,6 +656,7 @@ func TestConvertExpr(t *testing.T) {
 		{"meta iif", &expr.Meta{Key: expr.MetaKeyIIF, Register: 1}, fwExpr{kind: exprMeta, key: metaIIF, reg: 1}},
 		{"meta oif", &expr.Meta{Key: expr.MetaKeyOIF, Register: 1}, fwExpr{kind: exprMeta, key: metaOIF, reg: 1}},
 		{"meta nfproto", &expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1}, fwExpr{kind: exprMeta, key: metaNFProto, reg: 1}},
+		{"meta l4proto", &expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1}, fwExpr{kind: exprMeta, key: metaL4Proto, reg: 1}},
 		{"meta mark", &expr.Meta{Key: expr.MetaKeyMARK, Register: 1}, fwExpr{kind: exprMeta, key: metaOther, reg: 1}},
 		{"meta set", &expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 1}, other},
 		{"cmp eq", &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte("plexd0\x00")}, fwExpr{kind: exprCmp, reg: 1, data: []byte("plexd0\x00")}},
@@ -482,9 +675,24 @@ func TestConvertExpr(t *testing.T) {
 		{"continue", &expr.Verdict{Kind: expr.VerdictContinue}, fwExpr{kind: exprVerdict, verdict: verdictContinue}},
 		{"break", &expr.Verdict{Kind: expr.VerdictBreak}, other},
 		{"payload", &expr.Payload{}, other},
+		{"payload ip saddr", nftPayload(expr.PayloadBaseNetworkHeader, 12, 4), fwExpr{kind: exprPayload, field: payloadSaddr4, size: 4, reg: 1}},
+		{"payload ip saddr, its first byte", nftPayload(expr.PayloadBaseNetworkHeader, 12, 1), fwExpr{kind: exprPayload, field: payloadSaddr4, size: 1, reg: 1}},
+		{"payload ip6 saddr", nftPayload(expr.PayloadBaseNetworkHeader, 8, 16), fwExpr{kind: exprPayload, field: payloadSaddr6, size: 16, reg: 1}},
+		{"payload th dport", nftPayload(expr.PayloadBaseTransportHeader, 2, 2), fwExpr{kind: exprPayload, field: payloadDport, size: 2, reg: 1}},
+		{"payload ip daddr", nftPayload(expr.PayloadBaseNetworkHeader, 16, 4), other},
+		{"payload past ip saddr", nftPayload(expr.PayloadBaseNetworkHeader, 12, 5), other},
+		{"payload th sport", nftPayload(expr.PayloadBaseTransportHeader, 0, 2), other},
+		{"payload write", &expr.Payload{OperationType: expr.PayloadWrite, SourceRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2}, other},
 		{"ct", &expr.Ct{}, other},
 		{"lookup", &expr.Lookup{SetName: "allowed"}, other},
 		{"bitwise", &expr.Bitwise{}, other},
+		{
+			"bitwise mask",
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 2, Len: 4, Mask: []byte{0xff, 0, 0, 0}, Xor: []byte{0, 0, 0, 0}},
+			fwExpr{kind: exprBitwise, src: 1, reg: 2, size: 4, mask: []byte{0xff, 0, 0, 0}},
+		},
+		{"bitwise with an xor", &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: []byte{0xff, 0, 0, 0}, Xor: []byte{0, 0, 0, 1}}, other},
+		{"bitwise without a mask", &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4}, other},
 		{"range", &expr.Range{}, other},
 		{"limit", &expr.Limit{}, other},
 		{"immediate", &expr.Immediate{Register: 1, Data: []byte{1}}, other},
@@ -506,7 +714,8 @@ func TestListForeign(t *testing.T) {
 	const ip, inet = nftables.TableFamilyIPv4, nftables.TableFamilyINet
 	nft := newNftFake()
 	// Docker's ip filter: FORWARD jumps to DOCKER-USER, which holds a plexd
-	// accept and an operator's rule. INPUT is a base chain on another hook.
+	// accept and an operator's rule. INPUT is a filter base chain on the
+	// input hook.
 	nft.addChain(ip, "filter", "FORWARD", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
 	nft.addChain(ip, "filter", "DOCKER-USER", nil, nil)
 	nft.addChain(ip, "filter", "INPUT", nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyAccept))
@@ -520,13 +729,16 @@ func TestListForeign(t *testing.T) {
 	nft.addRule(inet, "fw", "forward", nil, &expr.Counter{})
 	nft.addChain(inet, "zz", "fwd", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyAccept))
 	nft.addRule(inet, "zz", "fwd", nil, &expr.Counter{})
-	// Tables that are never foreign: plexd's own, other families, and a
-	// table without a forward base chain.
+	// Tables that are never foreign: plexd's own, other families, a table
+	// without a forward or an input filter base chain, and an ip6 table
+	// with only a forward base chain, which no path reaches.
 	nft.addChain(inet, "plexd", "forward", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
 	nft.addChain(ip, "plexd-mss", "forward", nftables.ChainHookForward, nil)
 	nft.addChain(nftables.TableFamilyIPv6, "filter", "FORWARD", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
 	nft.addChain(nftables.TableFamilyBridge, "filter", "forward", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
 	nft.addChain(ip, "nat", "POSTROUTING", nftables.ChainHookPostrouting, nftPolicy(nftables.ChainPolicyAccept))
+	nft.addChain(ip, "nat", "INPUT", nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyAccept))
+	nft.setChainType(ip, "nat", "INPUT", nftables.ChainTypeNAT)
 	nft.addChain(ip, "nat", "DOCKER", nil, nil)
 
 	tables, err := listForeign(nft)
@@ -541,10 +753,11 @@ func TestListForeign(t *testing.T) {
 	if want := []string{"inet fw", "inet zz", "ip filter"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("tables: got %q, want %q", names, want)
 	}
-	// One ListChains, and one GetRules per forward base chain and regular
-	// chain of the foreign tables: fw forward, zz fwd, DOCKER-USER and
-	// FORWARD, never INPUT or a chain of a table that is not foreign.
-	if got, want := nft.calls(), (nftFakeCounts{list: 1, rules: 4}); got != want {
+	// One ListChains, and one GetRules per forward base chain, input base
+	// chain and regular chain of the foreign tables: fw forward, zz fwd,
+	// DOCKER-USER, FORWARD and INPUT, never a chain of a table that is not
+	// foreign.
+	if got, want := nft.calls(), (nftFakeCounts{list: 1, rules: 5}); got != want {
 		t.Errorf("calls: got %+v, want %+v", got, want)
 	}
 
@@ -559,8 +772,14 @@ func TestListForeign(t *testing.T) {
 	if want := []string{"FORWARD"}; !reflect.DeepEqual(filter.bases, want) {
 		t.Errorf("ip filter bases: got %q, want %q", filter.bases, want)
 	}
-	if _, ok := filter.chains["INPUT"]; ok {
-		t.Error("ip filter: got INPUT among the chains, want only forward base chains and regular chains")
+	if want := []string{"INPUT"}; !reflect.DeepEqual(filter.inputs, want) {
+		t.Errorf("ip filter inputs: got %q, want %q", filter.inputs, want)
+	}
+	if c := filter.chains["INPUT"]; c == nil || !c.Base || c.Policy != verdictAccept {
+		t.Errorf("ip filter INPUT: got %+v, want a base chain with policy accept", c)
+	}
+	if len(fw.inputs) != 0 || len(zz.inputs) != 0 {
+		t.Errorf("inet inputs: got %q and %q, want none", fw.inputs, zz.inputs)
 	}
 	wantForward := &fwChain{Name: "FORWARD", Base: true, Policy: verdictDrop, Rules: []fwRule{
 		{Exprs: []fwExpr{{kind: exprVerdict, verdict: verdictJump, chain: "DOCKER-USER"}}},
@@ -588,6 +807,59 @@ func TestListForeign(t *testing.T) {
 	}
 	if len(fw.plexd) != 0 || len(zz.plexd) != 0 {
 		t.Errorf("inet plexd rules: got %d and %d, want none", len(fw.plexd), len(zz.plexd))
+	}
+}
+
+// TestListForeign_InputChains lists the filter base chains on the input hook
+// of ip, ip6 and inet tables beside the forward ones, and the rules of
+// plexd's accepts for the input port among plexd's rules.
+func TestListForeign_InputChains(t *testing.T) {
+	const ip6, inet = nftables.TableFamilyIPv6, nftables.TableFamilyINet
+	nft := newNftFake()
+	nft.addChain(inet, "filter", "input", nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyDrop))
+	nft.addChain(inet, "filter", "forward", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
+	nft.addChain(inet, "filter", "output", nftables.ChainHookOutput, nftPolicy(nftables.ChainPolicyAccept))
+	nft.addChain(ip6, "filter", "INPUT", nftables.ChainHookInput, nftPolicy(nftables.ChainPolicyDrop))
+	nft.addChain(ip6, "filter", "FORWARD", nftables.ChainHookForward, nftPolicy(nftables.ChainPolicyDrop))
+	nft.addChain(ip6, "filter", "ufw6-user-input", nil, nil)
+	r := inputAcceptRule(&nftables.Table{Name: "filter", Family: ip6}, &nftables.Chain{Name: "INPUT"}, 8443, netip.MustParsePrefix("2001:db8::/32"))
+	handle := nft.addRule(ip6, "filter", "INPUT", r.UserData, r.Exprs...)
+	nft.addRule(ip6, "filter", "INPUT", nil, nftJump("ufw6-user-input"))
+
+	tables, err := listForeign(nft)
+	if err != nil {
+		t.Fatalf("listForeign: %v", err)
+	}
+	var names []string
+	for _, tb := range tables {
+		names = append(names, tableName(tb.table))
+	}
+	if want := []string{"inet filter", "ip6 filter"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("tables: got %q, want %q", names, want)
+	}
+	inetFilter, ip6Filter := tables[0], tables[1]
+	if !reflect.DeepEqual(inetFilter.bases, []string{"forward"}) || !reflect.DeepEqual(inetFilter.inputs, []string{"input"}) {
+		t.Errorf("inet filter: got bases %q and inputs %q, want [forward] and [input]", inetFilter.bases, inetFilter.inputs)
+	}
+	if _, ok := inetFilter.chains["output"]; ok {
+		t.Error("inet filter: got output among the chains, want only forward and input base chains and regular chains")
+	}
+	// An ip6 table never sees a path: its FORWARD is not a base the guard
+	// walks, and is not listed.
+	if len(ip6Filter.bases) != 0 || !reflect.DeepEqual(ip6Filter.inputs, []string{"INPUT"}) {
+		t.Errorf("ip6 filter: got bases %q and inputs %q, want none and [INPUT]", ip6Filter.bases, ip6Filter.inputs)
+	}
+	if _, ok := ip6Filter.chains["FORWARD"]; ok {
+		t.Error("ip6 filter: got FORWARD among the chains")
+	}
+	if c := ip6Filter.chains["ufw6-user-input"]; c == nil || c.Base {
+		t.Errorf("ip6 filter ufw6-user-input: got %+v, want a regular chain", c)
+	}
+	if len(ip6Filter.plexd) != 1 || ip6Filter.plexd[0].Handle != handle || ip6Filter.plexd[0].Chain != ip6Filter.nft["INPUT"] {
+		t.Errorf("ip6 filter plexd rules: got %v, want the uplink accept with handle %d in INPUT", ip6Filter.plexd, handle)
+	}
+	if got := ip6Filter.chains["INPUT"].Rules[0].Comment; got != "plexd uplink 8443 2001:db8::/32" {
+		t.Errorf("ip6 filter INPUT rule 0 comment: got %q", got)
 	}
 }
 

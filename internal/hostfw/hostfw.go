@@ -10,9 +10,18 @@
 // path with an accept where the host firewall takes its operator's rules, and
 // reports what it may not or cannot open.
 //
+// The guard also keeps one input port open: the TCP port of the uplink
+// listener, which hosts of the site's network reach outside the mesh. A
+// filter base chain on the input hook with policy drop, as a host firewall
+// keeps, would drop their connections; the guard opens the port for the
+// listener's sources at the head of each such chain.
+//
 // This file is built on every platform, so the bridge managers can hand their
-// paths to a Paths whatever the platform; only Linux builds a guard.
+// paths to a Paths, and the uplink server its port to an InputPorts, whatever
+// the platform; only Linux builds a guard.
 package hostfw
+
+import "net/netip"
 
 // Path is one direction of a path plexd forwards: packets that arrive on In
 // and leave through Out. Kind is one of the api.ForwardingPath constants, and
@@ -37,4 +46,19 @@ type Path struct {
 type Paths interface {
 	Add(paths ...Path)
 	Remove(paths ...Path)
+}
+
+// InputPort is the TCP port of the listener plexd serves to hosts outside
+// the mesh, the uplink listener's: Sources are the prefixes it admits, In
+// the interfaces that carry a reported address.
+type InputPort struct {
+	Port    uint16
+	Sources []netip.Prefix
+	In      []string
+}
+
+// InputPorts holds the one input port a guard keeps open. A nil port
+// removes it. Safe for concurrent use; it never blocks on the firewall.
+type InputPorts interface {
+	SetInputPort(p *InputPort)
 }

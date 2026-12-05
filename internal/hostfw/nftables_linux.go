@@ -4,9 +4,13 @@ package hostfw
 
 import (
 	"cmp"
+	"encoding/binary"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/nftables"
@@ -34,10 +38,32 @@ func ownTable(name string) bool {
 	return name == "plexd" || strings.HasPrefix(name, "plexd-")
 }
 
-// foreignFamily reports whether a table of family f sees the IPv4 the paths
-// carry: ip and inet. ip6 and the other families never do.
+// foreignFamily reports whether the guard reads a table of family f: ip and
+// inet, which see the IPv4 the paths carry and the IPv4 of the input port,
+// and ip6, which sees only the IPv6 of the input port. The other families
+// see neither.
 func foreignFamily(f nftables.TableFamily) bool {
+	return forwardFamily(f) || f == nftables.TableFamilyIPv6
+}
+
+// forwardFamily reports whether a table of family f sees the IPv4 the paths
+// carry: ip and inet.
+func forwardFamily(f nftables.TableFamily) bool {
 	return f == nftables.TableFamilyIPv4 || f == nftables.TableFamilyINet
+}
+
+// seesSource reports whether a table of family f sees packets from source:
+// inet both families, ip IPv4 and ip6 IPv6.
+func seesSource(f nftables.TableFamily, source netip.Prefix) bool {
+	switch f {
+	case nftables.TableFamilyINet:
+		return true
+	case nftables.TableFamilyIPv4:
+		return source.Addr().Is4()
+	case nftables.TableFamilyIPv6:
+		return source.Addr().Is6()
+	}
+	return false
 }
 
 // familyName is a foreign family as nft prints it.
@@ -47,6 +73,8 @@ func familyName(f nftables.TableFamily) string {
 		return "inet"
 	case nftables.TableFamilyIPv4:
 		return "ip"
+	case nftables.TableFamilyIPv6:
+		return "ip6"
 	}
 	return fmt.Sprintf("family-%d", f)
 }
@@ -62,26 +90,35 @@ func isForwardBase(c *nftables.Chain) bool {
 	return c.Hooknum != nil && *c.Hooknum == *nftables.ChainHookForward
 }
 
-// nftTable is a foreign table: a table of family ip or inet, not plexd's
-// own, that holds a base chain on the forward hook.
+// isInputBase reports whether c is a filter base chain on the input hook,
+// one that can drop a connection to the input port.
+func isInputBase(c *nftables.Chain) bool {
+	return c.Hooknum != nil && *c.Hooknum == *nftables.ChainHookInput && c.Type == nftables.ChainTypeFilter
+}
+
+// nftTable is a foreign table: a table of family ip, ip6 or inet, not
+// plexd's own, that holds a base chain on the forward hook (ip and inet
+// only) or a filter base chain on the input hook.
 type nftTable struct {
 	table *nftables.Table
-	// chains are its forward base chains and its regular chains in the
-	// evaluator's model, by name. Base chains on other hooks are left out:
-	// no walk from the forward hook reaches them.
+	// chains are its forward and input base chains and its regular chains
+	// in the evaluator's model, by name. Base chains on other hooks are
+	// left out: no walk from the forward or input hook reaches them.
 	chains map[string]*fwChain
 	// nft holds the same chains as nftables lists them, for writes.
 	nft map[string]*nftables.Chain
-	// bases are the names of its forward base chains, sorted.
-	bases []string
-	// plexd are the rules of its chains that carry a "plexd forward "
-	// comment, in the order they were listed.
+	// bases are the names of its forward base chains, and inputs those of
+	// its input base chains, sorted.
+	bases, inputs []string
+	// plexd are the rules of its chains that carry one of plexd's
+	// comments, "plexd forward " or "plexd uplink ", in the order they
+	// were listed.
 	plexd []*nftables.Rule
 }
 
 // listForeign lists the foreign tables with their chains and rules, sorted
 // by family and name: one ListChains, and one GetRules per forward base
-// chain and regular chain of each foreign table.
+// chain, input base chain and regular chain of each foreign table.
 func listForeign(conn nftConn) ([]*nftTable, error) {
 	chains, err := conn.ListChains()
 	if err != nil {
@@ -104,12 +141,17 @@ func listForeign(conn nftConn) ([]*nftTable, error) {
 			byTable[k] = t
 			keys = append(keys, k)
 		}
-		if c.Hooknum != nil && !isForwardBase(c) {
+		forward := isForwardBase(c) && forwardFamily(c.Table.Family)
+		input := isInputBase(c)
+		if c.Hooknum != nil && !forward && !input {
 			continue
 		}
 		t.nft[c.Name] = c
-		if isForwardBase(c) {
+		if forward {
 			t.bases = append(t.bases, c.Name)
+		}
+		if input {
+			t.inputs = append(t.inputs, c.Name)
 		}
 	}
 	slices.SortFunc(keys, func(a, b key) int {
@@ -119,10 +161,11 @@ func listForeign(conn nftConn) ([]*nftTable, error) {
 	var tables []*nftTable
 	for _, k := range keys {
 		t := byTable[k]
-		if len(t.bases) == 0 {
+		if len(t.bases) == 0 && len(t.inputs) == 0 {
 			continue
 		}
 		slices.Sort(t.bases)
+		slices.Sort(t.inputs)
 		for _, name := range slices.Sorted(maps.Keys(t.nft)) {
 			c := t.nft[name]
 			rules, err := conn.GetRules(t.table, c)
@@ -138,7 +181,7 @@ func listForeign(conn nftConn) ([]*nftTable, error) {
 			}
 			for _, r := range rules {
 				comment := ruleComment(r.UserData)
-				if strings.HasPrefix(comment, plexdCommentPrefix) {
+				if plexdComment(comment) {
 					r.Table, r.Chain = t.table, c
 					t.plexd = append(t.plexd, r)
 				}
@@ -185,10 +228,11 @@ func convertExprs(exprs []expr.Any) []fwExpr {
 }
 
 // convertExpr converts one expression. Anything the evaluator does not
-// understand becomes exprOther: payload, ct, lookup, bitwise, range,
-// limit, any other meta key, a meta set, a cmp other than eq or neq, an
-// immediate into a data register, or a verdict other than accept, drop,
-// jump, goto, return and continue.
+// understand becomes exprOther: a payload load of any field but the source
+// address and the transport destination port, a payload write, ct, lookup,
+// a bitwise other than a mask, range, limit, any other meta key, a meta
+// set, a cmp other than eq or neq, an immediate into a data register, or a
+// verdict other than accept, drop, jump, goto, return and continue.
 func convertExpr(x expr.Any) fwExpr {
 	switch e := x.(type) {
 	case *expr.Meta:
@@ -196,6 +240,16 @@ func convertExpr(x expr.Any) fwExpr {
 			return fwExpr{kind: exprOther}
 		}
 		return fwExpr{kind: exprMeta, key: metaKeyOf(e.Key), reg: e.Register}
+	case *expr.Payload:
+		if f := payloadFieldOf(e); f != payloadOther {
+			return fwExpr{kind: exprPayload, field: f, size: int(e.Len), reg: e.DestRegister}
+		}
+	case *expr.Bitwise:
+		// A mask and an all-zero xor of Len bytes each, as nft writes the
+		// mask of a prefix.
+		if e.Len > 0 && len(e.Mask) == int(e.Len) && len(e.Xor) == int(e.Len) && !slices.ContainsFunc(e.Xor, func(b byte) bool { return b != 0 }) {
+			return fwExpr{kind: exprBitwise, src: e.SourceRegister, reg: e.DestRegister, size: int(e.Len), mask: e.Mask}
+		}
 	case *expr.Cmp:
 		switch e.Op {
 		case expr.CmpOpEq:
@@ -234,8 +288,29 @@ func metaKeyOf(k expr.MetaKey) metaKey {
 		return metaOIF
 	case expr.MetaKeyNFPROTO:
 		return metaNFProto
+	case expr.MetaKeyL4PROTO:
+		return metaL4Proto
 	}
 	return metaOther
+}
+
+// payloadFieldOf maps the payload loads the evaluator understands: the
+// first 1 to 4 bytes of the IPv4 source address, the first 1 to 16 of the
+// IPv6 one, which nft loads for a prefix that ends on a byte, and the
+// transport destination port.
+func payloadFieldOf(e *expr.Payload) payloadField {
+	if e.OperationType != expr.PayloadLoad {
+		return payloadOther
+	}
+	switch {
+	case e.Base == expr.PayloadBaseNetworkHeader && e.Offset == 12 && e.Len >= 1 && e.Len <= 4:
+		return payloadSaddr4
+	case e.Base == expr.PayloadBaseNetworkHeader && e.Offset == 8 && e.Len >= 1 && e.Len <= 16:
+		return payloadSaddr6
+	case e.Base == expr.PayloadBaseTransportHeader && e.Offset == 2 && e.Len == 2:
+		return payloadDport
+	}
+	return payloadOther
 }
 
 // verdictOf maps the native verdicts the evaluator understands.
@@ -303,6 +378,78 @@ func nftCommand(table *nftables.Table, chain, in, out string) string {
 	return fmt.Sprintf("nft insert rule %s %s %s %siifname %q oifname %q accept", familyName(table.Family), table.Name, chain, nfproto, in, out)
 }
 
+// uplinkComment is the comment of plexd's accept for connections from
+// source to port.
+func uplinkComment(port uint16, source netip.Prefix) string {
+	return uplinkCommentPrefix + strconv.Itoa(int(port)) + " " + source.String()
+}
+
+// inputAcceptRule is plexd's accept for TCP connections from source to
+// port in chain of table, the rule nft writes for ip saddr <source> tcp
+// dport <port> accept: in an inet table meta nfproto of source's family
+// first, then meta l4proto tcp, the source address under the prefix's
+// mask, the destination port, a counter and the accept. A prefix that
+// covers one address takes no mask, as nft writes it.
+func inputAcceptRule(table *nftables.Table, chain *nftables.Chain, port uint16, source netip.Prefix) *nftables.Rule {
+	addr := source.Addr()
+	nfproto, offset := byte(unix.NFPROTO_IPV4), uint32(12)
+	if addr.Is6() {
+		nfproto, offset = unix.NFPROTO_IPV6, 8
+	}
+	size := uint32(addr.BitLen() / 8)
+	var exprs []expr.Any
+	if table.Family == nftables.TableFamilyINet {
+		exprs = append(exprs,
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{nfproto}},
+		)
+	}
+	exprs = append(exprs,
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: size},
+	)
+	if source.Bits() < addr.BitLen() {
+		exprs = append(exprs, &expr.Bitwise{
+			SourceRegister: 1, DestRegister: 1, Len: size,
+			Mask: net.CIDRMask(source.Bits(), addr.BitLen()),
+			Xor:  make([]byte, size),
+		})
+	}
+	exprs = append(exprs,
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: source.Masked().Addr().AsSlice()},
+		&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, port)},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	)
+	return &nftables.Rule{
+		Table: table, Chain: chain, Exprs: exprs,
+		UserData: userdata.AppendString(nil, userdata.TypeComment, uplinkComment(port, source)),
+	}
+}
+
+// inputCommand is the nft command that adds plexd's accept for connections
+// from source to port at the head of chain in table by hand, the rule a
+// Warn names.
+func inputCommand(table *nftables.Table, chain string, port uint16, source netip.Prefix) string {
+	saddr := "ip saddr"
+	if source.Addr().Is6() {
+		saddr = "ip6 saddr"
+	}
+	return fmt.Sprintf("nft insert rule %s %s %s %s %s tcp dport %d accept", familyName(table.Family), table.Name, chain, saddr, source, port)
+}
+
+// insertInputAccept inserts plexd's accept for connections from source to
+// port at the head of chain, in a batch of its own.
+func insertInputAccept(conn nftConn, table *nftables.Table, chain *nftables.Chain, port uint16, source netip.Prefix) error {
+	conn.InsertRule(inputAcceptRule(table, chain, port, source))
+	if err := conn.Flush(); err != nil {
+		return fmt.Errorf("hostfw: insert into %s %s: %w", tableName(table), chain.Name, err)
+	}
+	return nil
+}
+
 // insertAccept inserts plexd's accept for in to out at the head of chain,
 // in a batch of its own, so a chain that refuses it fails only its own
 // path.
@@ -333,4 +480,26 @@ func forwardInterfaces(r *nftables.Rule) (in, out string) {
 		return fields[0], fields[1]
 	}
 	return "", ""
+}
+
+// uplinkTarget returns the port and source a plexd uplink rule's comment
+// names, and false when it names none.
+func uplinkTarget(r *nftables.Rule) (uint16, netip.Prefix, bool) {
+	comment, ok := strings.CutPrefix(ruleComment(r.UserData), uplinkCommentPrefix)
+	if !ok {
+		return 0, netip.Prefix{}, false
+	}
+	fields := strings.Fields(comment)
+	if len(fields) != 2 {
+		return 0, netip.Prefix{}, false
+	}
+	port, err := strconv.ParseUint(fields[0], 10, 16)
+	if err != nil {
+		return 0, netip.Prefix{}, false
+	}
+	source, err := netip.ParsePrefix(fields[1])
+	if err != nil {
+		return 0, netip.Prefix{}, false
+	}
+	return uint16(port), source, true
 }
