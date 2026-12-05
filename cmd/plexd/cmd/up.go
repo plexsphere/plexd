@@ -33,6 +33,7 @@ import (
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/health"
 	"github.com/plexsphere/plexd/internal/hostfw"
+	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/integrity"
 	"github.com/plexsphere/plexd/internal/kubernetes"
 	"github.com/plexsphere/plexd/internal/logfwd"
@@ -970,6 +971,10 @@ func runAgent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("plexd up: binary checksum: %w", err)
 	}
+	platform := hostinfo.Read(logger)
+	logger.Info("heartbeat reports the node platform and control-plane path",
+		"os", platform.OS, "arch", platform.Arch, "kernel", platform.Kernel,
+		"distribution", platform.Distribution, "control_plane_path", client.Path().Kind)
 
 	// 8. Create heartbeat service.
 	hbCfg := agent.HeartbeatConfig{
@@ -1037,6 +1042,14 @@ func runAgent(ctx context.Context) error {
 	// traffic through a node that drops it. The check costs one open of the
 	// switch per heartbeat, and one read of its 2 bytes when it cannot be
 	// written.
+	//
+	// Beside the features, every heartbeat reports the node's platform and
+	// the path it reaches the control plane on (#261). The platform is read
+	// once per run, above: the kernel release and the distribution change
+	// only with a reboot or an upgrade, and either one restarts plexd. The
+	// path is read from the client for every heartbeat. It costs one field
+	// read, and it is the seam that follows plexd once it moves between
+	// paths (#263).
 	areaFlag := areaForwardingFlag(routeCtrl)
 	var heartbeatFeatures []string
 	if wgReady && wgMgr.CanReaddress() {
@@ -1064,7 +1077,7 @@ func runAgent(ctx context.Context) error {
 		if areaDecl != nil && areaDecl.check() {
 			features = slices.Concat(heartbeatFeatures, []string{api.FeatureAreaForwarding})
 		}
-		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), features, blockedOf(guard))
+		return buildHeartbeatRequest(wireChecksum, buildVersion, exchanger.LastResult(), features, blockedOf(guard), platform, client.Path())
 	})
 
 	// 9. Create the integrity verifier. The executor uses it for hook
@@ -2702,8 +2715,9 @@ func (c *controlPlaneSessionConnector) OpenSessionConnection(ctx context.Context
 // the node declares; nil or empty leaves the features member off.
 // forwardingBlocked is what the host firewall guard reports as blocked
 // (blockedOf); nil or empty leaves the forwarding_blocked member off, so it
-// only appears while a path is blocked.
-func buildHeartbeatRequest(checksum, version string, natInfo *nat.DiscoveryResult, features []string, forwardingBlocked []api.ForwardingBlocked) api.HeartbeatRequest {
+// only appears while a path is blocked. platform and path are always set, so
+// every heartbeat carries the platform and control_plane_path members.
+func buildHeartbeatRequest(checksum, version string, natInfo *nat.DiscoveryResult, features []string, forwardingBlocked []api.ForwardingBlocked, platform api.NodePlatform, path api.ControlPlanePath) api.HeartbeatRequest {
 	summary := map[string]any{}
 	if natInfo != nil {
 		summary["endpoint"] = natInfo.Endpoint
@@ -2716,6 +2730,8 @@ func buildHeartbeatRequest(checksum, version string, natInfo *nat.DiscoveryResul
 		NATSummary:        summary,
 		Features:          features,
 		ForwardingBlocked: forwardingBlocked,
+		Platform:          &platform,
+		ControlPlanePath:  &path,
 	}
 }
 

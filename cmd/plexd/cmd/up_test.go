@@ -220,8 +220,11 @@ func TestMeshMTUProbe(t *testing.T) {
 }
 
 func TestBuildHeartbeatRequest(t *testing.T) {
+	platform := api.NodePlatform{OS: "linux", Arch: "amd64"}
+	direct := api.ControlPlanePath{Kind: api.ControlPlanePathDirect}
+
 	t.Run("nil NAT info yields empty non-nil summary", func(t *testing.T) {
-		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil)
+		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil, platform, direct)
 
 		if req.NATSummary == nil {
 			t.Fatal("NATSummary = nil, want non-nil empty map")
@@ -259,7 +262,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 		req := buildHeartbeatRequest("checksum-abc", "1.2.3", &nat.DiscoveryResult{
 			Endpoint: "203.0.113.9:51820",
 			NATType:  nat.NATNone,
-		}, nil, nil)
+		}, nil, nil, platform, direct)
 
 		if got := req.NATSummary["endpoint"]; got != "203.0.113.9:51820" {
 			t.Errorf("summary endpoint = %v, want %q", got, "203.0.113.9:51820")
@@ -271,9 +274,9 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 	})
 
 	// A node that declares a feature sends the list; one that declares none
-	// sends the four members a control plane that predates features accepts.
+	// sends the four required members with platform and control_plane_path.
 	t.Run("features are declared, and nil leaves the member off", func(t *testing.T) {
-		declared := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, []string{api.FeatureMeshReaddress}, nil)
+		declared := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, []string{api.FeatureMeshReaddress}, nil, platform, direct)
 		data, err := json.Marshal(declared)
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
@@ -286,7 +289,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 			t.Errorf("features = %s, want [\"mesh_readdress\"] (body: %s)", got, data)
 		}
 
-		none := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil)
+		none := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil, platform, direct)
 		data, err = json.Marshal(none)
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
@@ -298,15 +301,15 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 		if _, ok := keys["features"]; ok {
 			t.Errorf("a request without features carries the key: %s", data)
 		}
-		if len(keys) != 4 {
-			t.Errorf("a request without features has %d keys, want the four of a node that declares nothing: %s", len(keys), data)
+		if len(keys) != 6 {
+			t.Errorf("a request without features has %d keys, want the four required members with platform and control_plane_path: %s", len(keys), data)
 		}
 	})
 
 	// A guard's report is the forwarding_blocked member as the guard sorted
 	// it. Without a guard, as off Linux, or while nothing is blocked, the
-	// request carries the four members a control plane that predates the
-	// member accepts.
+	// request carries the four required members with platform and
+	// control_plane_path, and no forwarding_blocked.
 	t.Run("forwarding_blocked carries the guard's report, and a nil guard leaves the member off", func(t *testing.T) {
 		guard := &recordingHostFirewallGuard{blocked: []api.ForwardingBlocked{
 			{
@@ -320,7 +323,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 				Reason: api.ForwardingBlockedLegacyBackend,
 			},
 		}}
-		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard))
+		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard), platform, direct)
 		if !reflect.DeepEqual(req.ForwardingBlocked, guard.blocked) {
 			t.Errorf("ForwardingBlocked = %+v, want the guard's %+v", req.ForwardingBlocked, guard.blocked)
 		}
@@ -342,7 +345,7 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 			"no guard":        nil,
 			"nothing blocked": &recordingHostFirewallGuard{},
 		} {
-			req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard))
+			req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, blockedOf(guard), platform, direct)
 			data, err := json.Marshal(req)
 			if err != nil {
 				t.Fatalf("%s: marshal: %v", name, err)
@@ -351,9 +354,23 @@ func TestBuildHeartbeatRequest(t *testing.T) {
 			if err := json.Unmarshal(data, &keys); err != nil {
 				t.Fatalf("%s: unmarshal: %v", name, err)
 			}
-			if _, ok := keys["forwarding_blocked"]; ok || len(keys) != 4 {
-				t.Errorf("%s: request = %s, want the four members without forwarding_blocked", name, data)
+			if _, ok := keys["forwarding_blocked"]; ok || len(keys) != 6 {
+				t.Errorf("%s: request = %s, want the six members without forwarding_blocked", name, data)
 			}
+		}
+	})
+
+	// The platform read at start and the client's path go out as passed, on
+	// every request.
+	t.Run("platform and control_plane_path are set as passed", func(t *testing.T) {
+		arm := api.NodePlatform{OS: "linux", Arch: "arm64"}
+		proxy := api.ControlPlanePath{Kind: api.ControlPlanePathProxy}
+		req := buildHeartbeatRequest("checksum-abc", "1.2.3", nil, nil, nil, arm, proxy)
+		if req.Platform == nil || *req.Platform != arm {
+			t.Errorf("Platform = %+v, want %+v", req.Platform, arm)
+		}
+		if req.ControlPlanePath == nil || *req.ControlPlanePath != proxy {
+			t.Errorf("ControlPlanePath = %+v, want %+v", req.ControlPlanePath, proxy)
 		}
 	})
 }
@@ -4195,10 +4212,25 @@ func TestRunUp_CapabilityManifestAndHeartbeatAreContractShaped(t *testing.T) {
 	}
 	hb, _ := get("heartbeat")
 	var beat api.HeartbeatRequest
-	if err := json.Unmarshal(hb.body, &beat); err != nil {
-		t.Fatalf("decode heartbeat: %v (body: %s)", err, hb.body)
+	dec = json.NewDecoder(bytes.NewReader(hb.body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&beat); err != nil {
+		t.Fatalf("heartbeat is not contract-shaped: %v (body: %s)", err, hb.body)
 	}
 	assertWireDigest(t, "heartbeat binary_checksum", beat.BinaryChecksum)
+
+	// Every heartbeat reports the platform the binary runs on and, without
+	// a proxy, the direct path.
+	if beat.Platform == nil || beat.Platform.OS != runtime.GOOS || beat.Platform.Arch != runtime.GOARCH {
+		t.Errorf("heartbeat platform = %+v, want os %q and arch %q (body: %s)", beat.Platform, runtime.GOOS, runtime.GOARCH, hb.body)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(hb.body, &members); err != nil {
+		t.Fatalf("decode heartbeat members: %v", err)
+	}
+	if got := string(members["control_plane_path"]); got != `{"kind":"direct"}` {
+		t.Errorf("heartbeat control_plane_path = %s, want {\"kind\":\"direct\"}", got)
+	}
 }
 
 // assertWireDigest checks a checksum field is the form the contract's
