@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/metrics"
 )
 
@@ -244,8 +245,9 @@ func DiagnosticsCollect(reader metrics.SystemReader) BuiltinFunc {
 			}
 		}
 
-		kernelVersion := kernelRelease()
-		if kernelVersion == "" {
+		// A release hostinfo cannot read counts as none.
+		kernelVersion, err := hostinfo.KernelRelease()
+		if err != nil || kernelVersion == "" {
 			kernelVersion = runtime.GOOS + "/" + runtime.GOARCH
 		}
 

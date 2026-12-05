@@ -102,15 +102,6 @@ func diskTotalBytes(path string) uint64 {
 	return st.Blocks * uint64(st.Bsize)
 }
 
-// kernelRelease returns the running kernel release, or "" when uname fails.
-func kernelRelease() string {
-	var uts unix.Utsname
-	if err := unix.Uname(&uts); err != nil {
-		return ""
-	}
-	return unix.ByteSliceToString(uts.Release[:])
-}
-
 // sendReloadSignal asks the process to reload its configuration.
 func sendReloadSignal(pid int) error {
 	return unix.Kill(pid, unix.SIGHUP)
