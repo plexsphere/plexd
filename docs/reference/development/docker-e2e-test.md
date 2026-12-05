@@ -103,7 +103,7 @@ Uses `GET /test/last-request/{endpoint}` to verify the content of request payloa
 | Endpoint | Validated Fields |
 |----------|-----------------|
 | `register` | `bootstrap_token`, `nonce` and `public_key` (non-empty), `project_id` (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0`), `resource_handle` (`e2e-node-1`) |
-| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object); node_id is in the URL path, not the body |
+| `heartbeat` | Valid JSON with `client_now` (RFC 3339), `binary_checksum` (32-byte base64 digest), `binary_version` (non-empty) and `nat_summary` (a JSON object); `platform.os` is `linux`, `platform.arch` is the Docker host's architecture, the `Server.Arch` that `docker version` reports, `platform.kernel` is the host's `uname -r`, since a container shares the kernel, `platform.distribution` is `Distroless`, the `PRETTY_NAME` of plexd's distroless image, and `control_plane_path` is `{"kind":"direct"}`. Step 10d checks the same on the last heartbeat of the run. node_id is in the URL path, not the body |
 | `capabilities` | `binary_version` (non-empty), `binary_checksum` (32-byte base64 digest), `builtin_actions` equal to the eleven builtins sorted by name, each with a description, `service.upgrade` declaring `version` then `checksum` as required; `declared_hooks` exactly `e2e-bigout` with the SHA-256 of `test/e2e/docker/hooks/e2e-bigout`, where an absent list fails; `capabilities_count` exactly 1, so these checks read the first manifest and a broken boot order cannot pass through a later send; `plexd_hooks`, `binary`, and `hooks` absent |
 | `metrics` | Array with >= 1 data point |
 
