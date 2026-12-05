@@ -339,6 +339,25 @@ func TestFetchState_MistypedPolicyLog(t *testing.T) {
 	}
 }
 
+// The uplink member is typed, as area is, so a value of another JSON type
+// fails the pull and the node keeps the role it holds.
+func TestFetchState_MistypedUplink(t *testing.T) {
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"peers":[],"uplink":5}`))
+	})
+
+	_, err := client.FetchState(context.Background(), "n1")
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) {
+		t.Fatalf("FetchState error = %v, want it to wrap a *json.UnmarshalTypeError", err)
+	}
+	if typeErr.Field != "uplink" {
+		t.Errorf("UnmarshalTypeError.Field = %q, want uplink", typeErr.Field)
+	}
+}
+
 func TestRotateKeys_Success(t *testing.T) {
 	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
