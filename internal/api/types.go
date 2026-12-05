@@ -1593,6 +1593,79 @@ type RelayStatusResponse struct {
 }
 
 // ---------------------------------------------------------------------------
+// Uplink Status  PUT /v1/nodes/{node_id}/uplink-status
+// ---------------------------------------------------------------------------
+
+// Uplink states of an UplinkStatusRequest.
+const (
+	// UplinkStateRunning marks a listener bound to ListenPort and serving.
+	UplinkStateRunning = "running"
+	// UplinkStateStopped marks a node whose listener is not running: the
+	// pull names no role for it, or the agent has not started it yet.
+	UplinkStateStopped = "stopped"
+	// UplinkStateBindFailed marks a listener the agent tried to bind on
+	// ListenPort and could not.
+	UplinkStateBindFailed = "bind_failed"
+	// UplinkStateNotConsented marks a node whose pull names a role that its
+	// local configuration, uplink.enabled: false, does not consent to serve.
+	UplinkStateNotConsented = "not_consented"
+)
+
+// UplinkStatusRequest is the body of PUT /v1/nodes/{node_id}/uplink-status:
+// the state of the node's uplink listener. running carries all four other
+// members, bind_failed ListenPort alone, and stopped and not_consented none.
+// The control plane refuses a member the state forbids or lacks with 400
+// invalid_uplink_status, and decodes the body with unknown members refused,
+// so the struct carries the contract's members and nothing else.
+//
+// The control plane anchors BoundSeconds on its own receive time, so a body is
+// only true for the attempt it was assembled for, and the agent builds a fresh
+// one for every attempt.
+type UplinkStatusRequest struct {
+	// State is one of the UplinkState* constants.
+	State string `json:"state"`
+	// ListenPort is the listener's TCP port, in 1..65535; 0 omits it.
+	ListenPort int `json:"listen_port,omitempty"`
+	// BoundSeconds is the whole seconds since the listener was bound, in
+	// 0..MaxRelayStatusBoundSeconds. It is a pointer because 0 is valid and
+	// running requires the member, as RelayStatusRequest.BoundSeconds is.
+	BoundSeconds *int64 `json:"bound_seconds,omitempty"`
+	// Fingerprint is SHA-256 over the DER SubjectPublicKeyInfo of the
+	// listener's TLS key, padded standard base64, 44 characters.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Addresses are the 1 to 8 IP addresses the listener is reachable on.
+	Addresses []string `json:"addresses,omitempty"`
+}
+
+// UplinkStatusResponse is the 200 body of PUT
+// /v1/nodes/{node_id}/uplink-status.
+type UplinkStatusResponse struct {
+	// AcceptedAt is the server receive time BoundSeconds was anchored on.
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// ---------------------------------------------------------------------------
+// Uplink Access Key  GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}
+// ---------------------------------------------------------------------------
+
+// The bounds of an uplink access key envelope: a 12-byte nonce, a secret of
+// 32 to 256 bytes and a 16-byte GCM tag.
+const (
+	MinUplinkAccessKeyEnvelopeSize = 12 + 32 + 16
+	MaxUplinkAccessKeyEnvelopeSize = 12 + 256 + 16
+)
+
+// UplinkAccessKeyEnvelope is the secret of an uplink access key as the fetch
+// serves it, sealed under the calling node's NSK: Data is <12-byte nonce> ||
+// <secret + 16-byte GCM tag>, Name the key's name from the
+// X-Plexsphere-Uplink-Access-Key-Name header. Data is key material and is
+// never logged.
+type UplinkAccessKeyEnvelope struct {
+	Data []byte
+	Name string
+}
+
+// ---------------------------------------------------------------------------
 // Ingress Status  PUT /v1/nodes/{node_id}/ingress-status
 // ---------------------------------------------------------------------------
 

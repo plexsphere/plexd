@@ -1362,6 +1362,72 @@ func TestReportRelayStatus_PathParametersEscaped(t *testing.T) {
 	}
 }
 
+// testUplinkStatusAccepted is a 200 body of PUT /v1/nodes/{node_id}/uplink-status.
+const testUplinkStatusAccepted = `{"accepted_at":"2026-12-05T10:15:30.123Z"}`
+
+// ReportUplinkStatus sends each of the four shapes the contract admits as
+// built, with bound_seconds 0 kept for a listener bound less than a second
+// ago, and returns the receipt.
+func TestReportUplinkStatus_Shapes(t *testing.T) {
+	zero := int64(0)
+	fingerprint := strings.Repeat("A", 43) + "="
+	tests := []struct {
+		name string
+		req  UplinkStatusRequest
+		want string
+	}{
+		{
+			name: "running bound 0 s ago",
+			req: UplinkStatusRequest{
+				State: UplinkStateRunning, ListenPort: 8443, BoundSeconds: &zero,
+				Fingerprint: fingerprint, Addresses: []string{"192.0.2.10"},
+			},
+			want: `{"state":"running","listen_port":8443,"bound_seconds":0,"fingerprint":"` + fingerprint + `","addresses":["192.0.2.10"]}`,
+		},
+		{name: "stopped", req: UplinkStatusRequest{State: UplinkStateStopped}, want: `{"state":"stopped"}`},
+		{name: "not_consented", req: UplinkStatusRequest{State: UplinkStateNotConsented}, want: `{"state":"not_consented"}`},
+		{name: "bind_failed", req: UplinkStatusRequest{State: UplinkStateBindFailed, ListenPort: 8443}, want: `{"state":"bind_failed","listen_port":8443}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath string
+			var gotBody []byte
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.RawPath
+				if gotPath == "" {
+					gotPath = r.URL.Path
+				}
+				var err error
+				if gotBody, err = io.ReadAll(r.Body); err != nil {
+					t.Errorf("read request: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, testUplinkStatusAccepted)
+			})
+
+			resp, err := client.ReportUplinkStatus(context.Background(), "node/1", tt.req)
+			if err != nil {
+				t.Fatalf("ReportUplinkStatus: %v", err)
+			}
+			if gotMethod != http.MethodPut {
+				t.Errorf("method = %s, want PUT", gotMethod)
+			}
+			if want := "/v1/nodes/node%2F1/uplink-status"; gotPath != want {
+				t.Errorf("path = %s, want %s", gotPath, want)
+			}
+			if got := strings.TrimSpace(string(gotBody)); got != tt.want {
+				t.Errorf("request body =\n  %s\nwant\n  %s", got, tt.want)
+			}
+			wantAcceptedAt := time.Date(2026, 12, 5, 10, 15, 30, 123_000_000, time.UTC)
+			if !resp.AcceptedAt.Equal(wantAcceptedAt) {
+				t.Errorf("AcceptedAt = %v, want %v", resp.AcceptedAt, wantAcceptedAt)
+			}
+		})
+	}
+}
+
 // testIngressStatusAccepted is a 200 body of PUT /v1/nodes/{node_id}/ingress-status.
 const testIngressStatusAccepted = `{"accepted_at":"2026-11-16T10:15:30.123Z"}`
 
@@ -4407,6 +4473,118 @@ func serveEdgePSK(w http.ResponseWriter, body []byte) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+// serveUplinkAccessKey answers a fetch with body and, when name is not
+// empty, the key name header.
+func serveUplinkAccessKey(w http.ResponseWriter, body []byte, name string) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if name != "" {
+		w.Header().Set("X-Plexsphere-Uplink-Access-Key-Name", name)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// FetchUplinkAccessKey returns the envelope and the name for a body of 60
+// and of 284 bytes, the bounds of a 32- and a 256-byte secret.
+func TestFetchUplinkAccessKey_Success(t *testing.T) {
+	for _, n := range []int{60, 284} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			body := bytes.Repeat([]byte{0xa5}, n)
+			var gotPath, gotAuth string
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotAuth = r.Header.Get("Authorization")
+				gotPath = r.URL.RawPath
+				if gotPath == "" {
+					gotPath = r.URL.Path
+				}
+				if r.Method != http.MethodGet {
+					t.Errorf("method = %s, want GET", r.Method)
+				}
+				serveUplinkAccessKey(w, body, "site-2026")
+			})
+
+			env, err := client.FetchUplinkAccessKey(context.Background(), "n1", "u/1", "k1")
+			if err != nil {
+				t.Fatalf("FetchUplinkAccessKey: %v", err)
+			}
+			if want := "/v1/nodes/n1/uplinks/u%2F1/access-keys/k1"; gotPath != want {
+				t.Errorf("path = %s, want %s", gotPath, want)
+			}
+			if gotAuth != "Bearer test-token" {
+				t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer test-token")
+			}
+			if !bytes.Equal(env.Data, body) {
+				t.Error("Data is not the served envelope")
+			}
+			if env.Name != "site-2026" {
+				t.Errorf("Name = %q, want site-2026", env.Name)
+			}
+		})
+	}
+}
+
+// A body outside 60 to 284 bytes, or a 200 without the name header, is a
+// malformed envelope, and no message quotes a byte of the body.
+func TestFetchUplinkAccessKey_MalformedEnvelope(t *testing.T) {
+	tests := []struct {
+		name string
+		body []byte
+		key  string
+	}{
+		{name: "59 bytes", body: bytes.Repeat([]byte("Z"), 59), key: "k"},
+		{name: "285 bytes", body: bytes.Repeat([]byte("Z"), 285), key: "k"},
+		{name: "empty body", body: nil, key: "k"},
+		{name: "missing name header", body: bytes.Repeat([]byte("Z"), 60)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				serveUplinkAccessKey(w, tt.body, tt.key)
+			})
+			env, err := client.FetchUplinkAccessKey(context.Background(), "n1", "u1", "k1")
+			if !errors.Is(err, ErrUplinkAccessKeyEnvelope) {
+				t.Fatalf("err = %v, want one wrapping ErrUplinkAccessKeyEnvelope", err)
+			}
+			if strings.Contains(err.Error(), "ZZ") {
+				t.Errorf("err = %q quotes the body", err)
+			}
+			if env != nil {
+				t.Error("an envelope was returned alongside the error")
+			}
+		})
+	}
+}
+
+// The operation's own refusals come back as the *APIError the problem body
+// describes.
+func TestFetchUplinkAccessKey_Refusals(t *testing.T) {
+	tests := []struct {
+		status int
+		code   string
+	}{
+		{http.StatusNotFound, "uplink_access_key_not_found"},
+		{http.StatusServiceUnavailable, "uplink_access_key_unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(tt.status)
+				_, _ = fmt.Fprintf(w, `{"status":%d,"code":%q}`, tt.status, tt.code)
+			})
+			_, err := client.FetchUplinkAccessKey(context.Background(), "n1", "u1", "k1")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v, want *APIError", err)
+			}
+			if apiErr.StatusCode != tt.status || apiErr.Code != tt.code {
+				t.Errorf("APIError = %d %q, want %d %q", apiErr.StatusCode, apiErr.Code, tt.status, tt.code)
+			}
+		})
+	}
 }
 
 func TestFetchEdgePSK_Success(t *testing.T) {
