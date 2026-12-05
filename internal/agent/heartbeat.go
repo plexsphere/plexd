@@ -83,7 +83,10 @@ type ReconcileTrigger interface {
 // sends the next heartbeat unchanged until the control plane is upgraded. The
 // control plane is therefore upgraded first. The forwarding_blocked member
 // (#274) follows the same order: a heartbeat that carries it names the same
-// cause, since a control plane that predates it refuses it the same way.
+// cause, since a control plane that predates it refuses it the same way. The
+// platform and control_plane_path members (#261) follow it too. plexd up
+// sends both on every heartbeat, so a control plane without
+// plexsphere/plexsphere#1283 refuses every heartbeat of such a node.
 type HeartbeatService struct {
 	cfg                 HeartbeatConfig
 	client              HeartbeatClient
@@ -190,10 +193,11 @@ func (s *HeartbeatService) sendHeartbeat(ctx context.Context) {
 		switch {
 		case isAPIErr && apiErr.Code == "clock_skew":
 			s.logger.ErrorContext(ctx, "agent: heartbeat: rejected for clock skew, synchronize the system clock via NTP", "error", err)
-		case isAPIErr && apiErr.Code == "malformed_heartbeat_request" && (len(req.Features) > 0 || len(req.ForwardingBlocked) > 0):
-			// No fallback drops either member; see the DECISION on
+		case isAPIErr && apiErr.Code == "malformed_heartbeat_request" &&
+			(len(req.Features) > 0 || len(req.ForwardingBlocked) > 0 || req.Platform != nil || req.ControlPlanePath != nil):
+			// No fallback drops a member; see the DECISION on
 			// HeartbeatService.
-			s.logger.ErrorContext(ctx, "agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane", "error", err)
+			s.logger.ErrorContext(ctx, "agent: heartbeat: rejected as malformed, a control plane that predates the features, forwarding_blocked, platform or control_plane_path member refuses it; upgrade the control plane", "error", err)
 		default:
 			s.logger.ErrorContext(ctx, "agent: heartbeat: send failed", "error", err)
 		}
