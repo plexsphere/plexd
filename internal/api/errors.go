@@ -128,6 +128,11 @@ var ErrHandshakeReportTooMany = fmt.Errorf("handshake report exceeds %d peers", 
 // candidates.
 var ErrEndpointCandidatesTooMany = fmt.Errorf("endpoint candidate report exceeds %d candidates", MaxEndpointCandidates)
 
+// ErrUplinkAccessKeyEnvelope is wrapped by FetchUplinkAccessKey's error for a
+// 200 whose body is outside the envelope's bounds or that lacks the key name
+// header. No such error quotes the body.
+var ErrUplinkAccessKeyEnvelope = errors.New("api: fetch uplink access key: malformed envelope")
+
 // IsIngestNotProvisioned reports whether err is the control plane's refusal to
 // accept observability ingest because it is not provisioned for the node: a 501
 // carrying the observability_ingest_not_provisioned problem code.
@@ -255,6 +260,47 @@ func IsRelayStatusNotServed(err error) bool {
 		return apiErr.Code != "relay_status_node_gone"
 	case http.StatusNotImplemented:
 		return apiErr.Code == "relay_status_not_provisioned"
+	default:
+		return false
+	}
+}
+
+// IsUplinkStatusNotServed reports whether err says the control plane does not
+// serve PUT /v1/nodes/{node_id}/uplink-status: a 404 with any code but
+// uplink_status_node_gone, or a 501 carrying the uplink_status_not_provisioned
+// problem code. The operation's own 404 is uplink_status_node_gone, a verdict
+// on the node rather than a missing surface; IsRelayStatusNotServed says why
+// no code can be required of an older control plane's 404.
+func IsUplinkStatusNotServed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound:
+		return apiErr.Code != "uplink_status_node_gone"
+	case http.StatusNotImplemented:
+		return apiErr.Code == "uplink_status_not_provisioned"
+	default:
+		return false
+	}
+}
+
+// IsUplinkAccessKeyNotServed reports whether err says the control plane does
+// not serve GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}:
+// a 404 with any code but uplink_access_key_not_found, or a 501 carrying the
+// uplink_access_key_not_provisioned problem code. The operation's own 404,
+// uplink_access_key_not_found, says the key is not there for this node.
+func IsUplinkAccessKeyNotServed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound:
+		return apiErr.Code != "uplink_access_key_not_found"
+	case http.StatusNotImplemented:
+		return apiErr.Code == "uplink_access_key_not_provisioned"
 	default:
 		return false
 	}

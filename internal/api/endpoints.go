@@ -242,6 +242,23 @@ func (c *ControlPlane) ReportRelayStatus(ctx context.Context, nodeID string, req
 	return &resp, nil
 }
 
+// ReportUplinkStatus reports the state of the node's uplink listener and
+// returns the control plane's receipt.
+//
+// It validates nothing and sends the request as passed: the uplink status
+// reporter builds only the four shapes the contract admits, and the control
+// plane refuses any other with 400 invalid_uplink_status or
+// malformed_uplink_status.
+// PUT /v1/nodes/{node_id}/uplink-status
+func (c *ControlPlane) ReportUplinkStatus(ctx context.Context, nodeID string, req UplinkStatusRequest) (*UplinkStatusResponse, error) {
+	var resp UplinkStatusResponse
+	path := fmt.Sprintf("/v1/nodes/%s/uplink-status", url.PathEscape(nodeID))
+	if err := c.doRequest(ctx, http.MethodPut, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // ReportIngressStatus reports whether the bridge's local configuration serves
 // public ingress, and the state of each ingress rule, and returns the control
 // plane's receipt.
@@ -515,6 +532,45 @@ func (c *ControlPlane) FetchEdgePSK(ctx context.Context, nodeID, peerNodeID stri
 	}
 
 	return &EdgePSKEnvelope{Data: data, KID: kid, Epoch: epoch}, nil
+}
+
+// FetchUplinkAccessKey retrieves the secret of the access key keyID of the
+// uplink Node uplinkNodeID as the raw envelope the control plane seals under
+// the node's NSK. The body must hold MinUplinkAccessKeyEnvelopeSize to
+// MaxUplinkAccessKeyEnvelopeSize bytes and the X-Plexsphere-Uplink-Access-Key-Name
+// header must be present; otherwise the error wraps ErrUplinkAccessKeyEnvelope.
+// A non-2xx answer returns the *APIError the problem body describes.
+//
+// The body is key material, so no error this returns quotes it.
+// GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}
+func (c *ControlPlane) FetchUplinkAccessKey(ctx context.Context, nodeID, uplinkNodeID, keyID string) (*UplinkAccessKeyEnvelope, error) {
+	path := fmt.Sprintf("/v1/nodes/%s/uplinks/%s/access-keys/%s",
+		url.PathEscape(nodeID), url.PathEscape(uplinkNodeID), url.PathEscape(keyID))
+
+	resp, err := c.doRequestRaw(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	reader, err := decodedBody(resp, MaxUplinkAccessKeyEnvelopeSize+1)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, MaxUplinkAccessKeyEnvelopeSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("api: read uplink access key envelope: %w", err)
+	}
+	if len(data) < MinUplinkAccessKeyEnvelopeSize || len(data) > MaxUplinkAccessKeyEnvelopeSize {
+		return nil, fmt.Errorf("%w: body is not %d to %d bytes", ErrUplinkAccessKeyEnvelope,
+			MinUplinkAccessKeyEnvelopeSize, MaxUplinkAccessKeyEnvelopeSize)
+	}
+
+	name := resp.Header.Get("X-Plexsphere-Uplink-Access-Key-Name")
+	if name == "" {
+		return nil, fmt.Errorf("%w: response missing X-Plexsphere-Uplink-Access-Key-Name", ErrUplinkAccessKeyEnvelope)
+	}
+	return &UplinkAccessKeyEnvelope{Data: data, Name: name}, nil
 }
 
 // ExecutionCallback posts a single execution lifecycle callback and returns the

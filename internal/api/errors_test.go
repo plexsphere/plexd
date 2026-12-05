@@ -852,6 +852,52 @@ func TestIsRelayStatusNotServed(t *testing.T) {
 	}
 }
 
+func TestIsUplinkStatusNotServed(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404 without a code", &APIError{StatusCode: 404}, true},
+		{"404 not_found", &APIError{StatusCode: 404, Code: "not_found"}, true},
+		{"wrapped 404", fmt.Errorf("report uplink status: %w", &APIError{StatusCode: 404}), true},
+		{"501 uplink_status_not_provisioned", &APIError{StatusCode: 501, Code: "uplink_status_not_provisioned"}, true},
+		{"404 uplink_status_node_gone", &APIError{StatusCode: 404, Code: "uplink_status_node_gone"}, false},
+		{"400 invalid_uplink_status", &APIError{StatusCode: 400, Code: "invalid_uplink_status"}, false},
+		{"500 internal", &APIError{StatusCode: 500, Code: "internal"}, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsUplinkStatusNotServed(tt.err); got != tt.want {
+				t.Errorf("IsUplinkStatusNotServed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsUplinkAccessKeyNotServed(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404 with another code", &APIError{StatusCode: 404, Code: "not_found"}, true},
+		{"404 without a code", &APIError{StatusCode: 404}, true},
+		{"501 uplink_access_key_not_provisioned", &APIError{StatusCode: 501, Code: "uplink_access_key_not_provisioned"}, true},
+		{"404 uplink_access_key_not_found", &APIError{StatusCode: 404, Code: "uplink_access_key_not_found"}, false},
+		{"503 uplink_access_key_unavailable", &APIError{StatusCode: 503, Code: "uplink_access_key_unavailable"}, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsUplinkAccessKeyNotServed(tt.err); got != tt.want {
+				t.Errorf("IsUplinkAccessKeyNotServed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsIngressStatusNotServed(t *testing.T) {
 	tests := []struct {
 		name string
