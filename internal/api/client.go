@@ -41,6 +41,12 @@ type ControlPlane struct {
 	// address of that name when it stops resolving.
 	dialer *fallbackDialer
 
+	// proxy is the HTTP proxy every connection goes through, nil without one,
+	// and connectTimeout bounds a tunnel's CONNECT exchange with it; see
+	// DialTunnel.
+	proxy          *proxyRoute
+	connectTimeout time.Duration
+
 	// path is the path the client reaches the control plane on, fixed when
 	// it is built; see Path.
 	path ControlPlanePath
@@ -84,8 +90,9 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		DialContext:        dialer.DialContext,
 		DisableCompression: true,
 	}
+	var proxy *proxyRoute
 	if cfg.ProxyURL != "" {
-		if err := useProxy(transport, cfg, logger); err != nil {
+		if proxy, err = useProxy(transport, cfg, logger); err != nil {
 			return nil, err
 		}
 	}
@@ -103,13 +110,15 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 	}
 
 	return &ControlPlane{
-		httpClient: httpClient,
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
-		version:    version,
-		logger:     logger,
-		dialer:     dialer,
-		path:       path,
-		authToken:  "",
+		httpClient:     httpClient,
+		baseURL:        strings.TrimRight(cfg.BaseURL, "/"),
+		version:        version,
+		logger:         logger,
+		dialer:         dialer,
+		proxy:          proxy,
+		connectTimeout: cfg.ConnectTimeout,
+		path:           path,
+		authToken:      "",
 	}, nil
 }
 
