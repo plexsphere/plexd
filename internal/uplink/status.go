@@ -1,8 +1,15 @@
 package uplink
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/plexsphere/plexd/internal/api"
 )
 
 // Status is the state of the node's uplink listener as the dispatch handler
@@ -71,4 +78,233 @@ func (t *StatusTracker) notify() {
 	case t.changed <- struct{}{}:
 	default:
 	}
+}
+
+// StatusClient sends uplink status reports. *api.ControlPlane implements it.
+type StatusClient interface {
+	ReportUplinkStatus(ctx context.Context, nodeID string, req api.UplinkStatusRequest) (*api.UplinkStatusResponse, error)
+}
+
+// statusShutdownTimeout bounds the stopped report sent at shutdown.
+const statusShutdownTimeout = 5 * time.Second
+
+// defaultStatusInterval is agent.DefaultHeartbeatInterval, which this
+// package cannot import: internal/agent imports it.
+const defaultStatusInterval = 30 * time.Second
+
+// ticker is the interval Run reports on; a test replaces it.
+type ticker interface {
+	C() <-chan time.Time
+	Reset(d time.Duration)
+	Stop()
+}
+
+type timeTicker struct{ *time.Ticker }
+
+func (t timeTicker) C() <-chan time.Time { return t.Ticker.C }
+
+// StatusReporter sends the listener's state to PUT
+// /v1/nodes/{node_id}/uplink-status, from a goroutine of its own so a slow
+// control plane never delays a pull: on every change of the status or of
+// the address set, and once per interval otherwise. A failed send is not
+// retried within its tick: the next one builds a fresh body, whose
+// bound_seconds the control plane anchors on its receive time.
+//
+// It sends nothing before the dispatch handler first recorded a status. A
+// node with uplink.enabled sends from then on. A node without it sends
+// while the pull assigns it a role, recorded as not_consented, and one
+// stopped once the role is withdrawn, then nothing. At shutdown it sends
+// stopped, bounded by 5 s, when the control plane accepted a report
+// before.
+type StatusReporter struct {
+	interval time.Duration
+	nodeID   string
+	client   StatusClient
+	status   *StatusTracker
+	srv      *Server
+	consent  bool
+	logger   *slog.Logger
+
+	// Seams, replaced by tests before Run starts.
+	now             func() time.Time
+	newTicker       func(d time.Duration) ticker
+	shutdownTimeout time.Duration
+
+	// Owned by the Run loop.
+	notServed bool
+	noAddress bool
+	reported  bool
+	last      reportedStatus
+}
+
+// reportedStatus is what a report said, without bound_seconds.
+type reportedStatus struct {
+	state, fingerprint string
+	port               int
+	addresses          string
+}
+
+func reportedOf(req api.UplinkStatusRequest) reportedStatus {
+	return reportedStatus{state: req.State, fingerprint: req.Fingerprint, port: req.ListenPort, addresses: strings.Join(req.Addresses, " ")}
+}
+
+// NewStatusReporter returns a reporter of the status tracker holds for
+// nodeID, with the addresses and the consent of srv. A non-positive
+// interval becomes 30 s, the heartbeat's default.
+func NewStatusReporter(interval time.Duration, nodeID string, client StatusClient, tracker *StatusTracker, srv *Server, logger *slog.Logger) *StatusReporter {
+	if interval <= 0 {
+		interval = defaultStatusInterval
+	}
+	return &StatusReporter{
+		interval:        interval,
+		nodeID:          nodeID,
+		client:          client,
+		status:          tracker,
+		srv:             srv,
+		consent:         srv.cfg.Config.Enabled,
+		logger:          logger,
+		now:             time.Now,
+		newTicker:       func(d time.Duration) ticker { return timeTicker{time.NewTicker(d)} },
+		shutdownTimeout: statusShutdownTimeout,
+	}
+}
+
+// Run reports until ctx is done, then sends the shutdown report and
+// returns nil. Every tick scans the addresses again.
+func (r *StatusReporter) Run(ctx context.Context) error {
+	t := r.newTicker(r.interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			r.reportShutdown(ctx)
+			return nil
+		case <-r.status.Changed():
+			r.reportOnce(ctx, r.srv.addresses())
+			// An unchanged status goes out once per interval, never twice
+			// in quick succession after a change.
+			t.Reset(r.interval)
+		case <-t.C():
+			addrs := r.srv.RefreshAddresses()
+			// This send carries the latest status and addresses, so a
+			// change signaled beside the tick, or by the scan, is spent.
+			select {
+			case <-r.status.Changed():
+			default:
+			}
+			r.reportOnce(ctx, addrs)
+		}
+	}
+}
+
+// due reports whether s is to be sent.
+func (r *StatusReporter) due(s Status) bool {
+	return r.consent || s.State == api.UplinkStateNotConsented ||
+		(r.reported && r.last.state == api.UplinkStateNotConsented)
+}
+
+// reportOnce sends the held status with addrs once, when one is due.
+func (r *StatusReporter) reportOnce(ctx context.Context, addrs []netip.Addr) {
+	s, ok := r.status.Get()
+	if !ok || !r.due(s) {
+		return
+	}
+	req := r.request(s, addrs)
+	if _, err := r.client.ReportUplinkStatus(ctx, r.nodeID, req); err != nil {
+		r.logSendError(ctx, err)
+		return
+	}
+	if r.notServed {
+		r.logger.Info("uplink status: control plane accepts uplink status reports")
+		r.notServed = false
+	}
+	now := reportedOf(req)
+	if !r.reported || r.last != now {
+		attrs := []any{"state", req.State}
+		if req.ListenPort != 0 {
+			attrs = append(attrs, "listen_port", req.ListenPort)
+		}
+		if req.Fingerprint != "" {
+			attrs = append(attrs, "fingerprint", req.Fingerprint, "addresses", req.Addresses)
+		}
+		r.logger.Info("uplink status: reported", attrs...)
+	}
+	r.reported, r.last = true, now
+}
+
+// request builds the body for s and addrs. running carries the port, the
+// whole seconds since the bind, the fingerprint and the addresses; with no
+// address it is sent as stopped. bind_failed carries the port, the other
+// states nothing.
+func (r *StatusReporter) request(s Status, addrs []netip.Addr) api.UplinkStatusRequest {
+	if len(addrs) > 0 {
+		r.noAddress = false
+	}
+	switch s.State {
+	case api.UplinkStateRunning:
+		if len(addrs) == 0 {
+			if !r.noAddress {
+				r.logger.Warn("uplink: no address to report, reporting stopped", "listen_port", s.ListenPort)
+				r.noAddress = true
+			}
+			return api.UplinkStatusRequest{State: api.UplinkStateStopped}
+		}
+		secs := min(int64(max(r.now().Sub(s.BoundAt), 0)/time.Second), api.MaxRelayStatusBoundSeconds)
+		req := api.UplinkStatusRequest{
+			State:        s.State,
+			ListenPort:   int(s.ListenPort),
+			BoundSeconds: &secs,
+			Fingerprint:  s.Fingerprint,
+		}
+		for _, a := range addrs {
+			req.Addresses = append(req.Addresses, a.String())
+		}
+		return req
+	case api.UplinkStateBindFailed:
+		return api.UplinkStatusRequest{State: s.State, ListenPort: int(s.ListenPort)}
+	default:
+		return api.UplinkStatusRequest{State: s.State}
+	}
+}
+
+// logSendError logs a failed send. An error once ctx is done is the
+// shutdown and is not logged; a refused credential is the heartbeat's to
+// name. A control plane that does not serve the operation is logged once,
+// and a removed node on every send.
+func (r *StatusReporter) logSendError(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	var apiErr *api.APIError
+	isAPIErr := errors.As(err, &apiErr)
+	switch {
+	case errors.Is(err, api.ErrCredentialRefused):
+		r.logger.Debug("uplink status: send failed", "error", err)
+	case api.IsUplinkStatusNotServed(err):
+		if !r.notServed {
+			r.logger.Info("uplink status: control plane does not accept uplink status reports, retrying every interval",
+				"status", apiErr.StatusCode, "code", apiErr.Code)
+			r.notServed = true
+		}
+	case isAPIErr && apiErr.Code == "uplink_status_node_gone":
+		r.logger.Warn("uplink status: rejected, this node was removed", "code", apiErr.Code)
+	default:
+		r.logger.Warn("uplink status: send failed", "error", err)
+	}
+}
+
+// reportShutdown sends stopped once ctx is done, under a context of its own
+// that shutdownTimeout bounds, when the control plane accepted a report
+// before.
+func (r *StatusReporter) reportShutdown(ctx context.Context) {
+	if !r.reported || r.notServed {
+		return
+	}
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.shutdownTimeout)
+	defer cancel()
+	if _, err := r.client.ReportUplinkStatus(sendCtx, r.nodeID, api.UplinkStatusRequest{State: api.UplinkStateStopped}); err != nil {
+		r.logger.Warn("uplink status: shutdown report failed", "error", err)
+		return
+	}
+	r.logger.Info("uplink status: reported stopped at shutdown")
 }

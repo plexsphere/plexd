@@ -522,6 +522,13 @@ func (s *Server) RefreshAddresses() []netip.Addr {
 	return slices.Clone(s.addrs)
 }
 
+// addresses returns the addresses of the last scan.
+func (s *Server) addresses() []netip.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.addrs)
+}
+
 // scanAddresses reads the reportable addresses and their interfaces. A
 // failed listing keeps the last set.
 func (s *Server) scanAddresses() ([]netip.Addr, []string) {
