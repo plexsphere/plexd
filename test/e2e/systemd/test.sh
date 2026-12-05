@@ -6462,6 +6462,367 @@ fi
 echo "  PASS: [null] the mock serves state_freshness null again"
 echo "=== Restart without the control plane PASSED ==="
 
+# --- Serving as an uplink Node ---
+# plexd serves the uplink role: a TLS listener that takes CONNECT only and
+# connects only to the control plane's address and the pull's destinations.
+# The client is curl 8.14.1 in a fresh container of the meshpeer image on the
+# suite's network; UL_IP is the systemd container's address there and UL_NET
+# the network's subnet. The pull key site-e2e is configured on the mock for
+# this node before the first step.
+#
+#   1. a pull assigns the role, uplink.enabled is unset: plexd reports
+#      not_consented and warns that uplink.enabled is false
+#   2. the uplink section with UL_NET and the local key site-local, and a
+#      restart: plexd reports running on 8443 with a fingerprint UL_FP and
+#      UL_IP among its addresses, not the mesh IP, and keeps its TLS key at
+#      mode 600
+#   3. curl pinned to UL_FP with the pull key reaches /v1/health of the
+#      control plane, and plexd logs the tunnel with its destination and key
+#   4. the local key works too
+#   5. a wrong secret and no credentials get 407 (curl exit 56)
+#   6. a wrong pin stops curl before the credentials go (exit 90), and no
+#      tunnel opens
+#   7. a destination outside the role gets 403 (exit 56)
+#   8. the destination the pull lists, the mock's TLS listener, is reached
+#      end to end: curl checks the mock's leaf against the mock's CA
+#   9. a pull range that shares nothing with uplink.allowed_sources refuses
+#      every source, and the range goes back
+#  10. a host firewall whose input chain drops: the guard opens the port for
+#      UL_NET at its head, and curl connects; the table goes again
+#  11. a restart keeps the fingerprint
+#  12. serve null stops the listener: plexd reports stopped and curl cannot
+#      connect (exit 7)
+#  13. the section, the key file, the pull key and the role go, and the
+#      restarted unit stays active; reset-failed then clears its start
+#      counter for the next phase
+#
+# The steps reuse area_splice, area_journal, area_wait_journal and
+# area_nft_file of the Areas phase. A restart stops the unit and starts it
+# again, as px_restart does, so the count of reports read in between misses
+# nothing the old process sent.
+echo "=== Testing serving as an uplink Node ==="
+UL_PORT=8443
+UL_KEY_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+UL_SECRET="uplink-e2e-pull-secret-0123456789abcdefg"
+UL_LOCAL_SECRET="uplink-e2e-local-secret-0123456789abcdef"
+UL_LOCAL_FILE=/etc/plexd/uplink-local.key
+UL_TLS_KEY=/var/lib/plexd/uplink-tls.key
+UL_HEALTH_URL="http://${MOCKAPI_CONTAINER}:8080/v1/health"
+UL_CLOSED_MSG='msg="uplink: tunnel closed"'
+UL_IP=$(container_ip "${SYSTEMD_CONTAINER}")
+UL_NET=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "${NETWORK_NAME}" 2>&1) \
+    || fail "docker network inspect ${NETWORK_NAME} failed: ${UL_NET}"
+case "${UL_NET}" in
+    *.*.*.*/*) ;;
+    *) fail "the first subnet of ${NETWORK_NAME} is '${UL_NET}', want an IPv4 prefix" ;;
+esac
+UL_MESH_IP=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null | jq -r '.mesh_ip' 2>/dev/null || true)
+if [ -z "${UL_IP}" ] || [ -z "${UL_MESH_IP}" ] || [ "${UL_MESH_IP}" = "null" ]; then
+    fail "could not read the systemd container's address ('${UL_IP}') or the node's mesh IP ('${UL_MESH_IP}')"
+fi
+UL_TMP=$(mktemp -d)
+chmod 755 "${UL_TMP}"
+echo "  uplink ${UL_IP}:${UL_PORT}, network ${UL_NET}, mesh IP ${UL_MESH_IP}"
+
+# ul_serve <sources-json> prints the serve block with the given
+# allowed_sources.
+ul_serve() {
+    jq -cn --argjson s "$1" --arg id "${UL_KEY_ID}" --arg host "${MOCKAPI_CONTAINER}" --argjson port "${UL_PORT}" \
+        '{listen_port: $port, allowed_sources: $s, access_keys: [{id: $id, name: "site-e2e"}], destinations: [{host: $host, port: 8444}]}'
+}
+
+# ul_role <tag> <serve-json> serves the uplink block with that serve member
+# and nudges plexd into a pull.
+ul_role() {
+    area_splice "$1" '.uplink = {serve: $v, uplinks: []}' "$2"
+}
+
+# ul_count leaves the mock's uplink_status_count in UL_COUNT.
+ul_count() {
+    UL_COUNT=$(curl -sf "${ASSERT_URL}" 2>/dev/null | jq -er '.uplink_status_count' 2>/dev/null) \
+        || fail "could not read uplink_status_count from ${ASSERT_URL}"
+}
+
+# ul_wait_status <tag> <timeout-s> <baseline> <jq-filter> waits until the
+# mock accepted more than baseline uplink status reports and the last report
+# it captured satisfies the filter. It leaves the report in UL_STATUS.
+ul_wait_status() {
+    local tag=$1 timeout=$2 base=$3 filter=$4 start=${SECONDS}
+    while :; do
+        ul_count
+        UL_STATUS=$(curl -sf "http://localhost:18080/test/last-request/uplink-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+        if [ "${UL_COUNT}" -gt "${base}" ] && [ -n "${UL_STATUS}" ] && jq -e "${filter}" >/dev/null 2>&1 <<< "${UL_STATUS}"; then
+            echo "  PASS: [${tag}] the last uplink status report ${UL_STATUS} $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, the mock accepted ${UL_COUNT} uplink status report(s), want more than ${base}, and the last is '${UL_STATUS}', want one for which ${filter} holds"
+        fi
+        sleep 2
+    done
+}
+
+# ul_restart <tag> stops the unit, leaves the count of accepted reports in
+# UL_BASE, and starts it again.
+ul_restart() {
+    docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[$1] systemctl stop plexd failed"
+    sleep 2
+    ul_count
+    UL_BASE=${UL_COUNT}
+    docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd || fail "[$1] systemctl start plexd failed"
+}
+
+# ul_curl <pin> <credentials, or - for none> <url> [<curl option>...] runs
+# curl through the listener with that pin in a fresh client container, and
+# leaves its standard output in UL_OUT, its standard error in UL_ERR and its
+# exit status in UL_RC. The CA of the mock is mounted at /ul/ca.pem.
+ul_curl() {
+    local pin=$1 creds=$2 url=$3
+    shift 3
+    local -a args=(-sS -p --max-time 20 --proxy "https://${UL_IP}:${UL_PORT}" --proxy-insecure
+        --proxy-pinnedpubkey "sha256//${pin}")
+    if [ "${creds}" != "-" ]; then
+        args+=(--proxy-user "${creds}")
+    fi
+    UL_RC=0
+    UL_OUT=$(docker run --rm --network "${NETWORK_NAME}" -v "${UL_TMP}:/ul:ro" "${INGRESS_TARGET_IMAGE}" \
+        curl "${args[@]}" "$@" "${url}" 2>"${UL_TMP}/stderr") || UL_RC=$?
+    UL_ERR=$(cat "${UL_TMP}/stderr")
+}
+
+# ul_expect_connect <tag> <want-rc> <want-http_connect> <pin> <credentials>
+# <url> runs ul_curl with -w '%{http_connect}' and fails unless curl exits
+# with want-rc and prints want-http_connect.
+ul_expect_connect() {
+    local tag=$1 rc=$2 code=$3
+    shift 3
+    ul_curl "$@" -o /dev/null -w '%{http_connect}'
+    if [ "${UL_RC}" -ne "${rc}" ] || [ "${UL_OUT}" != "${code}" ]; then
+        fail "[${tag}] curl exited ${UL_RC} with http_connect '${UL_OUT}', want ${rc} and ${code} (stderr: ${UL_ERR})"
+    fi
+    echo "  PASS: [${tag}] curl exits ${rc} with http_connect ${code}"
+}
+
+curl -sf -o /dev/null -X POST -H "Content-Type: application/json" \
+    -d "{\"keys\":[{\"uplink_node_id\":\"${NODE_ID}\",\"key_id\":\"${UL_KEY_ID}\",\"name\":\"site-e2e\",\"secret\":\"${UL_SECRET}\"}]}" \
+    "http://localhost:18080/test/configure-uplink-keys" || fail "POST /test/configure-uplink-keys failed"
+echo "  the pull key site-e2e configured on the mock"
+
+# 1. The role without consent.
+ul_count
+UL_BASE=${UL_COUNT}
+UL_WARN=('msg="uplink: the control plane assigns the uplink role, but uplink.enabled is false"' "listen_port=${UL_PORT}")
+area_journal
+UL_WARN_BASE=$(journal_count "${AREA_JOURNAL}" "${UL_WARN[@]}")
+ul_role not-consented "$(ul_serve "[\"${UL_NET}\"]")"
+ul_wait_status not-consented 90 "${UL_BASE}" '. == {"state": "not_consented"}'
+area_wait_journal not-consented 90 "${UL_WARN_BASE}" "${UL_WARN[@]}"
+
+# 2. Consent: the uplink section and the local key.
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && printf "%s" "$(cat)" > "$1"' sh "${UL_LOCAL_FILE}" <<< "${UL_LOCAL_SECRET}" \
+    || fail "[consent] could not write ${UL_LOCAL_FILE}"
+UL_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UL_CONFIG}"
+while IFS= read -r line; do
+    case "${line}" in
+        uplink:*) fail "/etc/plexd/config.yaml already has the line '${line}', so the uplink block cannot be appended" ;;
+    esac
+done <<< "${UL_CONFIG}"
+UL_BLOCK="uplink:
+  enabled: true
+  allowed_sources:
+    - ${UL_NET}
+  access_keys:
+    - name: site-local
+      secret_file: ${UL_LOCAL_FILE}"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> /etc/plexd/config.yaml' <<< "${UL_BLOCK}" \
+    || fail "[consent] could not append the uplink block to /etc/plexd/config.yaml"
+echo "  the uplink block with ${UL_NET} and the local key site-local appended to /etc/plexd/config.yaml"
+ul_restart consent
+ul_wait_status consent 90 "${UL_BASE}" '.state == "running" and .listen_port == 8443 and (.fingerprint | length) == 44'
+UL_FP=$(jq -r '.fingerprint' <<< "${UL_STATUS}")
+jq -e --arg up "${UL_IP}" --arg mesh "${UL_MESH_IP}" '(.addresses | any(. == $up)) and (.addresses | all(. != $mesh))' \
+    >/dev/null <<< "${UL_STATUS}" || fail "[consent] the running report's addresses are $(jq -c .addresses <<< "${UL_STATUS}"), want ${UL_IP} and not ${UL_MESH_IP}"
+echo "  PASS: [consent] the addresses hold ${UL_IP} and not the mesh IP ${UL_MESH_IP}"
+UL_MODE=$(docker exec "${SYSTEMD_CONTAINER}" stat -c %a "${UL_TLS_KEY}" 2>&1) || fail "[consent] stat ${UL_TLS_KEY} failed: ${UL_MODE}"
+if [ "${UL_MODE}" != "600" ]; then
+    fail "[consent] ${UL_TLS_KEY} has mode ${UL_MODE}, want 600"
+fi
+echo "  PASS: [consent] ${UL_TLS_KEY} has mode 600"
+
+# 3. The pull key reaches the control plane.
+UL_HEALTH=$(curl -sf "http://localhost:18080/v1/health" 2>/dev/null) || fail "could not read the mock's /v1/health directly"
+rs_main_pid
+UL_CLOSED=("plexd[${RS_PID}]:" "${UL_CLOSED_MSG}" "destination=${MOCKAPI_CONTAINER}:8080" "key=site-e2e")
+area_journal
+UL_CLOSED_BASE=$(journal_count "${AREA_JOURNAL}" "${UL_CLOSED[@]}")
+ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}"
+if [ "${UL_RC}" -ne 0 ] || [ "${UL_OUT}" != "${UL_HEALTH}" ]; then
+    fail "[pull-key] curl exited ${UL_RC} with '${UL_OUT}', want 0 and the health body '${UL_HEALTH}' (stderr: ${UL_ERR})"
+fi
+echo "  PASS: [pull-key] curl through the listener reads the health body"
+area_wait_journal pull-key 10 "${UL_CLOSED_BASE}" "${UL_CLOSED[@]}"
+
+# 4. The local key.
+ul_curl "${UL_FP}" "site-local:${UL_LOCAL_SECRET}" "${UL_HEALTH_URL}"
+if [ "${UL_RC}" -ne 0 ]; then
+    fail "[local-key] curl exited ${UL_RC}, want 0 (stderr: ${UL_ERR})"
+fi
+echo "  PASS: [local-key] curl with the local key exits 0"
+
+# 5. A wrong secret and no credentials.
+ul_expect_connect wrong-secret 56 407 "${UL_FP}" "site-e2e:not-the-secret-0123456789abcdefghijklmn" "${UL_HEALTH_URL}"
+ul_expect_connect no-credentials 56 407 "${UL_FP}" - "${UL_HEALTH_URL}"
+
+# 6. A wrong pin: curl ends before it sends the CONNECT, and no tunnel
+# opens.
+area_journal
+UL_ANY_CLOSED_BASE=$(journal_count "${AREA_JOURNAL}" "${UL_CLOSED_MSG}")
+ul_curl "$(printf 'A%.0s' {1..44})" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}"
+if [ "${UL_RC}" -ne 90 ]; then
+    fail "[wrong-pin] curl exited ${UL_RC}, want 90 (stderr: ${UL_ERR})"
+fi
+sleep 2
+area_journal
+if [ "$(journal_count "${AREA_JOURNAL}" "${UL_CLOSED_MSG}")" != "${UL_ANY_CLOSED_BASE}" ]; then
+    fail "[wrong-pin] plexd logged a tunnel after a curl that refused the listener's key"
+fi
+echo "  PASS: [wrong-pin] curl exits 90, and no tunnel opened"
+
+# 7. A destination outside the role.
+ul_expect_connect destination 56 403 "${UL_FP}" "site-e2e:${UL_SECRET}" "http://${MOCKAPI_CONTAINER}:8081/"
+
+# 8. The destination the pull lists, end to end: the inner TLS session runs
+# between curl and the mock's listener, which curl checks against the mock's
+# CA.
+curl -sf "http://localhost:18080/test/tls-ca" -o "${UL_TMP}/ca.pem" || fail "could not fetch the mock's CA"
+chmod 644 "${UL_TMP}/ca.pem"
+ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "https://${MOCKAPI_CONTAINER}:8444/v1/health" --cacert /ul/ca.pem
+if [ "${UL_RC}" -ne 0 ]; then
+    fail "[destination-tls] curl exited ${UL_RC}, want 0 (stderr: ${UL_ERR})"
+fi
+echo "  PASS: [destination-tls] curl reads https://${MOCKAPI_CONTAINER}:8444/v1/health through the listener, the mock's leaf verified"
+
+# 9. A pull range that shares nothing with uplink.allowed_sources.
+UL_REFUSED=("plexd[${RS_PID}]:" 'msg="uplink: connection refused"' "reason=source")
+area_journal
+UL_REFUSED_BASE=$(journal_count "${AREA_JOURNAL}" "${UL_REFUSED[@]}")
+ul_role source "$(ul_serve '["192.0.2.0/24"]')"
+UL_START=${SECONDS}
+while :; do
+    ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}"
+    area_journal
+    if [ "${UL_RC}" -ne 0 ] && [ "$(journal_count "${AREA_JOURNAL}" "${UL_REFUSED[@]}")" -gt "${UL_REFUSED_BASE}" ]; then
+        break
+    fi
+    if [ $((SECONDS - UL_START)) -ge 90 ]; then
+        fail "[source] 90s on, curl exits ${UL_RC} and the journal holds no new refusal with reason=source"
+    fi
+    sleep 2
+done
+echo "  PASS: [source] curl exits ${UL_RC}, and plexd refused the source $((SECONDS - UL_START))s on"
+ul_role source-back "$(ul_serve "[\"${UL_NET}\"]")"
+UL_START=${SECONDS}
+until ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}" && [ "${UL_RC}" -eq 0 ]; do
+    if [ $((SECONDS - UL_START)) -ge 90 ]; then
+        fail "[source-back] 90s on, curl still exits ${UL_RC} (stderr: ${UL_ERR})"
+    fi
+    sleep 2
+done
+echo "  PASS: [source-back] ${UL_NET} admitted again $((SECONDS - UL_START))s on"
+
+# 10. A host firewall whose input chain drops.
+UL_TABLES=$(bridge_netns nft list tables 2>&1) || fail "[hostfw] nft list tables failed: ${UL_TABLES}"
+if has_line "${UL_TABLES}" "table inet filter"; then
+    fail "[hostfw] the systemd container's network namespace holds table inet filter already: ${UL_TABLES}"
+fi
+UL_OPENED=('msg="host firewall opened for uplink connections"' "port=${UL_PORT}" "source=${UL_NET}" 'table="inet filter"' "chain=input")
+area_journal
+UL_OPENED_BASE=$(journal_count "${AREA_JOURNAL}" "${UL_OPENED[@]}")
+area_nft_file hostfw 'table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iifname "lo" accept
+    }
+}'
+echo "  table inet filter created: its input chain drops"
+UL_START=${SECONDS}
+while :; do
+    UL_CHAIN=$(bridge_netns nft list chain inet filter input 2>&1) || fail "[hostfw] nft list chain inet filter input failed: ${UL_CHAIN}"
+    if [ "$(journal_count "${UL_CHAIN}" "comment \"plexd uplink ${UL_PORT} ${UL_NET}\"")" = 1 ]; then
+        break
+    fi
+    if [ $((SECONDS - UL_START)) -ge 10 ]; then
+        fail "[hostfw] 10s on, chain input of table inet filter does not hold plexd uplink ${UL_PORT} ${UL_NET} once: ${UL_CHAIN}"
+    fi
+    sleep 1
+done
+echo "  PASS: [hostfw] chain input holds plexd uplink ${UL_PORT} ${UL_NET} once $((SECONDS - UL_START))s on"
+area_wait_journal hostfw 10 "${UL_OPENED_BASE}" "${UL_OPENED[@]}"
+ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}"
+if [ "${UL_RC}" -ne 0 ]; then
+    fail "[hostfw] curl exited ${UL_RC} through the opened port, want 0 (stderr: ${UL_ERR})"
+fi
+echo "  PASS: [hostfw] curl connects through the opened port"
+UL_OUT=$(bridge_netns nft delete table inet filter 2>&1) || fail "[hostfw] nft delete table inet filter failed: ${UL_OUT}"
+echo "  table inet filter deleted"
+
+# 11. A restart keeps the key.
+ul_restart restart
+ul_wait_status restart 90 "${UL_BASE}" '.state == "running"'
+UL_FP_AFTER=$(jq -r '.fingerprint' <<< "${UL_STATUS}")
+if [ "${UL_FP_AFTER}" != "${UL_FP}" ]; then
+    fail "[restart] the fingerprint went from ${UL_FP} to ${UL_FP_AFTER}, want it kept"
+fi
+echo "  PASS: [restart] the fingerprint is still ${UL_FP}"
+
+# 12. serve null stops the listener.
+ul_count
+UL_BASE=${UL_COUNT}
+ul_role stop 'null'
+ul_wait_status stop 90 "${UL_BASE}" '. == {"state": "stopped"}'
+ul_curl "${UL_FP}" "site-e2e:${UL_SECRET}" "${UL_HEALTH_URL}"
+if [ "${UL_RC}" -ne 7 ]; then
+    fail "[stop] curl exited ${UL_RC}, want 7 for a port nothing listens on (stderr: ${UL_ERR})"
+fi
+echo "  PASS: [stop] curl exits 7"
+
+# 13. Back to the start.
+UL_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UL_CONFIG_NOW}"
+case "${UL_CONFIG_NOW}" in
+    *$'\n'"${UL_BLOCK}") ;;
+    *) fail "[restore] the last lines of /etc/plexd/config.yaml are not the uplink block step 2 appended: ${UL_CONFIG_NOW}" ;;
+esac
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'head -n -7 "$1" > "$1.e2e"; cat "$1.e2e" > "$1"; rm "$1.e2e"' sh /etc/plexd/config.yaml \
+    || fail "[restore] could not remove the uplink block from /etc/plexd/config.yaml"
+UL_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UL_CONFIG_NOW}"
+if [ "${UL_CONFIG_NOW}" != "${UL_CONFIG}" ]; then
+    fail "[restore] /etc/plexd/config.yaml reads '${UL_CONFIG_NOW}' without the uplink block, want what it read before step 2: '${UL_CONFIG}'"
+fi
+docker exec "${SYSTEMD_CONTAINER}" rm "${UL_LOCAL_FILE}" || fail "[restore] could not remove ${UL_LOCAL_FILE}"
+curl -sf -o /dev/null -X POST -H "Content-Type: application/json" -d '{"keys":[]}' \
+    "http://localhost:18080/test/configure-uplink-keys" || fail "[restore] POST /test/configure-uplink-keys failed"
+area_splice restore '.uplink = $v' '{"serve":null,"uplinks":[]}'
+echo "  the uplink block, ${UL_LOCAL_FILE}, the pull key and the role removed"
+docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd || fail "[restore] systemctl restart plexd failed"
+rs_main_pid
+UL_PID=${RS_PID}
+sleep 5
+UL_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+rs_main_pid
+if [ "${UL_ACTIVE}" != "active" ] || [ "${RS_PID}" != "${UL_PID}" ]; then
+    fail "[restore] systemctl is-active plexd prints '${UL_ACTIVE}' and MainPID went from ${UL_PID} to ${RS_PID}, want active and the same process"
+fi
+echo "  PASS: [restore] systemctl is-active plexd prints active"
+# The phase starts the unit three times within seconds. With the two
+# restarts of the phase before it, a fast runner fills the unit's start
+# limit, 5 starts in 60 s, and systemd refuses the next phase's start with
+# start-limit-hit. plexd runs, as the check above showed, so reset-failed
+# only clears the counter (systemd.unit(5), StartLimitIntervalSec=).
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[restore] systemctl reset-failed plexd failed"
+rm -rf "${UL_TMP}"
+echo "=== Serving as an uplink Node PASSED ==="
+
 # --- Control plane through an HTTP proxy ---
 # The mock's two CONNECT proxies, a plain one on 8445 and a TLS one on 8446,
 # lead to its TLS listener. They ask for the credentials e2e:proxy-secret and
