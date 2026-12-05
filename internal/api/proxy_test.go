@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -118,6 +119,34 @@ func TestProxy_UnsetLeavesTheTransportDirect(t *testing.T) {
 	}
 	if transport.OnProxyConnectResponse != nil {
 		t.Error("OnProxyConnectResponse is set, want nil")
+	}
+}
+
+// TestControlPlane_Path pins the path the heartbeat reports: direct without
+// a proxy, and proxy with one, which names neither the proxy's host nor its
+// credentials.
+func TestControlPlane_Path(t *testing.T) {
+	direct := newProxyClient(t, Config{BaseURL: "https://cp.example"}, discardLogger())
+	if got, want := direct.Path(), (ControlPlanePath{Kind: ControlPlanePathDirect}); got != want {
+		t.Errorf("Path() without a proxy = %+v, want %+v", got, want)
+	}
+
+	proxied := newProxyClient(t, Config{
+		BaseURL:  "https://cp.example",
+		ProxyURL: "http://user:secret@proxy.example:3128",
+	}, discardLogger())
+	got := proxied.Path()
+	if want := (ControlPlanePath{Kind: ControlPlanePathProxy}); got != want {
+		t.Errorf("Path() with a proxy = %+v, want %+v", got, want)
+	}
+	data, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, leak := range []string{"proxy.example", "secret"} {
+		if bytes.Contains(data, []byte(leak)) {
+			t.Errorf("the marshaled path %s holds %q", data, leak)
+		}
 	}
 }
 
