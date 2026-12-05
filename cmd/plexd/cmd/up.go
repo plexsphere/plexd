@@ -50,6 +50,7 @@ import (
 	"github.com/plexsphere/plexd/internal/statestore"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/upgrade"
+	"github.com/plexsphere/plexd/internal/uplink"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -92,11 +93,13 @@ var areaForwardingFlag = newAreaForwardingFlag
 
 // hostFirewallGuard is the host firewall guard plexd up runs
 // (internal/hostfw): the set of paths the bridge managers and the area
-// transit hand it, Run, which checks the host firewall until the run ends,
-// Blocked, the directions it reports to the control plane in the heartbeat,
-// and Close, which sweeps every accept plexd inserted.
+// transit hand it, the input port the uplink listener hands it, Run, which
+// checks the host firewall until the run ends, Blocked, the directions it
+// reports to the control plane in the heartbeat, and Close, which sweeps
+// every accept plexd inserted.
 type hostFirewallGuard interface {
 	hostfw.Paths
+	hostfw.InputPorts
 	Run(ctx context.Context) error
 	Blocked() []api.ForwardingBlocked
 	Close() error
@@ -660,6 +663,33 @@ func runAgent(ctx context.Context) error {
 	guard := buildHostFirewallGuard(cfg, logger)
 	if !cfg.Policy.OpenHostFirewallEnabled() {
 		logger.Info("host firewall opening disabled by policy.open_host_firewall")
+	}
+
+	// 5d-2. Build the uplink listener, which serves nothing until a pull
+	// assigns this node the uplink role and uplink.enabled consents
+	// (#262). With consent it reads the local access keys here, so a key
+	// file it cannot use stops plexd up before the reconciler starts. Its
+	// tunnels take the client's own path to the control plane, proxy
+	// included, and the guard opens its port where the host firewall
+	// drops it; off Linux there is no guard and nothing to open. The
+	// mesh interface and the mesh IP are never reported as its addresses;
+	// the mesh IP is read at every scan, because a readdress moves it.
+	uplinkLogger := logger.With("component", "uplink")
+	uplinkStatus := uplink.NewStatusTracker()
+	uplinkSrv, err := uplink.NewServer(uplink.ServerConfig{
+		Config:         cfg.Uplink,
+		DataDir:        cfg.DataDir,
+		BaseURL:        cfg.API.BaseURL,
+		Dial:           client.DialTunnel,
+		ConnectTimeout: cfg.API.ConnectTimeout,
+		MeshInterface:  wgMgr.OSInterfaceName(),
+		MeshIP:         wgMgr.MeshIP,
+		Ports:          guard,
+		Status:         uplinkStatus,
+		Logger:         uplinkLogger,
+	})
+	if err != nil {
+		return fmt.Errorf("plexd up: %w", err)
 	}
 
 	// 5e. Initialize bridge subsystem (conditional on bridge mode).
@@ -1618,6 +1648,14 @@ func runAgent(ctx context.Context) error {
 		reconciler.RegisterHandler(bridge.SiteToSiteReconcileHandler(s2sMgr, logger))
 	}
 
+	// The uplink role is open to every node, not to bridges alone. Its
+	// handler runs on every successful pull, so a failed key load, key
+	// fetch or bind is retried at the next one, and a pull without the
+	// uplink block leaves the role as it is. The access keys' secrets are
+	// sealed under the node secret key and kept in memory only.
+	uplinkKeys := uplink.NewKeys(client, identity.NodeID, nsk, uplinkLogger)
+	reconciler.RegisterDispatchHandler(uplink.DispatchHandler(uplinkSrv, uplinkKeys, cfg.Uplink.Enabled, uplinkLogger))
+
 	// 13. Create metrics collectors and manager. The tunnel collector reads the
 	// mesh device, so it exists only when the interface came up. The typed
 	// reader variable keeps the interface a true nil otherwise, which is what
@@ -1895,6 +1933,19 @@ func runAgent(ctx context.Context) error {
 		}()
 	}
 
+	// 17h. Start the uplink status reporter. It sends the listener's state,
+	// as the uplink handler and listener record it, on every change of the
+	// state or of the reported addresses and once per heartbeat interval,
+	// rescanning the addresses at each tick. A node without
+	// uplink.enabled sends only while a pull assigns it the role. At
+	// shutdown it sends stopped once a report was accepted.
+	uplinkStatusReporter := uplink.NewStatusReporter(statusInterval, identity.NodeID, client, uplinkStatus, uplinkSrv, uplinkLogger)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = uplinkStatusReporter.Run(ctx)
+	}()
+
 	// 18. Start reconciler. The state stored by the last successful pull is
 	// applied first, before the first pull, so a node that restarts while
 	// the control plane is unreachable comes back with the peers and the
@@ -2157,6 +2208,10 @@ func runAgent(ctx context.Context) error {
 			logger.Error("bridge teardown error", "error", err)
 		}
 	}
+	// The uplink listener stops for good before the guard closes, so the
+	// guard's sweep is the last word on its port: a pull the reconciler
+	// still applies serves nothing after Stop.
+	uplinkSrv.Stop()
 	// The host firewall guard closes after the managers handed their paths
 	// back and before the enforcer goes: Close stops Run and sweeps every
 	// plexd accept while plexd's own forward chain, which filters what

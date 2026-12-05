@@ -2222,20 +2222,22 @@ func useHostFirewallGuard(t *testing.T, guard hostFirewallGuard) {
 }
 
 // recordingHostFirewallGuard is a host firewall guard that touches no
-// firewall. It records the paths it is handed, whether Run started and
-// returned and how often Close was called, and Blocked answers blocked.
+// firewall. It records the paths and input ports it is handed, whether Run
+// started and returned and how often Close was called, and Blocked answers
+// blocked.
 // blocked is set before the guard is handed over and only read afterwards;
 // mu guards the rest, which the daemon's goroutines write while the test
 // reads it.
 type recordingHostFirewallGuard struct {
 	blocked []api.ForwardingBlocked
 
-	mu       sync.Mutex
-	added    []hostfw.Path
-	removed  []hostfw.Path
-	runs     int
-	returned int
-	closes   int
+	mu         sync.Mutex
+	added      []hostfw.Path
+	removed    []hostfw.Path
+	inputPorts []*hostfw.InputPort
+	runs       int
+	returned   int
+	closes     int
 }
 
 var _ hostFirewallGuard = (*recordingHostFirewallGuard)(nil)
@@ -2250,6 +2252,22 @@ func (g *recordingHostFirewallGuard) Remove(paths ...hostfw.Path) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.removed = append(g.removed, paths...)
+}
+
+func (g *recordingHostFirewallGuard) SetInputPort(p *hostfw.InputPort) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.inputPorts = append(g.inputPorts, p)
+}
+
+// lastInputPort returns the input port handed last, and whether one was.
+func (g *recordingHostFirewallGuard) lastInputPort() (*hostfw.InputPort, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.inputPorts) == 0 {
+		return nil, false
+	}
+	return g.inputPorts[len(g.inputPorts)-1], true
 }
 
 // Run blocks until ctx ends, as the real guard's Run does in the daemon,
