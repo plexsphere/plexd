@@ -93,6 +93,8 @@ type AssertionCounters struct {
 	UserAccessStatusCount         int64 `json:"user_access_status_count"`
 	SiteToSiteStatusCount         int64 `json:"site_to_site_status_count"`
 	EdgePSKCount                  int64 `json:"edge_psk_count"`
+	UplinkStatusCount             int64 `json:"uplink_status_count"`
+	UplinkAccessKeyCount          int64 `json:"uplink_access_key_count"`
 	HookFetchCount                int64 `json:"hook_fetch_count"`
 	InjectEventCount              int64 `json:"inject_event_count"`
 	EventsRequestCount            int64 `json:"events_request_count"`
@@ -163,6 +165,8 @@ type Server struct {
 	userAccessStatusCount          atomic.Int64
 	siteToSiteStatusCount          atomic.Int64
 	edgePSKCount                   atomic.Int64
+	uplinkStatusCount              atomic.Int64
+	uplinkAccessKeyCount           atomic.Int64
 	hookFetchCount                 atomic.Int64
 	injectEventCount               atomic.Int64
 	eventsRequestCount             atomic.Int64
@@ -285,6 +289,12 @@ type Server struct {
 	namedSecretsMu sync.RWMutex
 	namedSecrets   map[string]namedSecret
 
+	// Uplink access keys (issue #262). POST /test/configure-uplink-keys
+	// replaces uplinkKeys whole, guarded by uplinkKeysMu; the fetch serves
+	// only the pairs it holds.
+	uplinkKeysMu sync.RWMutex
+	uplinkKeys   map[uplinkKeyRef]uplinkKey
+
 	// tlsCA is the PEM of the CA that signed the TLS listeners' leaf (issue
 	// #231), served by GET /test/tls-ca so a suite can trust the mock through
 	// tls_ca_file instead of skipping verification. Guarded by tlsCAMu: main
@@ -387,6 +397,8 @@ func (s *Server) Assertions() AssertionCounters {
 		UserAccessStatusCount:          s.userAccessStatusCount.Load(),
 		SiteToSiteStatusCount:          s.siteToSiteStatusCount.Load(),
 		EdgePSKCount:                   s.edgePSKCount.Load(),
+		UplinkStatusCount:              s.uplinkStatusCount.Load(),
+		UplinkAccessKeyCount:           s.uplinkAccessKeyCount.Load(),
 		HookFetchCount:                 s.hookFetchCount.Load(),
 		InjectEventCount:               s.injectEventCount.Load(),
 		EventsRequestCount:             s.eventsRequestCount.Load(),
@@ -790,6 +802,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/user-access-status", s.handleUserAccessStatus)
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/site-to-site-status", s.handleSiteToSiteStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/peers/{peer_node_id}/psk", s.handleEdgePSK)
+	s.mux.HandleFunc("PUT /v1/nodes/{id}/uplink-status", s.handleUplinkStatus)
+	s.mux.HandleFunc("GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", s.handleUplinkAccessKey)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/hooks/{name}/versions/{version}", s.handleHookVersion)
 
 	// Release channel fixture (outside /v1: this plays the GitHub release host,
@@ -805,6 +819,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /test/configure-secrets", s.handleConfigureSecrets)
 	s.mux.HandleFunc("POST /test/configure-register", s.handleConfigureRegister)
 	s.mux.HandleFunc("POST /test/configure-hook-versions", s.handleConfigureHookVersions)
+	s.mux.HandleFunc("POST /test/configure-uplink-keys", s.handleConfigureUplinkKeys)
 	s.mux.HandleFunc("POST /test/configure-events", s.handleConfigureEvents)
 	s.mux.HandleFunc("POST /test/inject-event", s.handleInjectEvent)
 	s.mux.HandleFunc("GET /test/last-request/{endpoint}", s.handleLastRequest)
@@ -840,6 +855,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/user-access-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/site-to-site-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/peers/{peer_node_id}/psk", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/uplink-status", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/test/state", methodNotAllowed)
@@ -850,6 +867,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/configure-secrets", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-register", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-hook-versions", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-uplink-keys", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-events", methodNotAllowed)
 	s.mux.HandleFunc("/test/inject-event", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-token", methodNotAllowed)
@@ -2316,6 +2334,333 @@ func isFixturePeer(peerID string) bool {
 		}
 	}
 	return false
+}
+
+// maxUplinkStatusBody is the control plane's cap on an uplink status
+// report, and maxUplinkBoundSeconds the largest bound_seconds it accepts.
+const (
+	maxUplinkStatusBody   = 4096
+	maxUplinkBoundSeconds = 315360000
+)
+
+// maxUplinkAddresses is how many addresses a running report carries at
+// most.
+const maxUplinkAddresses = 8
+
+// handleUplinkStatus handles PUT /v1/nodes/{id}/uplink-status, the node's
+// report of its uplink listener. It enforces the control plane's gates in
+// its order: the path id (403 node_id_mismatch), the 4 KiB body cap (413
+// uplink_status_body_too_large), the strict decode and the rules each member
+// has on its own (400 malformed_uplink_status), then the rules that tie the
+// members to the state and judge the addresses (400 invalid_uplink_status).
+// The 200 answer carries accepted_at. The body is captured under
+// uplink-status, and the counter increments only on the 200.
+//
+// The decode target is mock-local, as the control plane's is: a member that
+// is missing and one sent as null are told apart, so an agent that sends
+// null is refused as malformed.
+func (s *Server) handleUplinkStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUplinkStatusBody)
+	data, err := s.captureBody("uplink-status", r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeProblem(w, r, http.StatusRequestEntityTooLarge, "uplink_status_body_too_large",
+				fmt.Sprintf("request body exceeds the %d-byte uplink status cap", maxUplinkStatusBody))
+			return
+		}
+		writeProblem(w, r, http.StatusBadRequest, "malformed_uplink_status", "invalid request body")
+		return
+	}
+	req, err := decodeUplinkStatus(data)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_uplink_status",
+			"request body is not a valid uplink status report: "+err.Error())
+		return
+	}
+	if detail := checkUplinkStatusShape(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_uplink_status", detail)
+		return
+	}
+	if detail := checkUplinkStatusState(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_uplink_status", detail)
+		return
+	}
+	s.uplinkStatusCount.Add(1)
+	writeJSON(w, http.StatusOK, api.UplinkStatusResponse{AcceptedAt: time.Now().UTC()})
+}
+
+// uplinkStatusBody is the mock's reading of an uplink status report. The
+// state is a pointer, so a missing or null state reads as missing; every
+// other member records whether it was sent and whether as null.
+type uplinkStatusBody struct {
+	State        *string                `json:"state"`
+	ListenPort   uplinkMember[int64]    `json:"listen_port"`
+	BoundSeconds uplinkMember[int64]    `json:"bound_seconds"`
+	Fingerprint  uplinkMember[string]   `json:"fingerprint"`
+	Addresses    uplinkMember[[]string] `json:"addresses"`
+}
+
+// uplinkMember is one optional member of an uplink status report: present
+// records that the body sent it, null that it sent the literal null, and v
+// the value otherwise.
+type uplinkMember[T any] struct {
+	present bool
+	null    bool
+	v       T
+}
+
+// UnmarshalJSON records the member as sent. Any value other than null must
+// decode as a T, so a fraction for an integer fails the whole decode.
+func (m *uplinkMember[T]) UnmarshalJSON(data []byte) error {
+	*m = uplinkMember[T]{present: true}
+	if bytes.Equal(data, []byte("null")) {
+		m.null = true
+		return nil
+	}
+	return json.Unmarshal(data, &m.v)
+}
+
+// set reports whether the member carries a value.
+func (m *uplinkMember[T]) set() bool { return m.present && !m.null }
+
+// decodeUplinkStatus decodes exactly one report object from data, refusing
+// unknown members, a value of the wrong JSON type, an empty body and any
+// data after the object.
+func decodeUplinkStatus(data []byte) (uplinkStatusBody, error) {
+	var req uplinkStatusBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return uplinkStatusBody{}, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return uplinkStatusBody{}, errors.New("data after the report")
+	}
+	return req, nil
+}
+
+// uplinkStates are the states an uplink status report may carry.
+var uplinkStates = map[string]bool{"running": true, "stopped": true, "bind_failed": true, "not_consented": true}
+
+// checkUplinkStatusShape applies the rules each member has on its own, the
+// control plane's malformed_uplink_status, and returns the first violation.
+func checkUplinkStatusShape(req uplinkStatusBody) string {
+	if req.State == nil {
+		return "state is missing"
+	}
+	if !uplinkStates[*req.State] {
+		return "state is not one of running, stopped, bind_failed and not_consented"
+	}
+	if req.ListenPort.null || req.BoundSeconds.null || req.Fingerprint.null || req.Addresses.null {
+		return "a member is null"
+	}
+	if req.ListenPort.set() && (req.ListenPort.v < 1 || req.ListenPort.v > 65535) {
+		return "listen_port is outside 1..65535"
+	}
+	if req.BoundSeconds.set() && (req.BoundSeconds.v < 0 || req.BoundSeconds.v > maxUplinkBoundSeconds) {
+		return fmt.Sprintf("bound_seconds is outside 0..%d", maxUplinkBoundSeconds)
+	}
+	if req.Fingerprint.set() {
+		raw, err := base64.StdEncoding.Strict().DecodeString(req.Fingerprint.v)
+		if len(req.Fingerprint.v) != 44 || err != nil || len(raw) != sha256.Size {
+			return "fingerprint is not 44 characters of padded standard base64 of 32 bytes"
+		}
+	}
+	for _, a := range req.Addresses.v {
+		if _, err := netip.ParseAddr(a); err != nil {
+			return "addresses holds an entry that is not an IP literal"
+		}
+	}
+	return ""
+}
+
+// checkUplinkStatusState applies the rules that tie the members to the
+// state, and those on a running report's addresses, the control plane's
+// invalid_uplink_status, and returns the first violation. running carries
+// every member, bind_failed only listen_port, and stopped and
+// not_consented none. The addresses are 1 to 8 distinct addresses another
+// host can dial: none unspecified, loopback, multicast or link-local, none
+// with a zone. It runs after checkUplinkStatusShape, so no member is null.
+func checkUplinkStatusState(req uplinkStatusBody) string {
+	state := *req.State
+	running := state == "running"
+	for _, m := range []struct {
+		name              string
+		present, required bool
+	}{
+		{"listen_port", req.ListenPort.set(), running || state == "bind_failed"},
+		{"bound_seconds", req.BoundSeconds.set(), running},
+		{"fingerprint", req.Fingerprint.set(), running},
+		{"addresses", req.Addresses.set(), running},
+	} {
+		switch {
+		case m.required && !m.present:
+			return fmt.Sprintf("%s is required when state is %s", m.name, state)
+		case !m.required && m.present:
+			return fmt.Sprintf("%s is not allowed when state is %s", m.name, state)
+		}
+	}
+	if !running {
+		return ""
+	}
+	if n := len(req.Addresses.v); n < 1 || n > maxUplinkAddresses {
+		return fmt.Sprintf("addresses holds %d entries, want 1 to %d", n, maxUplinkAddresses)
+	}
+	seen := make(map[netip.Addr]bool, len(req.Addresses.v))
+	for _, raw := range req.Addresses.v {
+		a := netip.MustParseAddr(raw)
+		u := a.Unmap()
+		if a.Zone() != "" || u.IsUnspecified() || u.IsLoopback() || u.IsMulticast() || u.IsLinkLocalUnicast() {
+			return "addresses holds an address another host cannot dial"
+		}
+		if seen[a] {
+			return "addresses holds an address twice"
+		}
+		seen[a] = true
+	}
+	return ""
+}
+
+// uplinkAccessKeyAADPrefix is the contract's AAD tag of an uplink access
+// key envelope: the AAD is <prefix><caller>|<uplink_node_id>|<key_id>.
+const uplinkAccessKeyAADPrefix = "plexsphere/tenancy/uplink-access-key/v1|"
+
+// uplinkKeyRef names one uplink access key: the uplink Node that serves it
+// and the key's id, both lowercase.
+type uplinkKeyRef struct {
+	uplinkNodeID string
+	keyID        string
+}
+
+// uplinkKey is one key POST /test/configure-uplink-keys configured.
+type uplinkKey struct {
+	name        string
+	secret      string
+	unavailable bool
+}
+
+// handleUplinkAccessKey handles
+// GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}. It
+// serves a configured key the way the control plane does: its secret sealed
+// under the node's NSK with the contract's AAD, as an octet-stream body with
+// the key's name in X-Plexsphere-Uplink-Access-Key-Name. A path id other
+// than the registered node is 403 node_id_mismatch, a pair that
+// POST /test/configure-uplink-keys did not configure is 404
+// uplink_access_key_not_found, and one configured as unavailable is 503
+// uplink_access_key_unavailable. The counter increments only on a 200.
+func (s *Server) handleUplinkAccessKey(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if nodeID != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	ref := uplinkKeyRef{uplinkNodeID: strings.ToLower(r.PathValue("uplink_node_id")), keyID: strings.ToLower(r.PathValue("key_id"))}
+	s.uplinkKeysMu.RLock()
+	key, ok := s.uplinkKeys[ref]
+	s.uplinkKeysMu.RUnlock()
+	if !ok {
+		writeProblem(w, r, http.StatusNotFound, "uplink_access_key_not_found",
+			"the uplink Node serves no access key with this id to the calling Node")
+		return
+	}
+	if key.unavailable {
+		writeProblem(w, r, http.StatusServiceUnavailable, "uplink_access_key_unavailable",
+			"failure armed by POST /test/configure-uplink-keys")
+		return
+	}
+	aad := uplinkAccessKeyAADPrefix + nodeID + "|" + ref.uplinkNodeID + "|" + ref.keyID
+	envelope := sealEdgePSK(s.nsk, []byte(key.secret), []byte(aad))
+	s.uplinkAccessKeyCount.Add(1)
+	w.Header().Set("X-Plexsphere-Uplink-Access-Key-Name", key.name)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(envelope); err != nil {
+		slog.Error("handleUplinkAccessKey: write failed", "error", err)
+	}
+}
+
+// uplinkKeyConfig is one entry of POST /test/configure-uplink-keys.
+type uplinkKeyConfig struct {
+	UplinkNodeID string `json:"uplink_node_id"`
+	KeyID        string `json:"key_id"`
+	Name         string `json:"name"`
+	Secret       string `json:"secret"`
+	Unavailable  bool   `json:"unavailable"`
+}
+
+// handleConfigureUplinkKeys handles POST /test/configure-uplink-keys. From
+// {"keys":[...]} it replaces the whole set of uplink access keys the fetch
+// serves, so {"keys":[]} serves none. It answers 204.
+//
+// Decoding is strict. An unknown field, an uplink_node_id or key_id that is
+// not a lowercase UUID, a name that is empty or holds a ':', a secret that
+// is not 32 to 256 bytes of 0x21 to 0x7E (unless the entry is unavailable,
+// whose secret is never served), or a pair configured twice is a 400 and
+// changes nothing.
+func (s *Server) handleConfigureUplinkKeys(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("configure_uplink_keys", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	var body struct {
+		Keys []uplinkKeyConfig `json:"keys"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	keys := make(map[uplinkKeyRef]uplinkKey, len(body.Keys))
+	for i, k := range body.Keys {
+		if err := checkUplinkKeyConfig(k); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("keys[%d]: %v", i, err)})
+			return
+		}
+		ref := uplinkKeyRef{uplinkNodeID: k.UplinkNodeID, keyID: k.KeyID}
+		if _, dup := keys[ref]; dup {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("keys[%d]: key %s of %s is configured twice", i, k.KeyID, k.UplinkNodeID)})
+			return
+		}
+		keys[ref] = uplinkKey{name: k.Name, secret: k.Secret, unavailable: k.Unavailable}
+	}
+	s.uplinkKeysMu.Lock()
+	s.uplinkKeys = keys
+	s.uplinkKeysMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkUplinkKeyConfig checks one entry of POST /test/configure-uplink-keys
+// against what the control plane stores.
+func checkUplinkKeyConfig(k uplinkKeyConfig) error {
+	for _, f := range [...]struct{ name, id string }{{"uplink_node_id", k.UplinkNodeID}, {"key_id", k.KeyID}} {
+		if !uuidRe.MatchString(f.id) || f.id != strings.ToLower(f.id) {
+			return fmt.Errorf("%s %q is not a lowercase UUID", f.name, f.id)
+		}
+	}
+	if k.Name == "" || strings.Contains(k.Name, ":") {
+		return fmt.Errorf("name %q is empty or holds a ':'", k.Name)
+	}
+	if k.Unavailable {
+		return nil
+	}
+	if n := len(k.Secret); n < 32 || n > 256 {
+		return fmt.Errorf("secret is %d bytes, want 32 to 256", n)
+	}
+	for i := range len(k.Secret) {
+		if c := k.Secret[i]; c < 0x21 || c > 0x7e {
+			return fmt.Errorf("secret byte %d is outside 0x21 to 0x7E", i)
+		}
+	}
+	return nil
 }
 
 // hookVersionKey names one published hook version: a hook name and a version
@@ -5206,8 +5551,11 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // always serialize as [] rather than null; the contract never sends null for
 // shared_subnets. The bridge block's relay_peers member is served as [] when
 // the configured relay block holds none, as a control plane that knows Areas
-// serves it to every relaying bridge. The seventeen envelope members carry no
-// omitempty, so all keys are emitted (null for unpopulated blocks). The hooks
+// serves it to every relaying bridge. The uplink block is served as
+// {"serve":null,"uplinks":[]} when the fixture holds none, and its uplinks
+// as [] when the configured block holds none, as the control plane sends the
+// block to every node. The eighteen envelope members carry no omitempty, so
+// all keys are emitted (null for unpopulated blocks). The hooks
 // block is left as configured: a fixture without one serves null, which keeps
 // every hook a rollout installed. The dns block is left as configured too: a
 // fixture without one serves null, which keeps the names the node holds. So
@@ -5254,6 +5602,16 @@ func (s *Server) GetState() api.NodeStateSnapshot {
 	}
 	if state.SharedSubnets == nil {
 		state.SharedSubnets = []api.NodeStateSharedSubnet{}
+	}
+	switch {
+	case state.Uplink == nil:
+		// The control plane always serves the block: serve null for a node
+		// without the role, and the Area's uplinks, none here.
+		state.Uplink = &api.NodeStateUplink{Uplinks: []api.NodeStateUplinkEntry{}}
+	case state.Uplink.Uplinks == nil:
+		uplink := *state.Uplink
+		uplink.Uplinks = []api.NodeStateUplinkEntry{}
+		state.Uplink = &uplink
 	}
 	return state
 }
