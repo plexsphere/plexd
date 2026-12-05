@@ -41,6 +41,10 @@ type ControlPlane struct {
 	// address of that name when it stops resolving.
 	dialer *fallbackDialer
 
+	// path is the path the client reaches the control plane on, fixed when
+	// it is built; see Path.
+	path ControlPlanePath
+
 	mu        sync.RWMutex
 	authToken string
 
@@ -63,8 +67,10 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 	// With a proxy the client dials the proxy, and the proxy resolves the
 	// control plane's name.
 	dialed := "control plane"
+	path := ControlPlanePath{Kind: ControlPlanePathDirect}
 	if cfg.ProxyURL != "" {
 		dialed = "proxy"
+		path = ControlPlanePath{Kind: ControlPlanePathProxy}
 	}
 	dialer := newFallbackDialer((&net.Dialer{
 		Timeout: cfg.ConnectTimeout,
@@ -102,8 +108,17 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		version:    version,
 		logger:     logger,
 		dialer:     dialer,
+		path:       path,
 		authToken:  "",
 	}, nil
+}
+
+// Path returns the path the client reaches the control plane on:
+// ControlPlanePathProxy when it was built with a ProxyURL, since every
+// connection then goes through the proxy, and ControlPlanePathDirect
+// otherwise. It never names the proxy. It is safe for concurrent use.
+func (c *ControlPlane) Path() ControlPlanePath {
+	return c.path
 }
 
 // SetAuthToken sets the bearer token used for API authentication.
