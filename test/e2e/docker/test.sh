@@ -27,7 +27,8 @@
 #     clamped (phase 12f)
 #   - Mesh MTU sized from the uplink probe and held by the device, and the
 #     forwarded TCP MSS clamped to it minus 40 (same skip condition)
-#   - Request body validation (registration token, heartbeat, capabilities)
+#   - Request body validation (registration token, heartbeat with its
+#     platform and control-plane path, capabilities)
 #   - Log injection (docker cp into container, verify logs_count increases)
 #   - Agent restart for audit verification (ProcessSource fires per-process)
 #   - SSE event injection triggers reconciliation (state_count increases)
@@ -218,6 +219,42 @@ fail() {
     echo "FAIL: $1"
     dc logs
     exit 1
+}
+
+# --- Helper: check a heartbeat's platform and control_plane_path ---
+# Args: <heartbeat-body>. plexd runs in a Linux container on the host's
+# architecture and kernel, which a container shares, reads its distroless
+# image's /etc/os-release (PRETTY_NAME "Distroless"), and reaches the mock
+# directly.
+check_heartbeat_platform() {
+    local body=$1 got want
+    got=$(echo "${body}" | jq -r '.platform.os // empty')
+    if [ "${got}" != "linux" ]; then
+        fail "heartbeat platform.os='${got}', want 'linux'"
+    fi
+    echo "  PASS: heartbeat platform.os='${got}'"
+    got=$(echo "${body}" | jq -r '.platform.arch // empty')
+    want=$(docker version --format '{{.Server.Arch}}')
+    if [ "${got}" != "${want}" ]; then
+        fail "heartbeat platform.arch='${got}', want the Docker host's '${want}'"
+    fi
+    echo "  PASS: heartbeat platform.arch='${got}' is the Docker host's architecture"
+    got=$(echo "${body}" | jq -r '.platform.kernel // empty')
+    want=$(uname -r)
+    if [ "${got}" != "${want}" ]; then
+        fail "heartbeat platform.kernel='${got}', want the host's uname -r '${want}'"
+    fi
+    echo "  PASS: heartbeat platform.kernel='${got}' is the host's uname -r"
+    got=$(echo "${body}" | jq -r '.platform.distribution // empty')
+    if [ "${got}" != "Distroless" ]; then
+        fail "heartbeat platform.distribution='${got}', want 'Distroless'"
+    fi
+    echo "  PASS: heartbeat platform.distribution='${got}'"
+    got=$(echo "${body}" | jq -c '.control_plane_path')
+    if [ "${got}" != '{"kind":"direct"}' ]; then
+        fail "heartbeat control_plane_path=${got}, want {\"kind\":\"direct\"}"
+    fi
+    echo "  PASS: heartbeat control_plane_path=${got}"
 }
 
 # --- Helper: render a one-entry executions block ---
@@ -830,6 +867,9 @@ if [ "${HB_NAT_SUMMARY_TYPE}" != "object" ]; then
     fail "heartbeat nat_summary type='${HB_NAT_SUMMARY_TYPE}', want 'object'"
 fi
 echo "  PASS: heartbeat body nat_summary is a JSON object"
+
+# platform and control_plane_path go out on every heartbeat.
+check_heartbeat_platform "${HB_BODY}"
 
 # 3f. Endpoint report body must carry {endpoint, nat_type, port_mapping, reported_at}.
 # STUN discovery must complete before plexd can report an endpoint, so this
@@ -3501,8 +3541,9 @@ else
     fail "no captured capabilities request body"
 fi
 
-# 10d. Heartbeat body richness: re-validate the four v1 heartbeat fields on the
-# latest captured heartbeat, confirming the contract holds across the run.
+# 10d. Heartbeat body richness: re-validate the four v1 heartbeat fields, the
+# platform and the control-plane path on the latest captured heartbeat,
+# confirming the contract holds across the run.
 HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>/dev/null || true)
 if [ -n "${HB_BODY}" ]; then
     HB_CLIENT_NOW=$(echo "${HB_BODY}" | jq -r '.client_now // empty')
@@ -3533,6 +3574,8 @@ if [ -n "${HB_BODY}" ]; then
     else
         fail "heartbeat nat_summary type='${HB_NAT_SUMMARY_TYPE}', want 'object'"
     fi
+
+    check_heartbeat_platform "${HB_BODY}"
 else
     fail "no captured heartbeat request body for richness validation"
 fi
