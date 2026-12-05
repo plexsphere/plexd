@@ -2855,6 +2855,8 @@ func TestConcurrentCounters(t *testing.T) {
 	sessions := []api.NodeStateSession{stateSession("sess-conc", 22)}
 	hooks := []api.NodeStateHook{{Name: "conc-hook", Version: 1, Checksum: configured[0].Checksum}}
 	srv.SetState(api.NodeStateSnapshot{Sessions: &sessions, Hooks: &hooks})
+	// The uplink access key fan-out fetches a configured key.
+	configureUplinkKeys(t, ts.URL, `{"keys":[{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+testUplinkKeyID+`","name":"site-e2e","secret":"`+testUplinkSecret+`"}]}`)
 
 	const n = 100
 
@@ -2884,6 +2886,8 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodPut, "/v1/nodes/node-1/site-to-site-status", siteToSiteStatusContractExample},
 		{http.MethodGet, "/v1/nodes/" + testMockNodeID + "/peers/" + testFixturePeerB1 + "/psk", ""},
 		{http.MethodGet, "/v1/nodes/" + testMockNodeID + "/hooks/conc-hook/versions/1", ""},
+		{http.MethodPut, uplinkStatusPath, `{"state":"stopped"}`},
+		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
 	}
 
@@ -13972,4 +13976,342 @@ func TestConfigureCapabilities_RefusalSeesTheRolloutMembers(t *testing.T) {
 	if short.StatusCode != http.StatusNoContent {
 		t.Fatalf("short PUT status = %d, want %d", short.StatusCode, http.StatusNoContent)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Uplink Nodes (issue #262)
+// ---------------------------------------------------------------------------
+
+const (
+	uplinkStatusPath = "/v1/nodes/" + testMockNodeID + "/uplink-status"
+	testUplinkNodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c0"
+	testUplinkKeyID  = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+	testUplinkSecret = "uplink-e2e-secret-0123456789abcdefghijkl"
+)
+
+// testUplinkFingerprint is a well-formed fingerprint: 32 bytes in padded
+// standard base64.
+var testUplinkFingerprint = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 32))
+
+// runningUplinkStatus is a running report with the given addresses member.
+func runningUplinkStatus(addresses string) string {
+	return fmt.Sprintf(`{"state":"running","listen_port":8443,"bound_seconds":12,"fingerprint":%q,"addresses":%s}`,
+		testUplinkFingerprint, addresses)
+}
+
+// The mock's default state carries the uplink block a control plane sends
+// to a node without the role, and a configured block without uplinks is
+// served with [].
+func TestState_CarriesTheUplinkBlock(t *testing.T) {
+	_, ts := newTestServer(t)
+
+	if got := string(stateEnvelope(t, ts.URL)["uplink"]); got != `{"serve":null,"uplinks":[]}` {
+		t.Errorf("default uplink = %s, want {\"serve\":null,\"uplinks\":[]}", got)
+	}
+
+	configured := stateEnvelope(t, ts.URL)
+	configured["uplink"] = json.RawMessage(`{"serve":{"listen_port":8443,"allowed_sources":["10.0.0.0/8"],"access_keys":[],"destinations":[]}}`)
+	configureStateEnvelope(t, ts.URL, configured)
+	got := getState(t, ts.URL).Uplink
+	if got == nil || got.Serve == nil || got.Serve.ListenPort != 8443 || got.Uplinks == nil || len(got.Uplinks) != 0 {
+		t.Errorf("uplink after configure-state = %+v, want the serve block and uplinks []", got)
+	}
+}
+
+func TestUplinkStatus_AcceptsTheFourStates(t *testing.T) {
+	eight := `["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4","192.0.2.5","192.0.2.6","192.0.2.7","2001:db8::8"]`
+	for _, body := range []string{
+		runningUplinkStatus(`["192.0.2.10","2001:db8::10"]`),
+		runningUplinkStatus(eight),
+		`{"state":"running","listen_port":65535,"bound_seconds":315360000,"fingerprint":"` + testUplinkFingerprint + `","addresses":["10.1.2.3"]}`,
+		`{"state":"stopped"}`,
+		`{"state":"bind_failed","listen_port":8443}`,
+		`{"state":"not_consented"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+uplinkStatusPath, body)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			var receipt api.UplinkStatusResponse
+			if err := json.NewDecoder(resp.Body).Decode(&receipt); err != nil {
+				t.Fatalf("decode receipt: %v", err)
+			}
+			if age := time.Since(receipt.AcceptedAt); receipt.AcceptedAt.IsZero() || age < 0 || age > time.Minute {
+				t.Errorf("accepted_at = %v, want now", receipt.AcceptedAt)
+			}
+			if a := getAssertions(t, ts.URL); a.UplinkStatusCount != 1 {
+				t.Errorf("uplink_status_count = %d, want 1", a.UplinkStatusCount)
+			}
+			if got := string(getCapturedBody(t, ts.URL, "uplink-status")); got != body {
+				t.Errorf("captured body = %s, want %s", got, body)
+			}
+		})
+	}
+}
+
+func TestUplinkStatus_Refusals(t *testing.T) {
+	nine := `["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4","192.0.2.5","192.0.2.6","192.0.2.7","192.0.2.8","192.0.2.9"]`
+	fp43 := testUplinkFingerprint[:43]
+	tests := []struct {
+		name, path, body string
+		wantStatus       int
+		wantCode         string
+	}{
+		{"running without addresses", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":1,"fingerprint":"` + testUplinkFingerprint + `"}`,
+			http.StatusBadRequest, "invalid_uplink_status"},
+		{"running without a fingerprint", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":1,"addresses":["192.0.2.1"]}`,
+			http.StatusBadRequest, "invalid_uplink_status"},
+		{"bind_failed without listen_port", uplinkStatusPath, `{"state":"bind_failed"}`,
+			http.StatusBadRequest, "invalid_uplink_status"},
+		{"stopped with listen_port", uplinkStatusPath, `{"state":"stopped","listen_port":8443}`,
+			http.StatusBadRequest, "invalid_uplink_status"},
+		{"not_consented with a fingerprint", uplinkStatusPath, `{"state":"not_consented","fingerprint":"` + testUplinkFingerprint + `"}`,
+			http.StatusBadRequest, "invalid_uplink_status"},
+		{"no address", uplinkStatusPath, runningUplinkStatus(`[]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"nine addresses", uplinkStatusPath, runningUplinkStatus(nine), http.StatusBadRequest, "invalid_uplink_status"},
+		{"a link-local address", uplinkStatusPath, runningUplinkStatus(`["fe80::1"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"a loopback address", uplinkStatusPath, runningUplinkStatus(`["127.0.0.1"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"a mapped loopback address", uplinkStatusPath, runningUplinkStatus(`["::ffff:127.0.0.1"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"the unspecified address", uplinkStatusPath, runningUplinkStatus(`["0.0.0.0"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"a multicast address", uplinkStatusPath, runningUplinkStatus(`["224.0.0.1"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"an address with a zone", uplinkStatusPath, runningUplinkStatus(`["2001:db8::1%eth0"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"a duplicate address", uplinkStatusPath, runningUplinkStatus(`["192.0.2.1","192.0.2.1"]`), http.StatusBadRequest, "invalid_uplink_status"},
+		{"an unknown member", uplinkStatusPath, `{"state":"stopped","reason":"x"}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"a null member", uplinkStatusPath, `{"state":"bind_failed","listen_port":null}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"a null state", uplinkStatusPath, `{"state":null}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"a null body", uplinkStatusPath, `null`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"an empty body", uplinkStatusPath, ``, http.StatusBadRequest, "malformed_uplink_status"},
+		{"data after the report", uplinkStatusPath, `{"state":"stopped"} {}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"an unknown state", uplinkStatusPath, `{"state":"serving"}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"listen_port 0", uplinkStatusPath, `{"state":"bind_failed","listen_port":0}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"listen_port 65536", uplinkStatusPath, `{"state":"bind_failed","listen_port":65536}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"a fractional listen_port", uplinkStatusPath, `{"state":"bind_failed","listen_port":1.5}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"bound_seconds 315360001", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":315360001,"fingerprint":"` + testUplinkFingerprint + `","addresses":["192.0.2.1"]}`,
+			http.StatusBadRequest, "malformed_uplink_status"},
+		{"a negative bound_seconds", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":-1,"fingerprint":"` + testUplinkFingerprint + `","addresses":["192.0.2.1"]}`,
+			http.StatusBadRequest, "malformed_uplink_status"},
+		{"a 43-character fingerprint", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":1,"fingerprint":"` + fp43 + `","addresses":["192.0.2.1"]}`,
+			http.StatusBadRequest, "malformed_uplink_status"},
+		{"a fingerprint that is not base64", uplinkStatusPath,
+			`{"state":"running","listen_port":8443,"bound_seconds":1,"fingerprint":"` + strings.Repeat("!", 44) + `","addresses":["192.0.2.1"]}`,
+			http.StatusBadRequest, "malformed_uplink_status"},
+		{"an address that is not an IP literal", uplinkStatusPath, runningUplinkStatus(`["not-an-ip"]`), http.StatusBadRequest, "malformed_uplink_status"},
+		{"the shape before the state", uplinkStatusPath, `{"state":"stopped","listen_port":0}`, http.StatusBadRequest, "malformed_uplink_status"},
+		{"4097 bytes", uplinkStatusPath, `{"state":"stopped"}` + strings.Repeat(" ", 4097-len(`{"state":"stopped"}`)),
+			http.StatusRequestEntityTooLarge, "uplink_status_body_too_large"},
+		{"another node's path", "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/uplink-status", `{"state":"stopped"}`,
+			http.StatusForbidden, "node_id_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+tt.path, tt.body)
+			defer resp.Body.Close()
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+			if a := getAssertions(t, ts.URL); a.UplinkStatusCount != 0 {
+				t.Errorf("uplink_status_count = %d after a refusal, want 0", a.UplinkStatusCount)
+			}
+		})
+	}
+}
+
+// The 4 KiB cap is inclusive.
+func TestUplinkStatus_BodyAtTheCap(t *testing.T) {
+	_, ts := newTestServer(t)
+	body := `{"state":"stopped"}` + strings.Repeat(" ", 4096-len(`{"state":"stopped"}`))
+	resp := doRequest(t, http.MethodPut, ts.URL+uplinkStatusPath, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+
+func TestUplink_WrongMethod_Returns405(t *testing.T) {
+	keyPath := "/v1/nodes/" + testMockNodeID + "/uplinks/" + testUplinkNodeID + "/access-keys/" + testUplinkKeyID
+	for _, tt := range []struct{ method, path string }{
+		{http.MethodGet, uplinkStatusPath},
+		{http.MethodPost, uplinkStatusPath},
+		{http.MethodDelete, uplinkStatusPath},
+		{http.MethodPost, keyPath},
+		{http.MethodPut, keyPath},
+		{http.MethodGet, "/test/configure-uplink-keys"},
+	} {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, tt.method, ts.URL+tt.path, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
+			}
+		})
+	}
+}
+
+// Both node routes sit behind the bearer-envelope gate.
+func TestUplink_RequiresBearer(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	configureUplinkKeys(t, ts.URL, `{"keys":[{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+testUplinkKeyID+`","name":"site-e2e","secret":"`+testUplinkSecret+`"}]}`)
+
+	for _, tt := range []struct{ method, path, body string }{
+		{http.MethodPut, uplinkStatusPath, `{"state":"stopped"}`},
+		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
+	} {
+		resp := doRequest(t, tt.method, ts.URL+tt.path, tt.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s status = %d, want %d", tt.method, tt.path, resp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+	if a := srv.Assertions(); a.UplinkStatusCount != 0 || a.UplinkAccessKeyCount != 0 {
+		t.Errorf("counters = %d, %d without the bearer envelope, want 0", a.UplinkStatusCount, a.UplinkAccessKeyCount)
+	}
+}
+
+// uplinkAccessKeyPath is the access key fetch path.
+func uplinkAccessKeyPath(nodeID, uplinkNodeID, keyID string) string {
+	return "/v1/nodes/" + nodeID + "/uplinks/" + uplinkNodeID + "/access-keys/" + keyID
+}
+
+// configureUplinkKeys posts body to POST /test/configure-uplink-keys and
+// requires a 204.
+func configureUplinkKeys(t *testing.T, baseURL, body string) {
+	t.Helper()
+	resp := doRequest(t, http.MethodPost, baseURL+"/test/configure-uplink-keys", body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		msg, _ := io.ReadAll(resp.Body)
+		t.Fatalf("configure-uplink-keys status = %d (%s), want %d", resp.StatusCode, msg, http.StatusNoContent)
+	}
+}
+
+func TestUplinkAccessKey_ServesTheSealedSecret(t *testing.T) {
+	srv, ts := newTestServer(t)
+	configureUplinkKeys(t, ts.URL, `{"keys":[{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+testUplinkKeyID+`","name":"site-e2e","secret":"`+testUplinkSecret+`"}]}`)
+
+	resp := doRequest(t, http.MethodGet, ts.URL+uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	for header, want := range map[string]string{
+		"Content-Type":                        "application/octet-stream",
+		"Cache-Control":                       "no-store",
+		"X-Plexsphere-Uplink-Access-Key-Name": "site-e2e",
+	} {
+		if got := resp.Header.Get(header); got != want {
+			t.Errorf("%s = %q, want %q", header, got, want)
+		}
+	}
+	envelope, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if want := 12 + len(testUplinkSecret) + 16; len(envelope) != want {
+		t.Fatalf("body is %d bytes, want %d", len(envelope), want)
+	}
+	block, err := aes.NewCipher(srv.NSK())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad := []byte("plexsphere/tenancy/uplink-access-key/v1|" + testMockNodeID + "|" + testUplinkNodeID + "|" + testUplinkKeyID)
+	plaintext, err := gcm.Open(nil, envelope[:12], envelope[12:], aad)
+	if err != nil {
+		t.Fatalf("the envelope does not open with the contract's AAD: %v", err)
+	}
+	if string(plaintext) != testUplinkSecret {
+		t.Error("the envelope does not carry the configured secret")
+	}
+	if a := getAssertions(t, ts.URL); a.UplinkAccessKeyCount != 1 {
+		t.Errorf("uplink_access_key_count = %d, want 1", a.UplinkAccessKeyCount)
+	}
+}
+
+func TestUplinkAccessKey_Refusals(t *testing.T) {
+	const otherKeyID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c2"
+	tests := []struct {
+		name, path string
+		wantStatus int
+		wantCode   string
+	}{
+		{"another node", uplinkAccessKeyPath("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff", testUplinkNodeID, testUplinkKeyID),
+			http.StatusForbidden, "node_id_mismatch"},
+		{"an unknown key", uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff"),
+			http.StatusNotFound, "uplink_access_key_not_found"},
+		{"the key of another uplink", uplinkAccessKeyPath(testMockNodeID, "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff", testUplinkKeyID),
+			http.StatusNotFound, "uplink_access_key_not_found"},
+		{"an unavailable key", uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, otherKeyID),
+			http.StatusServiceUnavailable, "uplink_access_key_unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureUplinkKeys(t, ts.URL, `{"keys":[`+
+				`{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+testUplinkKeyID+`","name":"site-e2e","secret":"`+testUplinkSecret+`"},`+
+				`{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+otherKeyID+`","name":"site-down","unavailable":true}]}`)
+			resp := doRequest(t, http.MethodGet, ts.URL+tt.path, "")
+			defer resp.Body.Close()
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+			if a := getAssertions(t, ts.URL); a.UplinkAccessKeyCount != 0 {
+				t.Errorf("uplink_access_key_count = %d after a refusal, want 0", a.UplinkAccessKeyCount)
+			}
+		})
+	}
+}
+
+// POST /test/configure-uplink-keys replaces the whole set, and refuses an
+// entry the control plane could not store without changing the set.
+func TestConfigureUplinkKeys(t *testing.T) {
+	entry := func(uplink, key, name, secret string) string {
+		return fmt.Sprintf(`{"uplink_node_id":%q,"key_id":%q,"name":%q,"secret":%q}`, uplink, key, name, secret)
+	}
+	good := entry(testUplinkNodeID, testUplinkKeyID, "site-e2e", testUplinkSecret)
+	for _, tt := range []struct{ name, body string }{
+		{"an unknown field", `{"keys":[],"extra":1}`},
+		{"an uppercase id", `{"keys":[` + entry(strings.ToUpper(testUplinkNodeID), testUplinkKeyID, "site-e2e", testUplinkSecret) + `]}`},
+		{"a key id that is not a UUID", `{"keys":[` + entry(testUplinkNodeID, "key-1", "site-e2e", testUplinkSecret) + `]}`},
+		{"a name with a colon", `{"keys":[` + entry(testUplinkNodeID, testUplinkKeyID, "site:e2e", testUplinkSecret) + `]}`},
+		{"an empty name", `{"keys":[` + entry(testUplinkNodeID, testUplinkKeyID, "", testUplinkSecret) + `]}`},
+		{"a short secret", `{"keys":[` + entry(testUplinkNodeID, testUplinkKeyID, "site-e2e", strings.Repeat("a", 31)) + `]}`},
+		{"a long secret", `{"keys":[` + entry(testUplinkNodeID, testUplinkKeyID, "site-e2e", strings.Repeat("a", 257)) + `]}`},
+		{"a secret with a space", `{"keys":[` + entry(testUplinkNodeID, testUplinkKeyID, "site-e2e", strings.Repeat("a", 31)+" ") + `]}`},
+		{"a pair twice", `{"keys":[` + good + `,` + good + `]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureUplinkKeys(t, ts.URL, `{"keys":[`+good+`]}`)
+			resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-uplink-keys", tt.body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+			fetch := doRequest(t, http.MethodGet, ts.URL+uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), "")
+			fetch.Body.Close()
+			if fetch.StatusCode != http.StatusOK {
+				t.Errorf("fetch after a refused configure = %d, want %d (the set unchanged)", fetch.StatusCode, http.StatusOK)
+			}
+		})
+	}
+
+	t.Run("an empty list serves none", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		configureUplinkKeys(t, ts.URL, `{"keys":[`+good+`]}`)
+		configureUplinkKeys(t, ts.URL, `{"keys":[]}`)
+		resp := doRequest(t, http.MethodGet, ts.URL+uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), "")
+		defer resp.Body.Close()
+		assertProblem(t, resp, http.StatusNotFound, "uplink_access_key_not_found")
+	})
 }
