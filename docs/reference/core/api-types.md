@@ -89,16 +89,19 @@ SSE `peer_*` events.
 | `NATSummary`     | `map[string]any` | `"nat_summary"`     | Always a JSON object: `{}` before discovery, else `{"endpoint", "nat_type"}` |
 | `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
 | `ForwardingBlocked` | `[]ForwardingBlocked` | `"forwarding_blocked,omitempty"` | Each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, at most `MaxForwardingBlocked` entries sorted by `Path`, `ID`, `In` and `Out`; a nil or empty list leaves the member off |
+| `Platform` | `*NodePlatform` | `"platform,omitempty"` | The platform the node runs on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
+| `ControlPlanePath` | `*ControlPlanePath` | `"control_plane_path,omitempty"` | The path the node reaches the control plane on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
 
 `nat_summary` is a `map[string]any` rather than a nil-able pointer so it always
 marshals to an object: a nil map would emit `null`, which the control plane
 rejects with `malformed_heartbeat_request`.
 
-`features` and `forwarding_blocked` are the only members with `omitempty`, so a
-node that declares nothing and has nothing blocked sends the four members a
-control plane that predates both accepts. Such a control plane refuses a
-heartbeat that carries either member with
-`malformed_heartbeat_request` (see
+`features`, `forwarding_blocked`, `platform` and `control_plane_path` are the
+only members with `omitempty`, so a request with all four unset carries the
+four required members, which a control plane that predates them accepts. Such a
+control plane refuses a heartbeat that carries any of the four with
+`malformed_heartbeat_request`, and `plexd up` sends `platform` and
+`control_plane_path` on every heartbeat (see
 [Upgrade order](heartbeat-service.md#upgrade-order)). The constant
 `FeatureMeshReaddress` is `"mesh_readdress"`: a node declares it when it
 applies a changed `NodeStateSnapshot.MeshIP` while it runs, and the control
@@ -157,6 +160,42 @@ user access provider and per site-to-site tunnel a status report can hold,
 The in-memory NAT discovery result that feeds `nat_summary` is
 [`nat.DiscoveryResult`](../networking/nat-traversal.md#discoveryresult); it is
 never serialized on its own.
+
+**NodePlatform**
+
+The heartbeat's `platform` member, the contract's `NodePlatform`. `plexd up`
+fills it once per run with `hostinfo.Read`, which holds each value to the
+control plane's rules first (see
+[Request Payload](heartbeat-service.md#request-payload)).
+
+| Field          | Type     | JSON Tag                   | Description |
+|----------------|----------|----------------------------|-------------|
+| `OS`           | `string` | `"os"`                     | `runtime.GOOS` of the running binary, such as `linux` |
+| `Arch`         | `string` | `"arch"`                   | `runtime.GOARCH` of the running binary, such as `amd64` |
+| `Kernel`       | `string` | `"kernel,omitempty"`       | The kernel release, at most `MaxPlatformKernelBytes` bytes of UTF-8 without a rune below U+0020 or U+007F; empty leaves the key off |
+| `Distribution` | `string` | `"distribution,omitempty"` | The operating system's name, at most `MaxPlatformDistributionBytes` bytes of UTF-8 under the same rule; empty leaves the key off |
+
+| Constant | Value | Description |
+|---|---|---|
+| `MaxPlatformKernelBytes` | `64` | The most bytes `Kernel` holds. plexd leaves off a longer kernel release and never cuts it |
+| `MaxPlatformDistributionBytes` | `128` | The most bytes `Distribution` holds. plexd cuts a longer one at the last whole UTF-8 character within the limit |
+
+**ControlPlanePath**
+
+The heartbeat's `control_plane_path` member: the path the agent reaches the
+control plane on. It never carries an address. `ControlPlane.Path()` returns it
+(see [HTTP Proxy](control-plane-client.md#http-proxy)).
+
+| Field          | Type     | JSON Tag                     | Description |
+|----------------|----------|------------------------------|-------------|
+| `Kind`         | `string` | `"kind"`                     | One of the `ControlPlanePath` constants |
+| `UplinkNodeID` | `string` | `"uplink_node_id,omitempty"` | Set for `uplink` only, and absent for the other kinds |
+
+| Constant | Value | Description |
+|---|---|---|
+| `ControlPlanePathDirect` | `"direct"` | The client was built without a `ProxyURL` and connects to the control plane directly |
+| `ControlPlanePathProxy` | `"proxy"` | The client was built with a `ProxyURL`, so every connection goes through the proxy |
+| `ControlPlanePathUplink` | `"uplink"` | The contract's kind for a path through an uplink, with `UplinkNodeID`. plexd does not send it yet; [#263](https://github.com/plexsphere/plexd/issues/263) adds it |
 
 **HeartbeatResponse**
 

@@ -71,6 +71,8 @@ With `ProxyURL` set, the constructor makes `proxy` the subject of the dial fallb
 
 A new connection costs one CONNECT round trip more, and one more TLS handshake for an `https` proxy. The transport reuses connections as before, so the cost is not per request.
 
+`Path() ControlPlanePath` returns the path the client reaches the control plane on: `{Kind: ControlPlanePathProxy}` (`proxy`) when it was built with a `ProxyURL`, since every connection then goes through the proxy, and `{Kind: ControlPlanePathDirect}` (`direct`) otherwise. The constructor fixes it next to the subject of the dial fallback, and `Path` is safe for concurrent use. It never names the proxy: no URL, host or credentials. `plexd up` reads it for every heartbeat and sends it as the `control_plane_path` member (see [Request Payload](heartbeat-service.md#request-payload)). [#263](https://github.com/plexsphere/plexd/issues/263) adds `uplink` by changing what `Path` returns.
+
 `net/http` detaches a dial from the request that started it. The end of a request, at `RequestTimeout` for example, therefore ends the caller's wait and not the dial. `DialTLSContext` bounds the handshake with the proxy by `RequestTimeout` itself, because without a bound each attempt against a proxy that accepts connections and never answers would leave a goroutine and a socket behind. A non-positive `RequestTimeout` sets no bound, as for `http.Client`. `net/http` bounds the CONNECT exchange at one minute.
 
 `RedactProxyURL(raw string) string` returns a proxy URL for output that leaves the node, such as the `config.dump` action: the password reads `xxxxx`, an empty string stays empty, and a string that does not parse as a URL becomes `[REDACTED]`.

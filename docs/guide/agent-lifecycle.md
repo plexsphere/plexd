@@ -29,7 +29,9 @@ Heartbeat payload:
   "binary_checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "binary_version": "1.2.3",
   "nat_summary": { "endpoint": "203.0.113.10:51820", "nat_type": "full_cone" },
-  "features": ["mesh_readdress", "area_routes", "area_forwarding"]
+  "features": ["mesh_readdress", "area_routes", "area_forwarding"],
+  "platform": { "os": "linux", "arch": "amd64", "kernel": "6.8.0-147-generic", "distribution": "Ubuntu 24.04.1 LTS" },
+  "control_plane_path": { "kind": "direct" }
 }
 ```
 
@@ -49,7 +51,11 @@ A Linux node also sends `forwarding_blocked` while the host's firewall drops a p
 ]
 ```
 
-The member is absent while nothing is blocked, and macOS and Windows never send it. A control plane that predates it refuses every heartbeat that carries it, as it does for `features`, so the same upgrade order holds (see [Host Firewall Guard](../reference/networking/host-firewall.md)). The control plane responds with `accepted_at` (its receive time, used to estimate clock skew) plus the directive flags below:
+The member is absent while nothing is blocked, and macOS and Windows never send it. A control plane that predates it refuses every heartbeat that carries it, as it does for `features`, so the same upgrade order holds (see [Host Firewall Guard](../reference/networking/host-firewall.md)).
+
+Every heartbeat also carries `platform` and `control_plane_path`. `platform` names the platform the node runs on: `os` and `arch` are the `GOOS` and `GOARCH` of the running binary, `kernel` is the kernel release, and `distribution` the operating system's name. On Linux these are the release `uname -r` prints and the `PRETTY_NAME` of `/etc/os-release`. A plexd in a container reads its own image's `/etc/os-release`. plexd's images are `gcr.io/distroless/static-debian12`, whose `PRETTY_NAME` is `Distroless`, so a Kubernetes or Docker node reports `Distroless` beside the host's kernel release. macOS reports Darwin's release, such as `25.1.0`, and `macOS` with its version, such as `macOS 26.1`. Windows reports its version as major.minor.build, such as `10.0.26100`, and the product name and display version from the registry, such as `Windows Server 2025 Datacenter 24H2`. plexd reads the platform once at start and holds the kernel release and the distribution to the control plane's rules before it sends them, so a broken value costs the node that key, never its heartbeat (see [Request Payload](../reference/core/heartbeat-service.md#request-payload)). `control_plane_path` names the path to the control plane, read for every heartbeat: `{"kind": "proxy"}` when plexd goes through an [HTTP proxy](../how-to/http-proxy.md) (`api.proxy_url`), and `{"kind": "direct"}` otherwise. It never names the proxy: no URL, host or credentials reach the heartbeat. No plexd release through v0.44.0 sends either member, and a control plane that predates them refuses every heartbeat of a later release, whatever the node declares, so upgrade the control plane first (see [Troubleshooting](/guide/troubleshooting#every-heartbeat-refused-after-an-agent-upgrade)).
+
+The control plane responds with `accepted_at` (its receive time, used to estimate clock skew) plus the directive flags below:
 
 | Response | Meaning |
 |---|---|
@@ -57,7 +63,7 @@ The member is absent while nothing is blocked, and macOS and Windows never send 
 | `200 OK` + `{ "reconcile": true }` | Trigger immediate reconciliation (out-of-band hint) |
 | `200 OK` + `{ "rotate_keys": true }` | Trigger the mesh-key rotation flow: generate, stage, submit, swap (redundant with SSE, serves as fallback) |
 | `400 Bad Request` + `{ "code": "clock_skew" }` | `client_now` drifted more than 60s from the control plane; sync the system clock via NTP |
-| `400 Bad Request` + `{ "code": "malformed_heartbeat_request" }` | The control plane cannot read the heartbeat. One that predates `features` or `forwarding_blocked` answers this to every heartbeat that carries the member, so it records none of them; upgrade the control plane (see [Troubleshooting](/guide/troubleshooting#every-heartbeat-refused-after-an-agent-upgrade)) |
+| `400 Bad Request` + `{ "code": "malformed_heartbeat_request" }` | The control plane cannot read the heartbeat. One that predates `features`, `forwarding_blocked`, `platform` or `control_plane_path` answers this to every heartbeat that carries the member, so it records none of them; upgrade the control plane (see [Troubleshooting](/guide/troubleshooting#every-heartbeat-refused-after-an-agent-upgrade)) |
 | `401 Unauthorized` + `{ "code": "nsk_invalid" }` (or `nsk_revoked`, `unauthorized`) | The node's credential is refused. Three refused heartbeats with no accepted one between them park the agent: it stops calling the control plane and keeps probing with the heartbeat (see [Credential Park](../reference/core/heartbeat-service.md#credential-park)) |
 
 If a node misses **3 consecutive heartbeats** (i.e. no heartbeat received for `3 x heartbeat.interval`), the control plane marks the node as `unreachable` and notifies peer nodes. After **10 consecutive missed heartbeats**, the node is marked `offline` and its peers remove it from their active tunnel configuration. The node re-establishes tunnels automatically when it comes back online and resumes heartbeats.

@@ -181,7 +181,7 @@ line shows nothing. At `info` or `debug`, a process that has started without the
 first line uses no proxy.
 
 plexd logs the first line before it connects, so the line does not show that the
-proxy works. Two things do:
+proxy works. Three things do:
 
 - A node that is not registered yet logs `registration successful` once it has
   reached the control plane.
@@ -196,6 +196,12 @@ proxy works. Two things do:
   The errors in these lines say what failed. See
   [Agent fails to register](../guide/troubleshooting.md#agent-fails-to-register)
   for the errors of the proxy.
+- From the first release after v0.44.0, each heartbeat also reports the path
+  to the control plane. Once a heartbeat sent after the restart has arrived,
+  the Node read shows `control_plane_path` as `{"kind":"proxy"}`, and
+  `plexctl node get <node-id>` prints `proxy` under `CONTROL_PLANE_PATH`. The
+  heartbeat names no proxy: it carries none of its URL, host and
+  credentials.
 
 `plexd status` does not answer this question. Its `delivery_mode` reads
 `streaming` from the start, and stays that way for the first 5 minutes in which

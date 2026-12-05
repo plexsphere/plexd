@@ -157,7 +157,14 @@ Sent at `heartbeat.interval` (default 30s).
       "chain": "FORWARD",
       "reason": "opening_disabled"
     }
-  ]
+  ],
+  "platform": {
+    "os": "linux",
+    "arch": "amd64",
+    "kernel": "6.8.0-147-generic",
+    "distribution": "Ubuntu 24.04.1 LTS"
+  },
+  "control_plane_path": { "kind": "direct" }
 }
 ```
 
@@ -176,6 +183,8 @@ Sent at `heartbeat.interval` (default 30s).
   - `reason`: `policy_disabled`, `opening_disabled`, `legacy_backend` or `open_failed` (see [Reasons](../networking/host-firewall.md#reasons)).
 
   The entries are sorted by `path`, `id`, `in` and `out`, at most 1,027 (`api.MaxForwardingBlocked`). No plexd release through v0.43.0 sends the member, and a control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `platform`: the platform the node runs on. `plexd up` reads it once per run and sends it on every heartbeat. `os` and `arch` are the `GOOS` and `GOARCH` of the running binary. `kernel` is the kernel release: what `uname -r` prints on Linux, Darwin's release on macOS (`25.1.0`), and `major.minor.build` from `RtlGetVersion` on Windows (`10.0.26100`). `distribution` is the operating system's name: the `PRETTY_NAME` of `/etc/os-release` on Linux, `macOS` and `kern.osproductversion` on macOS (`macOS 26.1`), and `ProductName` and `DisplayVersion` from the registry on Windows (`Windows Server 2025 Datacenter 24H2`). A containerized plexd reads its own image's `/etc/os-release`, so a Kubernetes or Docker node reports `Distroless` beside the host's kernel release. plexd holds both values to the control plane's rules before it sends them: it leaves off a kernel release that is not 1 to 64 bytes of UTF-8 without a rune below U+0020 or U+007F, and never cuts one; it leaves off a distribution that is not UTF-8 without such a rune, and cuts a longer one at the last whole UTF-8 character within 128 bytes. An empty, missing or refused value leaves its key off, and the heartbeat still goes out (see [Request Payload](heartbeat-service.md#request-payload)). No plexd release through v0.44.0 sends it, and a control plane that predates [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `control_plane_path`: the path the node reaches the control plane on, which `plexd up` reads from the client for every heartbeat. `kind` is `proxy` when plexd reaches the control plane through an HTTP proxy (`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`), since every connection then goes through the proxy, and `direct` otherwise. The member never names the proxy: no URL, host or credentials reach the heartbeat. plexd sends no `uplink` kind and no `uplink_node_id` yet; [#263](https://github.com/plexsphere/plexd/issues/263) adds them. No plexd release through v0.44.0 sends it, and a control plane that predates [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 
 **Response** (`200 OK`):
 
@@ -194,8 +203,10 @@ Sent at `heartbeat.interval` (default 30s).
 | Status | Problem `code` | Meaning |
 |---|---|---|
 | `200 OK` | — | Heartbeat acknowledged |
-| `400 Bad Request` | `malformed_heartbeat_request` | Strict-decode failure, or `nat_summary` absent, `null`, or not an object. A control plane that predates `features` or `forwarding_blocked` answers it for every heartbeat that carries the member, and plexd logs `agent: heartbeat: rejected as malformed, a control plane that predates the features or forwarding_blocked member refuses it; upgrade the control plane` (see [A Control Plane That Predates features or forwarding_blocked](heartbeat-service.md#a-control-plane-that-predates-features-or-forwarding-blocked)) |
+| `400 Bad Request` | `malformed_heartbeat_request` | Strict-decode failure, or `nat_summary` absent, `null`, or not an object. A control plane that predates `features`, `forwarding_blocked`, `platform` or `control_plane_path` answers it for every heartbeat that carries the member, and plexd logs `agent: heartbeat: rejected as malformed, a control plane that predates the features, forwarding_blocked, platform or control_plane_path member refuses it; upgrade the control plane` (see [A Control Plane That Predates a Heartbeat Member](heartbeat-service.md#a-control-plane-that-predates-a-heartbeat-member)) |
 | `400 Bad Request` | `invalid_features` | `features` holds more than 16 names, or a name that does not match `^[a-z][a-z0-9_]{0,31}$` |
+| `400 Bad Request` | `invalid_platform` | `platform.os` or `platform.arch` does not match `^[a-z0-9][a-z0-9_]{0,31}$`, `kernel` is longer than 64 bytes or `distribution` longer than 128 bytes, or either is not UTF-8 or holds a rune below U+0020 or U+007F. An empty string means absent. The whole heartbeat is refused, and the node then reads `stale`. plexd checks its values first, so it does not send one the control plane refuses |
+| `400 Bad Request` | `invalid_control_plane_path` | `control_plane_path.kind` does not match `^[a-z][a-z0-9_]{0,31}$`, `uplink_node_id` is set for another kind than `uplink`, or for `uplink` it is missing, is not a UUID of 36 characters, or is the Node's own id. The whole heartbeat is refused, and the node then reads `stale`. The control plane checks `features`, `forwarding_blocked`, `platform` and `control_plane_path` in this order, so a body that breaks several answers the code of the first |
 | `400 Bad Request` | `clock_skew` | `client_now` more than 60s from server time |
 | `400 Bad Request` | `binary_checksum_empty` | `binary_checksum` missing or not a valid SHA-256 encoding |
 | `400 Bad Request` | `binary_version_empty` | `binary_version` missing |
