@@ -5,7 +5,6 @@ package actions
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 
@@ -93,12 +92,6 @@ func diskTotalBytes(path string) uint64 {
 		return 0
 	}
 	return total
-}
-
-// kernelRelease returns the running Windows version as major.minor.build.
-func kernelRelease() string {
-	v := windows.RtlGetVersion()
-	return fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
 }
 
 // sendReloadSignal asks the process to reload its configuration.

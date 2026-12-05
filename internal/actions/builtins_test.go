@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/metrics"
 )
 
@@ -230,6 +231,9 @@ func TestBuiltinDiagnosticsCollect(t *testing.T) {
 	if int(result["cpu_count"].(float64)) != runtime.NumCPU() {
 		t.Errorf("expected cpu_count=%d, got %v", runtime.NumCPU(), result["cpu_count"])
 	}
+	if want, err := hostinfo.KernelRelease(); err != nil || result["kernel_version"] != want {
+		t.Errorf("expected kernel_version=%q (error %v), got %q", want, err, result["kernel_version"])
+	}
 }
 
 // stubSystemReader is a metrics.SystemReader with a canned answer.
@@ -431,12 +435,6 @@ func TestDiskTotalBytes(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	if got := diskTotalBytes(missing); got != 0 {
 		t.Errorf("diskTotalBytes(%q) = %d, want 0", missing, got)
-	}
-}
-
-func TestKernelRelease(t *testing.T) {
-	if kernelRelease() == "" {
-		t.Error("kernelRelease() = \"\", want the running kernel release")
 	}
 }
 
