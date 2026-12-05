@@ -697,6 +697,13 @@ var (
 	// featureNameRe matches one name of a heartbeat's features list, the
 	// grammar the contract gives it.
 	featureNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+	// platformTokenRe matches a heartbeat platform's os and arch. The
+	// leading digit admits the GOARCH 386.
+	platformTokenRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
+	// pathKindRe matches a heartbeat control_plane_path's kind. It is a
+	// grammar, not the list of known kinds, so a kind a later agent adds
+	// is accepted.
+	pathKindRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 	// forwardingPaths, forwardingBackends and forwardingReasons are the values
 	// the path, backend and reason of a heartbeat's forwarding_blocked entry
 	// may take, in the order the refusal's detail lists them.
@@ -1119,11 +1126,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 // a features list of at most maxHeartbeatFeatures names in the grammar of
 // featureNameRe, refused as 400 invalid_features, a forwarding_blocked list
 // that forwardingBlockedRule accepts, refused as 400
-// malformed_heartbeat_request, clock-skew tolerance, and checksum/version
-// shape. The counter increments only when every check passes, so invalid
-// requests do not count and change nothing. An accepted heartbeat replaces
-// the declared features, sorted and without duplicates, so one without the
-// list declares none.
+// malformed_heartbeat_request, a platform that platformRule accepts,
+// refused as 400 invalid_platform, a control_plane_path that
+// controlPlanePathRule accepts, refused as 400 invalid_control_plane_path,
+// clock-skew tolerance, and checksum/version shape. The counter increments
+// only when every check passes, so invalid requests do not count and change
+// nothing. An accepted heartbeat replaces the declared features, sorted and
+// without duplicates, so one without the list declares none.
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	data, err := s.captureBody("heartbeat", r)
 	if err != nil {
@@ -1173,6 +1182,18 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// the refused value.
 	if rule := forwardingBlockedRule(req.ForwardingBlocked); rule != "" {
 		writeProblem(w, r, http.StatusBadRequest, "malformed_heartbeat_request", rule)
+		return
+	}
+
+	// platform and then control_plane_path are checked last of the payload
+	// members, in the control plane's order, before the clock-skew gate
+	// (#261). Each detail states the rule, never the refused value.
+	if rule := platformRule(req.Platform); rule != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_platform", rule)
+		return
+	}
+	if rule := controlPlanePathRule(req.ControlPlanePath); rule != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_control_plane_path", rule)
 		return
 	}
 
@@ -1250,6 +1271,82 @@ func forwardingBlockedRule(entries []api.ForwardingBlocked) string {
 // lenWithin reports whether s holds 1 to limit bytes.
 func lenWithin(s string, limit int) bool {
 	return s != "" && len(s) <= limit
+}
+
+// platformRule returns the rule a heartbeat's platform breaks first,
+// phrased as the refusal's detail, or "" for a nil platform and one that
+// keeps every rule: os, then arch, match platformTokenRe; a kernel, then a
+// distribution, that is not empty holds 1 to api.MaxPlatformKernelBytes or
+// api.MaxPlatformDistributionBytes bytes, and is UTF-8 without a rune
+// below U+0020 or U+007F. An empty kernel or distribution is one the agent
+// left off.
+func platformRule(p *api.NodePlatform) string {
+	if p == nil {
+		return ""
+	}
+	for _, token := range []struct{ member, value string }{{"os", p.OS}, {"arch", p.Arch}} {
+		if !platformTokenRe.MatchString(token.value) {
+			return "platform " + token.member + " must match " + platformTokenRe.String()
+		}
+	}
+	for _, text := range []struct {
+		member, value string
+		limit         int
+	}{
+		{"kernel", p.Kernel, api.MaxPlatformKernelBytes},
+		{"distribution", p.Distribution, api.MaxPlatformDistributionBytes},
+	} {
+		if text.value == "" {
+			continue
+		}
+		if len(text.value) > text.limit {
+			return fmt.Sprintf("platform %s must hold 1 to %d bytes", text.member, text.limit)
+		}
+		if !isPlatformText(text.value) {
+			return "platform " + text.member + " must be UTF-8 without control characters"
+		}
+	}
+	return ""
+}
+
+// isPlatformText reports whether s is valid UTF-8 without a rune below
+// U+0020 and without U+007F. The mock keeps its own copy of the rule
+// rather than share the agent's, so it checks the contract.
+func isPlatformText(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// controlPlanePathRule returns the rule a heartbeat's control_plane_path
+// breaks first, phrased as the refusal's detail, or "" for a nil path and
+// one that keeps every rule: kind matches pathKindRe; uplink_node_id is
+// absent for every kind but uplink, and for uplink present, a UUID of 36
+// characters, and not mockNodeID in any letter case.
+func controlPlanePathRule(p *api.ControlPlanePath) string {
+	switch {
+	case p == nil:
+		return ""
+	case !pathKindRe.MatchString(p.Kind):
+		return "control_plane_path kind must match " + pathKindRe.String()
+	case p.Kind != api.ControlPlanePathUplink && p.UplinkNodeID != "":
+		return "control_plane_path uplink_node_id must be absent for every kind but uplink"
+	case p.Kind != api.ControlPlanePathUplink:
+		return ""
+	case p.UplinkNodeID == "":
+		return "control_plane_path uplink_node_id is required for uplink"
+	case !uuidRe.MatchString(p.UplinkNodeID):
+		return "control_plane_path uplink_node_id must be a UUID of 36 characters"
+	case strings.EqualFold(p.UplinkNodeID, mockNodeID):
+		return "control_plane_path uplink_node_id must not be the Node's own id"
+	}
+	return ""
 }
 
 // handleState handles GET /v1/nodes/{id}/state. The executions block

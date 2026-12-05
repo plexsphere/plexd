@@ -376,8 +376,9 @@ the server restarts.
 
 Enforces the v1 heartbeat contract: strict JSON decoding (unknown fields
 rejected), a required `nat_summary` **object**, a bounded `features` list, a
-`forwarding_blocked` list whose entries keep the contract's rules,
-clock-skew tolerance, and checksum/version shape. `heartbeat_count` increments
+`forwarding_blocked` list whose entries keep the contract's rules, a
+`platform` and a `control_plane_path` that keep theirs, clock-skew tolerance,
+and checksum/version shape. `heartbeat_count` increments
 only when every check passes, so invalid requests are not counted. The success
 response is the configurable `HeartbeatResponse` fixture (defaults to
 `reconcile: true`, `rotate_keys: false`) with a fresh `accepted_at` stamped per
@@ -397,9 +398,21 @@ call.
    - `table` and `chain` hold 1 to 255 bytes.
 
    The `detail` states the rule the first refused entry breaks and never names the refused value. A heartbeat without the member, as plexd sends while no path is blocked, passes this step.
-5. **Clock skew** → `400` `clock_skew` if `client_now` is more than 60s from server time in either direction.
-6. **Binary checksum** → `400` `binary_checksum_empty` unless `binary_checksum` is a 64-char lowercase hex digest or the 44-char standard base64 of 32 bytes.
-7. **Binary version** → `400` `binary_version_empty` if `binary_version` is empty.
+5. **Platform** → `400` `invalid_platform` if `platform` breaks one of these rules, checked in this order:
+   - `os`, then `arch`, matches `^[a-z0-9][a-z0-9_]{0,31}$`;
+   - a `kernel` that is not empty holds 1 to 64 bytes (`api.MaxPlatformKernelBytes`) and is UTF-8 without a rune below U+0020 or U+007F;
+   - a `distribution` that is not empty holds 1 to 128 bytes (`api.MaxPlatformDistributionBytes`) and keeps the same text rule.
+
+   The `detail` names the member and the rule, such as `platform kernel must hold 1 to 64 bytes`, and never the refused value. A heartbeat without the member passes this step.
+6. **Control-plane path** → `400` `invalid_control_plane_path` if `control_plane_path` breaks one of these rules, checked in this order:
+   - `kind` matches `^[a-z][a-z0-9_]{0,31}$`, so a kind the contract does not name, such as `relay_tcp`, passes;
+   - `uplink_node_id` is absent for every kind but `uplink`;
+   - for `uplink`, `uplink_node_id` is present, a UUID of 36 characters, and not the mock's own Node id in any letter case.
+
+   The `detail` names the member and the rule and never the refused value. A heartbeat without the member passes this step. The control plane checks `features`, `forwarding_blocked`, `platform` and `control_plane_path` in this order, so a body that breaks several answers the code of the first.
+7. **Clock skew** → `400` `clock_skew` if `client_now` is more than 60s from server time in either direction.
+8. **Binary checksum** → `400` `binary_checksum_empty` unless `binary_checksum` is a 64-char lowercase hex digest or the 44-char standard base64 of 32 bytes.
+9. **Binary version** → `400` `binary_version_empty` if `binary_version` is empty.
 
 **Declared features.** An accepted heartbeat replaces the set of features the
 node declared with the names of its `features` list, sorted and without
