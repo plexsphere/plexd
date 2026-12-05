@@ -309,6 +309,88 @@ func TestTypesHeartbeatRequest_ForwardingBlocked(t *testing.T) {
 	}
 }
 
+func TestTypesHeartbeatRequest_PlatformAndPath(t *testing.T) {
+	base := HeartbeatRequest{
+		ClientNow:      time.Now().UTC().Truncate(time.Second),
+		BinaryChecksum: "3b0c4429b1a4f1d2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f7081920",
+		BinaryVersion:  "1.2.3",
+		NATSummary:     map[string]any{},
+	}
+	keys := func(t *testing.T, data []byte) map[string]json.RawMessage {
+		t.Helper()
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// Both members set: six keys, each member as the contract spells it,
+	// and the request round-trips.
+	full := base
+	full.Platform = &NodePlatform{OS: "linux", Arch: "amd64", Kernel: "6.8.0-147-generic", Distribution: "Ubuntu 24.04.1 LTS"}
+	full.ControlPlanePath = &ControlPlanePath{Kind: ControlPlanePathDirect}
+	data, got := roundTrip(t, full)
+	requireEqual(t, full, got)
+	if got.Platform == nil || *got.Platform != *full.Platform {
+		t.Errorf("round-tripped platform = %+v, want %+v", got.Platform, *full.Platform)
+	}
+	if got.ControlPlanePath == nil || *got.ControlPlanePath != *full.ControlPlanePath {
+		t.Errorf("round-tripped control_plane_path = %+v, want %+v", got.ControlPlanePath, *full.ControlPlanePath)
+	}
+	raw := keys(t, data)
+	if len(raw) != 6 {
+		t.Errorf("with both members: got %d JSON keys %v, want 6", len(raw), raw)
+	}
+	if got, want := string(raw["platform"]), `{"os":"linux","arch":"amd64","kernel":"6.8.0-147-generic","distribution":"Ubuntu 24.04.1 LTS"}`; got != want {
+		t.Errorf("platform = %s, want %s", got, want)
+	}
+	if got, want := string(raw["control_plane_path"]), `{"kind":"direct"}`; got != want {
+		t.Errorf("control_plane_path = %s, want %s", got, want)
+	}
+
+	// An empty kernel and distribution leave their keys off, and so does
+	// an empty uplink_node_id.
+	for _, tt := range []struct {
+		name string
+		v    any
+		want string
+	}{
+		{name: "platform without kernel and distribution", v: NodePlatform{OS: "linux", Arch: "amd64"}, want: `{"os":"linux","arch":"amd64"}`},
+		{name: "proxy path", v: ControlPlanePath{Kind: ControlPlanePathProxy}, want: `{"kind":"proxy"}`},
+		{name: "uplink path", v: ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0aa"}, want: `{"kind":"uplink","uplink_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0aa"}`},
+	} {
+		out, err := json.Marshal(tt.v)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tt.name, err)
+		}
+		if string(out) != tt.want {
+			t.Errorf("%s = %s, want %s", tt.name, out, tt.want)
+		}
+	}
+
+	// Nil members leave both keys off: the request carries the four keys
+	// TestTypesHeartbeatRequest pins.
+	out, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("nil members: marshal: %v", err)
+	}
+	raw = keys(t, out)
+	for _, key := range []string{"platform", "control_plane_path"} {
+		if _, ok := raw[key]; ok {
+			t.Errorf("nil members: the request carries %q: %s", key, out)
+		}
+	}
+	if len(raw) != 4 {
+		t.Errorf("nil members: got %d JSON keys %v, want 4", len(raw), raw)
+	}
+	for _, key := range []string{"client_now", "binary_checksum", "binary_version", "nat_summary"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("nil members: expected JSON key %q", key)
+		}
+	}
+}
+
 func TestMaxForwardingBlocked(t *testing.T) {
 	if MaxForwardingBlocked != 1027 {
 		t.Errorf("MaxForwardingBlocked = %d, want 1027", MaxForwardingBlocked)
