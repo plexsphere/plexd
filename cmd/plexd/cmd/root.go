@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -48,6 +49,11 @@ func envOrDefault(key, defaultVal string) string {
 // the file's key in either command and the validation rules see the merged
 // values. An empty or unset variable leaves the file's value alone.
 //
+// PLEXD_API_PINNED_KEYS replaces the file's pinned_keys with its
+// comma-separated entries, each trimmed. It keeps an empty entry, which
+// Validate then refuses by its index. A variable of whitespace alone leaves
+// the file's list.
+//
 // --api-proxy outranks PLEXD_API_PROXY. It is resolved here and does not take
 // its default from the variable as --api does: cobra prints a flag's default
 // in --help, which would print a password the variable holds.
@@ -56,6 +62,12 @@ func applyAPIEnvOverrides(cfg *api.Config) {
 	cfg.ProxyURL = cmp.Or(apiProxy, os.Getenv("PLEXD_API_PROXY"), cfg.ProxyURL)
 	cfg.ProxyCAFile = envOrDefault("PLEXD_API_PROXY_CA_FILE", cfg.ProxyCAFile)
 	cfg.ProxyPasswordFile = envOrDefault("PLEXD_API_PROXY_PASSWORD_FILE", cfg.ProxyPasswordFile)
+	if pins := os.Getenv("PLEXD_API_PINNED_KEYS"); strings.TrimSpace(pins) != "" {
+		cfg.PinnedKeys = strings.Split(pins, ",")
+		for i, pin := range cfg.PinnedKeys {
+			cfg.PinnedKeys[i] = strings.TrimSpace(pin)
+		}
+	}
 }
 
 // noteIgnoredProxyEnv logs one line when HTTPS_PROXY or https_proxy is set and
