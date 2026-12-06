@@ -105,6 +105,11 @@ type paths struct {
 	walk        *walkRun
 	// wake signals RunPathProbe, without blocking, on every SetUplinks.
 	wake chan struct{}
+	// skipVerify is set for a client that skips the verification of the
+	// control plane's certificate, which ranks no uplink route, and
+	// skipWarned holds the sorted node ids SetUplinks last warned about.
+	skipVerify bool
+	skipWarned []string
 }
 
 // initPaths ranks route 0 and the local uplink routes and makes route 0
@@ -124,13 +129,18 @@ func (c *ControlPlane) initPaths(kind string, local []UplinkRoute) {
 // rankLocked ranks the routes: route 0 first, then the uplink routes by
 // priority, pull routes before local routes at equal priority, then by
 // node id. A route for the node itself is never ranked, nor is a retained
-// route other than the active one. A route of the active route's identity
-// becomes the active route, so the active route takes new addresses, port,
-// pin and key; when none is left, the top route becomes active.
+// route other than the active one, nor any uplink route while skipVerify
+// is set: without verification the uplink Node would hold the TLS session.
+// A route of the active route's identity becomes the active route, so the
+// active route takes new addresses, port, pin and key; when none is left,
+// the top route becomes active.
 func (p *paths) rankLocked() {
 	activeID := p.active.id()
 	var ups []*route
 	add := func(routes []UplinkRoute) {
+		if p.skipVerify {
+			return
+		}
 		for i := range routes {
 			u := &routes[i]
 			r := &route{kind: ControlPlanePathUplink, uplink: u}
@@ -177,18 +187,32 @@ func compareBool(a, b bool) int {
 // route of its identity, and takes that route's addresses, port, pin and
 // key; otherwise the top route becomes active. It wakes RunPathProbe. It is
 // safe for concurrent use.
+//
+// A client that skips the certificate verification keeps the routes, so a
+// restart with verification on uses them, and ranks none of them. It warns
+// when the list holds node ids other than the ones it last warned about.
 func (c *ControlPlane) SetUplinks(routes []UplinkRoute) {
 	pulled := make([]UplinkRoute, len(routes))
+	ids := make([]string, len(routes))
 	for i, r := range routes {
 		r.Addresses = slices.Clone(r.Addresses)
 		r.Local = false
 		pulled[i] = r
+		ids[i] = r.NodeID
 	}
+	slices.Sort(ids)
 	p := &c.paths
 	p.mu.Lock()
 	p.pulled = pulled
 	changed := c.rerankLocked()
+	warn := p.skipVerify && len(ids) > 0 && !slices.Equal(ids, p.skipWarned)
+	if warn {
+		p.skipWarned = ids
+	}
 	p.mu.Unlock()
+	if warn {
+		c.logger.Warn("uplink Nodes not used: tls_insecure_skip_verify is set", "component", "api", "count", len(ids))
+	}
 	if changed {
 		c.httpClient.CloseIdleConnections()
 	}

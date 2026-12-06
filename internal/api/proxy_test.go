@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,6 +59,23 @@ func newProxyClient(t *testing.T, cfg Config, logger *slog.Logger) *ControlPlane
 	}
 	t.Cleanup(c.httpClient.CloseIdleConnections)
 	return c
+}
+
+// trustOnly makes c verify the control plane against ca alone, with Go's own
+// verifier. The pool tls_ca_file builds holds the system roots as well, and
+// macOS and Windows hand such a pool to the system's verifier, whose cost a
+// test that keeps its timeouts short cannot afford.
+func trustOnly(t *testing.T, c *ControlPlane, ca *tlstest.CA) {
+	t.Helper()
+	data, err := os.ReadFile(ca.File())
+	if err != nil {
+		t.Fatalf("read CA file: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(data) {
+		t.Fatal("the CA file holds no certificate")
+	}
+	c.transport.TLSClientConfig.RootCAs = pool
 }
 
 // dialOnly makes c fail every dial of an address other than addr.
@@ -251,7 +268,8 @@ func TestProxy_EveryConnectionGoesThroughTheProxy(t *testing.T) {
 
 func TestProxy_EventStreamOutlivesTheRequestTimeout(t *testing.T) {
 	const event = "data: late\n"
-	cp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ca := tlstest.NewCA(t)
+	cp := ca.Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
@@ -261,17 +279,16 @@ func TestProxy_EventStreamOutlivesTheRequestTimeout(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	}))
-	t.Cleanup(cp.Close)
 	p := startProxy(t, proxytest.Options{})
-	// With a CA file, Windows and macOS would ask the system's certificate
-	// verifier inside the request timeout, which this test keeps short. It
-	// does not test trust, so the client skips the verification.
+	// The request timeout is kept short, so the client verifies with Go's
+	// own verifier on every platform (see trustOnly).
 	c := newProxyClient(t, Config{
-		BaseURL:               cp.URL,
-		TLSInsecureSkipVerify: true,
-		ProxyURL:              "http://" + p.Addr().String(),
-		RequestTimeout:        200 * time.Millisecond,
+		BaseURL:        cp.URL,
+		TLSCAFile:      ca.File(),
+		ProxyURL:       "http://" + p.Addr().String(),
+		RequestTimeout: 200 * time.Millisecond,
 	}, discardLogger())
+	trustOnly(t, c, ca)
 
 	resp, err := c.ConnectSSE(context.Background(), "n1", "")
 	if err != nil {
@@ -515,22 +532,21 @@ func TestProxy_ControlPlaneRejectsTheProxyCA(t *testing.T) {
 	}
 }
 
-// Verification of the control plane is off, so the verification error can only
-// be the proxy's.
-func TestProxy_SkipVerifyDoesNotCoverTheProxy(t *testing.T) {
-	cp := httptest.NewTLSServer(okJSONHandler())
-	t.Cleanup(cp.Close)
+// Without verification of the control plane the proxy would hold its TLS
+// session, so no client is built, and the proxy sees no request.
+func TestProxy_SkipVerifyIsRefused(t *testing.T) {
 	p := startProxy(t, proxytest.Options{TLS: tlstest.NewCA(t).ServerTLSConfig(t)})
-	c := newProxyClient(t, Config{
-		BaseURL:               cp.URL,
+	_, err := NewControlPlane(Config{
+		BaseURL:               "https://cp.example",
 		TLSInsecureSkipVerify: true,
 		ProxyURL:              "https://" + p.Addr().String(),
-	}, discardLogger())
-
-	err := getHealth(c)
-	var verifyErr *tls.CertificateVerificationError
-	if !errors.As(err, &verifyErr) {
-		t.Errorf("error = %v, want a *tls.CertificateVerificationError", err)
+	}, "1.2.3", discardLogger())
+	const want = "api: config: tls_insecure_skip_verify cannot be used with proxy_url"
+	if err == nil || err.Error() != want {
+		t.Errorf("NewControlPlane = %v, want %q", err, want)
+	}
+	if got := p.Stats(); got.Tunnels+got.RefusedAuth+got.RefusedTarget+got.OtherRequests != 0 {
+		t.Errorf("proxy stats = %+v, want no request", got)
 	}
 }
 

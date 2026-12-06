@@ -139,6 +139,7 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		requestTimeout: cfg.RequestTimeout,
 		authToken:      "",
 	}
+	c.paths.skipVerify = cfg.TLSInsecureSkipVerify
 	c.initPaths(kind, local)
 	// An http base URL allows neither a proxy nor uplinks, and net/http
 	// dials it with DialContext as before. For https the client dials the

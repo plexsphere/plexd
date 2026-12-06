@@ -175,6 +175,44 @@ func TestConfig_ValidateTLSCAFileExcludesSkipVerify(t *testing.T) {
 	}
 }
 
+// Without verification a proxy or an uplink Node would hold the TLS session
+// with the control plane, so neither is accepted beside skip-verify.
+func TestConfig_ValidateSkipVerifyBehindAnIntermediary(t *testing.T) {
+	uplink := UplinkConfig{
+		NodeID:      "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1",
+		Addresses:   []string{"192.0.2.10"},
+		Port:        8443,
+		Fingerprint: uplinkFingerprint,
+	}
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr string
+	}{
+		{"with a proxy", Config{ProxyURL: "http://proxy.example:3128"}, "api: config: tls_insecure_skip_verify cannot be used with proxy_url"},
+		{"with one uplink", Config{Uplinks: []UplinkConfig{uplink}}, "api: config: tls_insecure_skip_verify cannot be used with uplinks"},
+		{"alone", Config{}, ""},
+		{"with an empty uplinks list", Config{Uplinks: []UplinkConfig{}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			cfg.BaseURL = "https://api.example.com"
+			cfg.TLSInsecureSkipVerify = true
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("Validate() = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestConfig_ValidateProxyURL(t *testing.T) {
 	for _, proxyURL := range []string{
 		"http://proxy.example:3128",

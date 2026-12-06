@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -138,6 +139,90 @@ func TestPaths_Ranking(t *testing.T) {
 	proxied.SetUplinks([]UplinkRoute{pull(uplinkA, 0)})
 	if got := proxied.rankedPaths(); got[0] != (ControlPlanePath{Kind: ControlPlanePathProxy}) {
 		t.Errorf("ranking with a proxy = %v, want the proxy first", got)
+	}
+}
+
+// A client that skips the verification ranks no uplink route, whatever the
+// pull lists, and says so once per set of node ids. The client that
+// verifies is the control: it ranks both routes and fails over to one.
+func TestPaths_SkipVerifyRanksNoUplink(t *testing.T) {
+	const warning = "uplink Nodes not used: tls_insecure_skip_verify is set"
+	for _, skipVerify := range []bool{true, false} {
+		t.Run(fmt.Sprintf("skip verify %v", skipVerify), func(t *testing.T) {
+			r := newUplinkRig(t, Config{TLSInsecureSkipVerify: skipVerify})
+			a := r.startStandin(t, proxytest.Options{})
+			b := r.startStandin(t, proxytest.Options{})
+			routeA, routeB := a.route(t, uplinkA), b.route(t, uplinkB)
+			r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+
+			direct := ControlPlanePath{Kind: ControlPlanePathDirect}
+			want := []ControlPlanePath{direct}
+			if !skipVerify {
+				want = append(want,
+					ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA},
+					ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkB})
+			}
+			if got := r.c.rankedPaths(); !slices.Equal(got, want) {
+				t.Errorf("ranking = %v, want %v", got, want)
+			}
+			if got := r.c.Path(); got != direct {
+				t.Errorf("Path() = %+v, want %+v", got, direct)
+			}
+
+			r.direct.down.Store(true)
+			err := getHealth(r.c)
+			dialed := a.front.accepted.Load() + b.front.accepted.Load()
+			if skipVerify {
+				var opErr *net.OpError
+				if !errors.As(err, &opErr) || opErr.Op != "dial" {
+					t.Errorf("GetJSON = %v, want the direct route's own *net.OpError", err)
+				}
+				var uerr *UplinkError
+				if errors.As(err, &uerr) || dialed != 0 {
+					t.Errorf("GetJSON = %v after %d dials of an uplink route, want none tried", err, dialed)
+				}
+			} else if err != nil || dialed == 0 {
+				t.Errorf("GetJSON = %v after %d dials of an uplink route, want a failover to one", err, dialed)
+			}
+
+			counts := func() []string {
+				var out []string
+				for _, line := range r.logs.find(warning) {
+					if line.level != slog.LevelWarn || line.attrs["component"] != "api" {
+						t.Errorf("warning %+v, want WARN with component=api", line)
+					}
+					out = append(out, line.attrs["count"])
+				}
+				return out
+			}
+			// check wants the warnings so far to carry the counts so far
+			// plus added, and none on the control.
+			var wantCounts []string
+			check := func(step string, added ...string) {
+				t.Helper()
+				if skipVerify {
+					wantCounts = append(wantCounts, added...)
+				}
+				if got := counts(); !slices.Equal(got, wantCounts) {
+					t.Errorf("%s: warnings with count %v, want %v", step, got, wantCounts)
+				}
+			}
+			check("two routes", "2")
+			// The same two node ids, in another order and with another
+			// port, warn no further.
+			routeB.Port++
+			r.c.SetUplinks([]UplinkRoute{routeB, routeA})
+			check("the same two")
+			r.c.SetUplinks([]UplinkRoute{routeA, routeB, b.route(t, uplinkC)})
+			check("a third id", "3")
+			r.c.SetUplinks(nil)
+			check("an empty list")
+			if skipVerify {
+				if got := r.c.rankedPaths(); !slices.Equal(got, []ControlPlanePath{direct}) {
+					t.Errorf("ranking after the empty list = %v, want direct alone", got)
+				}
+			}
+		})
 	}
 }
 
@@ -447,12 +532,12 @@ func linesFor(logs *logCapture, msg, path string) []capturedLog {
 	return out
 }
 
-// The probe's timing is the test's subject, so the client skips the
-// certificate verification, which macOS and Windows hand to the system's
-// verifier at a cost of its own.
+// The probe's timing is the test's subject, so the client verifies with Go's
+// own verifier on every platform (see trustOnly).
 func TestPaths_ReturnsToThePreferredRoute(t *testing.T) {
 	const interval = 50 * time.Millisecond
-	r := newUplinkRig(t, Config{TLSInsecureSkipVerify: true})
+	r := newUplinkRig(t, Config{})
+	trustOnly(t, r.c, r.ca)
 	a := r.startStandin(t, proxytest.Options{})
 	r.direct.down.Store(true)
 	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
