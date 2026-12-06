@@ -3105,6 +3105,78 @@ func TestRunUp_PresentsBearerEnvelopeAfterRegistration(t *testing.T) {
 	})
 }
 
+// signingControlPlane registers a node with a Domain key it holds, without
+// pull_signed, and signs every state pull with that key. Every other route
+// answers 200 with an empty JSON object.
+type signingControlPlane struct {
+	pub  ed25519.PublicKey
+	priv ed25519.PrivateKey
+}
+
+func newSigningControlPlane(t *testing.T) string {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := &signingControlPlane{pub: pub, priv: priv}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cp.serve(t, w, r) }))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func (cp *signingControlPlane) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	key := api.NodeStateSigningKey{KeyID: "kid-signing", PublicKey: base64.StdEncoding.EncodeToString(cp.pub), KeyChanges: []api.Envelope{}}
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/register":
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(api.RegisterResponse{
+			NodeID: upTestNodeID, MeshIP: "100.64.0.1", SigningPublicKey: key.PublicKey, SigningKeyID: key.KeyID,
+			NSK: upTestNSK, DomainMeshCIDR: "100.64.0.0/10", PeerSnapshot: []api.RegisterPeer{},
+		})
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes/"+upTestNodeID+"/state":
+		var body bytes.Buffer
+		_ = json.NewEncoder(&body).Encode(map[string]any{"signing_key": key})
+		sum := sha256.Sum256(body.Bytes())
+		payload, _ := json.Marshal(api.NodeStatePullPayload{NodeID: upTestNodeID, Nonce: r.Header.Get(api.PullNonceHeader), BodySHA256: base64.StdEncoding.EncodeToString(sum[:])})
+		env := api.Envelope{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", Type: api.EventTypeNodeState, Scope: "domain:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1",
+			KeyID: key.KeyID, IssuedAt: time.Now().UTC(), Payload: payload}
+		msg, err := api.SignedMessage(env)
+		if err != nil {
+			t.Errorf("SignedMessage: %v", err)
+		}
+		env.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(cp.priv, msg))
+		header, _ := json.Marshal(env)
+		w.Header().Set(api.PullSignatureHeader, base64.StdEncoding.EncodeToString(header))
+		_, _ = w.Write(body.Bytes())
+	default:
+		_, _ = w.Write([]byte("{}"))
+	}
+}
+
+// A node registered without pull_signed keeps the requirement in
+// identity.json once a pull verified, so a restart refuses unsigned pulls.
+func TestRunUp_PersistsThePullSignatureRequirement(t *testing.T) {
+	apiBase := newSigningControlPlane(t)
+	dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t))
+
+	shutdown := startRunUp(t)
+	defer shutdown()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		id, err := registration.LoadIdentity(dataDir)
+		if err == nil && id.PullSignatureRequired {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("identity.json never held pull_signature_required after a verified pull (last load error: %v)", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // A Node the control plane removed has every call that carries its credential
 // answered 401, and every loop of the daemon used to keep calling at its usual
 // rate for as long as the machine ran. Once the heartbeat parks on three refused
