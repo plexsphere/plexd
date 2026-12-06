@@ -15,12 +15,13 @@ The `internal/api` package provides the Go client for communicating with the Ple
 | Field                   | Type            | Default | Description                                    |
 |-------------------------|-----------------|---------|------------------------------------------------|
 | `BaseURL`               | `string`        | —       | Control plane API base URL (required)          |
-| `TLSInsecureSkipVerify` | `bool`          | `false` | Disable TLS certificate verification. For a private CA, set `TLSCAFile` instead |
+| `TLSInsecureSkipVerify` | `bool`          | `false` | Disable TLS certificate verification. For a private CA, set `TLSCAFile` instead. Cannot be used with `ProxyURL`, `Uplinks` or `PinnedKeys`, and while it is set no uplink route is ranked (see [Paths to the Control Plane](#paths-to-the-control-plane)) |
 | `TLSCAFile`             | `string`        | —       | PEM file whose certificates the client trusts in addition to the system roots (YAML `tls_ca_file`). Mutually exclusive with `TLSInsecureSkipVerify`; see [CA bundle](configuration.md#ca-bundle) |
 | `ProxyURL`              | `string`        | —       | HTTP proxy that route 0 goes through, as a CONNECT tunnel (YAML `proxy_url`). Empty means a direct connection; see [HTTP Proxy](#http-proxy) |
 | `ProxyCAFile`           | `string`        | —       | PEM file whose certificates the client trusts for an `https` proxy in addition to the system roots, and not for the control plane (YAML `proxy_ca_file`) |
 | `ProxyPasswordFile`     | `string`        | —       | File whose content replaces the password in `ProxyURL` (YAML `proxy_password_file`) |
 | `Uplinks`               | `[]UplinkConfig` | —      | Uplink Nodes the client may reach the control plane through, ranked after route 0 (YAML `uplinks`), at most 16. They need an `https` `BaseURL`; see [Paths to the Control Plane](#paths-to-the-control-plane) and [Uplink Nodes](configuration.md#uplink-nodes) |
+| `PinnedKeys`            | `[]string`      | —       | Pins of keys in the control plane's certificate chain (YAML `pinned_keys`), at most `MaxPinnedKeys` (8): each the SHA-256 of a certificate's SubjectPublicKeyInfo in padded standard base64, 44 characters. Empty means no pins. They need an `https` `BaseURL`; see [Control Plane Key Pins](#control-plane-key-pins) |
 | `ConnectTimeout`        | `time.Duration` | `10s`   | TCP connection timeout. Bounds the ordinary dial, the [dial fallback](#dial-fallback) and the connect to each address of an uplink Node each |
 | `RequestTimeout`        | `time.Duration` | `30s`   | Full HTTP request/response timeout; bounds only the setup of the SSE stream. It also bounds every step of a dial after its TCP connect: the TLS handshake with an `https` proxy or an uplink listener, the CONNECT exchange, and the control plane's TLS handshake |
 | `SSEIdleTimeout`        | `time.Duration` | `90s`   | Max idle time before SSE reconnect; the only bound on an open stream. Must not be negative |
@@ -38,7 +39,7 @@ if err := cfg.Validate(); err != nil {
 }
 ```
 
-`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does. After that it checks the proxy settings and returns the first of the nine errors that [HTTP proxy](configuration.md#http-proxy) lists, such as `api: config: proxy_url needs an https base_url`. It opens neither proxy file, and no error repeats `ProxyURL`, which can hold a password. An error of `url.Parse` would, so `Validate` drops that error instead of wrapping it. Then it checks `Uplinks` and returns the first of the errors that [Uplink Nodes](configuration.md#uplink-nodes) lists, such as `api: config: uplinks need an https base_url`. It opens no secret file.
+`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does. It refuses `TLSInsecureSkipVerify` with a proxy, with `api: config: tls_insecure_skip_verify cannot be used with proxy_url`, and with `Uplinks`, with `api: config: tls_insecure_skip_verify cannot be used with uplinks`: without verification, whatever sits on the path holds the TLS session with the control plane and could read and change every request, the NSK bearer included. Then it checks `PinnedKeys` and returns the first of the five errors that [Control Plane Key Pins](#control-plane-key-pins) lists. After that it checks the proxy settings and returns the first of the nine errors that [HTTP proxy](configuration.md#http-proxy) lists, such as `api: config: proxy_url needs an https base_url`. It opens neither proxy file, and no error repeats `ProxyURL`, which can hold a password. An error of `url.Parse` would, so `Validate` drops that error instead of wrapping it. Then it checks `Uplinks` and returns the first of the errors that [Uplink Nodes](configuration.md#uplink-nodes) lists, such as `api: config: uplinks need an https base_url`. It opens no secret file.
 
 ## ControlPlane
 
@@ -52,6 +53,7 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 
 - Applies config defaults and validates
 - Loads the CA bundle with `LoadRootCAs(cfg.TLSCAFile, logger)`, which returns the host's system roots plus the certificates in the file. An empty `TLSCAFile` returns a nil pool, which `crypto/tls` reads as the system roots alone. A file that cannot be read or holds no certificate fails the constructor with `api: config: tls_ca_file: read CA file: …` or `api: config: tls_ca_file: no certificate found in CA file <path>`. With a file set it logs `control plane CA bundle loaded` at Info with `path`. A host whose system pool cannot be loaded gets the Warn `system certificate pool unavailable, trusting only the CA file` with `path` and `error`, and the client trusts the file alone. See [CA bundle](configuration.md#ca-bundle)
+- Decodes the `PinnedKeys`. With any, it logs `control plane key pins loaded` at Info with `count`. See [Control Plane Key Pins](#control-plane-key-pins)
 - Installs the [dial fallback](#dial-fallback) as the dialer of route 0
 - Builds the uplink routes of `Uplinks`: each `node_id` lowercased, a missing `priority` read as `100`, the fingerprint decoded, and the secret read from `access_key.secret_file` without its trailing line ends. A file that cannot be read fails the constructor with `api: config: uplinks[<i>]: access_key: secret_file: …`, wrapping the error of `os.ReadFile`, and one that holds no valid secret with `api: config: uplinks[<i>]: access_key: secret_file: <path> holds no secret of 32 to 256 bytes of 0x21 to 0x7E`. The error never quotes the file's content
 - For an `https` `BaseURL`, sets the transport's `DialTLSContext` to the client's own dial, which takes the [ranked paths](#paths-to-the-control-plane) and runs the control plane's TLS handshake itself. An `http` `BaseURL`, which `Validate` admits only without a proxy and without uplinks, keeps the dial of `net/http`
@@ -84,7 +86,7 @@ A new connection costs one CONNECT round trip more, and one more TLS handshake f
 
 The client reaches the control plane on a ranked list of routes. Route 0 is the direct connection or, with `ProxyURL`, the proxy. The routes after it are uplink Nodes: the local ones of `Uplinks`, and the pull's, which `plexd up` hands the client with `SetUplinks(routes []UplinkRoute)` on every pull (see [Reaching the Control Plane Through Uplink Nodes](../networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes)). An uplink listener is a TLS CONNECT proxy whose key the client pins, and the control plane's TLS session runs inside its tunnel as it does inside the proxy's. All of this needs an `https` `BaseURL`.
 
-**Ranking.** Route 0 comes first. The uplink routes follow by `priority`, the lower first; at an equal priority a pull route comes before a local one, and then the lower `node_id`. A route for the node's own id, which `plexd up` sets with `SetNodeID` after registration, is never ranked: the control plane refuses a heartbeat that names the node as its own path. A retained route, one the pull no longer lists that `plexd up` keeps while it is in use, is ranked only while it is the active one. A route's identity is its kind, its `node_id` and whether it is local, so an uplink Node's pull entry and its local entry are two routes. The active route stays active across `SetUplinks` while a route of its identity is still ranked, and takes that route's addresses, port, pin and key; otherwise the top route becomes active. Every change of the active route closes the transport's idle connections, so no connection on the old route is used again.
+**Ranking.** Route 0 comes first. The uplink routes follow by `priority`, the lower first; at an equal priority a pull route comes before a local one, and then the lower `node_id`. A route for the node's own id, which `plexd up` sets with `SetNodeID` after registration, is never ranked: the control plane refuses a heartbeat that names the node as its own path. A retained route, one the pull no longer lists that `plexd up` keeps while it is in use, is ranked only while it is the active one. A route's identity is its kind, its `node_id` and whether it is local, so an uplink Node's pull entry and its local entry are two routes. The active route stays active across `SetUplinks` while a route of its identity is still ranked, and takes that route's addresses, port, pin and key; otherwise the top route becomes active. Every change of the active route closes the transport's idle connections, so no connection on the old route is used again. A client built with `TLSInsecureSkipVerify` ranks no uplink route at all, because without verification the uplink Node would hold the control plane's TLS session. `SetUplinks` still keeps the list it is handed, ranks none of it, and logs the Warn below when the list holds node ids other than the ones it last warned about.
 
 **The uplink dial.** A dial on an uplink route tries its addresses in order, at its port, each with a TCP connect bounded by `ConnectTimeout`. Over the connection it runs a TLS handshake that verifies neither a chain nor a name and checks one thing: the SHA-256 of the leaf's SubjectPublicKeyInfo must equal the pinned `fingerprint`, compared in constant time. Only after the pin matched does it send `CONNECT` with the control plane's `host:port`, with `Proxy-Authorization: Basic` of the access key's name and secret when the route holds one, and then the control plane's TLS handshake inside the tunnel, verified as on route 0. A listener whose key does not match never sees a CONNECT or a key. A failed address moves the dial to the next, and when every address fails the route's error joins each address's [`*UplinkError`](#error-types), in order.
 
@@ -100,6 +102,7 @@ The client logs the paths with `component=api`:
 | `Info` | `control plane path changed` | `from` and `to`, each with `from_uplink_node_id` or `to_uplink_node_id` for an uplink route, `address` (the uplink address that carried the dial) when `to` is an uplink route, and `reason`, `failover` or `preferred` |
 | `Warn` | `control plane unreachable on every path` | `paths`, the number of ranked routes. Logged once per run of walks that find no route |
 | `Info` | `control plane reachable again` | `path`, and `uplink_node_id` for an uplink route. The first dial that works after that Warn |
+| `Warn` | `uplink Nodes not used: tls_insecure_skip_verify is set` | `count`, the number of uplink Nodes the pull listed. Logged by `SetUplinks` on a client built with `TLSInsecureSkipVerify` when the list is not empty and holds other node ids than the list it last warned about |
 
 ### Dial Fallback
 
@@ -124,6 +127,24 @@ Each dial is a `net.Dialer` dial bounded by `ConnectTimeout`. TLS still verifies
 With an HTTP proxy, the lines are `proxy name does not resolve, dialing its last address` and `proxy name resolves again`. Their levels and keys are the same, and `host` is the proxy's.
 
 The lines go to the logger passed to `NewControlPlane`, without a `component` key.
+
+### Control Plane Key Pins
+
+`PinnedKeys` narrows the client's trust in the control plane's certificate to the keys of its own chain, as the "Control plane key pins" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. A pin is the SHA-256 of the DER-encoded SubjectPublicKeyInfo of one certificate's key, in padded standard base64, 44 characters: the encoding of an uplink `fingerprint`, and `ParseUplinkFingerprint` decodes both. It may name the key of the leaf, of an intermediate or of the root.
+
+With pins, the client's TLS handshake with the control plane's own host and port sets `VerifyConnection` to `checkPins`, which runs once the chain verified as it does without pins, against the system roots or `TLSCAFile`. `checkPins` accepts the session when the SHA-256 of the `RawSubjectPublicKeyInfo` of a certificate in one of the `VerifiedChains` equals a pin, and fails the handshake with `ErrControlPlaneKeyNotPinned` otherwise, whose text is `api: no certificate in the control plane's verified chain has a pinned key`. It never reads `PeerCertificates`: a CA certificate is public, so a server can present a pinned one beside a chain of its own, and a match outside the verified chain proves nothing. Every route runs the control plane's handshake in this one function, on a direct connection as inside the CONNECT tunnel of a proxy or of an uplink Node, so the pins hold on every path, and a TLS-inspecting proxy, whose chain carries keys of its own CA, is refused from its first connection on. A handshake with any other host and port, such as the upload URL of an execution output, checks no pin.
+
+`Validate` returns the first of these errors:
+
+| Condition | Error |
+|---|---|
+| More than `MaxPinnedKeys` (8) entries | `api: config: pinned_keys holds <n> entries, at most 8` |
+| An entry that does not decode, checked in order | `api: config: pinned_keys[<i>]: not 44 characters of padded standard base64 of 32 bytes` |
+| An entry equal to an earlier one | `api: config: pinned_keys[<i>]: already pinned_keys[<j>]` |
+| Pins with a `BaseURL` that is not `https` | `api: config: pinned_keys need an https base_url` |
+| Pins with `TLSInsecureSkipVerify` | `api: config: pinned_keys and tls_insecure_skip_verify are mutually exclusive` |
+
+`plexd up` and `plexd join` replace the configuration file's `pinned_keys` with the comma-separated entries of `PLEXD_API_PINNED_KEYS`, each trimmed of whitespace. An empty entry stays in the list, so `Validate` refuses it by its index, and a variable of whitespace alone leaves the file's list.
 
 ### Authentication
 
@@ -192,6 +213,44 @@ All methods accept a `context.Context` for cancellation and return typed respons
 `ReportUplinkStatus` path-escapes the node ID and sends the request as passed. It validates nothing: the [uplink status reporter](../networking/uplink-node.md#the-status-report) builds only the four shapes the contract admits, and the control plane refuses any other with `400 invalid_uplink_status` or `400 malformed_uplink_status`. See [API Types](api-types.md#uplink-status).
 
 `FetchUplinkAccessKey(ctx, nodeID, uplinkNodeID, keyID)` path-escapes the three ids and returns the envelope only when the body holds `MinUplinkAccessKeyEnvelopeSize` (60) to `MaxUplinkAccessKeyEnvelopeSize` (284) bytes and the `X-Plexsphere-Uplink-Access-Key-Name` header is present; otherwise its error wraps `ErrUplinkAccessKeyEnvelope`. The body is key material, so no error it returns quotes it. See [API Types](api-types.md#uplink-access-key).
+
+### Signed Pull
+
+`SetPullVerification(pv PullVerification)` makes `FetchState` check every state pull as the "Signed pull" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. Without a call, or with a nil `Verifier`, `FetchState` sends no nonce and checks nothing. It is safe for concurrent use. `plexd up` calls it right after it builds the verifier and before its first pull, with the identity's `pull_signature_required` as `Required` and an `OnRequired` that calls [`registration.CommitPullSignatureRequired`](registration.md#commitpullsignaturerequired).
+
+```go
+type PullVerification struct {
+    Verifier   *Ed25519Verifier // the key the node trusts; nil verifies nothing
+    Required   bool             // refuse every pull without a valid signature
+    OnRequired func() error     // persists the requirement; nil persists nothing
+}
+```
+
+Under `SetPullVerification`, `FetchState` draws 16 random bytes for every pull and sends them in the `Plexsphere-Pull-Nonce` header (`PullNonceHeader`) as base64url without padding, 22 characters. It reads the whole body, with a gzip `Content-Encoding` undone, decodes it as it does without verification, and then checks the `Plexsphere-Pull-Signature` header (`PullSignatureHeader`) against the node ID it was called with, the nonce it sent, the body bytes and the body's `signing_key`. The checks run in this order, and the first that fails refuses the pull:
+
+| # | Check | Reason |
+|---|---|---|
+| 1 | The header is not given twice. Checked while the signature is not required as well | `Plexsphere-Pull-Signature header given twice` |
+| 2 | The header is present with a value. While the signature is not required, a pull without one passes here unchecked | `no Plexsphere-Pull-Signature header` |
+| 3 | The value decodes from standard base64 | `Plexsphere-Pull-Signature is not standard base64` |
+| 4 | It decodes to one JSON object with exactly the seven envelope members: `id`, `type`, `scope`, `key_id`, `issued_at`, `payload` and `signature` | `signature envelope does not have exactly the seven envelope members` |
+| 5 | `ParseEnvelope` accepts it | `signature envelope: <cause>`, where `<cause>` is the `ParseEnvelope` error |
+| 6 | `type` is `node_state` (`EventTypeNodeState`) | `signature envelope type "<type>" is not node_state` |
+| 7 | The body carries a `signing_key` | `signed pull carries no signing_key` |
+| 8 | `signing_key.key_changes` lead from the key the verifier holds to `signing_key` (see [Key changes](event-verification.md#key-changes)) | The walk's error, such as `no key change path from <held key_id> to <key_id>` |
+| 9 | `key_id` equals `signing_key.key_id` | `signature envelope key_id "<id>" is not signing_key.key_id "<key_id>"` |
+| 10 | The signature verifies under the key the walk reached, over `SignedMessage` | `signature does not verify under <key_id>` |
+| 11 | `payload.node_id` is the node ID, compared without regard to case | `node_id "<node_id>" is not this node` |
+| 12 | `payload.nonce` is the nonce sent | `nonce differs from the one sent` |
+| 13 | `payload.body_sha256` is the standard base64 of the SHA-256 of the body bytes read | `body_sha256 differs from the body received` |
+
+A refused pull returns no snapshot and an error that wraps `ErrPullRefused` and reads `api: state pull refused: <reason>`. The payload is decoded as a `NodeStatePullPayload`, and one that is no such object leaves every member empty, which check 11 refuses. `issued_at` and `scope` are compared to nothing: the nonce makes each signature good for one pull. The walk never changes the verifier; the [signing-key dispatch handler](reconciliation.md#dispatchhandler) installs the pull's key once the pull is applied.
+
+The other errors of a pull under verification are not refusals. A transport error, `ErrCredentialRefused` and an `*APIError` return as without verification. A gzip body that does not open returns `api: gzip decompress response: <cause>`, a body whose read fails `api: state pull: read body: <cause>`, and a body of more than 10485760 bytes, counted after a gzip encoding is undone, `api: state pull: body exceeds 10485760 bytes`, so a body is never hashed short. A body that does not decode returns `api: decode response: <cause>`, an empty `200` body `api: decode response: EOF`. Each of these comes before the signature checks. A `204` has no body: its snapshot is empty, and without the header it passes only while the signature is not required.
+
+The requirement starts as `Required`. While it is off, a pull without the header passes, so a node that registered with a control plane that does not sign keeps converging, and the dispatch handler installs that pull's `signing_key` as it always did. The first pull that passes every check while it is off turns the requirement on for the rest of the run and logs `state pulls must be signed from now on` at Info with `component=api`; from then on a pull without the header is refused. `FetchState` calls `OnRequired` after that pull, and after each later verified pull until `OnRequired` returns nil, one call at a time. A failure logs `pull signature requirement not persisted; retrying on the next signed pull` at Warn with `component=api` and `error`, and does not refuse the pull. A `Required` of true counts as persisted, so `OnRequired` is never called then, and a nil `OnRequired` counts as done.
+
+The check sits in `FetchState`, so the reconciler and the SSE manager's poll refuse alike, and a refused pull reaches no dispatch handler, no reconcile handler and no cycle observer (see [Reconciliation Cycle](reconciliation.md#reconciliation-cycle)). See [`GET /v1/nodes/{node_id}/state`](api-endpoints.md#signed-pull) for the wire format.
 
 ### DialTunnel
 
@@ -267,6 +326,8 @@ type UplinkError struct {
 ```
 
 Its text is `api: uplink Node <NodeID> at <Address> refused CONNECT to <Target>: <StatusCode> <status text>` for a refusal, such as `407 Proxy Authentication Required` for a key the listener does not take, and `api: uplink Node <NodeID> at <Address>: <Err>` otherwise. A listener whose key does not match the pin gives `Err` = `ErrUplinkPinMismatch`, whose text is `the listener's key does not match the pinned fingerprint`. No access key's name or secret reaches the error. `UplinkError` is not an `*APIError` either. When every route of a walk fails, the error joins the routes' errors, so `errors.As` finds a `*ProxyConnectError` or an `*UplinkError` in it.
+
+Two more sentinels are no `*APIError`, because the client refuses what the control plane, or whatever answered in its place, sent. `ErrControlPlaneKeyNotPinned` fails a TLS handshake with the control plane when the client holds pins and no certificate of a chain it verified carries a pinned key (see [Control Plane Key Pins](#control-plane-key-pins)); `errors.Is` finds it in the error of the call whose dial failed. `ErrPullRefused` is wrapped by the error of a `FetchState` whose pull failed a signature check (see [Signed Pull](#signed-pull)).
 
 `IsSessionRevokedOrExpired(err error) bool` classifies the answers to `ReportSessionActivity`. It extracts the `*APIError` with `errors.As`, so a wrapped error is classified too, and reports true for a `409` carrying `session_already_revoked` or `session_expired`. Everything else is false, including a `400` `malformed_session_activity`, which is a verdict on the row rather than on the session; a `501` `access_session_not_provisioned`, which faults the callback endpoint rather than the session, and that endpoint may be provisioned mid-session; and a `404` `session_not_found`, which is not a terminal state but the `sessions` block and the session store disagreeing — two separate reads, so a lagging replica or a record written after the block was rendered produces it, and the entry standing in the block is the control plane still asking for the session. All three stay retryable, except a `400` to a tcp `session_active` row: its bytes never change, so the session warns once and does not re-send it (see [Activity Reports](../networking/secure-access-tunneling.md#activity-reports)). A true answer is the control plane's verdict that the session has reached a terminal state, and the node reads it as the drain signal: the entry leaves the `sessions` block on a following pull and the block drain, or a verified `session_revoked` event naming the session, performs the teardown. The answer itself never closes a session.
 
@@ -357,7 +418,7 @@ type EventVerifier interface {
 }
 ```
 
-`Ed25519Verifier` is keyed by signing key id: it is built from the persisted `signing_key_id`/`signing_public_key` (the key registration returned, or a key a state pull installed later) and selects the verifying key by the envelope's `key_id`. The current key id is always accepted; a previous key id is accepted only during the rotation grace window (until `transition_expires`). The `signing_key_rotated` event installs a new current key via `Rotate`. `Install(key NodeStateSigningKey) (bool, error)` applies the `signing_key` block of a state pull: a key whose id and bytes equal the current pair changes nothing, and any other key replaces the current key and drops the grace entry, because a node trusts exactly one key of its Domain. `plexd up` calls it from a [dispatch handler](reconciliation.md#registered-dispatch-handlers) on every successful pull, keeps the installed key when the block is `null` or `Install` refuses the pulled key, and persists an accepted key that differs from the one on disk with `registration.CommitSigningKey`, so a restart starts from it. The signature covers `SignedMessage(env)`, the 64-byte SHA-512 digest of `CanonicalBytes(env)`, not the canonical bytes themselves. See [Event Verification](event-verification.md) for the full envelope shape, canonical form, staleness window, and rotation rules.
+`Ed25519Verifier` is keyed by signing key id: it is built from the persisted `signing_key_id`/`signing_public_key` (the key registration returned, or a key a state pull installed later) and selects the verifying key by the envelope's `key_id`. The current key id is always accepted; a previous key id is accepted only during the rotation grace window (until `transition_expires`). The `signing_key_rotated` event installs a new current key via `Rotate`. `Install(key NodeStateSigningKey) (bool, error)` applies the `signing_key` block of a state pull: a key whose id and bytes equal the current pair changes nothing, and any other key replaces the current key and drops the grace entry, because a node trusts exactly one key of its Domain. `plexd up` calls it from a [dispatch handler](reconciliation.md#registered-dispatch-handlers) on every successful pull, keeps the installed key when the block is `null` or `Install` refuses the pulled key, and persists an accepted key that differs from the one on disk with `registration.CommitSigningKey`, so a restart starts from it. The signature covers `SignedMessage(env)`, the 64-byte SHA-512 digest of `CanonicalBytes(env)`, not the canonical bytes themselves. Under [`SetPullVerification`](#signed-pull) a pull with a signature reaches the dispatch handler only once `FetchState` walked its `key_changes` from the pair `Current() (string, ed25519.PublicKey)` returns, the current key id and public key, and verified the pull under the key the walk reached. `Current` does not copy the key: `Install` and `Rotate` replace it rather than change it, and a caller must not change it either. See [Event Verification](event-verification.md) for the full envelope shape, canonical form, staleness window, and rotation rules.
 
 ## EventDispatcher
 
@@ -488,13 +549,14 @@ Manages SSE reconnection with exponential backoff and polling fallback.
 | `*ProxyConnectError`, any status          | `RetryTransient` — exponential backoff          |
 | `proxyconnect` (`*net.OpError`)           | `RetryTransient` — exponential backoff          |
 | `*UplinkError`, any status                | `RetryTransient` — exponential backoff          |
+| `ErrControlPlaneKeyNotPinned`, `ErrPullRefused` | `RetryTransient` — exponential backoff    |
 | 401 Unauthorized                          | `RetryAuth` — exponential backoff               |
 | 429 Rate Limited                          | `RespectServer` — use Retry-After header        |
 | 403 / 404                                 | `PermanentFailure` — stop reconnection          |
 | 501 `signed_event_bus_not_provisioned`    | `RetryDescoped` — switch to pull-only delivery  |
 | `ErrCredentialRefused`                    | `RetryAuth` — exponential backoff               |
 
-The proxy and uplink rows need no rule of their own: `ClassifyError` returns `RetryTransient` for every error that is not an `*APIError`, apart from `ErrCredentialRefused`. A `403` from the HTTP proxy is therefore retried and does not stop the stream or a registration, as the control plane's `403` does.
+The proxy, uplink, pin and refused-pull rows need no rule of their own: `ClassifyError` returns `RetryTransient` for every error that is not an `*APIError`, apart from `ErrCredentialRefused`. A `403` from the HTTP proxy is therefore retried and does not stop the stream or a registration, as the control plane's `403` does.
 
 `ErrCredentialRefused` is classified ahead of the check for an `*APIError`, which would otherwise read it as a transient network error. It stands for the `401` the heartbeat already saw. Registration stops on `RetryAuth`, while the reconnect engine backs off on it exactly as on `RetryTransient`, polling fallback included: a `401` does not always mean the credential is gone, since a control plane whose credential store is briefly unavailable refuses every node at once. Each backoff step after a `401` logs a Warn `SSE credential refused, backing off`. While the heartbeat is parked (see [Credential Park](heartbeat-service.md#credential-park)), the gate refuses every connect and every poll before any request, so the stream sends nothing; the same line and a refused poll log at Debug then. The stream reconnects at its next attempt once the credential is accepted, at most 75s later while backing off and 60s later in the polling fallback. Only a 403 or 404 ends it.
 

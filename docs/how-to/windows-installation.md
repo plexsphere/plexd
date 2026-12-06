@@ -63,6 +63,8 @@ For a control plane behind a private CA, pass the CA bundle as well:
 
 The install copies the bundle's certificates to `%ProgramData%\plexd\control-plane-ca.pem`, which inherits the ACL of the configuration directory, and names that file as `api.tls_ca_file` in a newly generated `config.yaml`. plexd trusts it in addition to the system roots; the Windows certificate store stays as it is. See [CA bundle](../reference/core/configuration.md#ca-bundle).
 
+Control plane key pins go in `api.pinned_keys` of `config.yaml`: the service reads no environment file, so `PLEXD_API_PINNED_KEYS` does not reach it. Restart the service after you change them. See [Control plane key pins](../reference/core/configuration.md#control-plane-key-pins).
+
 This creates:
 
 | Path or object                     | Description                                        |

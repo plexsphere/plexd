@@ -40,6 +40,8 @@ With an HTTP proxy, some errors show that the connection to the proxy failed, or
 - `refused CONNECT to <host:port>: 403 Forbidden` means the proxy does not allow a tunnel to the control plane. Allow the host and port the error names. This is not the control plane's `403`, which stops the registration.
 - `proxyconnect tcp: dial tcp …` means plexd cannot connect to the proxy. Check the host and port of `api.proxy_url`, whether the node resolves that host, and the firewalls between the node and the proxy.
 - `proxyconnect tcp: tls: failed to verify certificate: x509: …` means plexd does not accept the certificate of an `https` proxy. With `certificate signed by unknown authority`, name the CA that signed it in `api.proxy_ca_file`. Any other text after `x509:` is usually about the certificate itself. When the certificate does not name the proxy's host or IP address, use a name from the certificate in `api.proxy_url`. An expired certificate has to be renewed. `api.tls_ca_file` and `tls_insecure_skip_verify` do not apply to the proxy. An `x509` error without `proxyconnect` is about the control plane's certificate. If its CA should be trusted already, look for a proxy that inspects TLS.
+- `no certificate in the control plane's verified chain has a pinned key` means the control plane's certificate verified, but no certificate of its chain carries a key that `api.pinned_keys` or `PLEXD_API_PINNED_KEYS` names. See [Control plane key not pinned](#control-plane-key-not-pinned).
+- `api: config: tls_insecure_skip_verify cannot be used with proxy_url` and `... cannot be used with uplinks` stop plexd before it registers: a proxy or an uplink Node on the path could read and change every request of a node that verifies nothing. Name the control plane's CA in `api.tls_ca_file` instead.
 - `context deadline exceeded` and `unexpected EOF` name no hop, and both the proxy and the control plane can cause them. A proxy that accepts the connection and does not answer ends in the first one. Check the host and port of `api.proxy_url`, and whether that port expects `http` or `https`: an `http` URL for a TLS port often ends in `unexpected EOF`.
 
 With uplink Nodes, from `api.uplinks` or the pull's `uplinks` list, the errors of each path name the uplink Node:
@@ -56,6 +58,19 @@ The line `HTTPS_PROXY is set but the control plane client does not read it, set 
 Until registration completes the node API is not up, so `plexd status` reports that the agent is not running; the log and `/readyz` say what registration is doing.
 
 A log line `registration rate limited by the bootstrap token policy, waiting` does not mean the enrolment is broken. The bootstrap token is valid, and the BootstrapToken policy it was issued under limits how often it is redeemed, for example once per hour for a fleet that shares one token. plexd waits until the `retry_at` time the line names and then registers again on its own, as often as the policy asks; no action is needed. Meanwhile `/readyz` on the health listener answers `not ready: registration rate limited` (`curl -s http://127.0.0.1:9101/readyz` with the default `health.listen`). When the Project administrator loosens the policy, restart plexd to ask again at once instead of waiting.
+
+## Control plane key not pinned
+
+```text
+api: no certificate in the control plane's verified chain has a pinned key
+```
+
+The node has control plane key pins, from `api.pinned_keys` or `PLEXD_API_PINNED_KEYS`, and the control plane's TLS session verified, but no certificate of its chain carries a pinned key. plexd refuses the connection, and on a path with uplink Nodes it moves to the next path. Every connection to the control plane fails the same way, registration included, so the node neither registers nor pulls. Two causes are likely:
+
+- A proxy that inspects TLS sits on the path, and the host trusts its CA, so its chain verifies. This is what the pins are for: the node is right to refuse it. Exempt the control plane's host from inspection at the proxy.
+- The control plane's chain moved to a key no pin names, for example because its certificate moved to another CA, or because a pin names the leaf and the leaf was renewed with a new key. Pin the new key. On Linux, edit `PLEXD_API_PINNED_KEYS` in `/etc/plexd/environment`, where the join command wrote it, and restart plexd (`systemctl restart plexd`). On macOS and Windows the pins are in `api.pinned_keys` of `config.yaml`. The operator configures the control plane's pins, and [Configuration](../reference/core/configuration.md#control-plane-key-pins) shows how to compute the pin of a certificate.
+
+At start plexd logs `control plane key pins loaded` with the `count` of pins it holds. A count other than expected points to the environment file or `config.yaml`.
 
 ## Node removed from the control plane
 
@@ -137,6 +152,30 @@ plexd stores the state of its last successful pull in `<data_dir>/desired-state.
 | `wireguard: edge psk: stored envelope does not open` | Warn | A stored edge PSK envelope did not open under the node secret key, so the peer named by `peer_id` is programmed without a PSK, and the handshake with a peer that holds one fails until the first pull fetches the PSK | Nothing; the first successful pull fetches it |
 
 A start that restored its state logs `stored state restored` at Info with `peers`, `policy_fingerprint`, `edge_psks`, `saved_at`, `age` and `handler_failed`. `no stored state` at Debug means there was no file, as on a node that never pulled. Even a successful restore leaves the `dns` block to the first pull: it is not stored, so mesh names do not resolve until then. A bridge part that needs a Secret value, such as a `terminate` ingress rule's certificate or a site-to-site tunnel's key, fetches it at the restore; with the control plane unreachable it stays down with its reason, such as `auth_secret_unreadable`, until a pull brings it up.
+
+## A state pull is refused
+
+```bash
+plexd logs | grep -E 'state pull refused|state pulls must be signed'
+```
+
+A node whose control plane signs its pulls applies a pull only when its `Plexsphere-Pull-Signature` verifies (see [Signed State Pull](security.md#signed-state-pull)). A pull that fails a check is refused as a whole: plexd logs `FetchState failed` at Warn with an error that starts `api: state pull refused:`, applies and stores nothing of it, keeps its state and its signing key, and pulls again at its next reconcile. A run of refusals is a run of failed pulls, so a [maximum age](#a-node-withdrew-its-state-or-did-not-restore-it) can withdraw the state. The reason after the prefix names the check:
+
+| Reason | Likely cause | What to do |
+|--------|--------------|------------|
+| `no Plexsphere-Pull-Signature header` | The node requires signed pulls, because registration said the control plane signs them or because it accepted a signed pull, and this answer had no header. Either something on the path stripped the header, or the control plane answered unsigned: it was rolled back below the signature, a replica of the previous release answered during a rolling update, or its Signing Service failed, which it logs as `state: pull not signed` | Restore signing on the control plane; the node converges at its next signed pull. A proxy that strips response headers has to pass this one. The node keeps requiring the signature: nothing on the node turns the requirement off short of enrolling again |
+| `Plexsphere-Pull-Signature header given twice`, `Plexsphere-Pull-Signature is not standard base64`, `signature envelope does not have exactly the seven envelope members`, `signature envelope: …`, `signature envelope type "<type>" is not node_state` | The header was changed or added on the path; the control plane sends it once, in that form | Look for an intermediary that rewrites response headers |
+| `signed pull carries no signing_key` | A header came with a body whose `signing_key` is `null`, which the control plane never signs | Look for an intermediary that changes the body |
+| `no key change path from <held key_id> to <pulled key_id>` | The pull names a key that no key change statement leads to from the key the node holds: the node missed more than the 16 rotations a pull lists, for example because it was off through all of them, or its key changed without a statement. It is also what a pull signed under a key of an attacker's reads | Remove the Node on the control plane and enrol the machine again with `plexd deregister`, a fresh bootstrap token and a restart, as in [Node removed from the control plane](#node-removed-from-the-control-plane) (see [Signing Key Rotation](security.md#signing-key-rotation)) |
+| `key change statement <id>: …`, `key <key_id> has a public key other than signing_key.public_key` | A statement does not verify under the key before it, or the body's public key differs from the key the statements lead to: something changed the body | Look for an intermediary that changes the body |
+| `signature envelope key_id "<a>" is not signing_key.key_id "<b>"`, `signature does not verify under <key_id>` | The header and the body do not belong together, or either was changed on the path | Look for an intermediary that changes the header or the body |
+| `node_id "<id>" is not this node` | The answer was signed for another node's pull | Look for an intermediary or a cache that mixes up the answers of different nodes |
+| `nonce differs from the one sent` | The answer is an earlier pull's, replayed: its nonce is not the one this pull sent | Look for a cache that serves the state endpoint, or an attacker on the path |
+| `body_sha256 differs from the body received` | The body bytes differ from the ones the control plane signed. A compressing intermediary is no cause: plexd hashes the body after it undid the `Content-Encoding` | Look for an intermediary that rewrites the body |
+
+`state pulls must be signed from now on` at Info means the node accepted its first signed pull and requires the signature from now on. `pull signature requirement not persisted; retrying on the next signed pull` at Warn means plexd could not write `pull_signature_required` into `identity.json`: it keeps requiring the signature and writes it again on the next signed pull, so check the free space and the permissions of `data_dir`.
+
+Two other pull errors are no refusal: `api: state pull: body exceeds 10485760 bytes` means the answer is larger than plexd reads, and `api: state pull: read body: …` means the connection ended before the whole body arrived.
 
 ## Tunnel established but no traffic
 

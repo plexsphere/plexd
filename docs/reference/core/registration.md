@@ -138,6 +138,7 @@ Holds the registration identity of a node after successful enrollment.
 | `DomainMeshCIDR`   | `string` | `"domain_mesh_cidr"` | `identity.json`         |
 | `PrivateKey`       | `[]byte` | `"-"` (excluded)     | `private_key` (base64)  |
 | `NodeSecretKey`    | `string` | `"-"` (excluded)     | `node_secret_key`       |
+| `PullSignatureRequired` | `bool` | `"pull_signature_required,omitempty"` | `identity.json`, absent while `false` |
 
 `SigningKeyID` is the key id used for rotation-aware verification of control
 plane signatures (e.g. `did:web:plexsphere.com#key-2026-04`); `DomainMeshCIDR`
@@ -168,11 +169,22 @@ starts from that address after a restart, and the registrar logs
 member keeps the persisted address (see
 [Mesh address changes](../networking/wireguard.md#mesh-address-changes)).
 
+`PullSignatureRequired` records that the control plane signs every state pull.
+Registration sets it from the `pull_signed` member of the `POST /v1/register`
+response, and [`CommitPullSignatureRequired`](#commitpullsignaturerequired)
+sets it after the first state pull whose signature verified. `plexd up` hands
+it to the client's [`SetPullVerification`](control-plane-client.md#signed-pull)
+as `Required` and logs it as `pull_signature_required` on its `registered`
+line, so a node that holds it refuses a pull without a valid signature from its
+first pull on, a restart included. The other commits write it back as loaded,
+so only a fresh registration writes it anew. A release that predates the member
+ignores it.
+
 ### Data Directory Layout
 
 ```
 {data_dir}/
-├── identity.json        (0600) — NodeID, MeshIP, SigningPublicKey, SigningKeyID, DomainMeshCIDR
+├── identity.json        (0600) — NodeID, MeshIP, SigningPublicKey, SigningKeyID, DomainMeshCIDR, PullSignatureRequired
 ├── private_key          (0600) — base64-encoded Curve25519 private key
 ├── node_secret_key      (0600) — NSK (standard base64); source of the bearer envelope
 └── signing_public_key   (0600) — control plane signing public key
@@ -182,14 +194,16 @@ member keeps the persisted address (see
 - All files written atomically (temp file + fsync + rename)
 - `PrivateKey` and `NodeSecretKey` use `json:"-"` tags to prevent accidental JSON serialization
 
-`SaveIdentity` writes the whole group at registration, and three functions
+`SaveIdentity` writes the whole group at registration, and four functions
 rewrite part of it later. `CommitRotatedKey` rewrites `private_key` and
 `identity.json`'s `last_rotation` after a mesh key rotation.
 `CommitSigningKey` rewrites the `signing_public_key` file and `identity.json`'s
 `signing_key_id` and `signing_public_key` when a state pull carries a new
 signing key. `CommitMeshIP` rewrites `identity.json`'s `mesh_ip` when a state
-pull moves the node to another mesh address. All three re-read the group first
-and write back every field they do not own as loaded.
+pull moves the node to another mesh address. `CommitPullSignatureRequired` sets
+`identity.json`'s `pull_signature_required` after the first state pull whose
+signature verified. All four re-read the group first and write back every field
+they do not own as loaded.
 
 ### BearerToken
 
@@ -226,6 +240,24 @@ if errors.Is(err, registration.ErrNotRegistered) {
 }
 ```
 
+`LoadIdentity` reads the signing public key twice, from `identity.json` and
+from the `signing_public_key` file. When the two differ:
+
+- With a key in `identity.json`, it keeps `identity.json`'s pair and logs
+  `signing_public_key file differs from identity.json, using identity.json` at
+  Warn with `file_value` and `json_value`. One atomic write holds that pair's
+  id and key together, while the file can hold a key a crash left behind:
+  `CommitSigningKey` writes the file before `identity.json`, so a crash between
+  the two writes leaves the file with the new key and `identity.json` with the
+  old pair. The next start seeds the verifier from the old pair, walks the key
+  changes of a signed pull from it (see
+  [Key changes](event-verification.md#key-changes)), and commits the pulled key
+  again.
+- With no key in `identity.json`, as in an identity written before the member
+  existed, it takes the file's key and logs
+  `signing_public_key file differs from identity.json, using file value` at
+  Warn with the same keys.
+
 ### CommitSigningKey
 
 ```go
@@ -245,8 +277,11 @@ re-reads the identity group with `LoadIdentity`, writes the
 included, is written back as loaded. When `LoadIdentity` fails, for example
 with `ErrNotRegistered` on an empty data directory, it returns an error that
 starts with `registration: commit signing key:` and wraps that failure, and it
-writes nothing. A crash between the two writes leaves a mismatched pair, which
-the next pull repairs.
+writes nothing. A crash between the two writes leaves the file with the new key
+and `identity.json` with the old pair, which `LoadIdentity` then keeps (see
+[SaveIdentity / LoadIdentity](#saveidentity-loadidentity)). The next start
+walks the key changes of a signed pull from that pair, and the pulled key
+differs from it, so `plexd up` commits the key again.
 
 ### CommitMeshIP
 
@@ -276,6 +311,33 @@ crash never leaves the node without an identity. Every error starts with
 | `meshIP` is empty | `registration: commit mesh ip: mesh_ip is empty`, and nothing is written, because `LoadIdentity` refuses an identity without a mesh IP |
 | `LoadIdentity` fails, for example with `ErrNotRegistered` on an empty data directory | An error that wraps that failure, and nothing is written |
 | The write fails, for example on a data directory at mode `0500` | An error that wraps the write's failure; `identity.json` reads as before |
+
+### CommitPullSignatureRequired
+
+```go
+func CommitPullSignatureRequired(dataDir string) error
+```
+
+Persists that the control plane signs every state pull, as `identity.json`'s
+`pull_signature_required`, so a restart refuses a pull without a valid
+signature from its first pull on. `plexd up` passes it to the client as
+`PullVerification.OnRequired`, which the client calls after the first verified
+pull of a node that did not require the signature yet (see
+[Signed Pull](control-plane-client.md#signed-pull)). A failure logs
+`pull signature requirement not persisted; retrying on the next signed pull`
+at Warn, and the client calls it again after each verified pull until it
+succeeds. The requirement holds in memory for the run either way.
+
+Holding the lock that `SaveIdentity`, `CommitRotatedKey`, `CommitSigningKey`
+and `CommitMeshIP` also take, it re-reads the identity group with
+`LoadIdentity`, sets `pull_signature_required` and writes `identity.json` alone
+with `fsutil.WriteFileAtomic`, at mode `0600`. Every other field,
+`last_rotation` included, is written back as loaded, and the key files are not
+written. Like `CommitRotatedKey` it skips the remove-first step of
+`SaveIdentity`, so a crash never leaves the node without an identity. Every
+error starts with `registration: commit pull signature requirement:`. When
+`LoadIdentity` fails, for example with `ErrNotRegistered` on an empty data
+directory, the error wraps that failure and nothing is written.
 
 ## ErrNotRegistered
 
@@ -327,10 +389,10 @@ Orchestration flow:
 6. **Fail fast** — return an error before any HTTP call if `project_id` or `resource_handle` is empty
 7. **Send the register call without a credential** — `POST /v1/register` is unauthenticated (`security: []`); the bootstrap token travels in the request body. `ControlPlane.Register` marks the request with `withoutAuth`, which leaves the `Authorization` header off this one request. The client's token is not changed: whatever it holds is not sent, and a registration that fails leaves the client as it was.
 8. **POST /v1/register with retry** — one UUIDv4 nonce per logical registration, reused across attempts; exponential backoff on transient errors, and a wait without a time limit on `429 token_rate_limited` (see [Rate-limited bootstrap token](#rate-limited-bootstrap-token)). The nonce is replay protection, not an idempotency key: a nonce the control plane has already recorded is answered with `403 nonce_collision`, so retrying a request that may already have been committed is denied rather than granted a second node. The nonce is never persisted — after a restart it could only produce that denial, so a fresh registration starts with a fresh nonce
-9. **Build NodeIdentity** from response + private key — `nsk` must decode from standard-padded base64 to a 32-byte AES-256-GCM key, or registration fails before anything is persisted. `identity.BearerToken()` assembles the bearer envelope here: a `node_id` that is not a canonical UUID fails registration with `registration: node_id "<id>" is not a canonical UUID`, also before anything is persisted
+9. **Build NodeIdentity** from response + private key, with `pull_signed` as `PullSignatureRequired` — `nsk` must decode from standard-padded base64 to a 32-byte AES-256-GCM key, or registration fails before anything is persisted. `identity.BearerToken()` assembles the bearer envelope here: a `node_id` that is not a canonical UUID fails registration with `registration: node_id "<id>" is not a canonical UUID`, also before anything is persisted
 10. **Persist identity** atomically to data directory
 11. **Remove token file** if token was file-based. When the unlink fails, the file is truncated to zero bytes and `token file emptied, it could not be removed` is logged at Info; only when that fails too is `failed to delete token file` logged at Warn, with `truncate_error`. A file that is already gone logs nothing, and no outcome is fatal
-12. **Arm the client with the bearer envelope** — `client.SetAuthToken(bearer)`, the envelope from step 9
+12. **Arm the client with the bearer envelope** — `client.SetAuthToken(bearer)`, the envelope from step 9, and log `registration successful` at Info with `node_id`, `mesh_ip` and `pull_signed`
 
 ### Retry Logic
 

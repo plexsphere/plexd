@@ -42,6 +42,7 @@ Capabilities are published after registration via `PUT /v1/nodes/{node_id}/capab
 | `NSK`              | `string`        | `"nsk"`                | Node secret key, returned exactly once: 44-char standard-padded base64 that decodes to the 32-byte AES-256-GCM key. Never sent as it is: the bearer credential is the envelope `BearerToken()` builds from the node ID and the decoded key (see [BearerToken](registration.md#bearertoken)). Decoded before use as a key |
 | `PeerSnapshot`     | `[]RegisterPeer`| `"peer_snapshot"`      | Initial peer snapshot              |
 | `DomainMeshCIDR`   | `string`        | `"domain_mesh_cidr"`   | Domain mesh address range (e.g. `100.64.0.0/10`) |
+| `PullSigned`       | `bool`          | `"pull_signed"`        | `true` when this control plane signs every state pull; `false`, or absent from a control plane that predates the signature, when it signs none. A node that reads `true` refuses every pull without a valid signature from its first pull on: the registrar keeps it as `NodeIdentity.PullSignatureRequired` (see [Registration](registration.md#nodeidentity)) |
 
 **RegisterPeer**
 
@@ -684,11 +685,20 @@ the verifier that checks event envelopes and ssh session tokens (a key whose id
 or bytes differ from the current pair replaces it and drops any rotation grace
 entry), and writes a key that differs from the persisted pair to the
 `signing_public_key` file and `identity.json`, so a restart starts from it.
+Under `SetPullVerification`, which `plexd up` calls, a pull with a signature is
+successful only once `FetchState` walked its
+`KeyChanges` from the key the verifier holds and verified the pull under the
+key it reached (see [Signed Pull](control-plane-client.md#signed-pull)).
 
 | Field       | Type     | JSON Tag       | Description                                         |
 |-------------|----------|----------------|-----------------------------------------------------|
 | `KeyID`     | `string` | `"key_id"`     | Id the key signs under; plexd rejects an empty one  |
 | `PublicKey` | `string` | `"public_key"` | 32-byte Ed25519 public key in standard base64; plexd rejects any other length |
+| `KeyChanges` | `[]Envelope` | `"key_changes"` | The key change statements that lead to this key, oldest first: signed envelopes of type `signing_key_change` (`EventTypeSigningKeyChange`) in which the outgoing key names the incoming one in a `SigningKeyChangePayload`. The control plane sends `[]` when there are none, and at most 16. plexd walks them from the key it holds (see [Key changes](event-verification.md#key-changes)) |
+
+The struct holds a slice, so it cannot be compared with `==`. The signing-key
+dispatch handler compares two keys by `KeyID` and `PublicKey` alone: the
+statements are how a pull proves the key, not the key.
 
 **NodeStateSecret**
 
@@ -992,6 +1002,9 @@ A list it refuses changes nothing and is logged at Warn.
 
 These types are part of the API but are not members of the state snapshot.
 `SigningKeyRotation` is the payload of the `signing_key_rotated` SSE event.
+`SigningKeyChangePayload` is the payload of a key change statement in
+`NodeStateSigningKey.KeyChanges`. `NodeStatePullPayload` is the payload of the
+state pull's signature envelope, the `Plexsphere-Pull-Signature` header.
 `SessionRevocation` is the payload of the `session_revoked` SSE event.
 `SessionConnectRequest` is the payload of the `session_connect` SSE event.
 `SecretRef` is the entry of the local node API's secret index, fed from the
@@ -1006,6 +1019,39 @@ shape the local node API serves for cached data entries.
 | `PublicKey`         | `string`    | `"public_key"`          | Base64 Ed25519 public key of the new current key |
 | `PreviousKeyID`     | `string`    | `"previous_key_id"`     | Prior key id kept valid during the grace window  |
 | `TransitionExpires` | `time.Time` | `"transition_expires"`  | When the previous key id stops being accepted    |
+
+**SigningKeyChangePayload**
+
+The incoming key a key change statement names. The statement is signed by the
+outgoing key, whose id is the envelope's `key_id`. plexd refuses a statement
+whose payload has an empty `key_id` or a `public_key` that does not decode to
+32 bytes.
+
+| Field       | Type     | JSON Tag       | Description                                         |
+|-------------|----------|----------------|-----------------------------------------------------|
+| `KeyID`     | `string` | `"key_id"`     | Id of the incoming key                              |
+| `PublicKey` | `string` | `"public_key"` | The incoming 32-byte Ed25519 public key in standard base64 |
+
+**NodeStatePullPayload**
+
+The payload of a state pull's signature envelope. plexd decodes it after the
+signature verified, and refuses the pull when a member does not match (see
+[Signed Pull](control-plane-client.md#signed-pull)).
+
+| Field        | Type     | JSON Tag            | Description                                         |
+|--------------|----------|---------------------|-----------------------------------------------------|
+| `NodeID`     | `string` | `"node_id"`         | The node the pull is for; plexd compares it with its own ID without regard to case |
+| `Nonce`      | `string` | `"nonce,omitempty"` | The nonce the request carried in `Plexsphere-Pull-Nonce`; absent when it carried none |
+| `BodySHA256` | `string` | `"body_sha256"`     | The standard base64 of the SHA-256 of the body bytes, any `Content-Encoding` undone |
+
+**Signed pull constants**
+
+| Constant | Value | Description |
+|---|---|---|
+| `PullNonceHeader` | `"Plexsphere-Pull-Nonce"` | The request header that carries a state pull's nonce |
+| `PullSignatureHeader` | `"Plexsphere-Pull-Signature"` | The response header that carries a state pull's signature envelope, as the standard base64 of its compact JSON |
+| `EventTypeNodeState` | `"node_state"` | The `type` of a state pull's signature envelope |
+| `EventTypeSigningKeyChange` | `"signing_key_change"` | The `type` of a key change statement |
 
 **SessionRevocation**
 
@@ -2410,7 +2456,9 @@ Returns `text/event-stream` with signed event envelopes.
 | `Signature` | `string`          | `"signature"`  | Base64 Ed25519 signature over the SHA-512 digest of the canonical form |
 
 `ParseEnvelope` requires `id` and `type`. See [Event Verification](event-verification.md)
-for the canonical form and signature rules.
+for the canonical form and signature rules. The same type carries the key
+change statements of `NodeStateSigningKey.KeyChanges` and the state pull's
+signature envelope (see [Supporting types](#supporting-types)).
 
 ### Event Types
 

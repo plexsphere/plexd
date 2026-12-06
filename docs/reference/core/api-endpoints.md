@@ -71,13 +71,22 @@ after registration via `PUT /v1/nodes/{node_id}/capabilities`.
   "signing_key_id": "did:web:plexsphere.com#key-2026-04",
   "nsk": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
   "peer_snapshot": [],
-  "domain_mesh_cidr": "100.64.0.0/10"
+  "domain_mesh_cidr": "100.64.0.0/10",
+  "pull_signed": true
 }
 ```
 
 Each `peer_snapshot` entry is a narrow `RegisterPeer` (`node_id`, `mesh_ip`,
 `public_key`, optional `fallback_endpoint`) — no `psk`, `allowed_ips`, or
 `endpoint`.
+
+`pull_signed` is `true` when the control plane signs every state pull, and
+`false` when it runs without a Signing Service and signs none. A control plane
+that predates the signature leaves it out, which plexd reads as `false`. plexd
+logs the value as `pull_signed` on the `registration successful` line and keeps
+a `true` as `pull_signature_required` in `identity.json`. With `true` it refuses
+every state pull without a valid signature from its first pull on (see
+[Signed pull](#signed-pull)).
 
 **Errors** are RFC 9457 `application/problem+json` bodies (`type`, `title`,
 `status`, `detail`, `instance`, an optional `correlation_id`, and an optional
@@ -1606,7 +1615,8 @@ The three ids are lowercase. A plaintext that is not 32 to 256 bytes of 0x21 to 
 Called at `reconcile.interval` (default 60s) and on SSE reconnection. Returns the
 `NodeStateSnapshot` envelope. Every block key is always present; a `null` value
 means "block not populated" — the differ compares by presence, not by field
-absence.
+absence. plexd sends a nonce with every pull and checks the signature header of
+the answer before it applies anything (see [Signed pull](#signed-pull)).
 
 **Response** (`200 OK`):
 
@@ -1712,7 +1722,8 @@ absence.
   ],
   "signing_key": {
     "key_id": "signing-domain-0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1-1767225600000000000",
-    "public_key": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    "public_key": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    "key_changes": []
   },
   "hooks": [
     { "name": "backup-db", "version": 2, "checksum": "REA9yHQRkMbFu76wJTDLSMvpMnUd9WeDatQzSknU1Qg=" },
@@ -2138,12 +2149,21 @@ or `0` means the session has no idle window. See
 [Secure Access Tunneling](/reference/networking/secure-access-tunneling) for how
 plexd consumes it.
 
-`signing_key` is the key the node's Domain signs event envelopes and session
-tokens with, as the "Domain signing key" section of plexsphere's agent contract
+`signing_key` is the key the node's Domain signs event envelopes, session
+tokens and state pulls with, as the "Domain signing key" section of plexsphere's agent contract
 (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere)
 describes it. `key_id` is the id the key signs under and `public_key` is the
 32-byte Ed25519 public key in standard base64, the encodings `POST /v1/register`
-uses for `signing_key_id` and `signing_public_key`. The block is `null` when the
+uses for `signing_key_id` and `signing_public_key`. `key_changes` lists the key
+change statements that lead to the key, oldest first, at most 16, and `[]` when
+there are none: each a signed envelope of type `signing_key_change` in which
+the outgoing key, named by its `key_id`, signs a payload that names the
+incoming key as `{"key_id": "…", "public_key": "…"}`. On a pull with a
+signature, plexd walks the statements from the key it holds before it applies
+anything, and refuses the pull when no path of statements reaches `key_id` or
+the key reached is not `public_key` (see
+[Key changes](event-verification.md#key-changes)). A node that missed more
+rotations than the list holds finds no path, and needs enrolling again. The block is `null` when the
 control plane cannot say: the Domain has no key yet, or the control plane could
 not reach its Signing Service. plexd then keeps the key it holds, as it does when
 a control plane older than the block leaves the key out; `null` never means
@@ -2455,6 +2475,41 @@ and `applied`, and a limit that changes what plexd applies at Info as
 [State freshness](reconciliation.md#state-freshness).
 
 `uplink` carries the node's uplink role and its Area's serving uplink Nodes, as the "Uplink Nodes" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. `serve` is the role the node is assigned, `null` for none: the TCP `listen_port` of its listener, the `allowed_sources` that may connect (1 to 32 prefixes), the `access_keys` a client presents (at most 8, by `id` and `name`; the secret is fetched with [`GET .../access-keys/{key_id}`](#get-uplink-access-key)), and the `destinations` the listener connects to beside the control plane's own address. `uplinks` lists the Area's serving uplink Nodes, each with its `node_id`, `addresses`, `port`, `priority`, `fingerprint` and `access_key`. plexd ranks them after its direct connection or proxy and reaches the control plane through them when that fails, fetches each access key with [`GET .../access-keys/{key_id}`](#get-uplink-access-key) under the uplink Node's id, and stores the list with the keys' sealed envelopes in the [stored state](reconciliation.md#stored-state), so a restart without a direct route still finds a way out. A list it refuses, such as one with more than 16 entries, changes nothing and logs Warn `uplink: uplink Nodes not applied`. A control plane that predates the role never sends the key, and an absent key or `null` changes nothing: the node keeps the role it holds. A value of another JSON type fails the pull's decode. plexd serves the role only with `uplink.enabled: true`, applies the block on every successful pull with a dispatch handler, compares no drift, and does not store `serve` with the stored state. See [Uplink Node](../networking/uplink-node.md).
+
+#### Signed pull
+
+plexd checks every state pull as the "Signed pull" section of plexsphere's
+agent contract (`docs/reference/api/plexd-agent-contract.md` in
+plexsphere/plexsphere) describes it, once `plexd up` has built its verifier.
+Two headers carry the signature, and the body is the same bytes with or
+without them:
+
+| Header | In | Content |
+|---|---|---|
+| `Plexsphere-Pull-Nonce` | Request | 16 bytes from a cryptographic random source, as base64url without padding (22 characters), fresh for every pull |
+| `Plexsphere-Pull-Signature` | Response | The standard base64 of the compact JSON of a signed envelope with the seven envelope members, whose `type` is `node_state`, whose `key_id` is the `signing_key.key_id` of the same body, and whose `payload` carries `node_id`, the `nonce` the request carried and `body_sha256`, the standard base64 of the SHA-256 of the body bytes with any `Content-Encoding` undone. The control plane sends it on a `200` to a node that authenticated with its NSK, whose body carries a `signing_key` |
+
+plexd applies a pull with the header only when, in this order, the header
+decodes to such an envelope, the envelope's `type` is `node_state`, the pull's
+`signing_key.key_changes` lead from the key plexd holds to `signing_key`, the
+envelope's `key_id` is `signing_key.key_id`, its signature verifies under that
+key, and its payload names this node, the nonce sent and the hash of the body
+received. `issued_at` and `scope` are compared to nothing. A pull that fails
+a check is refused whole: no handler sees it, plexd keeps its state and its
+key, and pulls again at its next reconcile. The reconciler logs the refusal at
+Warn as `FetchState failed`, with an `error` that reads
+`api: state pull refused: <reason>`. [Signed Pull](control-plane-client.md#signed-pull)
+lists each check with its reason.
+
+A pull without the header passes while plexd does not require the signature,
+and its `signing_key` is installed as before. plexd requires it from its first
+pull on when `POST /v1/register` answered `pull_signed: true`, and from its
+first verified pull on otherwise, and keeps the requirement in `identity.json`
+as `pull_signature_required`, so a restart requires it too. A node that
+requires the signature refuses every answer without one, such as one from a
+replica of an earlier release during a rolling update of the control plane or
+from a control plane rolled back below the signature, and converges again once
+a control plane that signs answers.
 
 ## Secrets
 
