@@ -118,6 +118,19 @@ echo "PLEXD_BOOTSTRAP_TOKEN=<TOKEN>" > /etc/plexd/environment
 
 Token resolution order: direct value > file > environment variable > metadata service.
 
+## Control plane key pins
+
+When the operator has configured control plane key pins, the join command the control plane gives you writes them into `/etc/plexd/environment`, as the line `PLEXD_API_PINNED_KEYS=<pins joined by ,>` after `PLEXD_API=`. The shipped systemd unit reads that file, so plexd then accepts the control plane's TLS session only when its chain carries a pinned key, from registration on, and logs `control plane key pins loaded` with their `count` at start. The install script above writes no pins. See [Control plane key pins](../reference/core/configuration.md#control-plane-key-pins).
+
+A change of the pins on the control plane reaches only the nodes enrolled after it. To change the pins of an enrolled node, edit the line in `/etc/plexd/environment` and restart plexd:
+
+```sh
+sudoedit /etc/plexd/environment   # PLEXD_API_PINNED_KEYS=<pin>,<pin>
+sudo systemctl restart plexd
+```
+
+Removing the line removes the pins. Before the control plane's certificate chain moves to a key no pin names, for example to another CA, add a pin of the new key on every node that has pins, or the node refuses the control plane once the chain moves. A command that writes the file with `>`, as in step 3 above, replaces the line; on a node with pins, add to the file with `>>` instead.
+
 ## Verification
 
 ### Check service status

@@ -6,7 +6,7 @@ feature: PXD-0025
 
 # Event Verification
 
-The `internal/api` package provides Ed25519 signature verification for SSE events received from the control plane. Every event envelope is verified before being dispatched to handlers, ensuring the event was issued by the control plane and has not been tampered with in transit.
+The `internal/api` package provides Ed25519 signature verification for SSE events received from the control plane. Every event envelope is verified before being dispatched to handlers, ensuring the event was issued by the control plane and has not been tampered with in transit. The key change statements and the signature of a state pull are signed envelopes too, checked over the same signed message from the verifier's current key (see [Key changes](#key-changes) and [Signed Pull](control-plane-client.md#signed-pull)).
 
 ## Architecture
 
@@ -206,23 +206,44 @@ The rotation event is itself signed with the current (pre-rotation) key, so each
 
 ### Key from the state pull
 
-Every successful state pull (`GET /v1/nodes/{node_id}/state`) carries a `signing_key` block: the node's Domain signing key as `{"key_id": "…", "public_key": "…"}`, or `null`, as the "Domain signing key" section of plexsphere's agent contract describes it. The block decodes into `NodeStateSnapshot.SigningKey`, a `*NodeStateSigningKey`:
+Every successful state pull (`GET /v1/nodes/{node_id}/state`) carries a `signing_key` block: the node's Domain signing key as `{"key_id": "…", "public_key": "…", "key_changes": […]}`, or `null`, as the "Domain signing key" section of plexsphere's agent contract describes it. The block decodes into `NodeStateSnapshot.SigningKey`, a `*NodeStateSigningKey`:
 
 ```go
 type NodeStateSigningKey struct {
-    KeyID     string `json:"key_id"`
-    PublicKey string `json:"public_key"`
+    KeyID      string     `json:"key_id"`
+    PublicKey  string     `json:"public_key"`
+    KeyChanges []Envelope `json:"key_changes"`
 }
 ```
 
 `public_key` is the standard base64 of the 32-byte Ed25519 public key, the same encoding `POST /v1/register` uses. A `null` block, or a missing one from a control plane that predates the block, decodes to nil. A nil block means "keep the key you hold", never "drop it". The reconcile snapshot store neither stores nor diffs the block.
+
+#### Key changes
+
+`key_changes` lists the key change statements that lead to the pulled key, oldest first, at most 16, and `[]` when there are none. Each is an `Envelope` of type `signing_key_change` (`EventTypeSigningKeyChange`), signed by the outgoing key, whose id is its `key_id`, over a payload that names the incoming key as a `SigningKeyChangePayload` (`key_id` and `public_key`). A statement lets a node that holds the outgoing key accept the incoming one without trusting the connection it learns it over.
+
+Under [`SetPullVerification`](control-plane-client.md#signed-pull), `FetchState` walks the statements of every pull that carries a signature once the header decoded to a `node_state` envelope, before it checks the signature and before any handler runs (see the order of the checks there). It starts from the pair `Ed25519Verifier.Current()` returns, the current key id and public key; a previous key in its grace window plays no part. While the key id it holds is not `signing_key.key_id`, it takes the first statement after the last one it used whose `key_id` names the held key, checks that its `type` is `signing_key_change` and that its signature verifies under the held key over `SignedMessage`, and then holds the key the payload names. It takes at most one step per statement, so it always ends. Last, it checks that the key it reached has the bytes of `signing_key.public_key`, also when the held key id already was `signing_key.key_id` and it walked nothing. `scope` and `issued_at` are compared to nothing: a statement has no freshness window. The walk refuses the pull with one of these reasons, each inside `api: state pull refused: <reason>`:
+
+- `no key change path from <held key_id> to <key_id>`: no statement left names the held key. A node that missed more rotations than the list holds, or that holds a key from before a change that carries no statement, ends here and needs enrolling again.
+- `key change statement <id>: type "<type>" is not signing_key_change`.
+- `key change statement <id>: signature does not verify under <held key_id>`.
+- `key change statement <id>: payload is not a key id and a 32-byte public key`: an empty `key_id`, or a `public_key` that does not decode to 32 bytes.
+- `key <key_id> has a public key other than signing_key.public_key`.
+
+The walk never changes the verifier. The pull's signature is then checked under the key it reached, and the dispatch handler below installs that key once the pull is applied. A refused pull installs nothing, and the node keeps its key.
+
+`Current() (string, ed25519.PublicKey)` does not copy the key. `Install` and `Rotate` replace the key rather than change it, and a caller must not change it either.
+
+A pull without a signature is not walked: while the node does not require the signature it passes, and the handler installs its key as it always did.
+
+#### The dispatch handler
 
 `signingKeyDispatchHandler` (`cmd/plexd/cmd/up.go`) consumes the block. It is the first dispatch handler `plexd up` registers, so the rest of the reconcile cycle already runs under the pulled key. On every successful pull it:
 
 1. ignores a nil block, logging `state pull carried no signing key; keeping the installed one` at Debug;
 2. hands the key to `Install(key NodeStateSigningKey) (bool, error)`, which makes it the current key, and stops there when `Install` refuses it;
 3. logs `installed signing key from state pull` at Info when `Install` changed the key, with `key_id` and `public_key` (the base64 value an operator copies into `tunnel.session_signing_public_key`);
-4. persists a pulled pair that differs from the persisted one with `registration.CommitSigningKey(dataDir, keyID, publicKey)`, whether or not `Install` changed the verifier.
+4. persists a pulled pair that differs from the persisted one with `registration.CommitSigningKey(dataDir, keyID, publicKey)`, whether or not `Install` changed the verifier. Two pairs are compared by `key_id` and `public_key` alone: `key_changes` are how a pull proves the key, not the key.
 
 `Install` compares the pulled pair with the current one:
 
@@ -237,7 +258,7 @@ type NodeStateSigningKey struct {
 
 The handler logs a refused key at Warn as `signing key from state pull rejected`, with `key_id` and `error`, once, and not again until a pull carries a different key (a control plane that serves a broken block serves it on every pull), and changes nothing.
 
-`CommitSigningKey` rewrites the identity file group under `identityMu`: the `signing_public_key` file first, then `signing_key_id` and `signing_public_key` in `identity.json`. Every other identity field is written back as it was loaded. On an empty data dir it returns an error wrapping `ErrNotRegistered` and writes nothing. When the commit fails, the handler logs `signing key not persisted; retrying on the next pull` at Warn, with `key_id` and `error`. The installed key stays in force and every later pull retries the commit. A crash between the two writes leaves a mismatched pair; the next start seeds the verifier from it, and its first pull differs from that pair in at least one field, so `Install` installs the key again and the handler commits it again.
+`CommitSigningKey` rewrites the identity file group under `identityMu`: the `signing_public_key` file first, then `signing_key_id` and `signing_public_key` in `identity.json`. Every other identity field is written back as it was loaded. On an empty data dir it returns an error wrapping `ErrNotRegistered` and writes nothing. When the commit fails, the handler logs `signing key not persisted; retrying on the next pull` at Warn, with `key_id` and `error`. The installed key stays in force and every later pull retries the commit. A crash between the two writes leaves the file with the new key and `identity.json` with the old pair. `LoadIdentity` keeps `identity.json`'s pair, whose id and key one atomic write holds together (see [SaveIdentity / LoadIdentity](registration.md#saveidentity-loadidentity)), so the next start seeds the verifier from the old pair and walks the key changes of a signed pull from it. The pulled key differs from that pair, so `Install` installs it again and the handler commits it again.
 
 The verifier that `Install` updates also answers `TrustedKeys`, which ssh session token checks use, so a pulled key reaches mediated ssh logins as well. The mesh SSH server (`tunnel.ssh_listen_addr`) keeps the key its JWT verifier loaded at start; after a restart that is the persisted key. On Linux, a socket-activated session helper that already pinned a key keeps its pin: see [Trust anchor](../networking/secure-access-tunneling.md#trust-anchor).
 
@@ -245,5 +266,5 @@ The verifier that `Install` updates also answers `TrustedKeys`, which ssh sessio
 
 All verifier operations are safe for concurrent use:
 
-- `Verify()` and `VerifySignature()` acquire a read lock while selecting the key.
+- `Verify()` and `VerifySignature()` acquire a read lock while selecting the key, and `Current()` while reading it.
 - `Rotate()` and `Install()` acquire a write lock to install the new key material.

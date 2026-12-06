@@ -37,8 +37,8 @@ The directory is also referenced by `registration.data_dir` and `node_api.data_d
 | (in-memory, per peer; sealed envelope in `desired-state.json`) | Pre-Shared Key (PSK) | 256-bit symmetric | Post-quantum defense layer for each peer pair | Control plane, fetched per edge from `GET /v1/nodes/{node_id}/peers/{peer_node_id}/psk`, sealed under the NSK |
 | (in-memory, per uplink Node; sealed envelope in `desired-state.json`) | Uplink access key | 32 to 256 bytes of 0x21 to 0x7E | Presented to an uplink Node's listener as `Proxy-Authorization: Basic`, after its pinned key matched | Control plane, fetched per key from `GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}`, sealed under the NSK |
 | `node_secret_key` | Node Secret Key (NSK) | AES-256-GCM | Source of the bearer envelope; opens secret values, edge PSK envelopes and uplink access key envelopes fetched from the control plane | Control plane, issued during registration |
-| `signing_public_key` | Ed25519 public key | Ed25519 | Verifies SSE event signatures and session JWT tokens | Control plane, issued during registration and carried by the state pull's `signing_key` block |
-| `identity.json` | Node identity metadata | N/A | Stores `node_id`, `mesh_ip`, `signing_key_id`, and `signing_public_key` | Control plane registration response; the two signing fields and `mesh_ip` are rewritten from the state pull (see [CommitSigningKey](registration.md#commitsigningkey) and [CommitMeshIP](registration.md#commitmeship)) |
+| `signing_public_key` | Ed25519 public key | Ed25519 | Verifies SSE event signatures and session JWT tokens, and starts the check of a signed state pull | Control plane, issued during registration and carried by the state pull's `signing_key` block |
+| `identity.json` | Node identity metadata | N/A | Stores `node_id`, `mesh_ip`, `signing_key_id`, `signing_public_key`, and `pull_signature_required` | Control plane registration response; the two signing fields and `mesh_ip` are rewritten from the state pull, and `pull_signature_required` is set after the first verified pull when registration did not set it (see [CommitSigningKey](registration.md#commitsigningkey), [CommitMeshIP](registration.md#commitmeship) and [CommitPullSignatureRequired](registration.md#commitpullsignaturerequired)) |
 | (bootstrap token file) | Bootstrap token | N/A | Authentication for initial registration (validity set by its BootstrapToken policy) | Provisioned externally (file, env var, or metadata service) |
 
 ### Curve25519 Private Key
@@ -68,16 +68,18 @@ The control plane's Ed25519 signing public key is used by the node for two purpo
 1. **SSE event signature verification** -- every `Envelope` received on the SSE stream is verified against this key before dispatch (see [Event Verification](event-verification.md)).
 2. **Session JWT validation** -- session tokens presented during secure access tunneling are validated using the same key.
 
+The key is also where the check of a signed state pull starts: the pull's key change statements are walked from it, and the pull's signature is verified under the key the walk reaches (see [Signed Pull](control-plane-client.md#signed-pull)).
+
 The node learns the key, and the id it signs under, from two sources:
 
 - Registration: `POST /v1/register` returns `signing_key_id` and `signing_public_key`, which `SaveIdentity` writes with the rest of the identity.
-- The state pull: every `GET /v1/nodes/{node_id}/state` response carries the key as the `signing_key` block (`key_id`, and `public_key` as the 32-byte key in standard base64), as the "Domain signing key" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. plexd installs it into the verifier on every successful pull and persists a key that differs from the stored pair (see [Signing Key from the State Pull](#signing-key-from-the-state-pull)). A `null` or absent block means the node keeps the key it holds, never that it drops it. A node enrolled before its Domain had a key of its own learns that key here.
+- The state pull: every `GET /v1/nodes/{node_id}/state` response carries the key as the `signing_key` block (`key_id`, `public_key` as the 32-byte key in standard base64, and `key_changes`, the statements that lead to it), as the "Domain signing key" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. plexd installs it into the verifier on every successful pull and persists a key that differs from the stored pair (see [Signing Key from the State Pull](#signing-key-from-the-state-pull)). A pull with a signature is successful only once the key change statements lead from the key the node holds to the pulled key and the pull verified under it. A `null` or absent block means the node keeps the key it holds, never that it drops it. A node enrolled before its Domain had a key of its own learns that key here.
 
-The key is stored as a raw string in `data_dir/signing_public_key` and also recorded in `identity.json`. On load, the file value takes precedence if it differs from the JSON field (a warning is logged).
+The key is stored as a raw string in `data_dir/signing_public_key` and also recorded in `identity.json`. On load, a differing file value loses to a key in `identity.json`, whose id and key one atomic write holds together, and wins only when `identity.json` holds no key. Either case logs a Warn (see [SaveIdentity / LoadIdentity](registration.md#saveidentity-loadidentity)).
 
 The key id is recorded in `identity.json` as `signing_key_id`. At startup plexd seeds the verifier from this persisted pair, so a node that installed a key from a pull restarts with that key. A key installed from a pull reaches ssh session logins too, because the ssh session listener checks tokens against the verifier's keys. The mesh SSH server (`tunnel.ssh_listen_addr`) keeps the key it loaded at start, which after a restart is the persisted key.
 
-`CommitSigningKey(dataDir, keyID, publicKey)` (`internal/registration/signing_key.go`) persists a pulled key. It holds the lock that `SaveIdentity` and `CommitRotatedKey` hold, re-reads the identity, writes the `signing_public_key` file first and then `identity.json` with the new `signing_key_id` and `signing_public_key`, and writes every other field (`last_rotation` included) back as it was loaded. On a data dir that holds no identity it returns an error wrapping `ErrNotRegistered` and writes nothing. A crash between the two writes leaves a mismatched pair. The next pull's key differs from that pair in at least one field, so plexd installs and commits the key again.
+`CommitSigningKey(dataDir, keyID, publicKey)` (`internal/registration/signing_key.go`) persists a pulled key. It holds the lock that `SaveIdentity` and `CommitRotatedKey` hold, re-reads the identity, writes the `signing_public_key` file first and then `identity.json` with the new `signing_key_id` and `signing_public_key`, and writes every other field (`last_rotation` included) back as it was loaded. On a data dir that holds no identity it returns an error wrapping `ErrNotRegistered` and writes nothing. A crash between the two writes leaves the file with the new key and `identity.json` with the old pair, which the next start loads. plexd then walks the key changes of a signed pull from that pair, and the pulled key differs from it, so plexd installs and commits the key again.
 
 The Linux socket-activated session helper trusts `tunnel.session_signing_public_key` when it is set. Otherwise it pins the signing key from `identity.json` at `/etc/plexd/session-signing-key` on its first run. Because a pull can rewrite `identity.json`, a helper that has not pinned yet pins the key plexd last persisted, and deleting the pin makes it pin that key again. A helper that already pinned a key keeps it. See [Trust anchor](../networking/secure-access-tunneling.md#trust-anchor) for nodes whose pin holds an older key.
 
@@ -120,7 +122,7 @@ All key files are written with mode `0600` (owner read/write only). The `data_di
 | Path | Mode | Contents |
 |------|------|----------|
 | `data_dir/` | `0700` | Key storage directory |
-| `data_dir/identity.json` | `0600` | `node_id`, `mesh_ip`, `signing_key_id`, `signing_public_key`, `last_rotation` (rotation receipt) (JSON) |
+| `data_dir/identity.json` | `0600` | `node_id`, `mesh_ip`, `signing_key_id`, `signing_public_key`, `last_rotation` (rotation receipt), `pull_signature_required` (JSON) |
 | `data_dir/private_key` | `0600` | Base64-encoded Curve25519 private key |
 | `data_dir/rotation_pending_key` | `0600` | Base64-encoded staged rotation private key |
 | `data_dir/node_secret_key` | `0600` | Node Secret Key: the 32-byte key in standard-padded base64 (44 characters); an identity written before `nsk` became base64 holds the 32 raw bytes |
@@ -137,7 +139,7 @@ The plexd process should run as a dedicated `plexd` user. No other user or group
 1. **Bootstrap token** is provisioned out-of-band (file, env var, metadata).
 2. Node generates a **Curve25519 keypair** locally.
 3. Node calls `POST /v1/register` with `project_id`, `resource_handle`, the bootstrap token, a nonce and the public key, without an `Authorization` header.
-4. Control plane responds with `node_id`, `mesh_ip`, `signing_public_key`, `signing_key_id`, `nsk`, `peer_snapshot` and `domain_mesh_cidr`. The peer snapshot carries no PSKs, and plexd programs its peers from the state pull.
+4. Control plane responds with `node_id`, `mesh_ip`, `signing_public_key`, `signing_key_id`, `nsk`, `peer_snapshot`, `domain_mesh_cidr` and `pull_signed`. The peer snapshot carries no PSKs, and plexd programs its peers from the state pull. A `pull_signed` of `true` becomes `pull_signature_required` in `identity.json`.
 5. `SaveIdentity` writes `identity.json`, `private_key`, `node_secret_key`, and `signing_public_key` atomically with `0600` permissions.
 6. Bootstrap token file is removed from disk, or emptied when it cannot be removed (as under plexd's systemd unit).
 
@@ -167,7 +169,7 @@ The NSK is not rotated. It changes only when the node registers afresh (see [Nod
 
 #### Signing Key from the State Pull
 
-When an operator rotates the Domain signing key, the control plane serves the incoming key in the `signing_key` block, so the node's next pull carries it. The dispatch handler that applies the block is registered first among the reconcile dispatch handlers, so the rest of the cycle already runs under the pulled key. On every successful pull:
+When an operator rotates the Domain signing key, the control plane serves the incoming key in the `signing_key` block, so the node's next pull carries it, with the key change statements in `key_changes`, each signed by the key before it. Before any handler sees a pull that carries a signature, `FetchState` walks those statements from the key the verifier holds and verifies the pull under the key it reached. A pull whose key no path of statements reaches, or whose signature fails a check, is refused whole, and the node keeps its key (see [Key changes](event-verification.md#key-changes)). A pull without a signature passes only while the node does not require one, which it does once `identity.json` holds `pull_signature_required` or a pull verified during the run. The dispatch handler that applies the block is registered first among the reconcile dispatch handlers, so the rest of the cycle already runs under the pulled key. On every successful pull:
 
 1. A `null` or absent block changes nothing. plexd logs `state pull carried no signing key; keeping the installed one` at Debug.
 2. The verifier's `Install` refuses a block with no `key_id`, or a `public_key` that is not standard base64 or does not decode to 32 bytes. The keys stay as they were, and plexd logs `signing key from state pull rejected` (`key_id`, `error`) at Warn once, not again on every pull that repeats the same block.
@@ -214,6 +216,8 @@ The event updates the verifier in memory only. A later pull that carries a diffe
 | Signing key rotation and state pull handlers | `cmd/plexd/cmd/up.go` |
 | Signing key install and rotation | `internal/api/verifier.go` |
 | Signing key persistence | `internal/registration/signing_key.go` |
+| Signed pull and key change walk | `internal/api/pullsig.go` |
+| Pull signature requirement persistence | `internal/registration/pull_signature.go` |
 | WireGuard peer key rotation | `internal/wireguard/handler.go` |
 | Key rotate API endpoint | `internal/api/endpoints.go` |
 | Key rotation service | `internal/agent/keyrotation.go` |

@@ -78,8 +78,9 @@ Control plane HTTP client configuration.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `base_url` | string | — (required) | Control plane API base URL, e.g. `https://api.plexsphere.com`. Required in the merged configuration — the value may come from the file, `--api`, or `PLEXD_API`. |
-| `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. |
+| `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. Refused beside `proxy_url`, `uplinks` or `pinned_keys`, and while it is set plexd uses no uplink Node the state pull lists. See [Control plane key pins](#control-plane-key-pins). |
 | `tls_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. Only its certificates are used; other blocks are skipped. A relative path resolves against the working directory. `PLEXD_API_TLS_CA_FILE` overrides it. Mutually exclusive with `tls_insecure_skip_verify`. See [CA bundle](#ca-bundle). |
+| `pinned_keys` | list | `[]` | At most 8 pins of the control plane's keys: the SHA-256 of a certificate's SubjectPublicKeyInfo in padded standard base64, 44 characters. With any set, plexd accepts the control plane's TLS session only when a certificate of a chain it verified carries a pinned key. It needs an `https` `base_url` and is mutually exclusive with `tls_insecure_skip_verify`. `PLEXD_API_PINNED_KEYS` replaces the list. See [Control plane key pins](#control-plane-key-pins). |
 | `proxy_url` | string | — | HTTP proxy that plexd reaches the control plane through, as a CONNECT tunnel, before any uplink Node: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
 | `proxy_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots, and not for the control plane. `PLEXD_API_PROXY_CA_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `proxy_password_file` | string | — | Path to a file whose content, without trailing line ends, replaces the password in `proxy_url`. The URL must name a user. `PLEXD_API_PROXY_PASSWORD_FILE` overrides it. See [HTTP proxy](#http-proxy). |
@@ -128,6 +129,48 @@ plexd up: metrics.local_endpoint: tls_ca_file: read CA file: open /etc/plexd/met
 
 `plexd install --ca-file <path>` checks the file before it changes anything on the host: a file that cannot be read or holds no certificate fails the install and leaves the host as it was. It copies only the certificates, never a private key, with mode 0644. It writes `api.tls_ca_file` into `config.yaml` only when it generates a new one. An existing `config.yaml` is preserved: the bundle is still copied, the install warns `existing config preserved, api.tls_ca_file not written`, and the key has to be added by hand. `plexd uninstall --purge` removes the copy with the config directory, and a plain `plexd uninstall` keeps it. See [`plexd install`](cli.md#plexd-install).
 
+### Control plane key pins
+
+`api.pinned_keys` pins the keys plexd accepts for the control plane. With any pin set, plexd first verifies the control plane's certificate chain as it does without pins, against the system roots or `tls_ca_file`, and then accepts the TLS session only when the SHA-256 of the SubjectPublicKeyInfo of some certificate in a chain it verified equals a pin. A pin can name the leaf's key, an intermediate's or the root's. A pin of a CA keeps working when the leaf is renewed with a new key; a pin of the leaf does not.
+
+```yaml
+api:
+  base_url: https://api.example.com
+  pinned_keys:
+    - "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+```
+
+The example pin is the SHA-256 of empty input and names no key. Compute the pin of a certificate with:
+
+```sh
+openssl x509 -pubkey -noout -in ca.pem | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+```
+
+- **A pin is matched only against a verified chain.** A CA certificate is public, so any server can send one beside a chain of its own; plexd never matches a certificate it did not verify. A proxy that inspects TLS presents a chain its own CA issued, whose keys no pin names, so plexd refuses it from the first connection on, registration included.
+- **The pins guard every connection to the host and port of `base_url`**: the direct connection, the CONNECT tunnel through an [HTTP proxy](#http-proxy) and the tunnel through an [uplink Node](#uplink-nodes), for every request, the event stream and the WebSocket of each terminal session. A connection to another address, such as the upload URL of a large execution output, is not pinned.
+- **A connection whose chain carries no pinned key fails** with `api: no certificate in the control plane's verified chain has a pinned key`. On a path with uplink Nodes the failed route costs one dial, and plexd moves to the next path. See [Control plane key not pinned](../../guide/troubleshooting.md#control-plane-key-not-pinned).
+- **plexd logs the pins once, at startup,** as `control plane key pins loaded` at Info with their `count`.
+
+`PLEXD_API_PINNED_KEYS` replaces the list in `plexd up` and `plexd join`: a comma-separated list, each entry trimmed of blanks. An unset, empty or blank variable keeps the file's list. An empty entry is kept, so a trailing comma is refused as an entry that is not a pin. The control plane's join commands write this variable into `/etc/plexd/environment` (see [Bare-metal installation](../../how-to/bare-metal-installation.md#control-plane-key-pins)). No flag sets the pins.
+
+Before the control plane's chain moves to a key no pin names, as when its certificate moves to another CA, add a pin of the new key to every node that has pins, or the node refuses the control plane once the chain moves.
+
+`tls_insecure_skip_verify: true` verifies nothing, so a proxy or an uplink Node on the path could read and change every request. Validation therefore refuses it beside `proxy_url` and beside `uplinks`, and while it is set plexd ranks no uplink Node the state pull lists either: it stays on the direct path and logs `uplink Nodes not used: tls_insecure_skip_verify is set` at Warn with the `count` of entries, once for each new set of uplink Nodes. After the exclusion in [CA bundle](#ca-bundle), validation checks these rules and returns the first error in this order; `<i>` and `<j>` are positions in the list:
+
+| Condition | Error |
+|-----------|-------|
+| `tls_insecure_skip_verify` with `proxy_url` | `api: config: tls_insecure_skip_verify cannot be used with proxy_url` |
+| `tls_insecure_skip_verify` with any `uplinks` entry | `api: config: tls_insecure_skip_verify cannot be used with uplinks` |
+| More than 8 pins | `api: config: pinned_keys holds <n> entries, at most 8` |
+| A pin that is not 44 characters that decode to 32 bytes | `api: config: pinned_keys[<i>]: not 44 characters of padded standard base64 of 32 bytes` |
+| A pin that repeats an earlier one | `api: config: pinned_keys[<i>]: already pinned_keys[<j>]` |
+| Pins with a `base_url` that is not `https` | `api: config: pinned_keys need an https base_url` |
+| Pins with `tls_insecure_skip_verify` | `api: config: pinned_keys and tls_insecure_skip_verify are mutually exclusive` |
+
+`plexd up` and `plexd join` stop at these errors before they register, so none of them spends a redemption of the bootstrap token.
+
+Source: `internal/api/config.go`, `internal/api/client.go`, `internal/api/paths.go`
+
 ### HTTP proxy
 
 `api.proxy_url` names an HTTP proxy. plexd then opens the connections of its control-plane client as CONNECT tunnels through that proxy while it is the path in use: registration, the heartbeat, the state pull, every report, the event stream, the WebSocket of each terminal session, and the upload of a large execution output, whose URL can name another host. When the proxy fails and uplink Nodes are configured or pulled, plexd moves to them (see [Uplink Nodes](#uplink-nodes)). The control plane's TLS session runs inside the tunnel and is verified as on a direct connection, so the proxy forwards ciphertext. [Reaching the Control Plane through an HTTP Proxy](../../how-to/http-proxy.md) shows the setup step by step.
@@ -143,7 +186,7 @@ api:
 - **Only this setting selects a proxy.** plexd does not read `HTTPS_PROXY` and `NO_PROXY` for the control plane, so an upgrade changes the path of no node. When `HTTPS_PROXY` or `https_proxy` is set and no proxy is configured, `plexd up` and `plexd join` log one Info line that starts with `HTTPS_PROXY is set but the control plane client does not read it`. Its key `variable` holds the name of the variable, and the line never holds its value. With a proxy set, plexd never falls back to a direct connection, and while the proxy is the path in use no destination bypasses it.
 - **The proxy is an `http` or `https` URL.** Without a port, `http` uses 80 and `https` uses 443. With `http`, plexd sends the CONNECT and the proxy's credentials unencrypted. SOCKS is not supported.
 - **The credentials are sent as Basic authentication.** They are the URL's userinfo, where reserved characters have to be percent-encoded. A user name without a password is sent with an empty one. The content of `proxy_password_file` replaces the URL's password and is used as it is, without trailing line ends and without percent-decoding. No other scheme, such as Digest, NTLM or Negotiate, is supported.
-- **The proxy and the control plane are trusted separately.** The certificate of an `https` proxy is always verified, against the system roots plus `proxy_ca_file`. `tls_ca_file` and `tls_insecure_skip_verify` govern the control plane's certificate only, and a certificate in `proxy_ca_file` never vouches for the control plane. When one private CA signed both certificates, both keys can name the same file.
+- **The proxy and the control plane are trusted separately.** The certificate of an `https` proxy is always verified, against the system roots plus `proxy_ca_file`. `tls_ca_file` and `pinned_keys` govern the control plane's certificate only, and a certificate in `proxy_ca_file` never vouches for the control plane. When one private CA signed both certificates, both keys can name the same file. `tls_insecure_skip_verify` cannot be used with a proxy (see [Control plane key pins](#control-plane-key-pins)).
 - **plexd reads both files at startup and not again while it runs.** A changed file takes effect at the next restart. Under the shipped systemd unit, the places that are unreadable for a [CA bundle](#ca-bundle) are unreadable for these files too.
 - **A failing proxy is a transient error.** plexd retries a proxy that cannot be reached, and one that refuses the CONNECT with any status, under the same backoff as any network error. Registration stops retrying after `registration.max_retry_duration`. A refused CONNECT reads `api: proxy <proxy> refused CONNECT to <host:port>: <status>`, for example with `407 Proxy Authentication Required`. An unreachable proxy and a TLS handshake that the proxy fails read `proxyconnect tcp: …`. A proxy that accepts the connection and does not answer usually ends in a request timeout, which does not name the proxy. See [Agent fails to register](../../guide/troubleshooting.md#agent-fails-to-register).
 
@@ -227,7 +270,7 @@ Validation checks the merged configuration, opens no file, and returns the first
 | `access_key.name` holds a `:` | `api: config: uplinks[<i>]: access_key: name "<name>" holds a ':'` |
 | `access_key` without a `secret_file` | `api: config: uplinks[<i>]: access_key: secret_file is required` |
 
-Uplink Nodes need an `https` `base_url` for the reason a proxy does: the uplink Node would otherwise read every request, the node's bearer token included. The error reads `plexd join: api: config: uplinks need an https base_url` at `plexd join`, which validates before it builds its client.
+Uplink Nodes need an `https` `base_url` for the reason a proxy does: the uplink Node would otherwise read every request, the node's bearer token included. For the same reason `uplinks` cannot be used with `tls_insecure_skip_verify`, and while that option is set plexd ranks no uplink Node the state pull lists and logs `uplink Nodes not used: tls_insecure_skip_verify is set` (see [Control plane key pins](#control-plane-key-pins)). `pinned_keys` holds inside the tunnel as on a direct connection. The error reads `plexd join: api: config: uplinks need an https base_url` at `plexd join`, which validates before it builds its client.
 
 `plexd up` and `plexd join` read each secret file once, when they build the client, and stop before they register when one cannot be used. The error names the file and never its content:
 
@@ -817,6 +860,7 @@ api:
   base_url: https://api.plexsphere.com  # required
   tls_insecure_skip_verify: false
   # tls_ca_file: ""          # PEM bundle added to the system roots; empty = system roots only
+  # pinned_keys: []          # at most 8 SHA-256 pins of the control plane's keys; needs https
   # proxy_url: ""            # http or https proxy for the control plane; empty = direct connection
   # proxy_ca_file: ""        # PEM bundle for an https proxy, added to the system roots
   # proxy_password_file: ""  # file whose content replaces the password in proxy_url

@@ -93,6 +93,8 @@ sudo /tmp/plexd install --token <YOUR_BOOTSTRAP_TOKEN> \
 
 The install copies the bundle's certificates to `/Library/Application Support/plexd/control-plane-ca.pem` and names that file as `api.tls_ca_file` in a newly generated `config.yaml`. plexd trusts it in addition to the system roots; the System keychain stays as it is. See [CA bundle](../reference/core/configuration.md#ca-bundle).
 
+Control plane key pins go in `api.pinned_keys` of `config.yaml`: the launchd service reads no environment file, so `PLEXD_API_PINNED_KEYS` does not reach it. Restart plexd after you change them. See [Control plane key pins](../reference/core/configuration.md#control-plane-key-pins).
+
 This creates:
 
 | Path                                                | Description                           |

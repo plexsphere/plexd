@@ -367,7 +367,8 @@ status text; `instance` is always `/v1/register`.
       "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
     }
   ],
-  "domain_mesh_cidr": "10.99.0.0/24"
+  "domain_mesh_cidr": "10.99.0.0/24",
+  "pull_signed": true
 }
 ```
 
@@ -389,6 +390,10 @@ pull carries the same key in its `signing_key` block.
 node inside `domain_mesh_cidr`, `10.99.0.0/24`. A registration after a move
 answers with the new address, and every state pull carries the same address in
 `mesh_ip`.
+
+`pull_signed` is always `true`: the mock signs every state pull (see
+[the signed pull](#get-v1-nodes-id-state)), so plexd requires a valid
+signature from its first pull on.
 
 **Content-Type:** `application/json`
 
@@ -1100,7 +1105,11 @@ The active fixture can be replaced at runtime via `POST /test/configure-state`.
 The `signing_key` block is not read from the fixture: every response sets it to
 the mock's current signing key, the key `POST /v1/register` hands out, whatever
 the configured fixture holds. A pull after `POST /test/rotate-signing-key`
-therefore hands the node the new key.
+therefore hands the node the new key. The block's `key_changes` holds the key
+change statements that lead to that key, oldest first: `[]` until a
+[rotation](#post-test-rotate-signing-key) appends one. In the `unchained-key`
+mode of [`POST /test/configure-pull-signature`](#post-test-configure-pull-signature)
+the block names another key, with `key_changes` `[]`.
 `mesh_ip` is not read from the fixture either: every response sets it to the
 node's current mesh address, the one `POST /v1/register` hands out, and writes
 the same address into the `dns.hosts` entry whose `node_id` is the registered
@@ -1128,7 +1137,7 @@ address.
 | `sessions` | `[]` — no session issued; phases configure entries explicitly |
 | `secrets` | `[]` (no inventory; phases configure entries explicitly) |
 | `hooks` | `null`, which keeps every hook a rollout installed and lets the [hook version fetch](#get-v1-nodes-id-hooks-name-versions-version) serve nothing; phases configure entries explicitly |
-| `signing_key` | the mock's current signing key (`key_id` `did:web:plexsphere.com#key-e2e` until `POST /test/rotate-signing-key`), set on every response rather than read from the fixture |
+| `signing_key` | the mock's current signing key (`key_id` `did:web:plexsphere.com#key-e2e` until `POST /test/rotate-signing-key`) and its `key_changes`, `[]` until a rotation with a statement, set on every response rather than read from the fixture |
 | `dns` | `search_domain` `app.e2e.internal`; `zones` `app.e2e.internal` and `e2e.internal`; `hosts` `node-1.app.e2e.internal` (the registered node, at its current mesh address, `10.99.0.1` until `POST /test/readdress`), `peer-1.app.e2e.internal` (`...a0b1`, `10.99.0.2`) and `peer-2.app.e2e.internal` (`...a0b2`, `10.99.0.3`), ordered by `fqdn`; `records` `_db._tcp.app.e2e.internal` `SRV` (priority 0, weight 5, port 5432, target `db.e2e.internal`), `alias.app.e2e.internal` `CNAME` (`peer-2.app.e2e.internal`), `db.e2e.internal` `A` (`192.0.2.10`), `A` (`192.0.2.11`) and `AAAA` (`2001:db8::10`), `e2e.internal` `MX` (priority 10, `mail.example.com`) and `TXT` (`v=e2e`, `owner=plexd`), and `ext.e2e.internal` `CNAME` (`ext.example.com`), ordered by `fqdn`, then `type`; `reverse_zones` `0.99.10.in-addr.arpa`; `forwarding` with `forward_zones` `[]` and `catch_all` `[]` |
 | `failure_detection` | `{"detect_after_seconds": 15}`, what the control plane serves for a Domain that never set the value, so every suite runs the timing production runs: the node probes its relayed peers on every pass, 1 s apart, and dials the next relay of a silent peer's set 14 to 15 s after its last packet. See [Failure detection time](../networking/wireguard.md#failure-detection-time) |
 | `shared_subnets` | `[]`: the fixture has no shared subnet. `GET /v1/nodes/{id}/state` serves a nil list as `[]`, never `null`, as the contract never sends `null` for the block. The Docker suite's phase `12e` splices an entry in its step `(h1)`. See [Shared subnets](../networking/wireguard.md#shared-subnets) |
@@ -1374,7 +1383,7 @@ answers `applied`.
   "executions": [],
   "sessions": [],
   "secrets": [],
-  "signing_key": {"key_id": "did:web:plexsphere.com#key-e2e", "public_key": "<base64 Ed25519 public key, generated per server start>"},
+  "signing_key": {"key_id": "did:web:plexsphere.com#key-e2e", "public_key": "<base64 Ed25519 public key, generated per server start>", "key_changes": []},
   "hooks": null,
   "dns": {
     "search_domain": "app.e2e.internal",
@@ -1407,7 +1416,31 @@ answers `applied`.
 
 **Content-Type:** `application/json`
 
-**Counter:** Increments `state_count` on each call.
+**Counter:** Increments `state_count` on each call, a call refused with
+`invalid_pull_nonce` included. Increments `nonced_pull_count` on each call
+that carries a valid `Plexsphere-Pull-Nonce`, and `signed_pull_count` on each
+answer that carries a `Plexsphere-Pull-Signature` header. A suite's own read of
+the snapshot sends no nonce, so only the node's pulls move `nonced_pull_count`.
+
+**Signed pull:** the mock signs every pull as the "Signed pull" section of the
+agent contract says, and [`POST /v1/register`](#post-v1-register) answers
+`pull_signed: true`. The handler reads `Plexsphere-Pull-Nonce` before it
+composes anything. A nonce given twice, or one that does not match
+`^[A-Za-z0-9_-]{22,86}$` (the unpadded base64url of 16 to 64 bytes), answers
+`400` `invalid_pull_nonce` as `application/problem+json`. An empty value counts
+as absent. The mock encodes the body as `writeJSON` does, with the trailing
+newline of a `json.Encoder`, and sends it with a `Plexsphere-Pull-Signature`
+header: the standard base64 of the compact JSON of an envelope of type
+`node_state`, signed with the key the body's `signing_key` names. Its payload is
+an `api.NodeStatePullPayload`: `node_id` is the path's `{id}`, `nonce` is
+present only when the request carried one, and `body_sha256` is the standard
+base64 of the SHA-256 of the body bytes. The envelope's `id` is a fresh version
+7 UUID, its `scope` the mock's Domain scope, its `key_id` the key's id, its
+`issued_at` the current time, and its `signature` Ed25519 over
+`api.SignedMessage`, as for an [injected event](#post-test-inject-event). A
+pull without a nonce is signed as well, without `nonce`.
+[`POST /test/configure-pull-signature`](#post-test-configure-pull-signature)
+changes how the pull is answered.
 
 **Executions projection:** the `executions` block is not served verbatim from the
 fixture. Each request projects the configured entries through the live callback
@@ -1834,7 +1867,9 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "local_metrics_count": 0,
   "local_logs_count": 0,
   "local_audit_count": 0,
-  "unauthorized_count": 0
+  "unauthorized_count": 0,
+  "signed_pull_count": 0,
+  "nonced_pull_count": 0
 }
 ```
 
@@ -2333,9 +2368,16 @@ enrolled before its Domain had a key of its own meets: the control plane signs
 with a key the node did not get at registration, and the node learns that key
 only from the state pull. The [Docker e2e run](docker-e2e-test.md) uses it to
 prove that plexd installs the pulled key, verifies events signed with it, and
-starts from it after a restart.
+starts from it after a restart. Unless the body says otherwise, the outgoing
+key signs a key change statement for the incoming one, so a node's walk of
+`key_changes` accepts the signed pull that carries the new key.
 
-**Request body:** none. The handler does not read the body.
+**Request body:** optional, strict-decoded: an unknown member is a `400`. An
+empty body, or one without `statement`, means `true`.
+
+```json
+{ "statement": false }
+```
 
 **Response:** `200 OK`
 
@@ -2346,21 +2388,56 @@ starts from it after a restart.
 }
 ```
 
-The answer has the shape of `api.NodeStateSigningKey`. `key_id` is
+The answer carries the `key_id` and `public_key` members of
+`api.NodeStateSigningKey`, without `key_changes`. `key_id` is
 `signing-domain-0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1-<unix nanos>` and
 `public_key` is the 32-byte public key in standard base64.
 
 **Behavior:**
 
 - Every later envelope, session token, registration and pull uses the new key: `POST /test/inject-event` stamps its id and signs with it, `POST /test/session-token` names it in `kid` and signs with it, and `POST /v1/register` and `GET /v1/nodes/{id}/state` hand it out.
+- With `statement` `true`, the outgoing key signs a key change statement for the incoming one: an envelope of type `signing_key_change` with a fresh version 7 UUID as `id`, the mock's Domain scope, the outgoing key's id as `key_id`, the current time as `issued_at`, and an `api.SigningKeyChangePayload` that names the incoming key's `key_id` and `public_key`, signed with Ed25519 over `api.SignedMessage`. The statement joins the end of the `key_changes` every pull carries, which keeps the newest 16, as many as the control plane's.
+- With `statement` `false`, the list becomes empty, as a key change without a statement ends the control plane's list. A node that holds an earlier key then finds no path to the new one and refuses the next signed pull with `no key change path`.
 - The old key is gone at once: the mock keeps no grace window and signs nothing more with it. A node refuses the envelopes signed with the new key (`api: verifier: unknown signing key id`) until a pull has carried that key.
 - Each call mints another key. The initial key id `did:web:plexsphere.com#key-e2e` comes back only when the server restarts.
 - A Linux session helper that already pinned the earlier key at `/etc/plexd/session-signing-key` keeps verifying ssh session tokens against its pin. See [Trust anchor](../networking/secure-access-tunneling.md#trust-anchor).
-- The key is guarded by `sync.RWMutex`, so a rotation never races a signer or a pull. No counter moves and no request body is captured.
+- The key and its `key_changes` are guarded by one `sync.RWMutex`, so a rotation never races a signer or a pull, and no pull serves the new key without its statement. No counter moves. The request body is captured and retrievable via `GET /test/last-request/rotate_signing_key`.
 
 **Content-Type:** `application/json`
 
-**Error:** Returns `500` if generating the key pair fails. Returns `405` if the HTTP method is not `POST`.
+**Error:** Returns `400` with `{"error": "invalid request body"}` if the body is not valid JSON, contains an unknown member, or holds a `statement` that is not a boolean. Returns `500` if generating the key pair or signing the statement fails. Returns `405` if the HTTP method is not `POST`.
+
+### `POST /test/configure-pull-signature`
+
+Sets how the mock answers every later state pull, so a suite can show that
+plexd refuses a pull whose signature it cannot verify and applies nothing from
+it. The [Docker e2e run](docker-e2e-test.md#phase-8-cont-signed-pull) sets
+each mode in turn.
+
+**Request body:** strict-decoded: an unknown member is a `400`.
+
+```json
+{ "mode": "omit" }
+```
+
+| `mode` | The pull is answered | A node that requires the signature refuses it with |
+|--------|----------------------|----------------------------------------------------|
+| `sign` | Signed, as [the state route](#get-v1-nodes-id-state) describes. A fresh mock starts in this mode | Nothing: the pull verifies |
+| `omit` | With no `Plexsphere-Pull-Signature` header | `no Plexsphere-Pull-Signature header` |
+| `wrong-body` | Signed over the body, which goes out with one space inserted before its trailing newline: the same JSON in other bytes | `body_sha256 differs from the body received` |
+| `replay` | With the body and the header of the last pull of the same path node id answered in `sign` mode, whatever nonce came. Without such a pull the mock signs afresh | `nonce differs from the one sent` |
+| `unchained-key` | With a `signing_key` that names `did:web:plexsphere.com#key-e2e-unchained` with `key_changes` `[]`, signed with that key. No statement leads to it, and the mock generates a fresh key pair for it each time the mode is set | `no key change path from <the key the node holds> to did:web:plexsphere.com#key-e2e-unchained` |
+
+**Response:** `204 No Content`
+
+**Behavior:**
+
+- The mode holds for every node and every pull until the next call. The registration, every signed envelope (injected events and hook versions) and session tokens keep the mock's current key in every mode.
+- `signed_pull_count` grows with each pull answered in `sign`, `wrong-body`, `replay` or `unchained-key` mode, and not with one answered in `omit` mode. See [Call Counters](#call-counters).
+- The mode, the stored pulls `replay` sends and the unchained key are guarded by a `sync.Mutex`. A restarted mock starts in `sign` mode, with nothing to replay.
+- The request body is captured and retrievable via `GET /test/last-request/configure_pull_signature`.
+
+**Error:** Returns `400` with `{"error": "invalid request body"}` if the body is empty, is not valid JSON, or contains an unknown member, and `400` with `{"error": "unknown mode \"<mode>\""}` for a `mode` outside the five above, a missing one included. Returns `500` if generating the unchained key fails. Returns `405` if the HTTP method is not `POST`.
 
 ### `POST /test/readdress`
 
@@ -2569,6 +2646,8 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `local_logs_count` | `POST /local/logs` (TLS) |
 | `local_audit_count` | `POST /local/audit` (TLS) |
 | `unauthorized_count` | any authenticated route refused by the bearer-envelope gate |
+| `signed_pull_count` | `GET /v1/nodes/{id}/state` (answers with a `Plexsphere-Pull-Signature` header only: every mode of `POST /test/configure-pull-signature` but `omit`) |
+| `nonced_pull_count` | `GET /v1/nodes/{id}/state` (calls with a valid `Plexsphere-Pull-Nonce` only, which a suite's own reads never send) |
 
 Query current values via `GET /test/assertions`.
 
@@ -2585,6 +2664,7 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `BridgeSnapshot` — `internal/api.BridgeSnapshot`
 - `NodeStateBlock` / `StateEntry` — `internal/api.NodeStateBlock` / `internal/api.StateEntry`
 - `NodeStateSigningKey` — `internal/api.NodeStateSigningKey`
+- `SigningKeyChangePayload` / `NodeStatePullPayload` — `internal/api.SigningKeyChangePayload` / `internal/api.NodeStatePullPayload`
 - `NodeStateHook` — `internal/api.NodeStateHook`
 - `NodeHookVersion` / `HookVersionPayload` — `internal/api.NodeHookVersion` / `internal/api.HookVersionPayload`
 - `Envelope` — `internal/api.Envelope`

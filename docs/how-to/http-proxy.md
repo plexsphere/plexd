@@ -36,9 +36,22 @@ configuration reference.
    error, and the proxy can read and change every request, the node's
    credential included. Exempt the hosts above from inspection, whether plexd
    reports an error or not, and do not add the CA of an inspecting proxy to
-   `api.tls_ca_file`.
+   `api.tls_ca_file`. A node with control plane key pins refuses such a proxy
+   even when its CA is trusted, because no pin names the keys of the chain the
+   proxy presents.
 
 A proxy that asks for credentials has to accept Basic authentication.
+
+`tls_insecure_skip_verify: true` cannot be used with a proxy: plexd stops at
+start with `api: config: tls_insecure_skip_verify cannot be used with
+proxy_url`, because a proxy in front of a node that verifies nothing could
+read and change every request. For a control plane behind a private CA, name
+that CA in `api.tls_ca_file`.
+
+Control plane key pins (`api.pinned_keys` or `PLEXD_API_PINNED_KEYS`) work
+through the proxy: plexd checks them on the control plane's TLS session inside
+the tunnel, as on a direct connection. See
+[Control plane key pins](../reference/core/configuration.md#control-plane-key-pins).
 
 ## Set the proxy
 
@@ -148,8 +161,8 @@ api:
 
 `proxy_ca_file` is for the proxy only, and `tls_ca_file` is for the control
 plane only. If the same private CA signed both certificates, set both keys to
-the same file. `tls_insecure_skip_verify` does not turn off the verification of
-the proxy.
+the same file. The control plane key pins do not apply to the proxy's
+certificate either.
 
 ## Restart and verify
 
