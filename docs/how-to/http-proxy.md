@@ -218,7 +218,11 @@ the upload URLs the control plane hands out. These connections do not use them:
   [Network Requirements](../guide/security.md#network-requirements).
 
 With a proxy set, plexd never connects to the control plane directly, not even
-when the proxy is down. No setting exempts a host from the proxy.
+when the proxy is down. No setting exempts a host from the proxy. A node that
+also knows [uplink Nodes](../reference/networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes),
+from `api.uplinks` or from the pull, moves to them when the proxy fails, and
+returns to the proxy within about a minute after it works again: the proxy is
+the node's first path, and the uplink Nodes rank after it.
 
 ## Reference
 

@@ -80,10 +80,11 @@ Control plane HTTP client configuration.
 | `base_url` | string | — (required) | Control plane API base URL, e.g. `https://api.plexsphere.com`. Required in the merged configuration — the value may come from the file, `--api`, or `PLEXD_API`. |
 | `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. |
 | `tls_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. Only its certificates are used; other blocks are skipped. A relative path resolves against the working directory. `PLEXD_API_TLS_CA_FILE` overrides it. Mutually exclusive with `tls_insecure_skip_verify`. See [CA bundle](#ca-bundle). |
-| `proxy_url` | string | — | HTTP proxy that every connection to the control plane goes through, as a CONNECT tunnel: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
+| `proxy_url` | string | — | HTTP proxy that plexd reaches the control plane through, as a CONNECT tunnel, before any uplink Node: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
 | `proxy_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots, and not for the control plane. `PLEXD_API_PROXY_CA_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `proxy_password_file` | string | — | Path to a file whose content, without trailing line ends, replaces the password in `proxy_url`. The URL must name a user. `PLEXD_API_PROXY_PASSWORD_FILE` overrides it. See [HTTP proxy](#http-proxy). |
-| `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection, to the proxy when `proxy_url` is set |
+| `uplinks` | list | `[]` | At most 16 uplink Nodes plexd may reach the control plane through when the direct connection or the proxy fails, ranked with the ones the state pull lists. Each names a `node_id`, `addresses`, a `port`, a `priority`, the `fingerprint` of the listener's key and an optional `access_key`. It needs an `https` `base_url`. See [Uplink Nodes](#uplink-nodes). |
+| `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection: to the control plane, to the proxy when `proxy_url` is set, and to each address of an uplink Node |
 | `request_timeout` | duration | `30s` | Maximum time for a complete HTTP request/response cycle. On the SSE event stream it bounds only the setup: the wait for the response headers, and the problem body of a non-2xx answer. It does not cut an open stream. |
 | `sse_idle_timeout` | duration | `90s` | Maximum idle time on the SSE stream before reconnecting. It is the only bound on an open stream: any byte resets it, the control plane's keep-alive comments included. Must not be negative. |
 | `sse_reprobe_interval` | duration | `10m` | How often pull-only delivery re-probes the SSE endpoint after the control plane descoped it. Must be at least `1s` when set. |
@@ -129,7 +130,7 @@ plexd up: metrics.local_endpoint: tls_ca_file: read CA file: open /etc/plexd/met
 
 ### HTTP proxy
 
-`api.proxy_url` names an HTTP proxy. plexd then opens every connection of its control-plane client as a CONNECT tunnel through that proxy: registration, the heartbeat, the state pull, every report, the event stream, the WebSocket of each terminal session, and the upload of a large execution output, whose URL can name another host. The control plane's TLS session runs inside the tunnel and is verified as on a direct connection, so the proxy forwards ciphertext. [Reaching the Control Plane through an HTTP Proxy](../../how-to/http-proxy.md) shows the setup step by step.
+`api.proxy_url` names an HTTP proxy. plexd then opens the connections of its control-plane client as CONNECT tunnels through that proxy while it is the path in use: registration, the heartbeat, the state pull, every report, the event stream, the WebSocket of each terminal session, and the upload of a large execution output, whose URL can name another host. When the proxy fails and uplink Nodes are configured or pulled, plexd moves to them (see [Uplink Nodes](#uplink-nodes)). The control plane's TLS session runs inside the tunnel and is verified as on a direct connection, so the proxy forwards ciphertext. [Reaching the Control Plane through an HTTP Proxy](../../how-to/http-proxy.md) shows the setup step by step.
 
 ```yaml
 api:
@@ -139,14 +140,14 @@ api:
   proxy_ca_file: /etc/plexd/proxy-ca.pem
 ```
 
-- **Only this setting selects a proxy.** plexd does not read `HTTPS_PROXY` and `NO_PROXY` for the control plane, so an upgrade changes the path of no node. When `HTTPS_PROXY` or `https_proxy` is set and no proxy is configured, `plexd up` and `plexd join` log one Info line that starts with `HTTPS_PROXY is set but the control plane client does not read it`. Its key `variable` holds the name of the variable, and the line never holds its value. With a proxy set, plexd never falls back to a direct connection, and no destination bypasses the proxy.
+- **Only this setting selects a proxy.** plexd does not read `HTTPS_PROXY` and `NO_PROXY` for the control plane, so an upgrade changes the path of no node. When `HTTPS_PROXY` or `https_proxy` is set and no proxy is configured, `plexd up` and `plexd join` log one Info line that starts with `HTTPS_PROXY is set but the control plane client does not read it`. Its key `variable` holds the name of the variable, and the line never holds its value. With a proxy set, plexd never falls back to a direct connection, and while the proxy is the path in use no destination bypasses it.
 - **The proxy is an `http` or `https` URL.** Without a port, `http` uses 80 and `https` uses 443. With `http`, plexd sends the CONNECT and the proxy's credentials unencrypted. SOCKS is not supported.
 - **The credentials are sent as Basic authentication.** They are the URL's userinfo, where reserved characters have to be percent-encoded. A user name without a password is sent with an empty one. The content of `proxy_password_file` replaces the URL's password and is used as it is, without trailing line ends and without percent-decoding. No other scheme, such as Digest, NTLM or Negotiate, is supported.
 - **The proxy and the control plane are trusted separately.** The certificate of an `https` proxy is always verified, against the system roots plus `proxy_ca_file`. `tls_ca_file` and `tls_insecure_skip_verify` govern the control plane's certificate only, and a certificate in `proxy_ca_file` never vouches for the control plane. When one private CA signed both certificates, both keys can name the same file.
 - **plexd reads both files at startup and not again while it runs.** A changed file takes effect at the next restart. Under the shipped systemd unit, the places that are unreadable for a [CA bundle](#ca-bundle) are unreadable for these files too.
 - **A failing proxy is a transient error.** plexd retries a proxy that cannot be reached, and one that refuses the CONNECT with any status, under the same backoff as any network error. Registration stops retrying after `registration.max_retry_duration`. A refused CONNECT reads `api: proxy <proxy> refused CONNECT to <host:port>: <status>`, for example with `407 Proxy Authentication Required`. An unreachable proxy and a TLS handshake that the proxy fails read `proxyconnect tcp: …`. A proxy that accepts the connection and does not answer usually ends in a request timeout, which does not name the proxy. See [Agent fails to register](../../guide/troubleshooting.md#agent-fails-to-register).
 
-`connect_timeout` bounds the TCP connection to the proxy, and `request_timeout` the TLS handshake with an `https` proxy. A request, and the setup of the event stream, waits no longer than `request_timeout` in all, the tunnel included.
+`connect_timeout` bounds the TCP connection to the proxy, and `request_timeout` every step after it: the TLS handshake with an `https` proxy, the CONNECT, and the control plane's TLS handshake. A request, and the setup of the event stream, waits no longer than `request_timeout` in all, the tunnel included.
 
 Validation checks the merged configuration, opens no file, and returns the first error in this order. No error repeats `proxy_url`, which can hold a password; the scheme is the only part an error names:
 
@@ -181,6 +182,63 @@ The `config.dump` action prints `proxy_url` with its password as `xxxxx`. Its ru
 A plexd release from before these keys ignores them and connects directly. After a rollback, a node whose only way out is the proxy no longer reaches the control plane.
 
 Source: `internal/api/config.go`, `internal/api/proxy.go`, `internal/api/rootcas.go`
+
+### Uplink Nodes
+
+`api.uplinks` lists uplink Nodes plexd may reach the control plane through: nodes of the same Area that serve the [uplink role](../networking/uplink-node.md), a TLS CONNECT listener in front of the control plane. plexd ranks them after the direct connection, or the proxy when `proxy_url` is set, together with the uplink Nodes the state pull lists, moves to the first that works when its path fails, and returns to a better path within about a minute after it comes back. The local entries matter when the pull's list is not known yet: at the first registration of a node at a site without egress, or with a stored list that no longer works. [Reaching the Control Plane Through Uplink Nodes](../networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes) describes the ranking and the failover.
+
+```yaml
+api:
+  base_url: https://api.example.com
+  uplinks:
+    - node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1
+      addresses: [192.0.2.10, uplink-a.site.example]
+      port: 8443
+      priority: 100
+      fingerprint: "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio="
+      access_key:
+        name: site-a
+        secret_file: /etc/plexd/uplink-site-a.key
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `node_id` | string | — (required) | The uplink Node's id, a UUID in either letter case; plexd lowercases it. Used once in the list. An entry for the node's own id is never dialed. |
+| `addresses` | list | — (required) | 1 to 8 addresses of the uplink Node, dialed in order: IP literals without a zone, or host names of letters, digits, `-` and `.`. |
+| `port` | int | — (required) | The listener's TCP port, 1 to 65535. |
+| `priority` | int | `100` | 0 to 65535. A lower priority ranks first; at an equal priority the pull's entries rank before the local ones, then the lower `node_id`. |
+| `fingerprint` | string | — (required) | The SHA-256 of the listener key's SubjectPublicKeyInfo in padded standard base64, 44 characters, as the uplink Node reports it and the pull carries it. plexd sends nothing to a listener whose key does not match. |
+| `access_key` | object | — | The key the listener asks for: a `name` (the user-id plexd sends, not empty, no `:`) and a `secret_file` that holds the secret, 32 to 256 bytes of 0x21 to 0x7E; trailing line ends are stripped. No secret is written inline. Omit it for a listener that asks for no key. |
+
+Validation checks the merged configuration, opens no file, and returns the first error in this order; `<i>` and `<j>` are the positions in the list:
+
+| Condition | Error |
+|-----------|-------|
+| More than 16 entries | `api: config: uplinks holds <n> entries, at most 16` |
+| `base_url` is not `https` | `api: config: uplinks need an https base_url` |
+| `node_id` is not a UUID | `api: config: uplinks[<i>]: node_id "<id>" is not a UUID` |
+| `node_id` repeats an earlier one, in either letter case | `api: config: uplinks[<i>]: node_id "<id>" is already the node_id of uplinks[<j>]` |
+| No address, or more than 8 | `api: config: uplinks[<i>]: addresses holds <n> entries, want 1 to 8` |
+| An address that is neither an IP literal nor a host name | `api: config: uplinks[<i>]: addresses[<j>]: "<address>" is not an IP literal or a host name` |
+| `port` outside 1 to 65535 | `api: config: uplinks[<i>]: port <port> is not 1 to 65535` |
+| `priority` outside 0 to 65535 | `api: config: uplinks[<i>]: priority <priority> is not 0 to 65535` |
+| `fingerprint` is not 44 characters that decode to 32 bytes | `api: config: uplinks[<i>]: fingerprint: not 44 characters of padded standard base64 of 32 bytes` |
+| `access_key` without a `name` | `api: config: uplinks[<i>]: access_key: name is required` |
+| `access_key.name` holds a `:` | `api: config: uplinks[<i>]: access_key: name "<name>" holds a ':'` |
+| `access_key` without a `secret_file` | `api: config: uplinks[<i>]: access_key: secret_file is required` |
+
+Uplink Nodes need an `https` `base_url` for the reason a proxy does: the uplink Node would otherwise read every request, the node's bearer token included. The error reads `plexd join: api: config: uplinks need an https base_url` at `plexd join`, which validates before it builds its client.
+
+`plexd up` and `plexd join` read each secret file once, when they build the client, and stop before they register when one cannot be used. The error names the file and never its content:
+
+```text
+plexd up: create client: api: config: uplinks[0]: access_key: secret_file: open /etc/plexd/uplink-site-a.key: no such file or directory
+plexd join: create client: api: config: uplinks[0]: access_key: secret_file: /etc/plexd/uplink-site-a.key holds no secret of 32 to 256 bytes of 0x21 to 0x7E
+```
+
+The key has no flag and no environment variable. A plexd release from before it ignores the key and never dials an uplink Node.
+
+Source: `internal/api/config.go`, `internal/api/paths.go`, `internal/api/uplinkdial.go`
 
 ---
 
@@ -732,7 +790,7 @@ Source: `internal/meshdns/config.go`
 
 ## uplink
 
-Consent to serve the uplink role the state pull assigns, and the local bounds of that role. See [Uplink Node](../networking/uplink-node.md).
+Consent to serve the uplink role the state pull assigns, and the local bounds of that role. See [Uplink Node](../networking/uplink-node.md). Reaching the control plane through another node's uplink role is configured under [`api.uplinks`](#uplink-nodes).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -762,6 +820,15 @@ api:
   # proxy_url: ""            # http or https proxy for the control plane; empty = direct connection
   # proxy_ca_file: ""        # PEM bundle for an https proxy, added to the system roots
   # proxy_password_file: ""  # file whose content replaces the password in proxy_url
+  # uplinks:                 # uplink Nodes to reach the control plane through; needs https
+  #   - node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1
+  #     addresses: [192.0.2.10]  # 1 to 8, dialed in order
+  #     port: 8443
+  #     priority: 100            # 0 to 65535, lower first (default: 100)
+  #     fingerprint: "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio="  # SHA-256 of the listener key's SPKI
+  #     access_key:              # optional
+  #       name: site-a
+  #       secret_file: /etc/plexd/uplink-site-a.key
   connect_timeout: 10s
   request_timeout: 30s
   sse_idle_timeout: 90s

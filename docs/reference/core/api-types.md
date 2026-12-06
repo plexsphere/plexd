@@ -193,9 +193,9 @@ control plane on. It never carries an address. `ControlPlane.Path()` returns it
 
 | Constant | Value | Description |
 |---|---|---|
-| `ControlPlanePathDirect` | `"direct"` | The client was built without a `ProxyURL` and connects to the control plane directly |
-| `ControlPlanePathProxy` | `"proxy"` | The client was built with a `ProxyURL`, so every connection goes through the proxy |
-| `ControlPlanePathUplink` | `"uplink"` | The contract's kind for a path through an uplink, with `UplinkNodeID`. plexd does not send it yet; [#263](https://github.com/plexsphere/plexd/issues/263) adds it |
+| `ControlPlanePathDirect` | `"direct"` | Route 0 of a client built without a `ProxyURL`: the client connects to the control plane directly |
+| `ControlPlanePathProxy` | `"proxy"` | Route 0 of a client built with a `ProxyURL`: the client connects through the proxy |
+| `ControlPlanePathUplink` | `"uplink"` | A route through an uplink Node, named by `UplinkNodeID`; see [Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane) |
 
 **HeartbeatResponse**
 
@@ -934,14 +934,14 @@ with a Warn.
 The `uplink` block of the state pull, as the "Uplink Nodes" section of
 plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in
 plexsphere/plexsphere) describes it. A nil block keeps the role the node holds.
-The differ does not compare it, and the [stored state](reconciliation.md#stored-state)
-does not keep it: a restarted node serves nothing until its first pull. See
-[Uplink Node](../networking/uplink-node.md).
+The differ does not compare it. The [stored state](reconciliation.md#stored-state)
+keeps its `uplinks` list and not `serve`: a restarted node serves nothing until
+its first pull. See [Uplink Node](../networking/uplink-node.md).
 
 | Field     | Type                     | JSON Tag    | Description                                         |
 |-----------|--------------------------|-------------|-----------------------------------------------------|
 | `Serve`   | `*NodeStateUplinkServe`  | `"serve"`   | The uplink role the node is assigned. `nil`, the wire's `null`, means none: plexd stops its listener and reports `stopped` |
-| `Uplinks` | `[]NodeStateUplinkEntry` | `"uplinks"` | The serving uplink Nodes of the node's Area, in the order a node tries them. plexd decodes the list and does not use it yet |
+| `Uplinks` | `[]NodeStateUplinkEntry` | `"uplinks"` | The serving uplink Nodes of the node's Area, which plexd ranks after its direct connection or proxy and reaches the control plane through. `nil`, an absent or `null` list, keeps the list plexd holds. plexd stores the list with its keys' envelopes; see [Uplink Paths](#uplink-paths) |
 
 **NodeStateUplinkServe**
 
@@ -972,17 +972,21 @@ and is logged at Warn.
 
 **NodeStateUplinkEntry**
 
-One serving uplink Node of the node's Area, for the client side, which plexd
-does not implement yet.
+One serving uplink Node of the node's Area, which the node may reach the
+control plane through. `uplink.ValidateUplinks` checks the list: at most 16
+entries, each `node_id` a lowercase UUID used once, 1 to 8 addresses, a port of
+1 to 65535, a priority of 0 to 65535, a fingerprint of 44 characters, and an
+`access_key` that is `nil` or names a lowercase UUID and a name without a `:`.
+A list it refuses changes nothing and is logged at Warn.
 
 | Field         | Type                  | JSON Tag        | Description                                         |
 |---------------|-----------------------|-----------------|-----------------------------------------------------|
 | `NodeID`      | `string`              | `"node_id"`     | The uplink Node's id |
 | `Addresses`   | `[]string`            | `"addresses"`   | The addresses to dial, in order |
 | `Port`        | `int`                 | `"port"`        | The listener's TCP port |
-| `Priority`    | `int`                 | `"priority"`    | Lower first |
+| `Priority`    | `int`                 | `"priority"`    | 0 to 65535, lower first; at an equal priority before a local entry |
 | `Fingerprint` | `string`              | `"fingerprint"` | The SHA-256 of the listener key's public key, padded standard base64 |
-| `AccessKey`   | `*UplinkAccessKeyRef` | `"access_key"`  | The key to present, `nil` when the role holds none |
+| `AccessKey`   | `*UplinkAccessKeyRef` | `"access_key"`  | The key to present, `nil` when the role holds none. Its secret is fetched with `FetchUplinkAccessKey` under the entry's `NodeID`, and the entry is used once the key is held |
 
 ### Supporting types
 
@@ -1728,6 +1732,69 @@ additional authenticated data.
 |----------------------------------|-------|------------------------------------------------|
 | `MinUplinkAccessKeyEnvelopeSize` | `60`  | 12-byte nonce, 32-byte secret, 16-byte GCM tag  |
 | `MaxUplinkAccessKeyEnvelopeSize` | `284` | 12-byte nonce, 256-byte secret, 16-byte GCM tag |
+
+## Uplink Paths
+
+These types carry the uplink Nodes a node reaches the control plane through.
+They are not on the wire; see
+[Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane).
+
+**UplinkConfig**
+
+An entry of `api.uplinks` (`Config.Uplinks`), with YAML tags. See
+[Uplink Nodes](configuration.md#uplink-nodes) for the bounds and the errors.
+
+| Field         | Type                     | YAML Tag        | Description                                         |
+|---------------|--------------------------|-----------------|-----------------------------------------------------|
+| `NodeID`      | `string`                 | `node_id`       | The uplink Node's id, a UUID in either letter case |
+| `Addresses`   | `[]string`               | `addresses`     | 1 to `MaxUplinkAddresses` (8) IP literals or host names, dialed in order |
+| `Port`        | `int`                    | `port`          | The listener's TCP port |
+| `Priority`    | `*int`                   | `priority`      | 0 to 65535; `nil` means `DefaultUplinkPriority` (100) |
+| `Fingerprint` | `string`                 | `fingerprint`   | The SHA-256 of the listener key's SubjectPublicKeyInfo, padded standard base64, 44 characters |
+| `AccessKey`   | `*UplinkAccessKeyConfig` | `access_key`    | `Name` and `SecretFile` of the key to present, `nil` for none |
+
+`MaxUplinks` (16) bounds the list. `ParseUplinkFingerprint` decodes a
+fingerprint, `ValidUplinkAddress` checks an address,
+`ValidUplinkAccessKeySecret` checks a secret, 32 to 256 bytes of 0x21 to 0x7E,
+and `ReadUplinkAccessKeySecretFile` reads one from a file without its trailing
+line ends. The serving side's `uplink.access_keys` uses the last two as well.
+
+**UplinkRoute**
+
+An uplink Node as the client ranks it, from `api.uplinks` or from the pull's
+list, which `plexd up` passes to `SetUplinks`.
+
+| Field         | Type       | Description                                         |
+|---------------|------------|-----------------------------------------------------|
+| `NodeID`      | `string`   | The uplink Node's lowercase id |
+| `Addresses`   | `[]string` | 1 to 8 addresses, tried in order |
+| `Port`        | `int`      | The listener's TCP port |
+| `Priority`    | `int`      | Lower first |
+| `Fingerprint` | `[32]byte` | The pinned SHA-256 of the listener key's SubjectPublicKeyInfo |
+| `KeyName`     | `string`   | The access key's name; empty sends no `Proxy-Authorization` |
+| `KeySecret`   | `string`   | The access key's secret; never logged |
+| `Local`       | `bool`     | From `api.uplinks` rather than the pull |
+| `Retained`    | `bool`     | Kept while it is the active route although the pull no longer lists it usable; ranked only while active |
+
+**UplinkError**
+
+The failure of one dial to an uplink listener, with `NodeID`, `Address` (the
+`host:port` dialed), `Target` (the CONNECT's `host:port`), `StatusCode` (set
+when the listener refused the CONNECT) and `Err` (the cause of any other
+failure, `ErrUplinkPinMismatch` for a key that does not match the pin). See
+[Error Types](control-plane-client.md#error-types).
+
+**uplink.SealedAccessKey**
+
+An access key as the [stored state](reconciliation.md#stored-state) keeps it,
+with JSON tags.
+
+| Field          | Type     | JSON Tag         | Description                                         |
+|----------------|----------|------------------|-----------------------------------------------------|
+| `UplinkNodeID` | `string` | `"uplink_node_id"` | The uplink Node the key is for |
+| `KeyID`        | `string` | `"key_id"`       | The key's id |
+| `Name`         | `string` | `"name"`         | The key's name |
+| `Envelope`     | `[]byte` | `"envelope"`     | The `UplinkAccessKeyEnvelope.Data` as the fetch served it, still sealed under the NSK; base64 in JSON |
 
 ## Ingress Status
 

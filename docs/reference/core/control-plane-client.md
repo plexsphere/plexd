@@ -17,11 +17,12 @@ The `internal/api` package provides the Go client for communicating with the Ple
 | `BaseURL`               | `string`        | —       | Control plane API base URL (required)          |
 | `TLSInsecureSkipVerify` | `bool`          | `false` | Disable TLS certificate verification. For a private CA, set `TLSCAFile` instead |
 | `TLSCAFile`             | `string`        | —       | PEM file whose certificates the client trusts in addition to the system roots (YAML `tls_ca_file`). Mutually exclusive with `TLSInsecureSkipVerify`; see [CA bundle](configuration.md#ca-bundle) |
-| `ProxyURL`              | `string`        | —       | HTTP proxy every connection goes through, as a CONNECT tunnel (YAML `proxy_url`). Empty means a direct connection; see [HTTP Proxy](#http-proxy) |
+| `ProxyURL`              | `string`        | —       | HTTP proxy that route 0 goes through, as a CONNECT tunnel (YAML `proxy_url`). Empty means a direct connection; see [HTTP Proxy](#http-proxy) |
 | `ProxyCAFile`           | `string`        | —       | PEM file whose certificates the client trusts for an `https` proxy in addition to the system roots, and not for the control plane (YAML `proxy_ca_file`) |
 | `ProxyPasswordFile`     | `string`        | —       | File whose content replaces the password in `ProxyURL` (YAML `proxy_password_file`) |
-| `ConnectTimeout`        | `time.Duration` | `10s`   | TCP connection timeout. Bounds the ordinary dial and the [dial fallback](#dial-fallback) each |
-| `RequestTimeout`        | `time.Duration` | `30s`   | Full HTTP request/response timeout; bounds only the setup of the SSE stream, and also the TLS handshake with an `https` proxy |
+| `Uplinks`               | `[]UplinkConfig` | —      | Uplink Nodes the client may reach the control plane through, ranked after route 0 (YAML `uplinks`), at most 16. They need an `https` `BaseURL`; see [Paths to the Control Plane](#paths-to-the-control-plane) and [Uplink Nodes](configuration.md#uplink-nodes) |
+| `ConnectTimeout`        | `time.Duration` | `10s`   | TCP connection timeout. Bounds the ordinary dial, the [dial fallback](#dial-fallback) and the connect to each address of an uplink Node each |
+| `RequestTimeout`        | `time.Duration` | `30s`   | Full HTTP request/response timeout; bounds only the setup of the SSE stream. It also bounds every step of a dial after its TCP connect: the TLS handshake with an `https` proxy or an uplink listener, the CONNECT exchange, and the control plane's TLS handshake |
 | `SSEIdleTimeout`        | `time.Duration` | `90s`   | Max idle time before SSE reconnect; the only bound on an open stream. Must not be negative |
 | `SSEReprobeInterval`    | `time.Duration` | `10m`   | How often pull-only delivery re-probes a descoped SSE endpoint |
 
@@ -37,7 +38,7 @@ if err := cfg.Validate(); err != nil {
 }
 ```
 
-`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does. After that it checks the proxy settings and returns the first of the nine errors that [HTTP proxy](configuration.md#http-proxy) lists, such as `api: config: proxy_url needs an https base_url`. It opens neither proxy file, and no error repeats `ProxyURL`, which can hold a password. An error of `url.Parse` would, so `Validate` drops that error instead of wrapping it.
+`Validate` refuses `TLSCAFile` together with `TLSInsecureSkipVerify` with `api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive`. It does not open the file; the constructor does. After that it checks the proxy settings and returns the first of the nine errors that [HTTP proxy](configuration.md#http-proxy) lists, such as `api: config: proxy_url needs an https base_url`. It opens neither proxy file, and no error repeats `ProxyURL`, which can hold a password. An error of `url.Parse` would, so `Validate` drops that error instead of wrapping it. Then it checks `Uplinks` and returns the first of the errors that [Uplink Nodes](configuration.md#uplink-nodes) lists, such as `api: config: uplinks need an https base_url`. It opens no secret file.
 
 ## ControlPlane
 
@@ -51,7 +52,9 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 
 - Applies config defaults and validates
 - Loads the CA bundle with `LoadRootCAs(cfg.TLSCAFile, logger)`, which returns the host's system roots plus the certificates in the file. An empty `TLSCAFile` returns a nil pool, which `crypto/tls` reads as the system roots alone. A file that cannot be read or holds no certificate fails the constructor with `api: config: tls_ca_file: read CA file: …` or `api: config: tls_ca_file: no certificate found in CA file <path>`. With a file set it logs `control plane CA bundle loaded` at Info with `path`. A host whose system pool cannot be loaded gets the Warn `system certificate pool unavailable, trusting only the CA file` with `path` and `error`, and the client trusts the file alone. See [CA bundle](configuration.md#ca-bundle)
-- Installs the [dial fallback](#dial-fallback) as the transport's dialer
+- Installs the [dial fallback](#dial-fallback) as the dialer of route 0
+- Builds the uplink routes of `Uplinks`: each `node_id` lowercased, a missing `priority` read as `100`, the fingerprint decoded, and the secret read from `access_key.secret_file` without its trailing line ends. A file that cannot be read fails the constructor with `api: config: uplinks[<i>]: access_key: secret_file: …`, wrapping the error of `os.ReadFile`, and one that holds no valid secret with `api: config: uplinks[<i>]: access_key: secret_file: <path> holds no secret of 32 to 256 bytes of 0x21 to 0x7E`. The error never quotes the file's content
+- For an `https` `BaseURL`, sets the transport's `DialTLSContext` to the client's own dial, which takes the [ranked paths](#paths-to-the-control-plane) and runs the control plane's TLS handshake itself. An `http` `BaseURL`, which `Validate` admits only without a proxy and without uplinks, keeps the dial of `net/http`
 - Configures TLS (TLS 1.2 at least, `InsecureSkipVerify`, and the loaded pool as `RootCAs`), connect timeout, request timeout (`ConnectSSE` and `OpenSessionConnection` send through a copy without the request timeout, see [SSE Stream](#sse-stream))
 - With `ProxyURL` set, sets up the [HTTP proxy](#http-proxy). A password file that cannot be read or is empty fails the constructor with `api: config: proxy_password_file: read password file: …` or `api: config: proxy_password_file: <path> is empty`, and a proxy CA file that cannot be loaded fails it with `api: config: proxy_ca_file: …`. It logs `control plane reached through an HTTP proxy` at Info with `proxy`, the URL with its password as `xxxxx`, and with `proxy_ca_file` when one is set
 - Sets `User-Agent: plexd/{version}` on all requests
@@ -60,26 +63,47 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 
 ### HTTP Proxy
 
-With `ProxyURL` set, the constructor makes `proxy` the subject of the dial fallback and calls `useProxy`, which sets the other settings below on the shared transport. Every request of the client uses this transport, the SSE stream, the session WebSocket and the upload of execution output included, so all of them go through the proxy. Without `ProxyURL` the transport's `Proxy`, `DialTLSContext` and `OnProxyConnectResponse` stay `nil`, and the client reads no proxy variable of the environment.
+With `ProxyURL` set, route 0 goes through the proxy. The constructor makes `proxy` the subject of the dial fallback and calls `useProxy`, which returns the route. The client dials it itself, in the transport's `DialTLSContext`, so every request on route 0 goes through the proxy, the SSE stream, the session WebSocket and the upload of execution output included. The transport's `Proxy` and `OnProxyConnectResponse` stay `nil` with or without a proxy, and the client reads no proxy variable of the environment.
 
-| Setting | Effect |
-|---------|--------|
-| `Proxy` | `http.ProxyURL` of the parsed URL, with the password from `ProxyPasswordFile` when one is set. `Validate` admits only an `https` `BaseURL`, so `net/http` sends a CONNECT, with the userinfo as `Proxy-Authorization: Basic`, and runs the control plane's TLS session inside the tunnel under `TLSClientConfig`, which the proxy does not change |
-| `DialTLSContext` | Only for an `https` proxy. It dials the proxy through the [dial fallback](#dial-fallback) and runs the TLS handshake under a configuration of its own: TLS 1.2 at least, the host of the address `net/http` dials as the server name, no ALPN, and the pool that `LoadRootCAs(cfg.ProxyCAFile, logger)` returns. That address holds the proxy's host in the ASCII form a certificate names, also for an internationalized name in `ProxyURL`. Without this function, `net/http` would verify the proxy with `TLSClientConfig`, the control plane's settings. Every request has a proxy, so this function never serves a direct connection |
-| `OnProxyConnectResponse` | Returns a [`*ProxyConnectError`](#error-types) for any answer to the CONNECT other than `200` |
+| Step | What the client does |
+|------|----------------------|
+| First hop | Dials the proxy through the [dial fallback](#dial-fallback). For an `https` proxy it then runs a TLS handshake under a configuration of its own: TLS 1.2 at least, the host of the dialed address as the server name, no ALPN, and the pool that `LoadRootCAs(cfg.ProxyCAFile, logger)` returns. That address holds the proxy's host in the ASCII form a certificate names, also for an internationalized name in `ProxyURL`. The control plane's settings never verify the proxy. A failure returns a `*net.OpError` whose `Op` is `proxyconnect` |
+| CONNECT | Sends `CONNECT` with the control plane's `host:port` and the `Host` header, and the URL's userinfo, with the password from `ProxyPasswordFile` when one is set, as `Proxy-Authorization: Basic`. Any answer other than `200` returns a [`*ProxyConnectError`](#error-types) |
+| Control plane | Runs the control plane's TLS handshake inside the tunnel under `TLSClientConfig`, with the base URL's host as the server name and no ALPN, as on a direct connection, so the proxy forwards ciphertext |
 | Subject of the dial fallback | `proxy` instead of `control plane`, because the name the client resolves is the proxy's. The proxy resolves the control plane's name |
 
-A new connection costs one CONNECT round trip more, and one more TLS handshake for an `https` proxy. The transport reuses connections as before, so the cost is not per request.
+A new connection costs one CONNECT round trip more, and one more TLS handshake for an `https` proxy. The transport reuses connections as before, so the cost is not per request. The direct connection is not ranked beside the proxy, so there is no fallback to it; the routes after the proxy are uplink Nodes (see [Paths to the Control Plane](#paths-to-the-control-plane)).
 
-`Path() ControlPlanePath` returns the path the client reaches the control plane on: `{Kind: ControlPlanePathProxy}` (`proxy`) when it was built with a `ProxyURL`, since every connection then goes through the proxy, and `{Kind: ControlPlanePathDirect}` (`direct`) otherwise. The constructor fixes it next to the subject of the dial fallback, and `Path` is safe for concurrent use. It never names the proxy: no URL, host or credentials. `plexd up` reads it for every heartbeat and sends it as the `control_plane_path` member (see [Request Payload](heartbeat-service.md#request-payload)). [#263](https://github.com/plexsphere/plexd/issues/263) adds `uplink` by changing what `Path` returns.
+`Path() ControlPlanePath` returns the path of the active route: `{Kind: ControlPlanePathDirect}` (`direct`) or `{Kind: ControlPlanePathProxy}` (`proxy`) for route 0, and `{Kind: ControlPlanePathUplink, UplinkNodeID: <id>}` (`uplink`) for an uplink Node. Before the first dial it is route 0's. It is one atomic load, safe for concurrent use, and never names the proxy or an address: no URL, host or credentials. `plexd up` reads it for every heartbeat and sends it as the `control_plane_path` member (see [Request Payload](heartbeat-service.md#request-payload)), so the heartbeat names the path the client moved to since the last one.
 
-`net/http` detaches a dial from the request that started it. The end of a request, at `RequestTimeout` for example, therefore ends the caller's wait and not the dial. `DialTLSContext` bounds the handshake with the proxy by `RequestTimeout` itself, because without a bound each attempt against a proxy that accepts connections and never answers would leave a goroutine and a socket behind. A non-positive `RequestTimeout` sets no bound, as for `http.Client`. `net/http` bounds the CONNECT exchange at one minute.
+`net/http` detaches a dial from the request that started it. The end of a request, at `RequestTimeout` for example, therefore ends the caller's wait and not the dial. The client bounds each dial itself: `ConnectTimeout` bounds the TCP connect, and `RequestTimeout` every step after it, the TLS handshake with an `https` proxy or an uplink listener, the CONNECT exchange and the control plane's TLS handshake, as a deadline on the connection that is cleared once the control plane's handshake is done. Without that bound, each attempt against a proxy that accepts connections and never answers would leave a goroutine and a socket behind. A non-positive `RequestTimeout` sets no bound, as for `http.Client`.
 
 `RedactProxyURL(raw string) string` returns a proxy URL for output that leaves the node, such as the `config.dump` action: the password reads `xxxxx`, an empty string stays empty, and a string that does not parse as a URL becomes `[REDACTED]`.
 
+### Paths to the Control Plane
+
+The client reaches the control plane on a ranked list of routes. Route 0 is the direct connection or, with `ProxyURL`, the proxy. The routes after it are uplink Nodes: the local ones of `Uplinks`, and the pull's, which `plexd up` hands the client with `SetUplinks(routes []UplinkRoute)` on every pull (see [Reaching the Control Plane Through Uplink Nodes](../networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes)). An uplink listener is a TLS CONNECT proxy whose key the client pins, and the control plane's TLS session runs inside its tunnel as it does inside the proxy's. All of this needs an `https` `BaseURL`.
+
+**Ranking.** Route 0 comes first. The uplink routes follow by `priority`, the lower first; at an equal priority a pull route comes before a local one, and then the lower `node_id`. A route for the node's own id, which `plexd up` sets with `SetNodeID` after registration, is never ranked: the control plane refuses a heartbeat that names the node as its own path. A retained route, one the pull no longer lists that `plexd up` keeps while it is in use, is ranked only while it is the active one. A route's identity is its kind, its `node_id` and whether it is local, so an uplink Node's pull entry and its local entry are two routes. The active route stays active across `SetUplinks` while a route of its identity is still ranked, and takes that route's addresses, port, pin and key; otherwise the top route becomes active. Every change of the active route closes the transport's idle connections, so no connection on the old route is used again.
+
+**The uplink dial.** A dial on an uplink route tries its addresses in order, at its port, each with a TCP connect bounded by `ConnectTimeout`. Over the connection it runs a TLS handshake that verifies neither a chain nor a name and checks one thing: the SHA-256 of the leaf's SubjectPublicKeyInfo must equal the pinned `fingerprint`, compared in constant time. Only after the pin matched does it send `CONNECT` with the control plane's `host:port`, with `Proxy-Authorization: Basic` of the access key's name and secret when the route holds one, and then the control plane's TLS handshake inside the tunnel, verified as on route 0. A listener whose key does not match never sees a CONNECT or a key. A failed address moves the dial to the next, and when every address fails the route's error joins each address's [`*UplinkError`](#error-types), in order.
+
+**The walk.** A dial to the control plane's own host and port takes the active route. When that fails while more than one route is ranked, the dial walks the ranking: it tries the other routes from the top and makes the first that works active, with `reason=failover`. One walk runs at a time. A dial that fails while a walk runs waits for it and then dials the route the walk found, once, and a dial whose route was replaced while it dialed dials the new active route, once. When no route works, the error joins every route's error in rank order. With one ranked route the dial returns the route's error unchanged and logs nothing, as the client did before uplink Nodes. A dial to any other host and port, such as the upload URL of an execution output, takes the active route once and never moves it: an uplink Node refuses a destination outside its list, and that refusal says nothing about the path.
+
+**The probe.** `RunPathProbe(ctx context.Context)` returns the client to a better path. Every 60 s, and at once whenever `SetUplinks` ran, it tries each route ranked above the active one in order, under the walk's lock and with the dial requests use, closes the connection, and makes the first that works active, with `reason=preferred`. While the active route is the top one it dials nothing. It returns when `ctx` ends. `plexd up` runs it until shutdown.
+
+The client logs the paths with `component=api`:
+
+| Level | Message | Keys |
+|-------|---------|------|
+| `Warn` | `control plane path failed` | `path` (`direct`, `proxy` or `uplink`), `uplink_node_id` for an uplink route, `error`. Logged once per route, and again only after a dial on the route worked in between |
+| `Info` | `control plane path changed` | `from` and `to`, each with `from_uplink_node_id` or `to_uplink_node_id` for an uplink route, `address` (the uplink address that carried the dial) when `to` is an uplink route, and `reason`, `failover` or `preferred` |
+| `Warn` | `control plane unreachable on every path` | `paths`, the number of ranked routes. Logged once per run of walks that find no route |
+| `Info` | `control plane reachable again` | `path`, and `uplink_node_id` for an uplink route. The first dial that works after that Warn |
+
 ### Dial Fallback
 
-The transport dials through `fallbackDialer`, which keeps plexd reaching the control plane while the name it dials does not resolve on the Node. That is the control plane's name, or the proxy's with an [HTTP proxy](#http-proxy). That happens when the Node's [mesh DNS catch-all](../networking/mesh-dns.md#the-catch-all-as-default-route) sends every name to resolvers that do not answer: the pull that corrects the setting still arrives, and the setting is corrected from the control plane rather than on every Node by hand.
+Route 0 dials through `fallbackDialer`, which keeps plexd reaching the control plane while the name it dials does not resolve on the Node. That is the control plane's name, or the proxy's with an [HTTP proxy](#http-proxy). That happens when the Node's [mesh DNS catch-all](../networking/mesh-dns.md#the-catch-all-as-default-route) sends every name to resolvers that do not answer: the pull that corrects the setting still arrives, and the setting is corrected from the control plane rather than on every Node by hand.
 
 | Case | What the dialer does |
 |------|----------------------|
@@ -175,10 +199,10 @@ All methods accept a `context.Context` for cancellation and return typed respons
 func (c *ControlPlane) DialTunnel(ctx context.Context, address string) (net.Conn, error)
 ```
 
-`DialTunnel` returns a byte stream to `address`, a `host:port`, on the path the client itself takes to the control plane. The [uplink listener](../networking/uplink-node.md) forwards its tunnels with it, so a tunnel never takes a path the node does not use.
+`DialTunnel` returns a byte stream to `address`, a `host:port`, on route 0, the node's first-ranked path: through the proxy when one is set and directly otherwise, never through another uplink Node, whatever path the client's own requests take. The [uplink listener](../networking/uplink-node.md) forwards its tunnels with it, so a tunnel never chains through a second uplink Node.
 
 - **Without a proxy** it dials `address` with the client's dialer, so a tunnel to the control plane's name falls back to its last address as the client's own connections do (see [Dial Fallback](#dial-fallback)).
-- **With a proxy** it dials the proxy through the same dial the transport uses, completes the TLS handshake with an `https` proxy as `DialTLSContext` does, and sends `CONNECT address` with the `Host` header and the proxy URL's credentials as `Proxy-Authorization: Basic`. The password from `ProxyPasswordFile` is the one the transport sends. A refused CONNECT returns a [`*ProxyConnectError`](#error-types), and there is no fallback to a direct connection. Errors name the proxy by `host:port` alone, never with its credentials.
+- **With a proxy** it dials the proxy through the same dial route 0 uses, completes the TLS handshake with an `https` proxy as route 0 does, and sends `CONNECT address` with the `Host` header and the proxy URL's credentials as `Proxy-Authorization: Basic`. The password from `ProxyPasswordFile` is the one route 0 sends. A refused CONNECT returns a [`*ProxyConnectError`](#error-types), and there is no fallback to a direct connection. Errors name the proxy by `host:port` alone, never with its credentials.
 
 The dial and the CONNECT exchange run under `ConnectTimeout` or the earlier deadline of `ctx`, and a canceled `ctx` ends them with `context.Canceled`. The returned connection carries no deadline. It reads the bytes the proxy sent behind its `200` first, and its `CloseWrite` half-closes the connection beneath, so a half-close passes through the tunnel.
 
@@ -193,7 +217,7 @@ func (c *ControlPlane) GetJSON(ctx context.Context, path string, result any) err
 
 ## Error Types
 
-HTTP errors the control plane answers are mapped to structured `*APIError` values supporting `errors.Is` and `errors.As`. A refusal by the [HTTP proxy](#http-proxy) is a `*ProxyConnectError` instead, described below.
+HTTP errors the control plane answers are mapped to structured `*APIError` values supporting `errors.Is` and `errors.As`. A refusal by the [HTTP proxy](#http-proxy) is a `*ProxyConnectError` instead, and a failed dial to an uplink Node an `*UplinkError`, both described below.
 
 | Sentinel           | Status | Description                          |
 |--------------------|--------|--------------------------------------|
@@ -230,7 +254,19 @@ type ProxyConnectError struct {
 }
 ```
 
-`ProxyConnectError` reports that the [HTTP proxy](#http-proxy) answered a CONNECT with a status other than `200`. `errors.As` finds it in the error of every call. It is not an `*APIError`, because the control plane never saw the request: `errors.Is(err, api.ErrForbidden)` is false for a proxy's `403`, and none of the functions below classifies it. Its text is `api: proxy <Proxy> refused CONNECT to <Target>: <StatusCode> <status text>`. The status text comes from the code, and nothing else the proxy sent is in the error. A proxy that cannot be reached and a failed TLS handshake with an `https` proxy keep the error of `net/http`, a `*net.OpError` whose `Op` is `proxyconnect`, unless the request ends first: it then fails with its timeout. A failure to send the CONNECT or to read its answer, such as `unexpected EOF`, is not wrapped in one either. A control plane certificate that fails verification inside the tunnel carries no such `*net.OpError`.
+`ProxyConnectError` reports that the [HTTP proxy](#http-proxy) answered a CONNECT with a status other than `200`. `errors.As` finds it in the error of every call. It is not an `*APIError`, because the control plane never saw the request: `errors.Is(err, api.ErrForbidden)` is false for a proxy's `403`, and none of the functions below classifies it. Its text is `api: proxy <Proxy> refused CONNECT to <Target>: <StatusCode> <status text>`. The status text comes from the code, and nothing else the proxy sent is in the error. A proxy that cannot be reached and a failed TLS handshake with an `https` proxy return a `*net.OpError` whose `Op` is `proxyconnect`, the shape `net/http` gave them, unless the request ends first: it then fails with its timeout. A failure to send the CONNECT or to read its answer reads `api: proxy <host:port>: send CONNECT: …` or `api: proxy <host:port>: read CONNECT response: …`. A control plane certificate that fails verification inside the tunnel carries no such `*net.OpError`.
+
+A failed dial to an [uplink Node](#paths-to-the-control-plane) gives one more type, one per address:
+
+```go
+type UplinkError struct {
+    NodeID, Address, Target string // the uplink Node, the host:port dialed, the CONNECT target
+    StatusCode int                  // set when the listener refused the CONNECT
+    Err        error                // the cause of any other failure
+}
+```
+
+Its text is `api: uplink Node <NodeID> at <Address> refused CONNECT to <Target>: <StatusCode> <status text>` for a refusal, such as `407 Proxy Authentication Required` for a key the listener does not take, and `api: uplink Node <NodeID> at <Address>: <Err>` otherwise. A listener whose key does not match the pin gives `Err` = `ErrUplinkPinMismatch`, whose text is `the listener's key does not match the pinned fingerprint`. No access key's name or secret reaches the error. `UplinkError` is not an `*APIError` either. When every route of a walk fails, the error joins the routes' errors, so `errors.As` finds a `*ProxyConnectError` or an `*UplinkError` in it.
 
 `IsSessionRevokedOrExpired(err error) bool` classifies the answers to `ReportSessionActivity`. It extracts the `*APIError` with `errors.As`, so a wrapped error is classified too, and reports true for a `409` carrying `session_already_revoked` or `session_expired`. Everything else is false, including a `400` `malformed_session_activity`, which is a verdict on the row rather than on the session; a `501` `access_session_not_provisioned`, which faults the callback endpoint rather than the session, and that endpoint may be provisioned mid-session; and a `404` `session_not_found`, which is not a terminal state but the `sessions` block and the session store disagreeing — two separate reads, so a lagging replica or a record written after the block was rendered produces it, and the entry standing in the block is the control plane still asking for the session. All three stay retryable, except a `400` to a tcp `session_active` row: its bytes never change, so the session warns once and does not re-send it (see [Activity Reports](../networking/secure-access-tunneling.md#activity-reports)). A true answer is the control plane's verdict that the session has reached a terminal state, and the node reads it as the drain signal: the entry leaves the `sessions` block on a following pull and the block drain, or a verified `session_revoked` event naming the session, performs the teardown. The answer itself never closes a session.
 
@@ -451,13 +487,14 @@ Manages SSE reconnection with exponential backoff and polling fallback.
 | Network / 5xx                             | `RetryTransient` — exponential backoff          |
 | `*ProxyConnectError`, any status          | `RetryTransient` — exponential backoff          |
 | `proxyconnect` (`*net.OpError`)           | `RetryTransient` — exponential backoff          |
+| `*UplinkError`, any status                | `RetryTransient` — exponential backoff          |
 | 401 Unauthorized                          | `RetryAuth` — exponential backoff               |
 | 429 Rate Limited                          | `RespectServer` — use Retry-After header        |
 | 403 / 404                                 | `PermanentFailure` — stop reconnection          |
 | 501 `signed_event_bus_not_provisioned`    | `RetryDescoped` — switch to pull-only delivery  |
 | `ErrCredentialRefused`                    | `RetryAuth` — exponential backoff               |
 
-The two proxy rows need no rule of their own: `ClassifyError` returns `RetryTransient` for every error that is not an `*APIError`, apart from `ErrCredentialRefused`. A `403` from the HTTP proxy is therefore retried and does not stop the stream or a registration, as the control plane's `403` does.
+The proxy and uplink rows need no rule of their own: `ClassifyError` returns `RetryTransient` for every error that is not an `*APIError`, apart from `ErrCredentialRefused`. A `403` from the HTTP proxy is therefore retried and does not stop the stream or a registration, as the control plane's `403` does.
 
 `ErrCredentialRefused` is classified ahead of the check for an `*APIError`, which would otherwise read it as a transient network error. It stands for the `401` the heartbeat already saw. Registration stops on `RetryAuth`, while the reconnect engine backs off on it exactly as on `RetryTransient`, polling fallback included: a `401` does not always mean the credential is gone, since a control plane whose credential store is briefly unavailable refuses every node at once. Each backoff step after a `401` logs a Warn `SSE credential refused, backing off`. While the heartbeat is parked (see [Credential Park](heartbeat-service.md#credential-park)), the gate refuses every connect and every poll before any request, so the stream sends nothing; the same line and a refused poll log at Debug then. The stream reconnects at its next attempt once the credential is accepted, at most 75s later while backing off and 60s later in the polling fallback. Only a 403 or 404 ends it.
 
