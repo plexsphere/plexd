@@ -1595,7 +1595,7 @@ func runAgent(ctx context.Context) error {
 	if edgePSKs != nil {
 		sealedEdgePSKs = edgePSKs.Sealed
 	}
-	reconciler.SetCycleObserver(stateStore.Observer(sealedEdgePSKs, reconciler.MaxAgeSeconds))
+	reconciler.SetCycleObserver(stateStore.Observer(sealedEdgePSKs, nil, reconciler.MaxAgeSeconds))
 
 	// Register the peer snapshot reconcile handler for node API queries.
 	reconciler.RegisterHandler(func(_ context.Context, desired *api.NodeStateSnapshot, _ reconcile.StateDiff) error {
