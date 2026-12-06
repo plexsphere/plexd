@@ -6823,27 +6823,31 @@ docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[restor
 rm -rf "${UL_TMP}"
 echo "=== Serving as an uplink Node PASSED ==="
 
-# --- Control plane through an HTTP proxy ---
-# The mock's two CONNECT proxies, a plain one on 8445 and a TLS one on 8446,
-# lead to its TLS listener. They ask for the credentials e2e:proxy-secret and
-# admit a tunnel to mock-api:8444 alone. The mock's leaf is valid for mock-api
-# and this network does not resolve the name, so nothing reaches
-# https://mock-api:8444 except through a proxy. The phase checks that first.
+# --- Reaching the control plane through uplink Nodes ---
+# plexd reaches the control plane through uplink Nodes, the mock's stand-ins:
+# TLS CONNECT proxies the suite starts and stops with PUT and DELETE
+# /test/uplink-standins/{name}. Each admits a tunnel to mock-api:8444 alone,
+# asks for its access key, and keeps its key, and so its fingerprint, for the
+# mock's life. The unit runs with PLEXD_API=https://mock-api:8444, a name the
+# systemd container does not resolve, so its direct path fails on the name.
+# A is stand-in a on 8447 with key site-a, B stand-in b on 8448 with key
+# site-b; the mock serves both keys to this node.
 #
-# Part one runs the unit's plexd through the TLS proxy, set in
-# /etc/plexd/environment, and then on its direct path again. Part two runs
-# plexd join through docker exec, as the custom CA phase after it does. Part
-# one comes first: a join that registers replaces the public key the mock
-# compares key rotations against, which the unit must not see.
-echo "=== Testing the control plane through an HTTP proxy ==="
-PX_BASE_URL=https://mock-api:8444
-PX_PLAIN=${MOCKAPI_CONTAINER}:8445
-PX_TLS=${MOCKAPI_CONTAINER}:8446
-PX_SECRET=proxy-secret
-PX_PASSWORD_FILE=/etc/plexd/proxy-password
-PX_ENV=/etc/plexd/environment
-PX_ENV_COPY=/etc/plexd/environment.before-proxy
-PX_INFO='msg="control plane reached through an HTTP proxy"'
+#   1. a local entry for A in /etc/plexd/config.yaml: plexd fails over from
+#      the direct path to A, and the stand-ins count tunnels through a alone
+#   2. the pull lists A (priority 100) and B (priority 200): plexd fetches
+#      both keys and stores the list with the sealed keys
+#   3. stand-in a stops: plexd fails over to B
+#   4. stand-in a comes back with its fingerprint: plexd returns to A
+#   5. without the local entry, a restart restores the stored list and its
+#      keys and reaches the control plane through A without a fetch
+#   6. the pull lists B alone: plexd keeps A while it works, and moves to B
+#      once stand-in a stops
+#   7. everything goes back, and the restarted unit takes its direct path;
+#      reset-failed clears its start counter for the next phase
+#
+# The px_* helpers below serve this phase and the proxy phase after it.
+echo "=== Testing reaching the control plane through uplink Nodes ==="
 
 # px_stats <tag> leaves the body of GET /test/proxy in PX_STATS. It refuses a
 # body without every counter, because jq reads a missing one as null, and null
@@ -6922,6 +6926,354 @@ px_journal() {
         fail "[$1] the plexd unit's MainPID went from ${PX_PID} to ${RS_PID}, want the process to keep running"
     fi
 }
+
+
+UC_A="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1"
+UC_B="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d2"
+UC_KEY_A="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c2"
+UC_KEY_B="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c3"
+UC_SECRET_A="uplink-e2e-site-a-secret-0123456789abcdef"
+UC_SECRET_B="uplink-e2e-site-b-secret-0123456789abcdef"
+UC_PORT_A=8447
+UC_PORT_B=8448
+UC_KEY_FILE_A=/etc/plexd/uplink-site-a.key
+UC_ENV=/etc/plexd/environment
+UC_ENV_COPY=/etc/plexd/environment.before-uplinks
+UC_CONFIG_FILE=/etc/plexd/config.yaml
+UC_CONFIG_COPY=/etc/plexd/config.yaml.before-uplinks
+UC_STORE=/var/lib/plexd/desired-state.json
+UC_PATH_A="{\"kind\":\"uplink\",\"uplink_node_id\":\"${UC_A}\"}"
+UC_PATH_B="{\"kind\":\"uplink\",\"uplink_node_id\":\"${UC_B}\"}"
+UC_CHANGED='msg="control plane path changed"'
+UC_MOCK_IP=$(container_ip "${MOCKAPI_CONTAINER}")
+if [ -z "${UC_MOCK_IP}" ]; then
+    fail "could not read the address of ${MOCKAPI_CONTAINER}"
+fi
+
+# uc_wait_path <tag> <timeout-s> <path-json> polls the last heartbeat's
+# control_plane_path every 2 s until it is <path-json>, compared as compact
+# JSON.
+uc_wait_path() {
+    local tag=$1 timeout=$2 want=$3 start=${SECONDS} got
+    while :; do
+        got=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>/dev/null | jq -c '.control_plane_path' 2>/dev/null || true)
+        if [ "${got}" = "${want}" ]; then
+            echo "  PASS: [${tag}] the last heartbeat's control_plane_path is ${want} $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, the last heartbeat's control_plane_path is '${got}', want ${want}"
+        fi
+        sleep 2
+    done
+}
+
+# uc_standin_put <name> <port> <key-name> <secret> starts the mock's stand-in
+# <name> on <port>, asking for that key, and leaves the fingerprint it
+# answered in UC_FINGERPRINT.
+uc_standin_put() {
+    local body response status
+    body=$(jq -cn --argjson port "$2" --arg name "$3" --arg secret "$4" '{port: $port, access_key: {name: $name, secret: $secret}}')
+    response=$(curl -s -w '\n%{http_code}' -X PUT -H "Content-Type: application/json" -d "${body}" \
+        "http://localhost:18080/test/uplink-standins/$1" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "200" ]; then
+        fail "[standin $1] PUT /test/uplink-standins/$1 answered ${status} '${response}', want 200"
+    fi
+    UC_FINGERPRINT=$(jq -er '.fingerprint' <<< "${response}" 2>/dev/null || true)
+    if [ "${#UC_FINGERPRINT}" -ne 44 ]; then
+        fail "[standin $1] PUT /test/uplink-standins/$1 answered '${response}', want a fingerprint of 44 characters"
+    fi
+}
+
+# uc_standin_delete <name> stops the mock's stand-in <name>.
+uc_standin_delete() {
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://localhost:18080/test/uplink-standins/$1" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[standin $1] DELETE /test/uplink-standins/$1 answered ${status}, want 204"
+    fi
+}
+
+# uc_key_count <tag> leaves the mock's uplink_access_key_count in UC_KEYS.
+uc_key_count() {
+    UC_KEYS=$(curl -sf "${ASSERT_URL}" 2>/dev/null | jq -er '.uplink_access_key_count' 2>/dev/null) \
+        || fail "[$1] could not read uplink_access_key_count from ${ASSERT_URL}"
+}
+
+# uc_entry <node-id> <port> <priority> <fingerprint> <key-id> <key-name>
+# prints a pull's uplinks entry for the stand-in on <port> of the mock's
+# container.
+uc_entry() {
+    jq -cn --arg id "$1" --arg ip "${UC_MOCK_IP}" --argjson port "$2" --argjson priority "$3" \
+        --arg fp "$4" --arg kid "$5" --arg kname "$6" \
+        '{node_id: $id, addresses: [$ip], port: $port, priority: $priority, fingerprint: $fp, access_key: {id: $kid, name: $kname}}'
+}
+
+# uc_wait_counters <tag> <timeout-s> <filter> reads the counters px_counters
+# reads every 2 s until the shell test <filter> holds.
+uc_wait_counters() {
+    local tag=$1 timeout=$2 filter=$3 start=${SECONDS}
+    while :; do
+        px_counters "${tag}"
+        if eval "${filter}"; then
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, heartbeat_count is ${PX_HEARTBEATS}, state_count ${PX_STATES} and events_request_count ${PX_EVENTS}, want ${filter}"
+        fi
+        sleep 2
+    done
+}
+
+# The control: nothing here resolves the control plane's name, so only an
+# uplink Node reaches it. getent exits 2 for a name it does not find.
+UC_RC=0
+UC_RESOLVED=$(docker exec "${SYSTEMD_CONTAINER}" getent hosts mock-api) || UC_RC=$?
+if [ "${UC_RC}" -ne 2 ]; then
+    fail "[control] getent hosts mock-api exited ${UC_RC} and printed '${UC_RESOLVED}' in ${SYSTEMD_CONTAINER}, want 2 for a name it does not find"
+fi
+echo "  PASS: [control] mock-api does not resolve in ${SYSTEMD_CONTAINER}"
+
+curl -sf -o /dev/null -X POST -H "Content-Type: application/json" \
+    -d "{\"keys\":[{\"uplink_node_id\":\"${UC_A}\",\"key_id\":\"${UC_KEY_A}\",\"name\":\"site-a\",\"secret\":\"${UC_SECRET_A}\"},{\"uplink_node_id\":\"${UC_B}\",\"key_id\":\"${UC_KEY_B}\",\"name\":\"site-b\",\"secret\":\"${UC_SECRET_B}\"}]}" \
+    "http://localhost:18080/test/configure-uplink-keys" || fail "POST /test/configure-uplink-keys failed"
+uc_standin_put a "${UC_PORT_A}" site-a "${UC_SECRET_A}"
+UC_FP_A=${UC_FINGERPRINT}
+uc_standin_put b "${UC_PORT_B}" site-b "${UC_SECRET_B}"
+UC_FP_B=${UC_FINGERPRINT}
+echo "  stand-in a ${UC_FP_A} on ${UC_PORT_A}, b ${UC_FP_B} on ${UC_PORT_B}, both keys configured on the mock"
+
+# 1. A local entry for A, inserted under api: after its base_url line, and
+# the environment lines that move the control plane to mock-api:8444. The
+# phase works on copies of both files.
+UC_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${UC_CONFIG}"
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_CONFIG_FILE}" "${UC_CONFIG_COPY}" || fail "[local] could not copy ${UC_CONFIG_FILE}"
+if docker exec "${SYSTEMD_CONTAINER}" test -e "${UC_ENV}"; then
+    docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_ENV}" "${UC_ENV_COPY}" || fail "[local] could not copy ${UC_ENV}"
+    UC_ENV_EXISTED=1
+else
+    UC_ENV_EXISTED=0
+fi
+UC_LOCAL_LINE="  uplinks: [{node_id: \"${UC_A}\", addresses: [${MOCKAPI_CONTAINER}], port: ${UC_PORT_A}, fingerprint: \"${UC_FP_A}\", access_key: {name: site-a, secret_file: ${UC_KEY_FILE_A}}}]"
+UC_LOCAL_CONFIG=""
+UC_IN_API=0
+UC_INSERTED=0
+while IFS= read -r UC_LINE; do
+    UC_LOCAL_CONFIG+="${UC_LINE}"$'\n'
+    case "${UC_LINE}" in
+        api:) UC_IN_API=1 ;;
+        "  base_url: "*)
+            if [ "${UC_IN_API}" -eq 1 ] && [ "${UC_INSERTED}" -eq 0 ]; then
+                UC_LOCAL_CONFIG+="${UC_LOCAL_LINE}"$'\n'
+                UC_INSERTED=1
+            fi
+            ;;
+        [!\ ]*) UC_IN_API=0 ;;
+    esac
+done <<< "${UC_CONFIG}"
+if [ "${UC_INSERTED}" -ne 1 ]; then
+    fail "[local] ${UC_CONFIG_FILE} has no base_url line under api: ${UC_CONFIG}"
+fi
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && cat > "$1"' sh "${UC_KEY_FILE_A}" <<< "${UC_SECRET_A}" \
+    || fail "[local] could not write ${UC_KEY_FILE_A}"
+printf '%s' "${UC_LOCAL_CONFIG}" | docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat > "$1"' sh "${UC_CONFIG_FILE}" \
+    || fail "[local] could not write ${UC_CONFIG_FILE}"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> "$1"' sh "${UC_ENV}" <<UCENVEOF || fail "[local] could not append to ${UC_ENV}"
+PLEXD_API=https://mock-api:8444
+PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem
+UCENVEOF
+px_restart "local"
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+PX_EVENTS_BEFORE=${PX_EVENTS}
+PX_REGISTRATIONS_BEFORE=${PX_REGISTRATIONS}
+uc_wait_counters "local" 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt "${PX_STATES_BEFORE}" ] && [ "${PX_EVENTS}" -gt "${PX_EVENTS_BEFORE}" ]'
+echo "  PASS: [local] heartbeat_count, state_count and events_request_count grew within $((SECONDS - PX_START))s of the restart"
+if [ "${PX_REGISTRATIONS}" -ne "${PX_REGISTRATIONS_BEFORE}" ]; then
+    fail "[local] registration_count went from ${PX_REGISTRATIONS_BEFORE} to ${PX_REGISTRATIONS}, want it unchanged"
+fi
+echo "  PASS: [local] registration_count stayed at ${PX_REGISTRATIONS_BEFORE}"
+uc_wait_path "local" 90 "${UC_PATH_A}"
+px_journal "local"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="control plane path failed"' "path=direct"; then
+    fail "[local] the journal since ${PX_SINCE} lacks Warn 'control plane path failed' with path=direct: ${PX_JOURNAL}"
+fi
+echo "  PASS: [local] plexd[${PX_PID}] logged that the direct path failed"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UC_CHANGED}" "to=uplink" "to_uplink_node_id=${UC_A}" "reason=failover"; then
+    fail "[local] the journal since ${PX_SINCE} lacks ${UC_CHANGED} to A with reason=failover: ${PX_JOURNAL}"
+fi
+echo "  PASS: [local] plexd[${PX_PID}] logged the failover to ${UC_A}"
+for UC_SECRET in "${UC_SECRET_A}" "${UC_SECRET_B}"; do
+    if journal_has "${PX_JOURNAL}" "${UC_SECRET}"; then
+        fail "[local] the journal since the restart holds an access key's secret"
+    fi
+done
+echo "  PASS: [local] no journal line since the restart holds either secret"
+px_stats "local"
+px_check_stats "local" "new tunnels of stand-in a, to mock-api:8444 alone, and none of stand-in b" \
+    '.uplink_standins.a.tunnels > $before.uplink_standins.a.tunnels and .uplink_standins.a.targets == ["mock-api:8444"]
+     and .uplink_standins.b == $before.uplink_standins.b'
+
+# 2. The pull lists A and B with their keys. A tunnel through either one
+# reaches the same control plane, so the keys are fetched on whichever path
+# plexd takes.
+uc_key_count "pull"
+UC_KEYS_BEFORE=${UC_KEYS}
+UC_PULL_A=$(uc_entry "${UC_A}" "${UC_PORT_A}" 100 "${UC_FP_A}" "${UC_KEY_A}" site-a)
+UC_PULL_B=$(uc_entry "${UC_B}" "${UC_PORT_B}" 200 "${UC_FP_B}" "${UC_KEY_B}" site-b)
+area_splice "pull" '.uplink = $v' "{\"serve\":null,\"uplinks\":[${UC_PULL_A},${UC_PULL_B}]}"
+UC_START=${SECONDS}
+while :; do
+    uc_key_count "pull"
+    if [ "${UC_KEYS}" -ge $((UC_KEYS_BEFORE + 2)) ]; then
+        break
+    fi
+    if [ $((SECONDS - UC_START)) -ge 90 ]; then
+        fail "[pull] 90s on, uplink_access_key_count went from ${UC_KEYS_BEFORE} to ${UC_KEYS}, want $((UC_KEYS_BEFORE + 2))"
+    fi
+    sleep 2
+done
+if [ "${UC_KEYS}" -ne $((UC_KEYS_BEFORE + 2)) ]; then
+    fail "[pull] uplink_access_key_count went from ${UC_KEYS_BEFORE} to ${UC_KEYS}, want $((UC_KEYS_BEFORE + 2))"
+fi
+echo "  PASS: [pull] uplink_access_key_count grew by 2 within $((SECONDS - UC_START))s"
+UC_START=${SECONDS}
+while :; do
+    UC_STORED=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_STORE}" 2>/dev/null || true)
+    if jq -e '(.uplinks | length) == 2 and (.uplink_access_keys | length) == 2' >/dev/null 2>&1 <<< "${UC_STORED}"; then
+        break
+    fi
+    if [ $((SECONDS - UC_START)) -ge 90 ]; then
+        fail "[pull] 90s on, ${UC_STORE} holds '$(jq -c '{uplinks, uplink_access_keys}' <<< "${UC_STORED}" 2>/dev/null)', want 2 uplinks and 2 uplink_access_keys"
+    fi
+    sleep 2
+done
+for UC_SECRET in "${UC_SECRET_A}" "${UC_SECRET_B}"; do
+    UC_SECRET_B64=$(printf '%s' "${UC_SECRET}" | base64 | tr -d '\n')
+    if [[ "${UC_STORED}" == *"${UC_SECRET}"* ]] || [[ "${UC_STORED}" == *"${UC_SECRET_B64}"* ]]; then
+        fail "[pull] ${UC_STORE} holds an access key's secret, in clear or in base64"
+    fi
+done
+echo "  PASS: [pull] ${UC_STORE} holds 2 uplinks and 2 uplink_access_keys, and neither secret"
+
+# 3. Stand-in a stops, and plexd fails over to B.
+px_stats "failover"
+PX_STATS_BEFORE=${PX_STATS}
+area_journal
+UC_BASE=$(journal_count "${AREA_JOURNAL}" "${UC_CHANGED}" "from_uplink_node_id=${UC_A}" "to_uplink_node_id=${UC_B}" "reason=failover")
+uc_standin_delete a
+uc_wait_path "failover" 90 "${UC_PATH_B}"
+area_wait_journal "failover" 30 "${UC_BASE}" "${UC_CHANGED}" "from_uplink_node_id=${UC_A}" "to_uplink_node_id=${UC_B}" "reason=failover"
+echo "  PASS: [failover] plexd logged the failover from ${UC_A} to ${UC_B}"
+px_stats "failover"
+px_check_stats "failover" "new tunnels of stand-in b" '.uplink_standins.b.tunnels > $before.uplink_standins.b.tunnels'
+
+# 4. Stand-in a comes back with the key, and so the fingerprint, it had, and
+# plexd returns to A.
+area_journal
+UC_BASE=$(journal_count "${AREA_JOURNAL}" "${UC_CHANGED}" "to_uplink_node_id=${UC_A}" "reason=preferred")
+uc_standin_put a "${UC_PORT_A}" site-a "${UC_SECRET_A}"
+if [ "${UC_FINGERPRINT}" != "${UC_FP_A}" ]; then
+    fail "[return] stand-in a answers the fingerprint ${UC_FINGERPRINT}, want ${UC_FP_A} as before"
+fi
+uc_wait_path "return" 90 "${UC_PATH_A}"
+area_wait_journal "return" 30 "${UC_BASE}" "${UC_CHANGED}" "to_uplink_node_id=${UC_A}" "reason=preferred"
+echo "  PASS: [return] plexd logged the return to ${UC_A} with reason=preferred"
+
+# 5. Without the local entry, a restart restores the stored list and its
+# keys: the first pull fetches no key. Pulls run one after another, so a
+# second pull shows that the first one's handlers are done.
+docker exec "${SYSTEMD_CONTAINER}" mv "${UC_CONFIG_COPY}" "${UC_CONFIG_FILE}" || fail "[restore] could not restore ${UC_CONFIG_FILE}"
+docker exec "${SYSTEMD_CONTAINER}" rm "${UC_KEY_FILE_A}" || fail "[restore] could not remove ${UC_KEY_FILE_A}"
+uc_key_count "restore"
+UC_KEYS_BEFORE=${UC_KEYS}
+px_restart "restore"
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_counters "restore" 120 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+px_journal "restore"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="uplink: uplink Nodes restored"' "entries=2" "keys=2"; then
+    fail "[restore] the journal since ${PX_SINCE} lacks 'uplink: uplink Nodes restored' with entries=2 keys=2: ${PX_JOURNAL}"
+fi
+echo "  PASS: [restore] plexd[${PX_PID}] restored 2 uplink Nodes and 2 keys"
+uc_wait_path "restore" 90 "${UC_PATH_A}"
+uc_key_count "restore"
+if [ "${UC_KEYS}" -ne "${UC_KEYS_BEFORE}" ]; then
+    fail "[restore] uplink_access_key_count went from ${UC_KEYS_BEFORE} to ${UC_KEYS} through the first pull after the restart, want it unchanged"
+fi
+echo "  PASS: [restore] uplink_access_key_count stayed at ${UC_KEYS_BEFORE} through the first pull"
+
+# 6. The pull lists B alone. plexd keeps A, the uplink Node in use, while it
+# works, and moves to B once stand-in a stops.
+# The line is logged by the pull that applies the list, and the heartbeat
+# after it names the path plexd kept.
+UC_RETAINED='msg="uplink: the uplink Node in use is no longer listed, kept while it works"'
+area_journal
+UC_BASE=$(journal_count "${AREA_JOURNAL}" "${UC_RETAINED}" "uplink_node_id=${UC_A}")
+area_splice "retain" '.uplink = $v' "{\"serve\":null,\"uplinks\":[${UC_PULL_B}]}"
+area_wait_journal "retain" 90 "${UC_BASE}" "${UC_RETAINED}" "uplink_node_id=${UC_A}"
+echo "  PASS: [retain] plexd logged that it keeps ${UC_A}"
+px_counters "retain"
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+uc_wait_counters "retain" 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ]'
+px_check_path "retain" "${UC_PATH_A}"
+uc_standin_delete a
+uc_wait_path "retain" 90 "${UC_PATH_B}"
+
+# 7. Back to the start: no stand-in, no key, no uplink Node, the environment
+# and the configuration as they were, and the unit on its direct path.
+uc_standin_delete b
+if [ "${UC_ENV_EXISTED}" -eq 1 ]; then
+    docker exec "${SYSTEMD_CONTAINER}" mv "${UC_ENV_COPY}" "${UC_ENV}" || fail "[back] could not restore ${UC_ENV}"
+else
+    docker exec "${SYSTEMD_CONTAINER}" rm "${UC_ENV}" || fail "[back] could not remove ${UC_ENV}"
+fi
+UC_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${UC_CONFIG_NOW}"
+if [ "${UC_CONFIG_NOW}" != "${UC_CONFIG}" ]; then
+    fail "[back] ${UC_CONFIG_FILE} reads '${UC_CONFIG_NOW}', want what it read before step 1: '${UC_CONFIG}'"
+fi
+curl -sf -o /dev/null -X POST -H "Content-Type: application/json" -d '{"keys":[]}' \
+    "http://localhost:18080/test/configure-uplink-keys" || fail "[back] POST /test/configure-uplink-keys failed"
+area_splice "back" '.uplink = $v' '{"serve":null,"uplinks":[]}'
+px_restart "back"
+uc_wait_path "back" 90 '{"kind":"direct"}'
+UC_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+rs_main_pid
+if [ "${UC_ACTIVE}" != "active" ] || [ "${RS_PID}" != "${PX_PID}" ]; then
+    fail "[back] systemctl is-active plexd prints '${UC_ACTIVE}' and MainPID went from ${PX_PID} to ${RS_PID}, want active and the same process"
+fi
+echo "  PASS: [back] systemctl is-active plexd prints active"
+# The phase starts the unit three times, and the proxy phase after it twice
+# within a minute; reset-failed clears the start counter, as at the end of
+# the phase before (systemd.unit(5), StartLimitIntervalSec=).
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
+echo "=== Reaching the control plane through uplink Nodes PASSED ==="
+
+# --- Control plane through an HTTP proxy ---
+# The mock's two CONNECT proxies, a plain one on 8445 and a TLS one on 8446,
+# lead to its TLS listener. They ask for the credentials e2e:proxy-secret and
+# admit a tunnel to mock-api:8444 alone. The mock's leaf is valid for mock-api
+# and this network does not resolve the name, so nothing reaches
+# https://mock-api:8444 except through a proxy. The phase checks that first.
+#
+# Part one runs the unit's plexd through the TLS proxy, set in
+# /etc/plexd/environment, and then on its direct path again. Part two runs
+# plexd join through docker exec, as the custom CA phase after it does, and
+# its cases 8 and 9 join through the mock's uplink stand-in join. Part one
+# comes first: a join that registers replaces the public key the mock
+# compares key rotations against, which the unit must not see. The px_*
+# helpers are defined at the start of the uplink phase before this one.
+echo "=== Testing the control plane through an HTTP proxy ==="
+PX_BASE_URL=https://mock-api:8444
+PX_PLAIN=${MOCKAPI_CONTAINER}:8445
+PX_TLS=${MOCKAPI_CONTAINER}:8446
+PX_SECRET=proxy-secret
+PX_PASSWORD_FILE=/etc/plexd/proxy-password
+PX_ENV=/etc/plexd/environment
+PX_ENV_COPY=/etc/plexd/environment.before-proxy
+PX_INFO='msg="control plane reached through an HTTP proxy"'
 
 # Part one, step 1: the control. Without a proxy nothing here resolves the
 # control plane's name. getent exits 2 for a name it does not find, and any
@@ -7236,6 +7588,37 @@ px_check_stats plain-proxy "a new tunnel of the plain proxy" '.plain.tunnels > $
 px_join tls-proxy "proxy_url: https://e2e:${PX_SECRET}@${PX_TLS}" "proxy_ca_file: /etc/plexd/mock-ca.pem"
 px_join_registered
 px_check_stats tls-proxy "a new tunnel of the TLS proxy" '.tls.tunnels > $before.tls.tunnels'
+
+# 8. and 9. An uplinks entry for the mock's stand-in join on 8449, with the
+# key the stand-in asks for. Case 8 pins stand-in a's fingerprint, so the
+# pin stops the dial before a CONNECT and the key never goes; case 9 pins
+# the stand-in's own and registers through it.
+UC_JOIN_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d3"
+UC_JOIN_PORT=8449
+UC_JOIN_SECRET="uplink-e2e-join-secret-0123456789abcdefgh"
+UC_JOIN_KEY_FILE=/etc/plexd/uplink-join.key
+uc_standin_put join "${UC_JOIN_PORT}" site-join "${UC_JOIN_SECRET}"
+UC_FP_JOIN=${UC_FINGERPRINT}
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && cat > "$1"' sh "${UC_JOIN_KEY_FILE}" <<< "${UC_JOIN_SECRET}" \
+    || fail "[uplink] could not write ${UC_JOIN_KEY_FILE}"
+
+# uc_join_line <fingerprint> prints the api line of the entry with that pin.
+uc_join_line() {
+    printf 'uplinks: [{node_id: "%s", addresses: [%s], port: %s, fingerprint: "%s", access_key: {name: site-join, secret_file: %s}}]' \
+        "${UC_JOIN_ID}" "${MOCKAPI_CONTAINER}" "${UC_JOIN_PORT}" "$1" "${UC_JOIN_KEY_FILE}"
+}
+
+px_join uplink-wrong-pin "$(uc_join_line "${UC_FP_A}")"
+px_join_refused "uplink Node" "the listener's key does not match the pinned fingerprint"
+px_check_stats uplink-wrong-pin "no tunnel, refused credentials or other request at stand-in join" \
+    '.uplink_standins.join | .tunnels == 0 and .refused_auth == 0 and .other_requests == 0'
+
+px_join uplink "$(uc_join_line "${UC_FP_JOIN}")"
+px_join_registered
+px_check_stats uplink "a new tunnel of stand-in join" \
+    '.uplink_standins.join.tunnels > $before.uplink_standins.join.tunnels'
+uc_standin_delete join
+docker exec "${SYSTEMD_CONTAINER}" rm "${UC_JOIN_KEY_FILE}" || fail "[uplink] could not remove ${UC_JOIN_KEY_FILE}"
 
 CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
 echo "=== Control plane through an HTTP proxy PASSED ==="
