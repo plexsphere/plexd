@@ -6261,6 +6261,7 @@ type pskControlPlane struct {
 	statePulls  int
 	pskRequests []string
 	policy      *api.PolicySnapshot
+	uplink      *api.NodeStateUplink
 }
 
 func newPSKControlPlane(t *testing.T) (*pskControlPlane, string) {
@@ -6284,7 +6285,7 @@ func newPSKControlPlane(t *testing.T) (*pskControlPlane, string) {
 		case strings.HasSuffix(r.URL.Path, "/state"):
 			cp.mu.Lock()
 			cp.statePulls++
-			policy := cp.policy
+			policy, uplinkBlock := cp.policy, cp.uplink
 			cp.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(api.NodeStateSnapshot{
@@ -6296,6 +6297,7 @@ func newPSKControlPlane(t *testing.T) (*pskControlPlane, string) {
 					FallbackEndpoint: "203.0.113.1:51820",
 				}},
 				Policy: policy,
+				Uplink: uplinkBlock,
 			})
 			return
 		case strings.HasSuffix(r.URL.Path, "/psk"):
@@ -6321,6 +6323,13 @@ func (cp *pskControlPlane) servePolicy(policy *api.PolicySnapshot) {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	cp.policy = policy
+}
+
+// serveUplink makes every later state pull carry the uplink block u.
+func (cp *pskControlPlane) serveUplink(u *api.NodeStateUplink) {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	cp.uplink = u
 }
 
 func (cp *pskControlPlane) counts() (statePulls, pskRequests int) {

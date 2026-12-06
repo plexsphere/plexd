@@ -310,6 +310,9 @@ func runAgent(ctx context.Context) error {
 		"node_id", identity.NodeID,
 		"mesh_ip", identity.MeshIP,
 	)
+	// A route through the node itself is never ranked: the control plane
+	// refuses a heartbeat that names the node as its own path.
+	client.SetNodeID(identity.NodeID)
 
 	// ownIP is the mesh address plexd uses. It starts as the identity's, and
 	// the mesh address dispatch handler, registered beside the signing key's,
@@ -331,6 +334,28 @@ func runAgent(ctx context.Context) error {
 	// the control plane admits (see NodeIdentity.BearerToken). Re-arming it from
 	// identity.NodeSecretKey, the raw base64 nsk, is answered with 401 on every
 	// subsequent call, which is what this line used to do.
+
+	// 4b. Restore the uplink Nodes the node reaches the control plane
+	// through, stored by the last pull that listed them, before anything
+	// else needs the control plane: a node whose only path is an uplink
+	// Node would otherwise not reach it until a pull, which it cannot make.
+	// They are read apart from the rest of the stored state, whatever the
+	// restore marker and the maximum age say (see statestore.ReadUplinks),
+	// and their access keys open under the node secret key. The pull's list
+	// replaces them through the routes' dispatch handler, registered in
+	// step 12.
+	nsk, err := identity.SecretKey()
+	if err != nil {
+		return fmt.Errorf("plexd up: %w", err)
+	}
+	uplinkLogger := logger.With("component", "uplink")
+	uplinkRoutes := uplink.NewRoutes(client, identity.NodeID, nsk, uplinkLogger)
+	switch entries, keys, err := statestore.ReadUplinks(cfg.DataDir, identity.NodeID); {
+	case err == nil:
+		uplinkRoutes.Restore(entries, keys)
+	case !errors.Is(err, statestore.ErrNoState):
+		logger.Warn("stored uplink Nodes not read", "component", "statestore", "error", err)
+	}
 
 	// 5. Create Ed25519 verifier from the control plane's signing public key.
 	sigKey, err := base64.StdEncoding.DecodeString(identity.SigningPublicKey)
@@ -669,12 +694,12 @@ func runAgent(ctx context.Context) error {
 	// assigns this node the uplink role and uplink.enabled consents
 	// (#262). With consent it reads the local access keys here, so a key
 	// file it cannot use stops plexd up before the reconciler starts. Its
-	// tunnels take the client's own path to the control plane, proxy
-	// included, and the guard opens its port where the host firewall
-	// drops it; off Linux there is no guard and nothing to open. The
-	// mesh interface and the mesh IP are never reported as its addresses;
-	// the mesh IP is read at every scan, because a readdress moves it.
-	uplinkLogger := logger.With("component", "uplink")
+	// tunnels take the node's first-ranked path, the proxy when one is
+	// set, never another uplink Node, and the guard opens its port where
+	// the host firewall drops it; off Linux there is no guard and nothing
+	// to open. The mesh interface and the mesh IP are never reported as
+	// its addresses; the mesh IP is read at every scan, because a
+	// readdress moves it.
 	uplinkStatus := uplink.NewStatusTracker()
 	uplinkSrv, err := uplink.NewServer(uplink.ServerConfig{
 		Config:         cfg.Uplink,
@@ -1004,7 +1029,7 @@ func runAgent(ctx context.Context) error {
 	platform := hostinfo.Read(logger)
 	logger.Info("heartbeat reports the node platform and control-plane path",
 		"os", platform.OS, "arch", platform.Arch, "kernel", platform.Kernel,
-		"distribution", platform.Distribution, "control_plane_path", client.Path().Kind)
+		"distribution", platform.Distribution)
 
 	// 8. Create heartbeat service.
 	hbCfg := agent.HeartbeatConfig{
@@ -1077,9 +1102,8 @@ func runAgent(ctx context.Context) error {
 	// the path it reaches the control plane on (#261). The platform is read
 	// once per run, above: the kernel release and the distribution change
 	// only with a reboot or an upgrade, and either one restarts plexd. The
-	// path is read from the client for every heartbeat. It costs one field
-	// read, and it is the seam that follows plexd once it moves between
-	// paths (#263).
+	// path is read from the client for every heartbeat, one atomic load, so
+	// the heartbeat names the path the client moved to since the last one.
 	areaFlag := areaForwardingFlag(routeCtrl)
 	var heartbeatFeatures []string
 	if wgReady && wgMgr.CanReaddress() {
@@ -1324,12 +1348,8 @@ func runAgent(ctx context.Context) error {
 	hookDirs := &hookDirsReloader{local: hookWatcher, rollout: rolloutWatcher, executor: executor}
 	bootHookScan(ctx, hookDirs.Reload, bootHookScanTimeout, logger)
 
-	// 12. Create node API server.
+	// 12. Create node API server. The node secret key was read in step 4b.
 	cfg.NodeAPI.SecretAuthEnabled = true
-	nsk, err := identity.SecretKey()
-	if err != nil {
-		return fmt.Errorf("plexd up: %w", err)
-	}
 	nodeAPISrv := nodeapi.NewServer(cfg.NodeAPI, client, nsk, logger)
 	nodeAPISrv.SetActionProvider(executor)
 	nodeAPISrv.SetHookReloader(hookDirs)
@@ -1589,13 +1609,14 @@ func runAgent(ctx context.Context) error {
 	// data_dir, so the restore of step 18 can apply it after a restart
 	// without the control plane. It writes from the cycle observer, after the
 	// handlers, so a pull that kills the process while it is applied is never
-	// stored. The edge-PSK envelopes go with it, sealed under the NSK.
+	// stored. The edge-PSK envelopes and the uplink Nodes' access key
+	// envelopes go with it, sealed under the NSK.
 	stateStore := statestore.New(cfg.DataDir, identity.NodeID, logger)
 	var sealedEdgePSKs func() []wireguard.SealedEdgePSK
 	if edgePSKs != nil {
 		sealedEdgePSKs = edgePSKs.Sealed
 	}
-	reconciler.SetCycleObserver(stateStore.Observer(sealedEdgePSKs, nil, reconciler.MaxAgeSeconds))
+	reconciler.SetCycleObserver(stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, reconciler.MaxAgeSeconds))
 
 	// Register the peer snapshot reconcile handler for node API queries.
 	reconciler.RegisterHandler(func(_ context.Context, desired *api.NodeStateSnapshot, _ reconcile.StateDiff) error {
@@ -1655,6 +1676,11 @@ func runAgent(ctx context.Context) error {
 	// sealed under the node secret key and kept in memory only.
 	uplinkKeys := uplink.NewKeys(client, identity.NodeID, nsk, uplinkLogger)
 	reconciler.RegisterDispatchHandler(uplink.DispatchHandler(uplinkSrv, uplinkKeys, cfg.Uplink.Enabled, uplinkLogger))
+	// The same block lists the uplink Nodes the node may reach the control
+	// plane through. Their handler hands the client the usable entries and
+	// fetches their access keys, kept in memory and, sealed, in the stored
+	// state.
+	reconciler.RegisterDispatchHandler(uplink.RoutesDispatchHandler(uplinkRoutes))
 
 	// 13. Create metrics collectors and manager. The tunnel collector reads the
 	// mesh device, so it exists only when the interface came up. The typed
@@ -1944,6 +1970,17 @@ func runAgent(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		_ = uplinkStatusReporter.Run(ctx)
+	}()
+
+	// 17i. Start the control-plane path probe. While the client reaches
+	// the control plane on a route ranked below the top one, it tries the
+	// routes above every minute and at once when a pull changes the
+	// uplink Nodes, and returns to the first that works. It dials nothing
+	// while the top route is in use.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client.RunPathProbe(ctx)
 	}()
 
 	// 18. Start reconciler. The state stored by the last successful pull is
