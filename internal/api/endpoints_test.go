@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/plexsphere/plexd/internal/tlstest"
 )
 
 // newEndpointTestClient creates a ControlPlane client backed by the given handler.
@@ -3959,6 +3961,45 @@ func TestUploadExecutionOutput_TransportErrorRedactsURL(t *testing.T) {
 	if strings.Contains(err.Error(), "deadbeef") || strings.Contains(err.Error(), "/outputs/exec1") {
 		t.Errorf("error leaks the presigned url: %v", err)
 	}
+}
+
+// The pins guard the control plane's host and port only: the object store
+// is verified against tls_ca_file and holds no pinned key, and the upload
+// still succeeds. The pinned control plane answering proves the pins are on.
+func TestUploadExecutionOutput_NotPinned(t *testing.T) {
+	cpCA, storeCA := tlstest.NewCA(t), tlstest.NewCA(t)
+	cp := cpCA.Server(t, okJSONHandler())
+	var uploaded atomic.Bool
+	store := storeCA.Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		uploaded.Store(err == nil && r.Method == http.MethodPut && string(body) == "out")
+		w.WriteHeader(http.StatusOK)
+	}))
+	logs := &logCapture{}
+	client := newProxyClient(t, Config{
+		BaseURL:    cp.URL,
+		TLSCAFile:  joinedCAFile(t, cpCA, storeCA),
+		PinnedKeys: []string{cpCA.Pin()},
+	}, slog.New(logs))
+	loaded := func() {
+		t.Helper()
+		lines := logs.find("control plane key pins loaded")
+		if len(lines) != 1 || lines[0].level != slog.LevelInfo || lines[0].attrs["count"] != "1" {
+			t.Errorf("pins loaded lines = %+v, want one INFO with count=1", lines)
+		}
+	}
+	loaded()
+
+	if err := getHealth(client); err != nil {
+		t.Fatalf("GetJSON to the pinned control plane = %v, want nil", err)
+	}
+	if err := client.UploadExecutionOutput(context.Background(), store.URL+"/outputs/exec1?X-Amz-Signature=s", []byte("out")); err != nil {
+		t.Fatalf("UploadExecutionOutput = %v, want nil", err)
+	}
+	if !uploaded.Load() {
+		t.Error("the object store did not receive the output as a PUT")
+	}
+	loaded()
 }
 
 func TestReportSessionActivity_Success(t *testing.T) {

@@ -221,7 +221,14 @@ func newUplinkRig(t *testing.T, cfg Config) *uplinkRig {
 // cfg skips the verification.
 func newUplinkRigServing(t *testing.T, cfg Config, handler http.Handler) *uplinkRig {
 	t.Helper()
-	r := &uplinkRig{ca: tlstest.NewCA(t), logs: &logCapture{}}
+	return newUplinkRigOf(t, tlstest.NewCA(t), cfg, handler)
+}
+
+// newUplinkRigOf is newUplinkRigServing with a control plane of ca, for a
+// test that needs ca before it builds the client.
+func newUplinkRigOf(t *testing.T, ca *tlstest.CA, cfg Config, handler http.Handler) *uplinkRig {
+	t.Helper()
+	r := &uplinkRig{ca: ca, logs: &logCapture{}}
 	r.cp = r.ca.Server(t, handler)
 	r.cpAddr = strings.TrimPrefix(r.cp.URL, "https://")
 	cfg.BaseURL = r.cp.URL

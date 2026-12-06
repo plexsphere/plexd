@@ -13,12 +13,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/tlstest"
 )
 
@@ -577,4 +579,164 @@ func TestClient_NewControlPlane_LogsCABundle(t *testing.T) {
 			t.Errorf("got %d lines %q without a CA file, want none", len(lines), msg)
 		}
 	})
+}
+
+// emptyInputPin is the SHA-256 of empty input in pin form, which names no
+// key.
+const emptyInputPin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+
+// joinedCAFile writes the certificates of cas into one CA file.
+func joinedCAFile(t *testing.T, cas ...*tlstest.CA) string {
+	t.Helper()
+	var joined []byte
+	for _, ca := range cas {
+		data, err := os.ReadFile(ca.File())
+		if err != nil {
+			t.Fatalf("read CA file: %v", err)
+		}
+		joined = append(joined, data...)
+	}
+	path := filepath.Join(t.TempDir(), "cas.pem")
+	if err := os.WriteFile(path, joined, 0o600); err != nil {
+		t.Fatalf("write CA file: %v", err)
+	}
+	return path
+}
+
+// newPinnedClient creates a client of serverURL that trusts caFile and holds
+// pins.
+func newPinnedClient(t *testing.T, serverURL, caFile string, pins ...string) *ControlPlane {
+	t.Helper()
+	return newProxyClient(t, Config{BaseURL: serverURL, TLSCAFile: caFile, PinnedKeys: pins}, discardLogger())
+}
+
+func TestControlPlane_PinnedKeys(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	srv := ca.Server(t, okJSONHandler())
+	for name, pins := range map[string][]string{
+		"the CA's pin":   {ca.Pin()},
+		"the leaf's pin": {tlstest.CertPin(srv.TLS.Certificates[0])},
+		"no pins":        nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := getHealth(newPinnedClient(t, srv.URL, ca.File(), pins...)); err != nil {
+				t.Errorf("GetJSON = %v, want nil", err)
+			}
+		})
+	}
+
+	t.Run("a pin of no key", func(t *testing.T) {
+		err := getHealth(newPinnedClient(t, srv.URL, ca.File(), emptyInputPin))
+		if !errors.Is(err, ErrControlPlaneKeyNotPinned) {
+			t.Errorf("GetJSON = %v, want ErrControlPlaneKeyNotPinned", err)
+		}
+	})
+
+	// The server presents a leaf of B and A's certificate after it. A did
+	// not sign the leaf, so A is in no verified chain, and its pin matches
+	// nothing. B's pin is the control.
+	t.Run("a pinned certificate outside the verified chain", func(t *testing.T) {
+		a, b := tlstest.NewCA(t), tlstest.NewCA(t)
+		srv := httptest.NewUnstartedServer(okJSONHandler())
+		srv.TLS = b.ServerTLSConfigWithExtra(t, a)
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		caFile := joinedCAFile(t, a, b)
+
+		err := getHealth(newPinnedClient(t, srv.URL, caFile, a.Pin()))
+		if !errors.Is(err, ErrControlPlaneKeyNotPinned) {
+			t.Errorf("GetJSON with A pinned = %v, want ErrControlPlaneKeyNotPinned", err)
+		}
+		if err := getHealth(newPinnedClient(t, srv.URL, caFile, b.Pin())); err != nil {
+			t.Errorf("GetJSON with B pinned = %v, want nil", err)
+		}
+	})
+}
+
+// The pins hold on route 0 through a proxy, inside an uplink tunnel, on the
+// event stream and on a session connection. A pin of no key fails each,
+// and the CA's pin is the control.
+func TestControlPlane_PinnedKeysOnEveryPath(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	mux := http.NewServeMux()
+	mux.Handle("GET /v1/health", okJSONHandler())
+	mux.HandleFunc("GET /v1/nodes/n1/events", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, ": open\n\n")
+	})
+	mux.HandleFunc("GET /v1/nodes/n1/sessions/s1/connections/c1", func(w http.ResponseWriter, r *http.Request) {
+		_ = acceptSessionConn(t, w, r)
+	})
+	cp := ca.Server(t, mux)
+
+	for _, pinned := range []bool{true, false} {
+		pin := ca.Pin()
+		check := func(t *testing.T, what string, err error) {
+			t.Helper()
+			if pinned && err != nil {
+				t.Errorf("%s with the CA's pin = %v, want nil", what, err)
+			}
+			if !pinned && !errors.Is(err, ErrControlPlaneKeyNotPinned) {
+				t.Errorf("%s with a pin of no key = %v, want ErrControlPlaneKeyNotPinned", what, err)
+			}
+		}
+		name := "the CA's pin"
+		if !pinned {
+			pin, name = emptyInputPin, "a pin of no key"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Run("through a proxy", func(t *testing.T) {
+				p := startProxy(t, proxytest.Options{})
+				c := newProxyClient(t, Config{
+					BaseURL:    cp.URL,
+					TLSCAFile:  ca.File(),
+					ProxyURL:   "http://" + p.Addr().String(),
+					PinnedKeys: []string{pin},
+				}, discardLogger())
+				dialOnly(c, p.Addr().String())
+				check(t, "GetJSON", getHealth(c))
+				if got := p.Stats().Tunnels; got != 1 {
+					t.Errorf("proxy tunnels = %d, want 1", got)
+				}
+			})
+
+			t.Run("through an uplink route", func(t *testing.T) {
+				rca := tlstest.NewCA(t)
+				rigPin := emptyInputPin
+				if pinned {
+					rigPin = rca.Pin()
+				}
+				r := newUplinkRigOf(t, rca, Config{PinnedKeys: []string{rigPin}}, okJSONHandler())
+				s := r.startStandin(t, proxytest.Options{})
+				r.direct.down.Store(true)
+				r.c.SetUplinks([]UplinkRoute{s.route(t, uplinkA)})
+				err := getHealth(r.c)
+				check(t, "GetJSON", err)
+				if !pinned {
+					if uerr := uplinkErrorOf(t, err); !errors.Is(uerr, ErrControlPlaneKeyNotPinned) {
+						t.Errorf("the uplink route's error = %v, want ErrControlPlaneKeyNotPinned", uerr)
+					}
+				}
+				if got := s.front.accepted.Load(); got == 0 {
+					t.Error("the uplink route was never dialed")
+				}
+			})
+
+			t.Run("the event stream", func(t *testing.T) {
+				resp, err := newPinnedClient(t, cp.URL, ca.File(), pin).ConnectSSE(context.Background(), "n1", "")
+				if err == nil {
+					resp.Body.Close()
+				}
+				check(t, "ConnectSSE", err)
+			})
+
+			t.Run("a session connection", func(t *testing.T) {
+				conn, err := newPinnedClient(t, cp.URL, ca.File(), pin).OpenSessionConnection(context.Background(), "n1", "s1", "c1")
+				if err == nil {
+					conn.Close()
+				}
+				check(t, "OpenSessionConnection", err)
+			})
+		})
+	}
 }

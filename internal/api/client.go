@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -57,8 +58,12 @@ type ControlPlane struct {
 	requestTimeout time.Duration
 
 	// cpAddress is the control plane's host:port as net/http dials it: the
-	// only address whose failed dial moves the client to another path.
+	// only address whose failed dial moves the client to another path, and
+	// the only one whose handshake checks pins.
 	cpAddress string
+	// pins are the pinned_keys, decoded. With any, a TLS session with
+	// cpAddress needs a verified chain that carries one of them.
+	pins [][32]byte
 	// paths ranks the routes to the control plane and holds the active
 	// one, and pathValue is the active route's path, which Path reads.
 	paths     paths
@@ -86,6 +91,14 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 	local, err := localUplinkRoutes(cfg.Uplinks)
 	if err != nil {
 		return nil, err
+	}
+	pins := make([][32]byte, 0, len(cfg.PinnedKeys))
+	for i, p := range cfg.PinnedKeys {
+		pin, err := ParseUplinkFingerprint(p)
+		if err != nil {
+			return nil, fmt.Errorf("api: config: pinned_keys[%d]: %w", i, err)
+		}
+		pins = append(pins, pin)
 	}
 
 	// With a proxy the client dials the proxy, and the proxy resolves the
@@ -126,6 +139,9 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 	if cfg.TLSCAFile != "" {
 		logger.Info("control plane CA bundle loaded", "path", cfg.TLSCAFile)
 	}
+	if len(pins) > 0 {
+		logger.Info("control plane key pins loaded", "count", len(pins))
+	}
 
 	c := &ControlPlane{
 		httpClient:     httpClient,
@@ -137,6 +153,7 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		proxy:          proxy,
 		connectTimeout: cfg.ConnectTimeout,
 		requestTimeout: cfg.RequestTimeout,
+		pins:           pins,
 		authToken:      "",
 	}
 	c.paths.skipVerify = cfg.TLSInsecureSkipVerify
@@ -224,6 +241,10 @@ func (c *ControlPlane) dialRoute0(ctx context.Context, address string) (net.Conn
 // the host of address as the server name and no ALPN protocol, so the
 // connection speaks HTTP/1.1. It clears the deadline once the handshake is
 // done, and closes conn on a failure.
+//
+// With pins, a handshake with the control plane's own host and port also
+// needs a pinned key in a chain the handshake verified; see checkPins. Every
+// route runs its handshake here, so the pins hold on each of them.
 func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -233,6 +254,9 @@ func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address str
 	cfg := c.transport.TLSClientConfig.Clone()
 	cfg.ServerName = host
 	cfg.NextProtos = nil
+	if len(c.pins) > 0 && address == c.cpAddress {
+		cfg.VerifyConnection = c.checkPins
+	}
 	tlsConn := tls.Client(conn, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		conn.Close()
@@ -240,6 +264,22 @@ func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address str
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	return tlsConn, nil
+}
+
+// checkPins accepts a TLS session when the SHA-256 of the
+// SubjectPublicKeyInfo of a certificate in one of the verified chains equals
+// a pin. It never reads cs.PeerCertificates: a CA certificate is public, so a
+// server can present a pinned one beside a chain of its own, and a match
+// outside the verified chain proves nothing.
+func (c *ControlPlane) checkPins(cs tls.ConnectionState) error {
+	for _, chain := range cs.VerifiedChains {
+		for _, cert := range chain {
+			if slices.Contains(c.pins, sha256.Sum256(cert.RawSubjectPublicKeyInfo)) {
+				return nil
+			}
+		}
+	}
+	return ErrControlPlaneKeyNotPinned
 }
 
 // SetAuthToken sets the bearer token used for API authentication.
