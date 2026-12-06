@@ -7265,7 +7265,17 @@ echo "=== Reaching the control plane through uplink Nodes PASSED ==="
 # comes first: a join that registers replaces the public key the mock
 # compares key rotations against, which the unit must not see. The px_*
 # helpers are defined at the start of the uplink phase before this one.
+#
+# CA_PIN, the pin of the mock's CA, serves part one's unit and the pin cases
+# of the custom CA phase after this one. It is the base64 of the SHA-256 of
+# the CA's SubjectPublicKeyInfo, computed in the systemd container.
 echo "=== Testing the control plane through an HTTP proxy ==="
+CA_PIN=$(docker exec "${SYSTEMD_CONTAINER}" bash -c 'set -o pipefail; openssl x509 -pubkey -noout -in /etc/plexd/mock-ca.pem | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64' 2>&1) \
+    || fail "could not compute the pin of /etc/plexd/mock-ca.pem in ${SYSTEMD_CONTAINER}: ${CA_PIN}"
+if [ "${#CA_PIN}" -ne 44 ]; then
+    fail "the pin of /etc/plexd/mock-ca.pem is '${CA_PIN}', want 44 characters of base64"
+fi
+echo "  the mock's CA pins as ${CA_PIN}"
 PX_BASE_URL=https://mock-api:8444
 PX_PLAIN=${MOCKAPI_CONTAINER}:8445
 PX_TLS=${MOCKAPI_CONTAINER}:8446
@@ -7285,10 +7295,11 @@ if [ "${PX_RC}" -ne 2 ]; then
 fi
 echo "  PASS: [control] mock-api does not resolve in ${SYSTEMD_CONTAINER}"
 
-# Step 2: the unit's plexd reaches the control plane through the TLS proxy.
-# The password comes from a file, so it is in neither the environment nor the
-# URL. The ingress phase wrote /etc/plexd/environment, so the lines are
-# appended to it, and step 5 restores the copy.
+# Step 2: the unit's plexd reaches the control plane through the TLS proxy,
+# with the mock's CA pinned. The password comes from a file, so it is in
+# neither the environment nor the URL. The ingress phase wrote
+# /etc/plexd/environment, so the lines are appended to it, and step 5 restores
+# the copy.
 if docker exec "${SYSTEMD_CONTAINER}" test -e "${PX_ENV}"; then
     docker exec "${SYSTEMD_CONTAINER}" cp -p "${PX_ENV}" "${PX_ENV_COPY}" || fail "[unit] could not copy ${PX_ENV}"
     PX_ENV_EXISTED=1
@@ -7303,6 +7314,7 @@ PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem
 PLEXD_API_PROXY=https://e2e@${PX_TLS}
 PLEXD_API_PROXY_CA_FILE=/etc/plexd/mock-ca.pem
 PLEXD_API_PROXY_PASSWORD_FILE=${PX_PASSWORD_FILE}
+PLEXD_API_PINNED_KEYS=${CA_PIN}
 PXENVEOF
 px_restart "unit"
 PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
@@ -7311,6 +7323,8 @@ PX_EVENTS_BEFORE=${PX_EVENTS}
 PX_REGISTRATIONS_BEFORE=${PX_REGISTRATIONS}
 rs_wait_journal "unit" 60 "plexd[${PX_PID}]:" "${PX_INFO}" "proxy=https://e2e:xxxxx@${PX_TLS}"
 echo "  PASS: [unit] plexd[${PX_PID}] logged ${PX_INFO} with proxy=https://e2e:xxxxx@${PX_TLS}"
+rs_wait_journal "unit" 60 "plexd[${PX_PID}]:" 'msg="control plane key pins loaded"' "count=1"
+echo "  PASS: [unit] plexd[${PX_PID}] logged control plane key pins loaded with count=1"
 
 # Step 3: the heartbeat, the pull and the event stream arrive. This comes
 # before configure_sessions, which reads the state itself and so raises
@@ -7408,6 +7422,12 @@ else
     docker exec "${SYSTEMD_CONTAINER}" rm "${PX_ENV}" || fail "[direct unit] could not remove ${PX_ENV}"
 fi
 docker exec "${SYSTEMD_CONTAINER}" rm "${PX_PASSWORD_FILE}" || fail "[direct unit] could not remove ${PX_PASSWORD_FILE}"
+PX_ENV_NOW=$(docker exec "${SYSTEMD_CONTAINER}" sh -c 'if [ -e "$1" ]; then cat "$1"; fi' sh "${PX_ENV}" 2>&1) \
+    || fail "[direct unit] could not read ${PX_ENV}: ${PX_ENV_NOW}"
+if journal_has "${PX_ENV_NOW}" "PLEXD_API_PINNED_KEYS"; then
+    fail "[direct unit] the restored ${PX_ENV} still sets PLEXD_API_PINNED_KEYS"
+fi
+echo "  PASS: [direct unit] the restored ${PX_ENV} does not set PLEXD_API_PINNED_KEYS"
 px_restart "direct unit"
 PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
 while [ "${PX_HEARTBEATS}" -le "${PX_HEARTBEATS_BEFORE}" ]; do
@@ -7584,6 +7604,17 @@ px_join_registered
 px_join_hides_secret
 px_check_stats plain-proxy "a new tunnel of the plain proxy" '.plain.tunnels > $before.plain.tunnels'
 
+# The skip-verify option behind the proxy of case 6 is refused before any
+# dial. ca_join, not px_join: the tls_ca_file px_join adds would draw the
+# older exclusion of the two options first.
+px_stats skip-verify-proxy
+PX_STATS_BEFORE=${PX_STATS}
+ca_join skip-verify-proxy "proxy_url: http://e2e:${PX_SECRET}@${PX_PLAIN}" "tls_insecure_skip_verify: true"
+px_stats skip-verify-proxy
+px_join_refused "api: config: tls_insecure_skip_verify cannot be used with proxy_url"
+px_check_stats skip-verify-proxy "no new tunnel at either proxy" \
+    '.plain.tunnels == $before.plain.tunnels and .tls.tunnels == $before.tls.tunnels'
+
 # 7. The TLS proxy of case 5, now with its CA.
 px_join tls-proxy "proxy_url: https://e2e:${PX_SECRET}@${PX_TLS}" "proxy_ca_file: /etc/plexd/mock-ca.pem"
 px_join_registered
@@ -7617,6 +7648,15 @@ px_join uplink "$(uc_join_line "${UC_FP_JOIN}")"
 px_join_registered
 px_check_stats uplink "a new tunnel of stand-in join" \
     '.uplink_standins.join.tunnels > $before.uplink_standins.join.tunnels'
+
+# The entry of case 9 with the skip-verify option is refused before any dial.
+px_stats skip-verify-uplinks
+PX_STATS_BEFORE=${PX_STATS}
+ca_join skip-verify-uplinks "$(uc_join_line "${UC_FP_JOIN}")" "tls_insecure_skip_verify: true"
+px_stats skip-verify-uplinks
+px_join_refused "api: config: tls_insecure_skip_verify cannot be used with uplinks"
+px_check_stats skip-verify-uplinks "no new tunnel at stand-in join" \
+    '.uplink_standins.join.tunnels == $before.uplink_standins.join.tunnels'
 uc_standin_delete join
 docker exec "${SYSTEMD_CONTAINER}" rm "${UC_JOIN_KEY_FILE}" || fail "[uplink] could not remove ${UC_JOIN_KEY_FILE}"
 
@@ -7624,14 +7664,20 @@ CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
 echo "=== Control plane through an HTTP proxy PASSED ==="
 
 # --- Custom CA for the control plane ---
-# plexd join runs four times as root through docker exec against the mock's
-# TLS listener on 8444, whose leaf the CA in /etc/plexd/mock-ca.pem signed.
+# plexd join runs ten times as root through docker exec, nine of them
+# against the mock's TLS listener on 8444, whose leaf the CA in
+# /etc/plexd/mock-ca.pem signed.
 # Each run has a data directory and a token copy of its own, because a join
 # that registers spends the token file it read. Without tls_ca_file the
 # handshake fails, which proves the CA is trusted through the file alone, and
 # max_retry_duration ends that run's retries after 5s. A missing CA file and
 # the file beside the skip-verify option stop join before any request, and
-# the file alone registers. Like the joins of the proxy phase, which defines
+# the file alone registers. Six cases then pin keys: the mock's CA, whose pin
+# CA_PIN the proxy phase computed, registers, from the file and from
+# PLEXD_API_PINNED_KEYS; the pin of empty input, which names no key, fails
+# the handshake, also when the variable replaces a file's right pin; and pins
+# beside the skip-verify option or with an http base_url stop join before any
+# request. Like the joins of the proxy phase, which defines
 # ca_join, a successful registration replaces the public key the mock compares
 # key rotations against, so both phases' joins come after every phase that
 # runs the unit.
@@ -7694,6 +7740,28 @@ if [ "${CA_JOIN_AFTER}" -ne $((CA_JOIN_BEFORE + 1)) ]; then
     ca_join_fail "registration_count went from ${CA_JOIN_BEFORE} to ${CA_JOIN_AFTER}, want $((CA_JOIN_BEFORE + 1))"
 fi
 echo "  PASS: [ca-file] registration_count grew from ${CA_JOIN_BEFORE} to ${CA_JOIN_AFTER}"
+
+# 5. to 10. Pinned keys. px_join_refused and px_join_registered, from the
+# proxy phase, check the last join whatever it ran through.
+CA_WRONG_PIN="47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+CA_NOT_PINNED="no certificate in the control plane's verified chain has a pinned key"
+ca_join pin-ca "tls_ca_file: /etc/plexd/mock-ca.pem" "pinned_keys: [\"${CA_PIN}\"]"
+px_join_registered
+ca_join pin-wrong "tls_ca_file: /etc/plexd/mock-ca.pem" "pinned_keys: [\"${CA_WRONG_PIN}\"]"
+px_join_refused "${CA_NOT_PINNED}"
+CA_JOIN_ENV=(-e "PLEXD_API_PINNED_KEYS=${CA_PIN}")
+ca_join pin-env "tls_ca_file: /etc/plexd/mock-ca.pem"
+px_join_registered
+CA_JOIN_ENV=(-e "PLEXD_API_PINNED_KEYS=${CA_WRONG_PIN}")
+ca_join pin-env-wrong "tls_ca_file: /etc/plexd/mock-ca.pem" "pinned_keys: [\"${CA_PIN}\"]"
+CA_JOIN_ENV=()
+px_join_refused "${CA_NOT_PINNED}"
+ca_join pin-skip-verify "pinned_keys: [\"${CA_PIN}\"]" "tls_insecure_skip_verify: true"
+px_join_refused "pinned_keys and tls_insecure_skip_verify are mutually exclusive"
+CA_JOIN_BASE_URL=http://${MOCKAPI_CONTAINER}:8080
+ca_join pin-http "pinned_keys: [\"${CA_PIN}\"]"
+CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
+px_join_refused "pinned_keys need an https base_url"
 
 CA_JOIN_RM=$(docker exec "${SYSTEMD_CONTAINER}" rm -rf "${CA_JOIN_DIR}" 2>&1) \
     || fail "could not remove ${CA_JOIN_DIR} in ${SYSTEMD_CONTAINER}: ${CA_JOIN_RM}"
