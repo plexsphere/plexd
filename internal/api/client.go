@@ -64,6 +64,9 @@ type ControlPlane struct {
 	// pins are the pinned_keys, decoded. With any, a TLS session with
 	// cpAddress needs a verified chain that carries one of them.
 	pins [][32]byte
+	// pullVerify checks the signature of every state pull; nil checks
+	// nothing. SetPullVerification sets it.
+	pullVerify atomic.Pointer[pullVerifier]
 	// paths ranks the routes to the control plane and holds the active
 	// one, and pathValue is the active route's path, which Path reads.
 	paths     paths

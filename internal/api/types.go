@@ -33,6 +33,11 @@ type RegisterResponse struct {
 	NSK              string         `json:"nsk"`
 	PeerSnapshot     []RegisterPeer `json:"peer_snapshot"`
 	DomainMeshCIDR   string         `json:"domain_mesh_cidr"`
+	// PullSigned is true when this control plane signs every state pull,
+	// and false, or absent from a control plane that predates the
+	// signature, when it signs none. A node that reads true refuses every
+	// pull without a valid signature from its first pull on.
+	PullSigned bool `json:"pull_signed"`
 }
 
 // RegisterPeer is the initial peer snapshot entry returned by POST /v1/register.
@@ -554,9 +559,35 @@ type NodeStateHook struct {
 // contract (docs/reference/api/plexd-agent-contract.md) describes it: the id
 // the key signs under and its 32-byte Ed25519 public key in standard base64,
 // the same encodings POST /v1/register uses.
+//
+// It holds a slice, so it cannot be compared with ==.
 type NodeStateSigningKey struct {
 	KeyID     string `json:"key_id"`
 	PublicKey string `json:"public_key"`
+	// KeyChanges are the key change statements that lead to this key,
+	// oldest first: signed envelopes of type signing_key_change in which
+	// the outgoing key names the incoming one in a SigningKeyChangePayload.
+	// The control plane sends [] when there are none, and at most 16. A
+	// node walks them from the key it holds (see walkKeyChanges).
+	KeyChanges []Envelope `json:"key_changes"`
+}
+
+// SigningKeyChangePayload is the payload of a key change statement: the
+// incoming key, its id and its 32-byte Ed25519 public key in standard
+// base64.
+type SigningKeyChangePayload struct {
+	KeyID     string `json:"key_id"`
+	PublicKey string `json:"public_key"`
+}
+
+// NodeStatePullPayload is the payload of a state pull's signature envelope,
+// the Plexsphere-Pull-Signature header: the node the pull is for, the nonce
+// its request carried, absent when it carried none, and the standard base64
+// of the SHA-256 of the body bytes, any Content-Encoding undone.
+type NodeStatePullPayload struct {
+	NodeID     string `json:"node_id"`
+	Nonce      string `json:"nonce,omitempty"`
+	BodySHA256 string `json:"body_sha256"`
 }
 
 // NodeStateSecret is one entry of the secrets block of the state pull, a Secret

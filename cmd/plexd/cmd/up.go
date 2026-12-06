@@ -2880,7 +2880,7 @@ func signingKeyDispatchHandler(verifier *api.Ed25519Verifier, dataDir string, pe
 
 		changed, err := verifier.Install(pulled)
 		if err != nil {
-			if lastRejected == nil || *lastRejected != pulled {
+			if lastRejected == nil || !sameSigningKey(*lastRejected, pulled) {
 				logger.Warn("signing key from state pull rejected", "key_id", pulled.KeyID, "error", err)
 				lastRejected = &pulled
 			}
@@ -2894,7 +2894,7 @@ func signingKeyDispatchHandler(verifier *api.Ed25519Verifier, dataDir string, pe
 			logger.Info("installed signing key from state pull", "key_id", pulled.KeyID, "public_key", pulled.PublicKey)
 		}
 
-		if pulled == persisted {
+		if sameSigningKey(pulled, persisted) {
 			return
 		}
 		if err := registration.CommitSigningKey(dataDir, pulled.KeyID, pulled.PublicKey); err != nil {
@@ -2903,6 +2903,13 @@ func signingKeyDispatchHandler(verifier *api.Ed25519Verifier, dataDir string, pe
 		}
 		persisted = pulled
 	}
+}
+
+// sameSigningKey reports whether a and b name the same key under the same
+// id. Their key_changes do not count: they are how a pull proves the key,
+// not the key.
+func sameSigningKey(a, b api.NodeStateSigningKey) bool {
+	return a.KeyID == b.KeyID && a.PublicKey == b.PublicKey
 }
 
 // declaredHooks converts the executor's hook inventory into the manifest's

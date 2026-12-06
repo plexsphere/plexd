@@ -305,6 +305,31 @@ func installKey(keyID string, pub ed25519.PublicKey) NodeStateSigningKey {
 	return NodeStateSigningKey{KeyID: keyID, PublicKey: base64.StdEncoding.EncodeToString(pub)}
 }
 
+// Current follows the current key through Install and Rotate, and keeps
+// nothing of a grace entry.
+func TestEd25519Verifier_Current(t *testing.T) {
+	oldPub, _ := generateKey(t)
+	newPub, _ := generateKey(t)
+	rotatedPub, _ := generateKey(t)
+	want := func(t *testing.T, v *Ed25519Verifier, wantID string, wantKey ed25519.PublicKey) {
+		t.Helper()
+		if id, key := v.Current(); id != wantID || !key.Equal(wantKey) {
+			t.Errorf("Current() = %s, want %s with its key", id, wantID)
+		}
+	}
+	v := NewEd25519Verifier("kid-old", oldPub)
+	want(t, v, "kid-old", oldPub)
+	if _, err := v.Install(installKey("kid-new", newPub)); err != nil {
+		t.Fatal(err)
+	}
+	want(t, v, "kid-new", newPub)
+	rot := SigningKeyRotation{KeyID: "kid-rotated", PublicKey: base64.StdEncoding.EncodeToString(rotatedPub), PreviousKeyID: "kid-new", TransitionExpires: time.Now().Add(time.Hour)}
+	if err := v.Rotate(rot); err != nil {
+		t.Fatal(err)
+	}
+	want(t, v, "kid-rotated", rotatedPub)
+}
+
 func TestEd25519Verifier_Install(t *testing.T) {
 	oldPub, oldPriv := generateKey(t)
 	newPub, newPriv := generateKey(t)
