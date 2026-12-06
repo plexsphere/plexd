@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,16 +37,23 @@ type ControlPlane struct {
 	version    string
 	logger     *slog.Logger
 
-	// dialer makes the transport's connections, to the HTTP proxy when one is
-	// configured and to the control plane otherwise, and falls back to the last
-	// address of that name when it stops resolving.
+	// transport is httpClient's transport. For an https base URL its
+	// DialTLSContext is dialControlPlane, which runs the control plane's TLS
+	// handshake itself under transport.TLSClientConfig.
+	transport *http.Transport
+
+	// dialer makes the TCP connections of route 0, to the HTTP proxy when
+	// one is configured and to the control plane otherwise, and falls back
+	// to the last address of that name when it stops resolving.
 	dialer *fallbackDialer
 
-	// proxy is the HTTP proxy every connection goes through, nil without one,
-	// and connectTimeout bounds a tunnel's CONNECT exchange with it; see
-	// DialTunnel.
+	// proxy is the HTTP proxy of route 0, nil without one, and
+	// connectTimeout bounds a tunnel's CONNECT exchange with it; see
+	// DialTunnel. requestTimeout bounds each dial's steps after its TCP
+	// connect.
 	proxy          *proxyRoute
 	connectTimeout time.Duration
+	requestTimeout time.Duration
 
 	// path is the path the client reaches the control plane on, fixed when
 	// it is built; see Path.
@@ -92,7 +100,7 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 	}
 	var proxy *proxyRoute
 	if cfg.ProxyURL != "" {
-		if proxy, err = useProxy(transport, cfg, logger); err != nil {
+		if proxy, err = useProxy(dialer.DialContext, cfg, logger); err != nil {
 			return nil, err
 		}
 	}
@@ -109,25 +117,90 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		logger.Info("control plane CA bundle loaded", "path", cfg.TLSCAFile)
 	}
 
-	return &ControlPlane{
+	c := &ControlPlane{
 		httpClient:     httpClient,
 		baseURL:        strings.TrimRight(cfg.BaseURL, "/"),
 		version:        version,
 		logger:         logger,
+		transport:      transport,
 		dialer:         dialer,
 		proxy:          proxy,
 		connectTimeout: cfg.ConnectTimeout,
+		requestTimeout: cfg.RequestTimeout,
 		path:           path,
 		authToken:      "",
-	}, nil
+	}
+	// An http base URL allows neither a proxy nor uplinks, and net/http
+	// dials it with DialContext as before. For https the client dials the
+	// route itself and runs the TLS handshake inside it, so the proxy and
+	// an uplink Node only ever forward ciphertext.
+	if base, err := url.Parse(cfg.BaseURL); err == nil && base.Scheme == "https" {
+		transport.DialTLSContext = c.dialControlPlane
+	}
+	return c, nil
 }
 
 // Path returns the path the client reaches the control plane on:
-// ControlPlanePathProxy when it was built with a ProxyURL, since every
-// connection then goes through the proxy, and ControlPlanePathDirect
-// otherwise. It never names the proxy. It is safe for concurrent use.
+// ControlPlanePathProxy when it was built with a ProxyURL, and
+// ControlPlanePathDirect otherwise. It never names the proxy. It is safe
+// for concurrent use.
 func (c *ControlPlane) Path() ControlPlanePath {
 	return c.path
+}
+
+// dialControlPlane is the transport's DialTLSContext: it dials address, a
+// host:port in the ASCII form net/http dials, on route 0 and returns a TLS
+// connection to it.
+func (c *ControlPlane) dialControlPlane(ctx context.Context, _, address string) (net.Conn, error) {
+	return c.dialRoute0(ctx, address)
+}
+
+// dialRoute0 dials address on route 0, through the proxy when one is set
+// and directly otherwise, and runs the TLS handshake with address over it.
+// A failure to reach the proxy returns a *net.OpError with Op
+// "proxyconnect", and a refused CONNECT a *ProxyConnectError, the shapes
+// net/http gave them. connect_timeout bounds the TCP connect, and
+// request_timeout the steps after it.
+func (c *ControlPlane) dialRoute0(ctx context.Context, address string) (net.Conn, error) {
+	if c.proxy == nil {
+		conn, err := boundedDial(c.dialer.DialContext, c.requestTimeout)(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		return c.handshake(ctx, conn, address)
+	}
+	conn, err := c.proxy.dial(ctx, "tcp", proxyAddress(c.proxy.url))
+	if err != nil {
+		return nil, &net.OpError{Op: "proxyconnect", Net: "tcp", Err: err}
+	}
+	tunnel, err := connectThrough(ctx, conn, address, c.proxy.authorization)
+	if err != nil {
+		return nil, c.proxy.connectError(address, err)
+	}
+	return c.handshake(ctx, tunnel, address)
+}
+
+// handshake runs the TLS handshake with address over conn, whose deadline
+// bounds it, under a copy of the transport's TLSClientConfig read now, with
+// the host of address as the server name and no ALPN protocol, so the
+// connection speaks HTTP/1.1. It clears the deadline once the handshake is
+// done, and closes conn on a failure.
+func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	cfg := c.transport.TLSClientConfig.Clone()
+	cfg.ServerName = host
+	cfg.NextProtos = nil
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	return tlsConn, nil
 }
 
 // SetAuthToken sets the bearer token used for API authentication.

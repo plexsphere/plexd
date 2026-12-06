@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -65,23 +65,36 @@ func (c *Config) validateProxy() error {
 	return nil
 }
 
-// proxyRoute is the HTTP proxy every connection of a client goes through:
-// its URL, with the password of proxy_password_file in place, and the dial of
-// the first hop, which for an https proxy includes the TLS handshake with it.
-// DialTunnel takes the same route the transport does. The URL holds a
-// password and is only ever logged redacted.
+// proxyRoute is the HTTP proxy of api.proxy_url, route 0 of a client that
+// has one: its URL, with the password of proxy_password_file in place, the
+// dial of the first hop, which for an https proxy includes the TLS
+// handshake with it, and the Proxy-Authorization value its CONNECTs carry,
+// empty without credentials. DialTunnel takes the same route. The URL holds
+// a password and is only ever logged redacted.
 type proxyRoute struct {
-	url  *url.URL
-	dial dialFunc
+	url           *url.URL
+	dial          dialFunc
+	authorization string
 }
 
-// useProxy makes every connection of transport a CONNECT tunnel through the
-// proxy of cfg, a configuration that Validate accepted, logs which proxy
-// that is, and returns its route. The control plane's TLS session runs inside
-// the tunnel under transport.TLSClientConfig, as it does on a direct
-// connection, so the proxy forwards ciphertext. There is no fallback to a
-// direct connection.
-func useProxy(transport *http.Transport, cfg Config, logger *slog.Logger) (*proxyRoute, error) {
+// connectError turns an error of connectThrough on the way to target into
+// the error the client returns: *ProxyConnectError for a refused CONNECT,
+// and otherwise the error with the proxy's host in front.
+func (r *proxyRoute) connectError(target string, err error) error {
+	var refused *connectRefused
+	if errors.As(err, &refused) {
+		return &ProxyConnectError{Proxy: r.url.Host, Target: target, StatusCode: refused.StatusCode}
+	}
+	return fmt.Errorf("api: proxy %s: %w", r.url.Host, err)
+}
+
+// useProxy returns the route through the proxy of cfg, a configuration that
+// Validate accepted, whose first hop dial makes, and logs which proxy that
+// is. The control plane's TLS session runs inside the tunnel under the
+// transport's TLSClientConfig, as it does on a direct connection, so the
+// proxy forwards ciphertext. The direct connection is not ranked beside the
+// proxy: there is no fallback to it.
+func useProxy(dial dialFunc, cfg Config, logger *slog.Logger) (*proxyRoute, error) {
 	proxy, err := parseProxyURL(cfg.ProxyURL)
 	if err != nil {
 		return nil, err
@@ -93,18 +106,21 @@ func useProxy(transport *http.Transport, cfg Config, logger *slog.Logger) (*prox
 		}
 		proxy.User = url.UserPassword(proxy.User.Username(), password)
 	}
-	route := &proxyRoute{url: proxy, dial: transport.DialContext}
-	if proxy.Scheme == "https" {
-		if route.dial, err = useProxyTLS(transport, cfg, logger); err != nil {
-			return nil, err
-		}
+	route := &proxyRoute{url: proxy, dial: boundedDial(dial, cfg.RequestTimeout)}
+	if proxy.User != nil {
+		password, _ := proxy.User.Password()
+		route.authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+password))
 	}
-	transport.Proxy = http.ProxyURL(proxy)
-	transport.OnProxyConnectResponse = func(_ context.Context, proxyURL *url.URL, connect *http.Request, resp *http.Response) error {
-		if resp.StatusCode == http.StatusOK {
-			return nil
+	if proxy.Scheme == "https" {
+		// The proxy is verified against proxy_ca_file and the system
+		// roots, never against the control plane's settings: the control
+		// plane's CA does not vouch for the proxy, and skipped verification
+		// does not cover it.
+		roots, err := LoadRootCAs(cfg.ProxyCAFile, logger)
+		if err != nil {
+			return nil, fmt.Errorf("api: config: proxy_ca_file: %w", err)
 		}
-		return &ProxyConnectError{Proxy: proxyURL.Host, Target: connect.Host, StatusCode: resp.StatusCode}
+		route.dial = proxyTLSDial(dial, roots, cfg.RequestTimeout)
 	}
 
 	attrs := []any{"proxy", proxy.Redacted()}
@@ -115,25 +131,30 @@ func useProxy(transport *http.Transport, cfg Config, logger *slog.Logger) (*prox
 	return route, nil
 }
 
-// useProxyTLS gives transport a TLS dial of its own for an https proxy and
-// returns it. Without one net/http would verify the proxy with
-// TLSClientConfig, the control plane's settings: the control plane's CA would
-// vouch for the proxy, and skipped verification would cover it. Every request
-// has a proxy, so the proxy is the only TLS first hop transport dials, and
-// this function never serves a direct connection.
-func useProxyTLS(transport *http.Transport, cfg Config, logger *slog.Logger) (dialFunc, error) {
-	roots, err := LoadRootCAs(cfg.ProxyCAFile, logger)
-	if err != nil {
-		return nil, fmt.Errorf("api: config: proxy_ca_file: %w", err)
+// boundedDial returns a dial that connects with dial and, for a positive
+// bound, sets the connection's deadline bound after the connect. The
+// deadline bounds the steps that follow the connect, and the caller clears
+// it once they are done.
+func boundedDial(dial dialFunc, bound time.Duration) dialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if bound > 0 {
+			_ = conn.SetDeadline(time.Now().Add(bound))
+		}
+		return conn, nil
 	}
-	transport.DialTLSContext = proxyTLSDial(transport.DialContext, roots, cfg.RequestTimeout)
-	return transport.DialTLSContext, nil
 }
 
 // proxyTLSDial returns a dial that connects with dial and completes a TLS
 // handshake with the proxy at the dialed address, verified against roots, nil
-// for the system roots. A positive bound limits the handshake beside ctx.
+// for the system roots. A positive bound limits the handshake and the steps
+// after it as a deadline on the connection, which the caller clears (see
+// boundedDial).
 func proxyTLSDial(dial dialFunc, roots *x509.CertPool, bound time.Duration) dialFunc {
+	dial = boundedDial(dial, bound)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// address holds the proxy's host in the ASCII form certificates use,
 		// and the URL may hold an internationalized name in Unicode.
@@ -141,18 +162,13 @@ func proxyTLSDial(dial dialFunc, roots *x509.CertPool, bound time.Duration) dial
 		if err != nil {
 			return nil, err
 		}
-		conn, err := dial(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
 		// net/http detaches a dial from the request that started it, so the
 		// end of the request ends the caller's wait and not this handshake. A
 		// proxy that accepts connections and never answers would otherwise
 		// cost one goroutine and one socket per attempt, for good.
-		if bound > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, bound)
-			defer cancel()
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
 		}
 		tlsConn := tls.Client(conn, &tls.Config{
 			MinVersion: tls.VersionTLS12,
