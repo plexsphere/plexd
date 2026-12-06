@@ -156,6 +156,8 @@ func (r *Registrar) Register(ctx context.Context) (*NodeIdentity, error) {
 		DomainMeshCIDR:   resp.DomainMeshCIDR,
 		NodeSecretKey:    resp.NSK,
 		PrivateKey:       keypair.PrivateKey,
+
+		PullSignatureRequired: resp.PullSigned,
 	}
 	bearer, err := identity.BearerToken()
 	if err != nil {
@@ -192,7 +194,7 @@ func (r *Registrar) Register(ctx context.Context) (*NodeIdentity, error) {
 	// client authenticate as the newly registered node.
 	r.client.SetAuthToken(bearer)
 
-	r.logger.Info("registration successful", "node_id", identity.NodeID, "mesh_ip", identity.MeshIP)
+	r.logger.Info("registration successful", "node_id", identity.NodeID, "mesh_ip", identity.MeshIP, "pull_signed", identity.PullSignatureRequired)
 	return identity, nil
 }
 

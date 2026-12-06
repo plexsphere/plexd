@@ -157,9 +157,11 @@ func TestCommitSigningKey_UnwritableDirChangesNothing(t *testing.T) {
 }
 
 // TestCommitSigningKey_TornPairIsRepairedByTheNextPull simulates a crash
-// between the two writes, in both orders. LoadIdentity then yields a pair that
-// matches neither key, and installing the pulled key reports a change, which is
-// what makes the dispatch handler commit it again.
+// between the two writes. CommitSigningKey writes the key file first, so
+// LoadIdentity then yields identity.json's old pair, and installing the pulled
+// key reports a change, which is what makes the dispatch handler commit it
+// again. The other order, which no crash of CommitSigningKey leaves, loads
+// identity.json's pair as well, whose id and key were written together.
 func TestCommitSigningKey_TornPairIsRepairedByTheNextPull(t *testing.T) {
 	pulled := api.NodeStateSigningKey{KeyID: "kid-new", PublicKey: newSigningKey}
 
@@ -181,7 +183,13 @@ func TestCommitSigningKey_TornPairIsRepairedByTheNextPull(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "signing_public_key"), []byte(oldSigningKey), 0600); err != nil {
 			t.Fatal(err)
 		}
-		assertPullRepairs(t, dir, pulled)
+		id, err := LoadIdentity(dir)
+		if err != nil {
+			t.Fatalf("LoadIdentity: %v", err)
+		}
+		if id.SigningKeyID != pulled.KeyID || id.SigningPublicKey != pulled.PublicKey {
+			t.Errorf("loaded pair = (%q, %q), want identity.json's (%q, %q)", id.SigningKeyID, id.SigningPublicKey, pulled.KeyID, pulled.PublicKey)
+		}
 	})
 }
 

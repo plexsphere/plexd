@@ -17,9 +17,10 @@ import (
 // It re-reads the group under identityMu and changes only the two signing
 // fields, so every other field, last_rotation included, is written back as it
 // was loaded. The file is written before identity.json, as SaveIdentity does. A
-// crash between the two writes leaves a mismatched pair, which the next start's
-// first pull repairs: its key differs from that pair in at least one field, so
-// the verifier installs it and the caller commits it again.
+// crash between the two writes leaves the file with the new key, and
+// LoadIdentity then keeps identity.json's old pair, whose id and key were
+// written together. The next start walks the pull's key changes from that
+// pair, and the pull's key differs from it, so the caller commits it again.
 //
 // An empty data dir returns an error wrapping ErrNotRegistered and writes
 // nothing.

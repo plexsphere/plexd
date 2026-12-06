@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -292,6 +293,72 @@ func TestRegistrar_SuccessfulRegistration(t *testing.T) {
 
 	if reqCount.Load() != 1 {
 		t.Errorf("request count = %d, want 1", reqCount.Load())
+	}
+}
+
+// pull_signed in the register answer becomes the identity's requirement,
+// persisted only when true, and the success line says it.
+func TestRegistrar_PullSigned(t *testing.T) {
+	for name, tt := range map[string]struct {
+		member any // nil leaves the member out
+		want   bool
+	}{
+		"true":   {member: true, want: true},
+		"false":  {member: false, want: false},
+		"absent": {member: nil, want: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := json.Marshal(newSuccessResponse())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer map[string]any
+			if err := json.Unmarshal(data, &answer); err != nil {
+				t.Fatal(err)
+			}
+			delete(answer, "pull_signed")
+			if tt.member != nil {
+				answer["pull_signed"] = tt.member
+			}
+			_, client := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(answer)
+			})
+			dataDir := t.TempDir()
+			var logs bytes.Buffer
+			reg := NewRegistrar(client, Config{
+				DataDir:        dataDir,
+				TokenValue:     "boot-token-123",
+				ProjectID:      testProjectID,
+				ResourceHandle: testResourceHandle,
+			}, slog.New(slog.NewTextHandler(&logs, nil)))
+
+			identity, err := reg.Register(context.Background())
+			if err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			if identity.PullSignatureRequired != tt.want {
+				t.Errorf("PullSignatureRequired = %v, want %v", identity.PullSignatureRequired, tt.want)
+			}
+			if want := fmt.Sprintf("pull_signed=%v", tt.want); !strings.Contains(logs.String(), `msg="registration successful"`) || !strings.Contains(logs.String(), want) {
+				t.Errorf("logs = %q, want registration successful with %s", logs.String(), want)
+			}
+			raw, err := os.ReadFile(filepath.Join(dataDir, "identity.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(raw), `"pull_signature_required": true`); got != tt.want {
+				t.Errorf("identity.json = %s, want the member %v", raw, tt.want)
+			}
+			if !tt.want && strings.Contains(string(raw), "pull_signature_required") {
+				t.Errorf("identity.json = %s, want no pull_signature_required member", raw)
+			}
+			loaded, err := LoadIdentity(dataDir)
+			if err != nil || loaded.PullSignatureRequired != tt.want {
+				t.Errorf("LoadIdentity = %+v, %v, want PullSignatureRequired %v", loaded, err, tt.want)
+			}
+		})
 	}
 }
 
