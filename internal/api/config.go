@@ -21,7 +21,9 @@ type Config struct {
 	// Example: "https://api.plexsphere.com"
 	BaseURL string `yaml:"base_url"`
 
-	// TLSInsecureSkipVerify disables TLS certificate verification.
+	// TLSInsecureSkipVerify disables TLS certificate verification. It cannot
+	// be used with ProxyURL or Uplinks, and the pull's uplink Nodes are not
+	// ranked while it is set.
 	// WARNING: Only use for development/testing.
 	TLSInsecureSkipVerify bool `yaml:"tls_insecure_skip_verify"`
 
@@ -41,8 +43,8 @@ type Config struct {
 
 	// ProxyCAFile names a PEM file whose certificates the client trusts for an
 	// https proxy in addition to the host's system roots. They are not trusted
-	// for the control plane, as TLSCAFile's are not for the proxy, and
-	// TLSInsecureSkipVerify does not cover the proxy. NewControlPlane reads the
+	// for the control plane, as TLSCAFile's are not for the proxy. A proxy
+	// cannot be used with TLSInsecureSkipVerify. NewControlPlane reads the
 	// file once.
 	ProxyCAFile string `yaml:"proxy_ca_file"`
 
@@ -70,7 +72,8 @@ type Config struct {
 
 	// Uplinks are uplink Nodes the client may reach the control plane
 	// through, ranked with those the pull lists after the direct connection
-	// or the proxy. They need an https BaseURL. At most MaxUplinks.
+	// or the proxy. They need an https BaseURL and cannot be used with
+	// TLSInsecureSkipVerify. At most MaxUplinks.
 	Uplinks []UplinkConfig `yaml:"uplinks"`
 }
 
@@ -161,6 +164,15 @@ func (c *Config) Validate() error {
 	// trusts any, so the CA would be silently ignored.
 	if c.TLSCAFile != "" && c.TLSInsecureSkipVerify {
 		return errors.New("api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive")
+	}
+	// Without verification, whatever sits on the path holds the TLS session
+	// with the control plane: a proxy or an uplink Node could then read and
+	// change every request, NSK bearer included.
+	if c.TLSInsecureSkipVerify && c.ProxyURL != "" {
+		return errors.New("api: config: tls_insecure_skip_verify cannot be used with proxy_url")
+	}
+	if c.TLSInsecureSkipVerify && len(c.Uplinks) > 0 {
+		return errors.New("api: config: tls_insecure_skip_verify cannot be used with uplinks")
 	}
 	if err := c.validateProxy(); err != nil {
 		return err
