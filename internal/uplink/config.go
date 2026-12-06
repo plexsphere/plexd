@@ -1,12 +1,15 @@
 // Package uplink serves the uplink role: a TLS listener that admits only
-// CONNECT requests and forwards each one, on the node's own path, to the
-// control plane or a destination the pull names. Hosts that cannot reach
-// the control plane themselves, such as nodes of a site without egress,
-// reach it through an uplink Node of their site.
+// CONNECT requests and forwards each one, on the node's first-ranked path
+// and never through another uplink Node, to the control plane or a
+// destination the pull names. Hosts that cannot reach the control plane
+// themselves, such as nodes of a site without egress, reach it through an
+// uplink Node of their site.
 //
 // The control plane assigns the role in the pull's uplink block; the node
 // serves it only with the operator's consent, uplink.enabled, and within
-// the bounds of its uplink section.
+// the bounds of its uplink section. The same block lists the uplink Nodes
+// a node may reach the control plane through, which Routes hands to the
+// client.
 package uplink
 
 import (

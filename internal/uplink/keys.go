@@ -155,7 +155,7 @@ func (k *Keys) fetch(ctx context.Context, id string) (secret []byte, more bool) 
 		return nil, true
 	}
 	delete(k.notFound, id)
-	secret, err = openAccessKey(k.nsk, env.Data, k.nodeID, id)
+	secret, err = openAccessKey(k.nsk, env.Data, k.nodeID, k.nodeID, id)
 	if err != nil {
 		k.logger.Warn("uplink: access key envelope does not open", "key_id", id)
 		return nil, true
@@ -164,19 +164,20 @@ func (k *Keys) fetch(ctx context.Context, id string) (secret []byte, more bool) 
 }
 
 // accessKeyAAD is the additional data the control plane seals the key
-// keyID for the node nodeID under: the tag, the caller's id, the uplink
-// node's id, which is the caller's own, and the key id. The control plane
-// writes the ids in their canonical lowercase form.
-func accessKeyAAD(nodeID, keyID string) []byte {
-	node := strings.ToLower(strings.TrimSpace(nodeID))
-	return []byte(accessKeyAADPrefix + node + "|" + node + "|" + strings.ToLower(strings.TrimSpace(keyID)))
+// keyID of the uplink Node uplinkNodeID under for the calling node
+// callerID: the tag, the caller's id, the uplink Node's id and the key id.
+// The serving side fetches its own keys, so there both ids are its own. The
+// control plane writes the ids in their canonical lowercase form.
+func accessKeyAAD(callerID, uplinkNodeID, keyID string) []byte {
+	canonical := func(id string) string { return strings.ToLower(strings.TrimSpace(id)) }
+	return []byte(accessKeyAADPrefix + canonical(callerID) + "|" + canonical(uplinkNodeID) + "|" + canonical(keyID))
 }
 
 // openAccessKey opens data, <12-byte nonce> || <ciphertext and 16-byte
 // tag>, with AES-256-GCM under nsk and the key's additional data, and
 // returns the secret. Every failure, and a secret out of bounds, returns
 // errAccessKeyOpen.
-func openAccessKey(nsk, data []byte, nodeID, keyID string) ([]byte, error) {
+func openAccessKey(nsk, data []byte, callerID, uplinkNodeID, keyID string) ([]byte, error) {
 	block, err := aes.NewCipher(nsk)
 	if err != nil || len(nsk) != 32 {
 		return nil, errAccessKeyOpen
@@ -185,7 +186,7 @@ func openAccessKey(nsk, data []byte, nodeID, keyID string) ([]byte, error) {
 	if err != nil || len(data) < gcm.NonceSize()+gcm.Overhead() {
 		return nil, errAccessKeyOpen
 	}
-	secret, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], accessKeyAAD(nodeID, keyID))
+	secret, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], accessKeyAAD(callerID, uplinkNodeID, keyID))
 	if err != nil {
 		return nil, errAccessKeyOpen
 	}
