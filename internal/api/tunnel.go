@@ -3,7 +3,6 @@ package api
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -44,11 +43,37 @@ func (c *ControlPlane) DialTunnel(ctx context.Context, address string) (net.Conn
 	if err != nil {
 		return nil, fmt.Errorf("api: proxy %s: %w", proxy.Host, err)
 	}
-
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	// A canceled ctx ends a write or read the exchange is blocked in.
+	tunnel, err := connectThrough(ctx, conn, address, c.proxy.authorization)
+	if err != nil {
+		return nil, c.proxy.connectError(address, err)
+	}
+	_ = tunnel.SetDeadline(time.Time{})
+	return tunnel, nil
+}
+
+// connectRefused is the error of connectThrough for an answer other than
+// 200: the proxy or uplink listener refused the tunnel with StatusCode.
+// Each caller turns it into an error that names the hop.
+type connectRefused struct {
+	StatusCode int
+}
+
+func (e *connectRefused) Error() string {
+	return fmt.Sprintf("refused CONNECT: %d %s", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+// connectThrough asks the proxy or uplink listener at the far end of conn
+// for a tunnel to target, a host:port, and returns the tunnel. A non-empty
+// authorization is sent as Proxy-Authorization. A canceled ctx ends a write
+// or read the exchange is blocked in; any other bound is the deadline the
+// caller set on conn, which connectThrough leaves as it is. An answer other
+// than 200 returns *connectRefused. On every error conn is closed, and the
+// error is ctx's when ctx ended. The returned connection reads the bytes
+// sent behind the answer first.
+func connectThrough(ctx context.Context, conn net.Conn, target, authorization string) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
 	fail := func(what string, err error) (net.Conn, error) {
 		stop()
@@ -56,19 +81,17 @@ func (c *ControlPlane) DialTunnel(ctx context.Context, address string) (net.Conn
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
 		}
-		return nil, fmt.Errorf("api: proxy %s: %s: %w", proxy.Host, what, err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 
 	connect := &http.Request{
 		Method: http.MethodConnect,
-		URL:    &url.URL{Opaque: address},
-		Host:   address,
+		URL:    &url.URL{Opaque: target},
+		Host:   target,
 		Header: make(http.Header),
 	}
-	if proxy.User != nil {
-		password, _ := proxy.User.Password()
-		credentials := base64.StdEncoding.EncodeToString([]byte(proxy.User.Username() + ":" + password))
-		connect.Header.Set("Proxy-Authorization", "Basic "+credentials)
+	if authorization != "" {
+		connect.Header.Set("Proxy-Authorization", authorization)
 	}
 	if err := connect.Write(conn); err != nil {
 		return fail("send CONNECT", err)
@@ -81,14 +104,13 @@ func (c *ControlPlane) DialTunnel(ctx context.Context, address string) (net.Conn
 	if resp.StatusCode != http.StatusOK {
 		stop()
 		conn.Close()
-		return nil, &ProxyConnectError{Proxy: proxy.Host, Target: address, StatusCode: resp.StatusCode}
+		return nil, &connectRefused{StatusCode: resp.StatusCode}
 	}
 	if !stop() {
 		// ctx ended after the answer arrived, and its deadline may already
 		// be set: the tunnel is not handed out.
 		return fail("CONNECT", errors.New("canceled"))
 	}
-	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {
 		return &tunnelConn{Conn: conn, buffered: br}, nil
 	}

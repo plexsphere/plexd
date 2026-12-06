@@ -103,9 +103,13 @@ func wantNoRecordContains(t *testing.T, logs *logCapture, text string) {
 
 // The test asserts the fields, because net/http never sends a loopback target
 // to a proxy from the environment: a request against a test server would pass
-// with ProxyFromEnvironment too.
+// with ProxyFromEnvironment too. The client dials the control plane's TLS
+// session itself, so DialTLSContext is set, and a request still reaches the
+// server directly.
 func TestProxy_UnsetLeavesTheTransportDirect(t *testing.T) {
-	c := newProxyClient(t, Config{BaseURL: "https://cp.example"}, discardLogger())
+	ca := tlstest.NewCA(t)
+	cp := ca.Server(t, okJSONHandler())
+	c := newProxyClient(t, Config{BaseURL: cp.URL, TLSCAFile: ca.File()}, discardLogger())
 
 	transport, ok := c.httpClient.Transport.(*http.Transport)
 	if !ok {
@@ -114,11 +118,17 @@ func TestProxy_UnsetLeavesTheTransportDirect(t *testing.T) {
 	if transport.Proxy != nil {
 		t.Error("Proxy is set, want nil")
 	}
-	if transport.DialTLSContext != nil {
-		t.Error("DialTLSContext is set, want nil")
-	}
 	if transport.OnProxyConnectResponse != nil {
 		t.Error("OnProxyConnectResponse is set, want nil")
+	}
+	if transport.DialTLSContext == nil {
+		t.Error("DialTLSContext is nil, want the client's dial")
+	}
+	if err := getHealth(c); err != nil {
+		t.Errorf("GetJSON: %v", err)
+	}
+	if got, want := c.Path(), (ControlPlanePath{Kind: ControlPlanePathDirect}); got != want {
+		t.Errorf("Path() = %+v, want %+v", got, want)
 	}
 }
 
