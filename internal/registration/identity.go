@@ -34,6 +34,12 @@ type NodeIdentity struct {
 	LastRotation     *RotationReceipt `json:"last_rotation,omitempty"`
 	PrivateKey       []byte           `json:"-"` // never serialized to JSON
 	NodeSecretKey    string           `json:"-"` // never serialized to JSON
+
+	// PullSignatureRequired is set once the control plane said it signs
+	// every state pull: registration answered pull_signed: true, or a pull
+	// verified. From then on the node refuses a pull without a valid
+	// signature. Releases that predate the member ignore it.
+	PullSignatureRequired bool `json:"pull_signature_required,omitempty"`
 }
 
 // ErrNotRegistered indicates that no valid identity files exist in data_dir.
@@ -225,8 +231,19 @@ func LoadIdentity(dataDir string) (*NodeIdentity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("registration: load identity: %w", err)
 	}
+	// CommitSigningKey writes the file before identity.json, so a crash
+	// between the two leaves the file with the new key and identity.json
+	// with the old pair. identity.json is kept: one atomic write holds its id
+	// and key together, and the next pull's key changes are walked from that
+	// pair, which the dispatch handler then commits again. An identity that
+	// predates the member holds no key in identity.json, and takes the file's.
 	fileSPK := strings.TrimSpace(string(spk))
-	if fileSPK != id.SigningPublicKey {
+	switch {
+	case fileSPK == id.SigningPublicKey:
+	case id.SigningPublicKey != "":
+		slog.Warn("signing_public_key file differs from identity.json, using identity.json",
+			"file_value", fileSPK, "json_value", id.SigningPublicKey)
+	default:
 		slog.Warn("signing_public_key file differs from identity.json, using file value",
 			"file_value", fileSPK, "json_value", id.SigningPublicKey)
 		id.SigningPublicKey = fileSPK

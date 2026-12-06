@@ -2,13 +2,26 @@ package registration
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/plexsphere/plexd/internal/api"
 )
 
 func TestSaveIdentity_CreatesDataDir(t *testing.T) {
@@ -586,4 +599,116 @@ func TestSaveIdentity_Permissions(t *testing.T) {
 			t.Errorf("%s permissions = %o, want 0600", name, perm)
 		}
 	}
+}
+
+const tornScope = "domain:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1"
+
+// signedEnvelope returns env with the signature of priv over
+// api.SignedMessage.
+func signedEnvelope(t *testing.T, priv ed25519.PrivateKey, env api.Envelope) api.Envelope {
+	t.Helper()
+	msg, err := api.SignedMessage(env)
+	if err != nil {
+		t.Fatalf("SignedMessage: %v", err)
+	}
+	env.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
+	return env
+}
+
+// captureDefaultLog sends the default logger to the returned buffer until
+// the test ends. LoadIdentity logs there.
+func captureDefaultLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+// A crash of CommitSigningKey between its two writes leaves the file with
+// key B and identity.json with the pair of key A. LoadIdentity keeps A, so
+// a client holding it walks the pull's statement from A to B and verifies
+// the pull signed under B.
+func TestLoadIdentity_TornSigningKey(t *testing.T) {
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
+	keyA, keyB := base64.StdEncoding.EncodeToString(pubA), base64.StdEncoding.EncodeToString(pubB)
+	const warning = "signing_public_key file differs from identity.json, using identity.json"
+
+	dir := t.TempDir()
+	saved := saveSigningKeyIdentity(t, dir)
+	saved.SigningKeyID, saved.SigningPublicKey = "kid-a", keyA
+	if err := SaveIdentity(dir, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "signing_public_key"), []byte(keyB), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := captureDefaultLog(t)
+	id, err := LoadIdentity(dir)
+	if err != nil {
+		t.Fatalf("LoadIdentity: %v", err)
+	}
+	if id.SigningKeyID != "kid-a" || id.SigningPublicKey != keyA {
+		t.Errorf("loaded pair = (%q, %q), want identity.json's kid-a with key A", id.SigningKeyID, id.SigningPublicKey)
+	}
+	if got := logs.String(); !strings.Contains(got, `level=WARN msg="`+warning+`"`) ||
+		!strings.Contains(got, fmt.Sprintf("file_value=%q", keyB)) || !strings.Contains(got, fmt.Sprintf("json_value=%q", keyA)) {
+		t.Errorf("logs = %q, want WARN %q with both values", got, warning)
+	}
+
+	statement := signedEnvelope(t, privA, api.Envelope{
+		ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1", Type: api.EventTypeSigningKeyChange, Scope: tornScope,
+		KeyID: "kid-a", IssuedAt: time.Now().UTC(), Payload: json.RawMessage(`{"key_id":"kid-b","public_key":"` + keyB + `"}`),
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body bytes.Buffer
+		_ = json.NewEncoder(&body).Encode(map[string]any{"signing_key": api.NodeStateSigningKey{KeyID: "kid-b", PublicKey: keyB, KeyChanges: []api.Envelope{statement}}})
+		sum := sha256.Sum256(body.Bytes())
+		payload, _ := json.Marshal(api.NodeStatePullPayload{NodeID: id.NodeID, Nonce: r.Header.Get(api.PullNonceHeader), BodySHA256: base64.StdEncoding.EncodeToString(sum[:])})
+		env, _ := json.Marshal(signedEnvelope(t, privB, api.Envelope{
+			ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", Type: api.EventTypeNodeState, Scope: tornScope,
+			KeyID: "kid-b", IssuedAt: time.Now().UTC(), Payload: payload,
+		}))
+		w.Header().Set(api.PullSignatureHeader, base64.StdEncoding.EncodeToString(env))
+		_, _ = w.Write(body.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	client, err := api.NewControlPlane(api.Config{BaseURL: srv.URL}, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := base64.StdEncoding.DecodeString(id.SigningPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetPullVerification(api.PullVerification{Verifier: api.NewEd25519Verifier(id.SigningKeyID, held), Required: true})
+	if _, err := client.FetchState(context.Background(), id.NodeID); err != nil {
+		t.Errorf("FetchState from the loaded pair = %v, want the pull under B verified", err)
+	}
+
+	t.Run("no key in identity.json", func(t *testing.T) {
+		raw := readFile(t, dir, "identity.json")
+		var members map[string]any
+		if err := json.Unmarshal(raw, &members); err != nil {
+			t.Fatal(err)
+		}
+		members["signing_public_key"] = ""
+		data, err := json.Marshal(members)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "identity.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := LoadIdentity(dir)
+		if err != nil {
+			t.Fatalf("LoadIdentity: %v", err)
+		}
+		if id.SigningPublicKey != keyB {
+			t.Errorf("loaded key = %q, want the file's key B", id.SigningPublicKey)
+		}
+	})
 }
