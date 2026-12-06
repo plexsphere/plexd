@@ -206,7 +206,9 @@ const (
 )
 
 // ControlPlanePath is the heartbeat's control_plane_path member: the path
-// the agent reaches the control plane on. It never carries an address.
+// the agent reaches the control plane on, its active route (see
+// ControlPlane.Path). It names an uplink Node by its id, and never carries
+// an address or a key.
 type ControlPlanePath struct {
 	Kind         string `json:"kind"`
 	UplinkNodeID string `json:"uplink_node_id,omitempty"`
@@ -331,7 +333,9 @@ type NodeStateSnapshot struct {
 // Nodes" section of plexsphere's agent contract
 // (docs/reference/api/plexd-agent-contract.md) describes it. Serve is the
 // node's own uplink role, nil when it holds none. Uplinks are the other
-// uplink Nodes of the node's Area that serve, in the order a node tries them.
+// uplink Nodes of the node's Area that serve, which a node ranks by priority
+// and node id among its paths to the control plane (see
+// ControlPlane.SetUplinks).
 type NodeStateUplink struct {
 	Serve   *NodeStateUplinkServe  `json:"serve"`
 	Uplinks []NodeStateUplinkEntry `json:"uplinks"`

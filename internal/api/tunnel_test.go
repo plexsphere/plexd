@@ -307,3 +307,32 @@ func TestProxyAddress(t *testing.T) {
 		}
 	}
 }
+
+// DialTunnel takes route 0 alone: its failure is returned, and the working
+// uplink route the client's requests take is not tried.
+func TestDialTunnel_NeverThroughAnUplink(t *testing.T) {
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{Target: "plexd-tunnel-test.invalid:443"})
+	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
+	before := r.c.Path()
+
+	conn, err := r.c.DialTunnel(context.Background(), "plexd-tunnel-test.invalid:443")
+	if err == nil {
+		conn.Close()
+		t.Fatal("DialTunnel to an unresolvable host = nil, want the direct route's error")
+	}
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) {
+		t.Errorf("DialTunnel = %v, want the direct route's *net.DNSError", err)
+	}
+	var uerr *UplinkError
+	if errors.As(err, &uerr) {
+		t.Errorf("DialTunnel = %v, want no uplink in it", err)
+	}
+	if got := a.front.accepted.Load(); got != 0 {
+		t.Errorf("A was dialed %d times, want never", got)
+	}
+	if got := r.c.Path(); got != before {
+		t.Errorf("Path() = %+v, want %+v unchanged", got, before)
+	}
+}

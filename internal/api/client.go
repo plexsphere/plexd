@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,15 +50,19 @@ type ControlPlane struct {
 
 	// proxy is the HTTP proxy of route 0, nil without one, and
 	// connectTimeout bounds a tunnel's CONNECT exchange with it; see
-	// DialTunnel. requestTimeout bounds each dial's steps after its TCP
-	// connect.
+	// DialTunnel. connectTimeout also bounds the TCP connect to an uplink
+	// listener, and requestTimeout each dial's steps after its TCP connect.
 	proxy          *proxyRoute
 	connectTimeout time.Duration
 	requestTimeout time.Duration
 
-	// path is the path the client reaches the control plane on, fixed when
-	// it is built; see Path.
-	path ControlPlanePath
+	// cpAddress is the control plane's host:port as net/http dials it: the
+	// only address whose failed dial moves the client to another path.
+	cpAddress string
+	// paths ranks the routes to the control plane and holds the active
+	// one, and pathValue is the active route's path, which Path reads.
+	paths     paths
+	pathValue atomic.Pointer[ControlPlanePath]
 
 	mu        sync.RWMutex
 	authToken string
@@ -78,13 +83,18 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		return nil, fmt.Errorf("api: config: tls_ca_file: %w", err)
 	}
 
+	local, err := localUplinkRoutes(cfg.Uplinks)
+	if err != nil {
+		return nil, err
+	}
+
 	// With a proxy the client dials the proxy, and the proxy resolves the
 	// control plane's name.
 	dialed := "control plane"
-	path := ControlPlanePath{Kind: ControlPlanePathDirect}
+	kind := ControlPlanePathDirect
 	if cfg.ProxyURL != "" {
 		dialed = "proxy"
-		path = ControlPlanePath{Kind: ControlPlanePathProxy}
+		kind = ControlPlanePathProxy
 	}
 	dialer := newFallbackDialer((&net.Dialer{
 		Timeout: cfg.ConnectTimeout,
@@ -127,32 +137,60 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		proxy:          proxy,
 		connectTimeout: cfg.ConnectTimeout,
 		requestTimeout: cfg.RequestTimeout,
-		path:           path,
 		authToken:      "",
 	}
+	c.initPaths(kind, local)
 	// An http base URL allows neither a proxy nor uplinks, and net/http
 	// dials it with DialContext as before. For https the client dials the
 	// route itself and runs the TLS handshake inside it, so the proxy and
 	// an uplink Node only ever forward ciphertext.
 	if base, err := url.Parse(cfg.BaseURL); err == nil && base.Scheme == "https" {
+		c.cpAddress = proxyAddress(base)
 		transport.DialTLSContext = c.dialControlPlane
 	}
 	return c, nil
 }
 
-// Path returns the path the client reaches the control plane on:
-// ControlPlanePathProxy when it was built with a ProxyURL, and
-// ControlPlanePathDirect otherwise. It never names the proxy. It is safe
-// for concurrent use.
-func (c *ControlPlane) Path() ControlPlanePath {
-	return c.path
+// localUplinkRoutes returns the routes of the api.uplinks entries, which
+// Validate accepted: each node id lowercased, DefaultUplinkPriority for an
+// entry without a priority, and the secret read from its file.
+func localUplinkRoutes(entries []UplinkConfig) ([]UplinkRoute, error) {
+	routes := make([]UplinkRoute, 0, len(entries))
+	for i, e := range entries {
+		fp, err := ParseUplinkFingerprint(e.Fingerprint)
+		if err != nil {
+			return nil, fmt.Errorf("api: config: uplinks[%d]: fingerprint: %w", i, err)
+		}
+		r := UplinkRoute{
+			NodeID:      strings.ToLower(e.NodeID),
+			Addresses:   slices.Clone(e.Addresses),
+			Port:        e.Port,
+			Priority:    DefaultUplinkPriority,
+			Fingerprint: fp,
+			Local:       true,
+		}
+		if e.Priority != nil {
+			r.Priority = *e.Priority
+		}
+		if e.AccessKey != nil {
+			secret, err := ReadUplinkAccessKeySecretFile(e.AccessKey.SecretFile)
+			if err != nil {
+				return nil, fmt.Errorf("api: config: uplinks[%d]: access_key: secret_file: %w", i, err)
+			}
+			r.KeyName, r.KeySecret = e.AccessKey.Name, secret
+		}
+		routes = append(routes, r)
+	}
+	return routes, nil
 }
 
-// dialControlPlane is the transport's DialTLSContext: it dials address, a
-// host:port in the ASCII form net/http dials, on route 0 and returns a TLS
-// connection to it.
-func (c *ControlPlane) dialControlPlane(ctx context.Context, _, address string) (net.Conn, error) {
-	return c.dialRoute0(ctx, address)
+// Path returns the path the client reaches the control plane on: the
+// active route's. Before the first dial that is route 0,
+// ControlPlanePathProxy for a client built with a ProxyURL and
+// ControlPlanePathDirect otherwise; an uplink route names its uplink Node.
+// It never names the proxy or an address. It is safe for concurrent use.
+func (c *ControlPlane) Path() ControlPlanePath {
+	return *c.pathValue.Load()
 }
 
 // dialRoute0 dials address on route 0, through the proxy when one is set
