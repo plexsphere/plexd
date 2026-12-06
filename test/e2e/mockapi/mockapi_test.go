@@ -224,6 +224,8 @@ var localCounterFields = map[string]bool{
 // a liveness refusal, which a fan-out posting to a seeded live session never
 // draws. The three SessionConnection counters advance only through a relay
 // that POST /test/session-connect opened, which the flat fan-out never opens.
+// NoncedPullCount advances only on a pull that carries a nonce, which the flat
+// fan-out never sends.
 var statefulCounterFields = map[string]bool{
 	"KeyRotateCount":                 true,
 	"ExecutionUploadCount":           true,
@@ -235,6 +237,7 @@ var statefulCounterFields = map[string]bool{
 	"SessionConnectionCount":         true,
 	"SessionConnectionRejectedCount": true,
 	"SessionConnectionTimeoutCount":  true,
+	"NoncedPullCount":                true,
 }
 
 // assertAllCountersEqual checks that every field in the AssertionCounters struct
@@ -1764,6 +1767,179 @@ func TestState_CarriesTheSigningKey(t *testing.T) {
 	if got := getState(t, ts.URL).SigningKey; got == nil || got.KeyID != want.KeyID || got.PublicKey != want.PublicKey {
 		t.Errorf("signing_key after configure-state = %+v, want register's %+v", got, want)
 	}
+}
+
+// signedPullClient registers against the mock and returns a real agent
+// client of it that checks every pull under the key registration handed out,
+// as plexd up does, and requires the signature as registration says.
+func signedPullClient(t *testing.T, srv *mockapi.Server, baseURL string) (*api.ControlPlane, api.RegisterResponse) {
+	t.Helper()
+	reg := registerMock(t, baseURL)
+	pub, err := base64.StdEncoding.DecodeString(reg.SigningPublicKey)
+	if err != nil {
+		t.Fatalf("decode signing public key: %v", err)
+	}
+	cp, err := api.NewControlPlane(api.Config{BaseURL: baseURL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+	cp.SetPullVerification(api.PullVerification{Verifier: api.NewEd25519Verifier(reg.SigningKeyID, pub), Required: reg.PullSigned})
+	return cp, reg
+}
+
+// configurePullSignature sets the mock's pull answer mode, failing the test
+// on an answer other than 204.
+func configurePullSignature(t *testing.T, baseURL, mode string) {
+	t.Helper()
+	resp := doRequest(t, http.MethodPost, baseURL+"/test/configure-pull-signature", fmt.Sprintf(`{"mode":%q}`, mode))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("configure-pull-signature %s status = %d, want %d", mode, resp.StatusCode, http.StatusNoContent)
+	}
+}
+
+// wantPullRefused fails unless err is a refused pull whose text holds reason.
+func wantPullRefused(t *testing.T, err error, reason string) {
+	t.Helper()
+	if !errors.Is(err, api.ErrPullRefused) || !strings.Contains(err.Error(), reason) {
+		t.Errorf("FetchState = %v, want a refused pull with %q", err, reason)
+	}
+}
+
+// The mock signs every pull as the contract says, and chains each rotation
+// with a statement the outgoing key signs, so a real client verifies pulls
+// across a rotation, and refuses once a rotation carries no statement.
+func TestState_SignedPull(t *testing.T) {
+	srv, ts := newTestServer(t)
+	cp, reg := signedPullClient(t, srv, ts.URL)
+	if !reg.PullSigned {
+		t.Error("register answered pull_signed false, want true")
+	}
+	pull := func() (*api.NodeStateSnapshot, error) {
+		return cp.FetchState(context.Background(), testMockNodeID)
+	}
+	if _, err := pull(); err != nil {
+		t.Fatalf("FetchState = %v, want a verified pull", err)
+	}
+
+	rotated := rotateMockSigningKey(t, ts.URL)
+	snap, err := pull()
+	if err != nil {
+		t.Fatalf("FetchState after a rotation = %v, want a verified pull", err)
+	}
+	changes := snap.SigningKey.KeyChanges
+	if snap.SigningKey.KeyID != rotated.KeyID || len(changes) != 1 {
+		t.Fatalf("signing_key = %+v, want %s with one statement", snap.SigningKey, rotated.KeyID)
+	}
+	var payload api.SigningKeyChangePayload
+	if err := json.Unmarshal(changes[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if changes[0].Type != api.EventTypeSigningKeyChange || changes[0].KeyID != reg.SigningKeyID ||
+		payload.KeyID != rotated.KeyID || payload.PublicKey != rotated.PublicKey {
+		t.Errorf("statement = %+v with payload %+v, want %s to %s", changes[0], payload, reg.SigningKeyID, rotated.KeyID)
+	}
+
+	resp := doRequest(t, http.MethodPost, ts.URL+"/test/rotate-signing-key", `{"statement":false}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate-signing-key without a statement status = %d, want 200", resp.StatusCode)
+	}
+	if got := getState(t, ts.URL).SigningKey.KeyChanges; got == nil || len(got) != 0 {
+		t.Errorf("key_changes after a rotation without a statement = %#v, want []", got)
+	}
+	_, err = pull()
+	wantPullRefused(t, err, "no key change path")
+}
+
+// Each mode of POST /test/configure-pull-signature draws its refusal from a
+// real client, and sign verifies again.
+func TestState_PullSignatureModes(t *testing.T) {
+	srv, ts := newTestServer(t)
+	cp, _ := signedPullClient(t, srv, ts.URL)
+	pull := func() error {
+		_, err := cp.FetchState(context.Background(), testMockNodeID)
+		return err
+	}
+	if err := pull(); err != nil {
+		t.Fatalf("FetchState = %v, want a verified pull", err)
+	}
+	for _, tt := range []struct{ mode, reason string }{
+		{"omit", "no Plexsphere-Pull-Signature header"},
+		{"wrong-body", "body_sha256 differs from the body received"},
+		{"replay", "nonce differs from the one sent"},
+		{"unchained-key", "no key change path from did:web:plexsphere.com#key-e2e to did:web:plexsphere.com#key-e2e-unchained"},
+	} {
+		configurePullSignature(t, ts.URL, tt.mode)
+		wantPullRefused(t, pull(), tt.reason)
+	}
+	configurePullSignature(t, ts.URL, "sign")
+	if err := pull(); err != nil {
+		t.Errorf("FetchState in sign mode again = %v, want a verified pull", err)
+	}
+
+	for _, body := range []string{`{"mode":"other"}`, `{"mode":"sign","other":1}`} {
+		resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-pull-signature", body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("configure-pull-signature %s status = %d, want 400", body, resp.StatusCode)
+		}
+	}
+}
+
+// A nonce off the contract's pattern, or given twice, is refused before
+// anything is composed.
+func TestState_InvalidPullNonce(t *testing.T) {
+	_, ts := newTestServer(t)
+	for name, nonces := range map[string][]string{
+		"!!":            {"!!"},
+		"21 characters": {strings.Repeat("A", 21)},
+		"87 characters": {strings.Repeat("A", 87)},
+		"given twice":   {strings.Repeat("A", 22), strings.Repeat("B", 22)},
+	} {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/nodes/"+testMockNodeID+"/state", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range nonces {
+			req.Header.Add(api.PullNonceHeader, n)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var problem struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&problem)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || problem.Code != "invalid_pull_nonce" {
+			t.Errorf("%s: status %d code %q, want 400 invalid_pull_nonce", name, resp.StatusCode, problem.Code)
+		}
+	}
+}
+
+// signed_pull_count counts the pulls answered with a header, and
+// nonced_pull_count the pulls that came with a valid nonce.
+func TestState_SignedPullCounters(t *testing.T) {
+	srv, ts := newTestServer(t)
+	cp, _ := signedPullClient(t, srv, ts.URL)
+	want := func(step string, signed, nonced int64) {
+		t.Helper()
+		if a := getAssertions(t, ts.URL); a.SignedPullCount != signed || a.NoncedPullCount != nonced {
+			t.Errorf("%s: signed_pull_count %d nonced_pull_count %d, want %d and %d", step, a.SignedPullCount, a.NoncedPullCount, signed, nonced)
+		}
+	}
+	if _, err := cp.FetchState(context.Background(), testMockNodeID); err != nil {
+		t.Fatal(err)
+	}
+	want("the client's pull", 1, 1)
+	getState(t, ts.URL)
+	want("a pull without a nonce", 2, 1)
+	configurePullSignature(t, ts.URL, "omit")
+	_, _ = cp.FetchState(context.Background(), testMockNodeID)
+	want("a pull answered without a header", 2, 2)
 }
 
 // TestState_CarriesTheDNSBlock pins the dns block a fresh mock serves, which

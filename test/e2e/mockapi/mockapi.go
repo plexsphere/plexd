@@ -105,6 +105,12 @@ type AssertionCounters struct {
 	// node that presents the wrong credential drives this above zero, which is
 	// exactly the defect the suite failed to catch before the gate existed.
 	UnauthorizedCount int64 `json:"unauthorized_count"`
+	// SignedPullCount counts the state pulls answered with a
+	// Plexsphere-Pull-Signature header, and NoncedPullCount those that came
+	// with a valid Plexsphere-Pull-Nonce. The suites' own reads of the state
+	// send no nonce, so only the node's pulls move the second.
+	SignedPullCount int64 `json:"signed_pull_count"`
+	NoncedPullCount int64 `json:"nonced_pull_count"`
 }
 
 // DefaultKeepAliveInterval is the default interval between SSE keep-alive comments.
@@ -134,6 +140,8 @@ type Server struct {
 	registerRateLimitedCount       atomic.Int64
 	heartbeatCount                 atomic.Int64
 	stateCount                     atomic.Int64
+	signedPullCount                atomic.Int64
+	noncedPullCount                atomic.Int64
 	keyRotateCount                 atomic.Int64
 	capabilitiesCount              atomic.Int64
 	capabilitiesFailNext           atomic.Int64
@@ -245,6 +253,21 @@ type Server struct {
 	signingPrivateKey   ed25519.PrivateKey
 	signingPublicKeyB64 string
 	signingKeyID        string
+	// keyChanges are the key change statements every pull carries in
+	// signing_key.key_changes, oldest first and at most maxKeyChanges, also
+	// guarded by signingMu: each rotation appends the outgoing key's
+	// statement for the incoming one.
+	keyChanges []api.Envelope
+
+	// How the state pull is answered, guarded by pullSigMu; see
+	// handleConfigurePullSignature. replays holds, per path node id, the
+	// last pull answered in sign mode, and unchained* the key the
+	// unchained-key mode serves and signs with.
+	pullSigMu          sync.Mutex
+	pullSigMode        string
+	replays            map[string]signedPull
+	unchainedKey       ed25519.PrivateKey
+	unchainedPublicB64 string
 
 	// The node's mesh address and the features its latest accepted heartbeat
 	// declared, sorted and without duplicates, both guarded by meshMu.
@@ -340,6 +363,8 @@ func New() *Server {
 		signingPrivateKey:   priv,
 		signingPublicKeyB64: pubB64,
 		signingKeyID:        mockSigningKeyID,
+		pullSigMode:         pullSigSign,
+		replays:             make(map[string]signedPull),
 		meshIP:              mockMeshIP,
 		// A deterministic 32-byte key that is deliberately not valid UTF-8, so
 		// the suite cannot pass by accident if nsk ever regresses to being
@@ -417,6 +442,8 @@ func (s *Server) Assertions() AssertionCounters {
 		LocalLogsCount:                 s.localLogsCount.Load(),
 		LocalAuditCount:                s.localAuditCount.Load(),
 		UnauthorizedCount:              s.unauthorizedCount.Load(),
+		SignedPullCount:                s.signedPullCount.Load(),
+		NoncedPullCount:                s.noncedPullCount.Load(),
 	}
 }
 
@@ -681,6 +708,12 @@ const (
 	// mockSigningScope, its wire scope.
 	mockDomainID     = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1"
 	mockSigningScope = "domain:" + mockDomainID
+	// mockUnchainedKeyID is the key the unchained-key mode of
+	// POST /test/configure-pull-signature serves: no statement leads to it.
+	mockUnchainedKeyID = "did:web:plexsphere.com#key-e2e-unchained"
+	// maxKeyChanges is the most statements a pull carries, as the control
+	// plane's.
+	maxKeyChanges = 16
 	// mockAPIVersion is the value stamped in the X-Plexsphere-API-Version header
 	// on the events stream, matching the /v1 route prefix the mock serves.
 	mockAPIVersion = "v1"
@@ -842,6 +875,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
+	s.mux.HandleFunc("POST /test/configure-pull-signature", s.handleConfigurePullSignature)
 	s.mux.HandleFunc("POST /test/readdress", s.handleReaddress)
 
 	// Method-not-allowed fallbacks.
@@ -887,6 +921,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/session-connect", methodNotAllowed)
 	s.mux.HandleFunc("/test/uplink-standins/{name}", methodNotAllowed)
 	s.mux.HandleFunc("/test/rotate-signing-key", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-pull-signature", methodNotAllowed)
 	s.mux.HandleFunc("/test/readdress", methodNotAllowed)
 }
 
@@ -1149,6 +1184,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		NSK:            base64.StdEncoding.EncodeToString(s.nsk),
 		PeerSnapshot:   fixtureRegisterPeers,
 		DomainMeshCIDR: mockDomainMeshCIDR,
+		// The mock signs every pull, so the node requires the signature
+		// from its first pull on.
+		PullSigned: true,
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -1390,18 +1428,210 @@ func controlPlanePathRule(p *api.ControlPlanePath) string {
 // POST /test/rotate-signing-key hands the node the new key. In the same way
 // mesh_ip and the node's dns.hosts entry always carry the node's current mesh
 // address, so a pull after POST /test/readdress moves the node.
+//
+// The pull is signed as the "Signed pull" section of the agent contract says.
+// A Plexsphere-Pull-Nonce given twice, or off pullNonceRe, answers 400
+// invalid_pull_nonce before anything is composed; an empty one counts as
+// absent. The body is encoded as writeJSON encodes, hashed, and answered with
+// a Plexsphere-Pull-Signature over the path's node id, the nonce when one
+// came, and the body's SHA-256, under the key the body's signing_key names.
+// POST /test/configure-pull-signature changes that answer.
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	s.stateCount.Add(1)
+	nonces := r.Header.Values(api.PullNonceHeader)
+	if len(nonces) > 1 || len(nonces) == 1 && nonces[0] != "" && !pullNonceRe.MatchString(nonces[0]) {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_pull_nonce", "Plexsphere-Pull-Nonce must be given once and match "+pullNonceRe.String())
+		return
+	}
+	nonce := ""
+	if len(nonces) == 1 && nonces[0] != "" {
+		nonce = nonces[0]
+		s.noncedPullCount.Add(1)
+	}
+
+	mode, signingKey, signer := s.pullSigner()
 	state := s.GetState()
 	state.Executions = s.projectExecutions(state.Executions)
-	signingKeyID, _, signingPublicKey := s.currentSigningKey()
-	state.SigningKey = &api.NodeStateSigningKey{KeyID: signingKeyID, PublicKey: signingPublicKey}
+	state.SigningKey = &signingKey
 	meshIP := s.currentMeshIP()
 	state.MeshIP = meshIP
 	state.DNS = servedDNS(state.DNS, meshIP)
 	served := s.projectSessions(*state.Sessions)
 	state.Sessions = &served
-	writeJSON(w, http.StatusOK, state)
+
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(state); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode state: " + err.Error()})
+		return
+	}
+	nodeID := r.PathValue("id")
+	pull := signedPull{body: body.Bytes()}
+	switch mode {
+	case pullSigOmit:
+		writeSignedPull(w, pull)
+		return
+	case pullSigReplay:
+		if last, ok := s.lastSignedPull(nodeID); ok {
+			s.signedPullCount.Add(1)
+			writeSignedPull(w, last)
+			return
+		}
+	}
+	header, err := signPull(signer, signingKey.KeyID, nodeID, nonce, pull.body)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	pull.header = header
+	switch mode {
+	case pullSigSign:
+		s.pullSigMu.Lock()
+		s.replays[nodeID] = pull
+		s.pullSigMu.Unlock()
+	case pullSigWrongBody:
+		// One space before the trailing newline: the same JSON, other bytes.
+		pull.body = append(bytes.TrimSuffix(slices.Clone(pull.body), []byte("\n")), " \n"...)
+	}
+	s.signedPullCount.Add(1)
+	writeSignedPull(w, pull)
+}
+
+// pullNonceRe is the pattern of a Plexsphere-Pull-Nonce: the unpadded
+// base64url of 16 to 64 bytes.
+var pullNonceRe = regexp.MustCompile(`^[A-Za-z0-9_-]{22,86}$`)
+
+// The answer modes of the state pull; see handleConfigurePullSignature.
+const (
+	pullSigSign         = "sign"
+	pullSigOmit         = "omit"
+	pullSigWrongBody    = "wrong-body"
+	pullSigReplay       = "replay"
+	pullSigUnchainedKey = "unchained-key"
+)
+
+// signedPull is a state pull's answer: the body bytes and the
+// Plexsphere-Pull-Signature value, empty for none.
+type signedPull struct {
+	body   []byte
+	header string
+}
+
+// writeSignedPull writes pull as a 200 application/json answer.
+func writeSignedPull(w http.ResponseWriter, pull signedPull) {
+	w.Header().Set("Content-Type", "application/json")
+	if pull.header != "" {
+		w.Header().Set(api.PullSignatureHeader, pull.header)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pull.body)
+}
+
+// pullSigner returns the answer mode, the signing_key block the pull serves,
+// its key_changes never nil, and the key that signs the pull: the current
+// key with its statements, or in the unchained-key mode the unchained key
+// without any.
+func (s *Server) pullSigner() (string, api.NodeStateSigningKey, ed25519.PrivateKey) {
+	s.pullSigMu.Lock()
+	mode, unchained, unchainedPub := s.pullSigMode, s.unchainedKey, s.unchainedPublicB64
+	s.pullSigMu.Unlock()
+	if mode == pullSigUnchainedKey {
+		return mode, api.NodeStateSigningKey{KeyID: mockUnchainedKeyID, PublicKey: unchainedPub, KeyChanges: []api.Envelope{}}, unchained
+	}
+	s.signingMu.RLock()
+	defer s.signingMu.RUnlock()
+	key := api.NodeStateSigningKey{KeyID: s.signingKeyID, PublicKey: s.signingPublicKeyB64, KeyChanges: append([]api.Envelope{}, s.keyChanges...)}
+	return mode, key, s.signingPrivateKey
+}
+
+// lastSignedPull returns the last pull of nodeID answered in sign mode.
+func (s *Server) lastSignedPull(nodeID string) (signedPull, bool) {
+	s.pullSigMu.Lock()
+	defer s.pullSigMu.Unlock()
+	pull, ok := s.replays[nodeID]
+	return pull, ok
+}
+
+// signPull returns the Plexsphere-Pull-Signature of a pull of nodeID with
+// body, under keyID: the standard base64 of the compact JSON of a node_state
+// envelope signed with priv. The nonce is in the payload only when one came.
+func signPull(priv ed25519.PrivateKey, keyID, nodeID, nonce string, body []byte) (string, error) {
+	sum := sha256.Sum256(body)
+	payload, err := json.Marshal(api.NodeStatePullPayload{NodeID: nodeID, Nonce: nonce, BodySHA256: base64.StdEncoding.EncodeToString(sum[:])})
+	if err != nil {
+		return "", fmt.Errorf("mockapi: sign pull: %w", err)
+	}
+	env, err := signedWith(priv, api.Envelope{ID: newUUIDv7(), Type: api.EventTypeNodeState, Scope: mockSigningScope, KeyID: keyID, IssuedAt: time.Now().UTC(), Payload: payload})
+	if err != nil {
+		return "", fmt.Errorf("mockapi: sign pull: %w", err)
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return "", fmt.Errorf("mockapi: sign pull: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+// signedWith returns env signed with priv as signEnvelope signs: Ed25519
+// over api.SignedMessage.
+func signedWith(priv ed25519.PrivateKey, env api.Envelope) (api.Envelope, error) {
+	msg, err := api.SignedMessage(env)
+	if err != nil {
+		return api.Envelope{}, err
+	}
+	env.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
+	return env, nil
+}
+
+// handleConfigurePullSignature handles POST /test/configure-pull-signature.
+// Its strict body {"mode"} sets how every later state pull is answered:
+//
+//   - sign, the default, signs the pull;
+//   - omit sends no Plexsphere-Pull-Signature;
+//   - wrong-body signs the body and sends it with one space inserted before
+//     its trailing newline;
+//   - replay sends the body and the header of the last pull of the same path
+//     node id answered in sign mode, whatever nonce came, and signs afresh
+//     when there is none;
+//   - unchained-key serves as signing_key the key mockUnchainedKeyID, which
+//     the mock generates whenever the mode is set, with key_changes [], and
+//     signs with it.
+//
+// Events and session tokens keep the real key in every mode. It answers 204,
+// and 400 for an unknown mode or member.
+func (s *Server) handleConfigurePullSignature(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("configure_pull_signature", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if !slices.Contains([]string{pullSigSign, pullSigOmit, pullSigWrongBody, pullSigReplay, pullSigUnchainedKey}, body.Mode) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown mode " + strconv.Quote(body.Mode)})
+		return
+	}
+	var pub ed25519.PublicKey
+	var priv ed25519.PrivateKey
+	if body.Mode == pullSigUnchainedKey {
+		if pub, priv, err = ed25519.GenerateKey(nil); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "generate key: " + err.Error()})
+			return
+		}
+	}
+	s.pullSigMu.Lock()
+	s.pullSigMode = body.Mode
+	if priv != nil {
+		s.unchainedKey, s.unchainedPublicB64 = priv, base64.StdEncoding.EncodeToString(pub)
+	}
+	s.pullSigMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // servedDNS returns the dns block as served: a copy of the configured one
@@ -5889,14 +6119,55 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// newUUIDv7 returns a version 7 UUID: 48 bits of Unix milliseconds, then
+// random bits, in the canonical form.
+func newUUIDv7() string {
+	var b [16]byte
+	if _, err := rand.Read(b[6:]); err != nil {
+		panic("mockapi: rand.Read uuid: " + err.Error())
+	}
+	ms := uint64(time.Now().UnixMilli())
+	for i := range 6 {
+		b[i] = byte(ms >> (40 - 8*i))
+	}
+	b[6] = b[6]&0x0f | 0x70
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 // handleRotateSigningKey handles POST /test/rotate-signing-key. It replaces the
 // mock's Domain signing key with a fresh Ed25519 pair named the way the control
-// plane names a minted Domain key, and answers 200 {"key_id","public_key"}. The
-// body is not read. From then on envelopes, session tokens, registrations and
-// pulls use the new key, and the old one is gone: like the control plane, the
-// mock keeps no grace window, so a node trusts the new key only once a pull
-// has carried it.
-func (s *Server) handleRotateSigningKey(w http.ResponseWriter, _ *http.Request) {
+// plane names a minted Domain key, and answers 200 {"key_id","public_key"}.
+// From then on envelopes, session tokens, registrations and pulls use the new
+// key, and the old one is gone: like the control plane, the mock keeps no
+// grace window, so a node trusts the new key only once a pull has carried it.
+//
+// The optional strict body {"statement": bool} says whether the outgoing key
+// signs a key change statement for the incoming one; an empty body means
+// true. The statement joins the end of every pull's key_changes, which keeps
+// the newest maxKeyChanges. A rotation without one empties the list, as a key
+// change without a statement ends the control plane's.
+func (s *Server) handleRotateSigningKey(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("rotate_signing_key", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	statement := true
+	if len(bytes.TrimSpace(data)) > 0 {
+		var body struct {
+			Statement *bool `json:"statement"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+		if body.Statement != nil {
+			statement = *body.Statement
+		}
+	}
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "generate signing key: " + err.Error()})
@@ -5906,6 +6177,24 @@ func (s *Server) handleRotateSigningKey(w http.ResponseWriter, _ *http.Request) 
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 
 	s.signingMu.Lock()
+	if statement {
+		payload, _ := json.Marshal(api.SigningKeyChangePayload{KeyID: keyID, PublicKey: pubB64})
+		st, err := signedWith(s.signingPrivateKey, api.Envelope{
+			ID: newUUIDv7(), Type: api.EventTypeSigningKeyChange, Scope: mockSigningScope,
+			KeyID: s.signingKeyID, IssuedAt: time.Now().UTC(), Payload: payload,
+		})
+		if err != nil {
+			s.signingMu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sign key change: " + err.Error()})
+			return
+		}
+		s.keyChanges = append(s.keyChanges, st)
+		if n := len(s.keyChanges); n > maxKeyChanges {
+			s.keyChanges = slices.Clone(s.keyChanges[n-maxKeyChanges:])
+		}
+	} else {
+		s.keyChanges = nil
+	}
 	s.signingPrivateKey = priv
 	s.signingPublicKeyB64 = pubB64
 	s.signingKeyID = keyID
