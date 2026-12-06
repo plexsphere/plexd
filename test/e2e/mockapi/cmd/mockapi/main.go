@@ -110,6 +110,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// The uplink stand-ins a suite starts with PUT /test/uplink-standins/
+	// lead their tunnels to the API TLS listener, as the proxies do, admit
+	// the proxies' target alone, and stop with ctx. Without -api-tls-addr
+	// or -proxy-target a PUT answers 503.
+	srv.SetUplinkStandins(ctx, loopbackAddr(apiTLSBound), proxies.target)
+
 	go func() {
 		<-ctx.Done()
 		logger.Info("shutting down")
@@ -198,15 +204,15 @@ func startProxies(flags proxyFlags, apiTLS net.Addr, tlsCfg *tls.Config, logger 
 	if flags.addr == "" && flags.tlsAddr == "" {
 		return nil, nil, nil
 	}
-	api, ok := apiTLS.(*net.TCPAddr)
-	if !ok {
+	upstream := loopbackAddr(apiTLS)
+	if upstream == "" {
 		return nil, nil, errors.New("-proxy-addr and -proxy-tls-addr need -api-tls-addr")
 	}
 	opts := proxytest.Options{
 		Username: username,
 		Password: password,
 		Target:   flags.target,
-		Upstream: net.JoinHostPort("127.0.0.1", strconv.Itoa(api.Port)),
+		Upstream: upstream,
 	}
 	if flags.addr != "" {
 		if plain, err = proxytest.Listen(flags.addr, opts); err != nil {
@@ -222,4 +228,15 @@ func startProxies(flags proxyFlags, apiTLS net.Addr, tlsCfg *tls.Config, logger 
 		logger.Info("TLS proxy started", "addr", tlsProxy.Addr().String())
 	}
 	return plain, tlsProxy, nil
+}
+
+// loopbackAddr is the loopback address of the port addr is bound to, the
+// address the proxies and stand-ins lead their tunnels to. A nil addr, no
+// API TLS listener, is "".
+func loopbackAddr(addr net.Addr) string {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return ""
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(tcp.Port))
 }

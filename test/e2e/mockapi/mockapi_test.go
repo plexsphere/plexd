@@ -12720,6 +12720,357 @@ func TestServer_ProxyStats(t *testing.T) {
 	want("after a tunnel", proxytest.Stats{}, proxytest.Stats{Tunnels: 1, Targets: []string{target}})
 }
 
+// standinTarget is the one CONNECT target the stand-ins of these tests
+// admit, a name this host does not resolve: only the upstream is dialed.
+const standinTarget = "mock-api.invalid:8444"
+
+// standinRig is a mock whose uplink stand-ins lead their tunnels to
+// upstream, a TLS server that answers every request with "control plane".
+type standinRig struct {
+	srv      *mockapi.Server
+	ts       *httptest.Server
+	upstream *httptest.Server
+	cancel   context.CancelFunc
+}
+
+// newStandinRig builds a standinRig and fails the test when a goroutine
+// started during it outlives its cleanups, the stand-ins' among them.
+func newStandinRig(t *testing.T) *standinRig {
+	t.Helper()
+	verifyNoGoroutineLeak(t)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "control plane")
+	}))
+	t.Cleanup(upstream.Close)
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.SetUplinkStandins(ctx, upstream.Listener.Addr().String(), standinTarget)
+	return &standinRig{srv: srv, ts: ts, upstream: upstream, cancel: cancel}
+}
+
+// do sends method to /test/uplink-standins/name with body and returns the
+// status and the body of the answer.
+func (rig *standinRig) do(t *testing.T, method, name, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, rig.ts.URL+"/test/uplink-standins/"+name, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rig.ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, name, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, data
+}
+
+// put starts the stand-in name on port with the access key site-a/secret
+// and returns the fingerprint it answered.
+func (rig *standinRig) put(t *testing.T, name string, port int) string {
+	t.Helper()
+	status, body := rig.do(t, http.MethodPut, name, fmt.Sprintf(`{"port": %d, "access_key": {"name": "site-a", "secret": "standin-secret"}}`, port))
+	if status != http.StatusOK {
+		t.Fatalf("PUT %s: status %d, want 200 (body: %s)", name, status, body)
+	}
+	var got struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("PUT %s: decode %s: %v", name, body, err)
+	}
+	return got.Fingerprint
+}
+
+// wantProblem fails the test unless status and body are a problem with
+// the status and the code given.
+func wantProblem(t *testing.T, what string, status int, body []byte, wantStatus int, wantCode string) {
+	t.Helper()
+	var problem struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &problem)
+	if status != wantStatus || problem.Code != wantCode {
+		t.Errorf("%s: %d %q, want %d %q (body: %s)", what, status, problem.Code, wantStatus, wantCode, body)
+	}
+}
+
+// freeStandinPort returns a TCP port free on every address when it
+// returns.
+func freeStandinPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// standinTunnel opens a tunnel through the stand-in on port with the
+// credentials user:password, and returns the connection, the fingerprint
+// of the leaf the stand-in served and the status of the CONNECT. On a 200
+// the connection carries the tunnel.
+func standinTunnel(t *testing.T, port int, user, password string) (net.Conn, string, int) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial the stand-in: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	sum := sha256.Sum256(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo)
+	auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", standinTarget, standinTarget, auth); err != nil {
+		t.Fatalf("send the CONNECT: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read the answer to the CONNECT: %v", err)
+	}
+	resp.Body.Close()
+	return conn, base64.StdEncoding.EncodeToString(sum[:]), resp.StatusCode
+}
+
+// throughTunnel sends a request to the upstream inside the tunnel conn and
+// returns the answer's body.
+func (rig *standinRig) throughTunnel(t *testing.T, conn net.Conn) string {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(rig.upstream.Certificate())
+	inner := tls.Client(conn, &tls.Config{RootCAs: roots, ServerName: "example.com"})
+	if err := inner.Handshake(); err != nil {
+		t.Fatalf("TLS handshake inside the tunnel: %v", err)
+	}
+	if _, err := io.WriteString(inner, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(inner), nil)
+	if err != nil {
+		t.Fatalf("read the answer inside the tunnel: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// A PUT answers the fingerprint of the leaf the stand-in serves, and the
+// stand-in tunnels a CONNECT to the target to the upstream TLS listener.
+func TestUplinkStandins_PutServesTheFingerprintAndTunnels(t *testing.T) {
+	rig := newStandinRig(t)
+	port := freeStandinPort(t)
+	fingerprint := rig.put(t, "a", port)
+	if len(fingerprint) != 44 {
+		t.Errorf("fingerprint %q has %d characters, want 44", fingerprint, len(fingerprint))
+	}
+	conn, served, status := standinTunnel(t, port, "site-a", "standin-secret")
+	if served != fingerprint {
+		t.Errorf("served leaf's fingerprint = %s, want the answered %s", served, fingerprint)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", status)
+	}
+	if got := rig.throughTunnel(t, conn); got != "control plane" {
+		t.Errorf("answer through the tunnel = %q, want %q", got, "control plane")
+	}
+}
+
+// A second PUT of a name that runs is 409 standin_running.
+func TestUplinkStandins_PutOfARunningNameConflicts(t *testing.T) {
+	rig := newStandinRig(t)
+	rig.put(t, "a", freeStandinPort(t))
+	status, body := rig.do(t, http.MethodPut, "a", fmt.Sprintf(`{"port": %d}`, freeStandinPort(t)))
+	wantProblem(t, "second PUT", status, body, http.StatusConflict, "standin_running")
+}
+
+// A PUT whose body is not the stand-in request is 400.
+func TestUplinkStandins_PutRefusesABadBody(t *testing.T) {
+	rig := newStandinRig(t)
+	for _, body := range []string{
+		`{"port": 8447, "extra": true}`,
+		`{"port": 8447, "access_key": {"name": "a", "secret": "s", "id": "x"}}`,
+		`{"port": 0}`,
+		`{"port": 65536}`,
+		`{"port": 8447, "access_key": {"name": "", "secret": "s"}}`,
+		`{"port": 8447} {}`,
+		`not json`,
+	} {
+		status, data := rig.do(t, http.MethodPut, "a", body)
+		wantProblem(t, body, status, data, http.StatusBadRequest, "malformed_standin_request")
+	}
+}
+
+// A mock without the API TLS listener or a target, or whose context ended,
+// answers a PUT with 503 standins_unavailable.
+func TestUplinkStandins_UnavailableWithoutAListener(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(srv *mockapi.Server, ctx context.Context)
+	}{
+		{"never set", func(*mockapi.Server, context.Context) {}},
+		{"no listener", func(srv *mockapi.Server, ctx context.Context) { srv.SetUplinkStandins(ctx, "", standinTarget) }},
+		{"no target", func(srv *mockapi.Server, ctx context.Context) { srv.SetUplinkStandins(ctx, "127.0.0.1:8444", "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := mockapi.New()
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+			tc.set(srv, t.Context())
+			rig := &standinRig{srv: srv, ts: ts}
+			status, body := rig.do(t, http.MethodPut, "a", `{"port": 8447}`)
+			wantProblem(t, "PUT", status, body, http.StatusServiceUnavailable, "standins_unavailable")
+		})
+	}
+	t.Run("context ended", func(t *testing.T) {
+		rig := newStandinRig(t)
+		rig.cancel()
+		status, body := rig.do(t, http.MethodPut, "a", `{"port": 8447}`)
+		wantProblem(t, "PUT", status, body, http.StatusServiceUnavailable, "standins_unavailable")
+	})
+}
+
+// A DELETE closes the stand-in's listener and its open tunnels and answers
+// 204; a name that does not run is 404.
+func TestUplinkStandins_DeleteClosesTheListenerAndTheTunnels(t *testing.T) {
+	rig := newStandinRig(t)
+	port := freeStandinPort(t)
+	rig.put(t, "a", port)
+	conn, _, status := standinTunnel(t, port, "site-a", "standin-secret")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", status)
+	}
+
+	if status, body := rig.do(t, http.MethodDelete, "a", ""); status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, want 204 (body: %s)", status, body)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("read on the tunnel after the DELETE = %d bytes, %v; want it closed", n, err)
+	}
+	if c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second); err == nil {
+		c.Close()
+		t.Error("the stand-in's port still accepts after the DELETE")
+	}
+
+	status, body := rig.do(t, http.MethodDelete, "a", "")
+	wantProblem(t, "second DELETE", status, body, http.StatusNotFound, "standin_not_running")
+	status, body = rig.do(t, http.MethodDelete, "never", "")
+	wantProblem(t, "DELETE of a name never PUT", status, body, http.StatusNotFound, "standin_not_running")
+}
+
+// A PUT after a DELETE of the same name serves the same key.
+func TestUplinkStandins_KeepsTheKeyAcrossRuns(t *testing.T) {
+	rig := newStandinRig(t)
+	first := rig.put(t, "a", freeStandinPort(t))
+	if status, body := rig.do(t, http.MethodDelete, "a", ""); status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, want 204 (body: %s)", status, body)
+	}
+	port := freeStandinPort(t)
+	if second := rig.put(t, "a", port); second != first {
+		t.Errorf("fingerprint after the DELETE = %s, want %s", second, first)
+	}
+	if _, served, _ := standinTunnel(t, port, "site-a", "standin-secret"); served != first {
+		t.Errorf("served leaf's fingerprint = %s, want %s", served, first)
+	}
+	if other := rig.put(t, "b", freeStandinPort(t)); other == first {
+		t.Error("stand-in b serves stand-in a's key")
+	}
+}
+
+// GET /test/proxy reports each stand-in name with the counts of every run
+// summed.
+func TestUplinkStandins_ProxyStatsSumTheRuns(t *testing.T) {
+	rig := newStandinRig(t)
+	port := freeStandinPort(t)
+	rig.put(t, "a", port)
+	if _, _, status := standinTunnel(t, port, "site-a", "standin-secret"); status != http.StatusOK {
+		t.Fatalf("first run: CONNECT status = %d, want 200", status)
+	}
+	if status, body := rig.do(t, http.MethodDelete, "a", ""); status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, want 204 (body: %s)", status, body)
+	}
+	port = freeStandinPort(t)
+	rig.put(t, "a", port)
+	if _, _, status := standinTunnel(t, port, "site-a", "standin-secret"); status != http.StatusOK {
+		t.Fatalf("second run: CONNECT status = %d, want 200", status)
+	}
+	if _, _, status := standinTunnel(t, port, "site-a", "wrong"); status != http.StatusProxyAuthRequired {
+		t.Fatalf("second run, wrong secret: CONNECT status = %d, want 407", status)
+	}
+
+	want := map[string]proxytest.Stats{"a": {Tunnels: 2, RefusedAuth: 1, Targets: []string{standinTarget}}}
+	check := func(when string) {
+		t.Helper()
+		resp, err := rig.ts.Client().Get(rig.ts.URL + "/test/proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var got struct {
+			UplinkStandins map[string]proxytest.Stats `json:"uplink_standins"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.UplinkStandins, want) {
+			t.Errorf("%s: uplink_standins = %+v, want %+v", when, got.UplinkStandins, want)
+		}
+	}
+	check("while the second run serves")
+	if status, body := rig.do(t, http.MethodDelete, "a", ""); status != http.StatusNoContent {
+		t.Fatalf("second DELETE: status %d, want 204 (body: %s)", status, body)
+	}
+	check("after both runs ended")
+}
+
+// Every stand-in stops when the context SetUplinkStandins took ends: its
+// listener and its tunnels close, and no goroutine is left.
+func TestUplinkStandins_StopWithTheContext(t *testing.T) {
+	rig := newStandinRig(t)
+	portA, portB := freeStandinPort(t), freeStandinPort(t)
+	rig.put(t, "a", portA)
+	rig.put(t, "b", portB)
+	conn, _, status := standinTunnel(t, portA, "site-a", "standin-secret")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", status)
+	}
+
+	rig.cancel()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("read on the tunnel after the end = %d bytes, %v; want it closed", n, err)
+	}
+	for _, port := range []int{portA, portB} {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+			if err != nil {
+				break
+			}
+			c.Close()
+			if time.Now().After(deadline) {
+				t.Fatalf("port %d still accepts 5s after the end", port)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
 func TestHandleSecrets_ReturnsDecryptableResponse(t *testing.T) {
 	srv, ts := newTestServer(t)
 
