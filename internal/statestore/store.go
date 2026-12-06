@@ -7,9 +7,12 @@
 // under the node secret key), the compiled policy, the bridge block with the
 // secret inventory its parts take their Secrets' versions from (names and
 // versions, never a value), and the shared_subnets, failure_detection and
-// area blocks peers are programmed from. The dns block, the delivery queues
-// (executions, sessions, hooks) and the state and reports blocks, which the
-// node API cache persists on its own, are not stored.
+// area blocks peers are programmed from. Beside them it keeps the uplink
+// Nodes the node reaches the control plane through, with their access key
+// envelopes, still sealed, which ReadUplinks reads apart from the rest. The
+// dns block, the delivery queues (executions, sessions, hooks) and the state
+// and reports blocks, which the node API cache persists on its own, are not
+// stored.
 package statestore
 
 import (
@@ -27,6 +30,7 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/fsutil"
 	"github.com/plexsphere/plexd/internal/reconcile"
+	"github.com/plexsphere/plexd/internal/uplink"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -84,6 +88,14 @@ type File struct {
 	// carries an earlier block over. A file without the member, such as one
 	// an earlier release wrote, restores no Area route.
 	Area *api.NodeStateArea `json:"area,omitempty"`
+	// Uplinks is the list of uplink Nodes the node reaches the control
+	// plane through, as uplink.Routes holds it, and UplinkAccessKeys the
+	// envelopes of their access keys, sealed under the node secret key.
+	// Left out while no pull or restore set a list. ReadUplinks reads them
+	// whatever the marker and the age; an earlier release ignores them and
+	// drops them at its next write.
+	Uplinks          *[]api.NodeStateUplinkEntry `json:"uplinks,omitempty"`
+	UplinkAccessKeys []uplink.SealedAccessKey    `json:"uplink_access_keys,omitempty"`
 }
 
 // Store reads and writes the stored state of one node. Load, BeginRestore and
@@ -164,6 +176,35 @@ func (s *Store) Load() (*File, error) {
 	return &f, nil
 }
 
+// ReadUplinks reads the uplink Nodes and their access key envelopes from the
+// stored state of the node nodeID under dataDir. It ignores the restore
+// marker and the maximum age, and removes nothing: the list is how the node
+// reaches the control plane again, so neither a restore that did not
+// complete nor an old pull discards it. It returns ErrNoState when there is
+// no file and ErrForeign when the file names another node; any read, decode
+// or version error is returned wrapped as "statestore: load: ...". A file
+// without the members, as an earlier release wrote, returns neither.
+func ReadUplinks(dataDir, nodeID string) (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey, error) {
+	data, err := os.ReadFile(filepath.Join(dataDir, FileName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, ErrNoState
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("statestore: load: %w", err)
+	}
+	var f File
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, nil, fmt.Errorf("statestore: load: %w", err)
+	}
+	if f.Version != Version {
+		return nil, nil, fmt.Errorf("statestore: load: %w", fmt.Errorf("version %d, this plexd restores version %d", f.Version, Version))
+	}
+	if f.NodeID != nodeID {
+		return nil, nil, ErrForeign
+	}
+	return f.Uplinks, f.UplinkAccessKeys, nil
+}
+
 // BeginRestore writes the restore marker, an empty file, before the stored
 // state is applied. A start that finds it knows the previous restore did not
 // complete (see Load).
@@ -185,7 +226,9 @@ func (s *Store) EndRestore() error {
 // Observer returns the reconciler's cycle observer (see
 // reconcile.Reconciler.SetCycleObserver), which stores each successful pull.
 // It builds a File from the pull, the edge-PSK envelopes sealed returns (a
-// nil sealed stores none) and the maximum age maxAgeSeconds returns. A pull
+// nil sealed stores none), the uplink Nodes and their envelopes uplinks
+// returns (a nil uplinks, or one that returns nil, stores neither) and the
+// maximum age maxAgeSeconds returns. A pull
 // whose failure_detection is absent or null carries the stored block over,
 // as the WireGuard manager keeps the value it holds, and so does a pull whose
 // secrets block is null, as the bridge managers keep the inventory they hold.
@@ -198,7 +241,11 @@ func (s *Store) EndRestore() error {
 // last successful pull. A failed write logs stored state not written at Warn
 // once per run of failures and stored state written again at Info when one
 // succeeds; it never fails the cycle, and the next pull tries again.
-func (s *Store) Observer(sealed func() []wireguard.SealedEdgePSK, maxAgeSeconds func() int64) reconcile.DispatchHandler {
+func (s *Store) Observer(
+	sealed func() []wireguard.SealedEdgePSK,
+	uplinks func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey),
+	maxAgeSeconds func() int64,
+) reconcile.DispatchHandler {
 	return func(_ context.Context, desired *api.NodeStateSnapshot) {
 		if desired == nil {
 			return
@@ -222,6 +269,9 @@ func (s *Store) Observer(sealed func() []wireguard.SealedEdgePSK, maxAgeSeconds 
 		}
 		if sealed != nil {
 			f.EdgePSKs = sealed()
+		}
+		if uplinks != nil {
+			f.Uplinks, f.UplinkAccessKeys = uplinks()
 		}
 		if maxAgeSeconds != nil {
 			f.MaxAgeSeconds = max(maxAgeSeconds(), 0)

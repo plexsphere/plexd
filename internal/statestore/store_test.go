@@ -3,6 +3,9 @@ package statestore
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -10,12 +13,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/uplink"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -119,7 +124,7 @@ func TestStore_RoundTrip(t *testing.T) {
 	s, _, clock := newTestStore(dir)
 	pull := fullPull()
 
-	s.Observer(twoSealed, func() int64 { return 3600 })(context.Background(), pull)
+	s.Observer(twoSealed, nil, func() int64 { return 3600 })(context.Background(), pull)
 
 	got, err := New(dir, testNodeID, slog.New(slog.DiscardHandler)).Load()
 	if err != nil {
@@ -219,7 +224,7 @@ func TestStore_LoadErrors(t *testing.T) {
 func TestStore_LoadAfterAnInterruptedRestore(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := newTestStore(dir)
-	s.Observer(nil, nil)(context.Background(), fullPull())
+	s.Observer(nil, nil, nil)(context.Background(), fullPull())
 	if err := s.BeginRestore(); err != nil {
 		t.Fatalf("BeginRestore() error = %v", err)
 	}
@@ -239,7 +244,7 @@ func TestStore_LoadAfterAnInterruptedRestore(t *testing.T) {
 func TestStore_EndRestore(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := newTestStore(dir)
-	s.Observer(nil, nil)(context.Background(), fullPull())
+	s.Observer(nil, nil, nil)(context.Background(), fullPull())
 	if err := s.BeginRestore(); err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +266,7 @@ func TestStore_WritesOnChangeOrUnderALimit(t *testing.T) {
 	dir := t.TempDir()
 	s, _, clock := newTestStore(dir)
 	limit := int64(0)
-	observe := s.Observer(nil, func() int64 { return limit })
+	observe := s.Observer(nil, nil, func() int64 { return limit })
 	path := filepath.Join(dir, FileName)
 
 	observe(context.Background(), fullPull())
@@ -312,13 +317,13 @@ func TestStore_WritesOnChangeOrUnderALimit(t *testing.T) {
 func TestStore_CarriesFailureDetectionOver(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := newTestStore(dir)
-	s.Observer(nil, nil)(context.Background(), fullPull())
+	s.Observer(nil, nil, nil)(context.Background(), fullPull())
 
 	restarted, _, _ := newTestStore(dir)
 	if _, err := restarted.Load(); err != nil {
 		t.Fatal(err)
 	}
-	observe := restarted.Observer(nil, nil)
+	observe := restarted.Observer(nil, nil, nil)
 	for _, raw := range []json.RawMessage{nil, json.RawMessage("null")} {
 		pull := fullPull()
 		pull.Peers = pull.Peers[:1]
@@ -354,7 +359,7 @@ func TestStore_CarriesFailureDetectionOver(t *testing.T) {
 func TestStore_StoresTheAreaAsPulled(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := newTestStore(dir)
-	observe := s.Observer(nil, nil)
+	observe := s.Observer(nil, nil, nil)
 	path := filepath.Join(dir, FileName)
 	rawFile := func() []byte {
 		t.Helper()
@@ -392,7 +397,7 @@ func TestStore_StoresTheAreaAsPulled(t *testing.T) {
 	if !reflect.DeepEqual(loaded.Area, testArea()) {
 		t.Fatalf("Load() Area = %+v, want %+v", loaded.Area, testArea())
 	}
-	restarted.Observer(nil, nil)(context.Background(), pull)
+	restarted.Observer(nil, nil, nil)(context.Background(), pull)
 	if raw := rawFile(); bytes.Contains(raw, []byte(`"area"`)) {
 		t.Errorf("stored state after a restart and a pull with a nil area block = %s, want no area member", raw)
 	}
@@ -426,7 +431,7 @@ func TestStore_FailedWriteLogsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, logs, _ := newTestStore(notADir)
-	observe := s.Observer(twoSealed, nil)
+	observe := s.Observer(twoSealed, nil, nil)
 
 	for range 3 {
 		observe(context.Background(), fullPull())
@@ -453,7 +458,7 @@ func TestStore_FailedWriteLogsOnce(t *testing.T) {
 func TestStore_StoresAnEmptyInventory(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := newTestStore(dir)
-	observe := s.Observer(nil, nil)
+	observe := s.Observer(nil, nil, nil)
 	observe(context.Background(), fullPull())
 
 	pull := fullPull()
@@ -467,4 +472,202 @@ func TestStore_StoresAnEmptyInventory(t *testing.T) {
 	if !bytes.Contains(raw, []byte(`"secrets":[]`)) {
 		t.Errorf("stored state after a pull with an empty inventory = %s, want \"secrets\":[]", raw)
 	}
+}
+
+// The uplink Node a test stores, and the secret of its access key, which
+// the store only ever holds sealed.
+const (
+	testUplinkNodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b4"
+	testUplinkKeyID  = "0190a8b8-a0c0-7a0a-8a0a-00000000b401"
+	testUplinkSecret = "uplink-secret-the-store-never-holds-0123"
+)
+
+// testUplinks returns one uplink entry and its access key, sealed with
+// AES-256-GCM as the control plane seals it.
+func testUplinks(t *testing.T) (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) {
+	t.Helper()
+	block, err := aes.NewCipher(bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{0x07}, gcm.NonceSize())
+	envelope := gcm.Seal(nonce, nonce, []byte(testUplinkSecret), nil)
+	entries := []api.NodeStateUplinkEntry{{
+		NodeID:      testUplinkNodeID,
+		Addresses:   []string{"192.0.2.10", "uplink-b.example"},
+		Port:        8443,
+		Priority:    10,
+		Fingerprint: "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+		AccessKey:   &api.UplinkAccessKeyRef{ID: testUplinkKeyID, Name: "site-b"},
+	}}
+	return &entries, []uplink.SealedAccessKey{{UplinkNodeID: testUplinkNodeID, KeyID: testUplinkKeyID, Name: "site-b", Envelope: envelope}}
+}
+
+// The observer stores what its uplinks callback returns, the envelopes in
+// base64 and never the secret, and ReadUplinks returns it.
+func TestStore_UplinkMembers(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := newTestStore(dir)
+	entries, keys := testUplinks(t)
+
+	s.Observer(nil, func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) { return entries, keys }, nil)(context.Background(), fullPull())
+
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"envelope":"` + base64.StdEncoding.EncodeToString(keys[0].Envelope) + `"`; !bytes.Contains(raw, []byte(want)) {
+		t.Errorf("the stored state holds no %s", want)
+	}
+	for _, secret := range []string{testUplinkSecret, base64.StdEncoding.EncodeToString([]byte(testUplinkSecret))} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("the stored state holds the secret as %q", secret)
+		}
+	}
+	gotEntries, gotKeys, err := ReadUplinks(dir, testNodeID)
+	if err != nil {
+		t.Fatalf("ReadUplinks() error = %v", err)
+	}
+	if !reflect.DeepEqual(gotEntries, entries) || !reflect.DeepEqual(gotKeys, keys) {
+		t.Errorf("ReadUplinks() = %+v, %+v, want %+v, %+v", *gotEntries, gotKeys, *entries, keys)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("file mode = %o, want 600", mode)
+	}
+}
+
+func TestStore_UplinkMembersAbsentOrEmpty(t *testing.T) {
+	empty := []api.NodeStateUplinkEntry{}
+	tests := []struct {
+		name    string
+		uplinks func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey)
+		want    []string
+		wantNot []string
+	}{
+		{"nil callback", nil, nil, []string{`"uplinks"`, `"uplink_access_keys"`}},
+		{"nil list", func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) { return nil, nil }, nil, []string{`"uplinks"`, `"uplink_access_keys"`}},
+		{"empty list", func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) { return &empty, nil }, []string{`"uplinks":[]`}, []string{`"uplink_access_keys"`}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, _ := newTestStore(dir)
+			s.Observer(nil, tt.uplinks, nil)(context.Background(), fullPull())
+			raw, err := os.ReadFile(filepath.Join(dir, FileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, member := range tt.want {
+				if !bytes.Contains(raw, []byte(member)) {
+					t.Errorf("the stored state holds no %s", member)
+				}
+			}
+			for _, member := range tt.wantNot {
+				if bytes.Contains(raw, []byte(member)) {
+					t.Errorf("the stored state holds %s", member)
+				}
+			}
+		})
+	}
+}
+
+// A change of the uplink members alone is written; a pull that changes
+// nothing is not.
+func TestStore_WritesWhenOnlyTheUplinksChanged(t *testing.T) {
+	dir := t.TempDir()
+	s, _, clock := newTestStore(dir)
+	entries, keys := testUplinks(t)
+	current := entries
+	observe := s.Observer(nil, func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) { return current, keys }, nil)
+
+	observe(context.Background(), fullPull())
+	first := readFile(t, dir).SavedAt
+
+	*clock = clock.Add(time.Minute)
+	observe(context.Background(), fullPull())
+	if got := readFile(t, dir).SavedAt; !got.Equal(first) {
+		t.Errorf("saved_at = %v after a pull that changed nothing, want %v", got, first)
+	}
+
+	changed := slices.Clone(*entries)
+	changed[0].Priority = 20
+	current = &changed
+	observe(context.Background(), fullPull())
+	f := readFile(t, dir)
+	if !f.SavedAt.Equal(*clock) || (*f.Uplinks)[0].Priority != 20 {
+		t.Errorf("saved_at = %v, priority %d after the uplinks changed, want %v and 20", f.SavedAt, (*f.Uplinks)[0].Priority, *clock)
+	}
+}
+
+// ReadUplinks reads the members while the restore marker exists and past
+// the maximum age, and removes nothing.
+func TestReadUplinks_IgnoresTheMarkerAndTheAge(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := newTestStore(dir)
+	entries, keys := testUplinks(t)
+	s.Observer(nil, func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey) { return entries, keys }, func() int64 { return 60 })(context.Background(), fullPull())
+	// The store's clock wrote the file in 2026; its maximum age is a minute.
+	if err := s.BeginRestore(); err != nil {
+		t.Fatal(err)
+	}
+
+	gotEntries, gotKeys, err := ReadUplinks(dir, testNodeID)
+	if err != nil {
+		t.Fatalf("ReadUplinks() error = %v", err)
+	}
+	if !reflect.DeepEqual(gotEntries, entries) || !reflect.DeepEqual(gotKeys, keys) {
+		t.Errorf("ReadUplinks() = %+v, %+v, want the stored members", gotEntries, gotKeys)
+	}
+	for _, name := range []string{FileName, MarkerName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s: %v, want it left in place", name, err)
+		}
+	}
+}
+
+func TestReadUplinks_Errors(t *testing.T) {
+	t.Run("no file", func(t *testing.T) {
+		if _, _, err := ReadUplinks(t.TempDir(), testNodeID); !errors.Is(err, ErrNoState) {
+			t.Errorf("ReadUplinks() error = %v, want ErrNoState", err)
+		}
+	})
+	t.Run("another node", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRaw(t, dir, `{"version":1,"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff","uplinks":[]}`)
+		if _, _, err := ReadUplinks(dir, testNodeID); !errors.Is(err, ErrForeign) {
+			t.Errorf("ReadUplinks() error = %v, want ErrForeign", err)
+		}
+	})
+	for name, content := range map[string]string{
+		"version 2": `{"version":2,"node_id":"` + testNodeID + `","uplinks":[]}`,
+		"not JSON":  `not json`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRaw(t, dir, content)
+			if _, _, err := ReadUplinks(dir, testNodeID); err == nil || !strings.HasPrefix(err.Error(), "statestore: load:") {
+				t.Errorf("ReadUplinks() error = %v, want one that starts statestore: load:", err)
+			}
+		})
+	}
+	t.Run("an earlier release's file", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRaw(t, dir, `{"version":1,"node_id":"`+testNodeID+`","peers":[]}`)
+		entries, keys, err := ReadUplinks(dir, testNodeID)
+		if entries != nil || keys != nil || err != nil {
+			t.Errorf("ReadUplinks() = %v, %v, %v, want nil, nil, nil", entries, keys, err)
+		}
+	})
 }
