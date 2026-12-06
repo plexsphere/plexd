@@ -309,6 +309,7 @@ func runAgent(ctx context.Context) error {
 	logger.Info("registered",
 		"node_id", identity.NodeID,
 		"mesh_ip", identity.MeshIP,
+		"pull_signature_required", identity.PullSignatureRequired,
 	)
 	// A route through the node itself is never ranked: the control plane
 	// refuses a heartbeat that names the node as its own path.
@@ -366,6 +367,16 @@ func runAgent(ctx context.Context) error {
 		return fmt.Errorf("plexd up: invalid signing key length: got %d, want %d", len(sigKey), ed25519.PublicKeySize)
 	}
 	verifier := api.NewEd25519Verifier(identity.SigningKeyID, ed25519.PublicKey(sigKey))
+	// Every state pull carries a nonce from here on, and its signature is
+	// checked under the key the verifier holds. Once the control plane said
+	// it signs, identity.json keeps that, so a restart refuses unsigned pulls.
+	client.SetPullVerification(api.PullVerification{
+		Verifier: verifier,
+		Required: identity.PullSignatureRequired,
+		OnRequired: func() error {
+			return registration.CommitPullSignatureRequired(cfg.DataDir)
+		},
+	})
 
 	// 5a. Initialize WireGuard subsystem.
 	// A Windows bridge that serves user access or site-to-site rewrites the
