@@ -8,7 +8,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
+
+// pathReprobeInterval is how often RunPathProbe tries the routes ranked
+// above the active one. It is a var so tests shorten it.
+var pathReprobeInterval = 60 * time.Second
 
 // UplinkRoute is an uplink Node the client may reach the control plane
 // through: from the local configuration (api.uplinks) or from the pull's
@@ -76,8 +81,8 @@ type walkRun struct {
 }
 
 // paths is the client's ranking of its routes and the active one. mu
-// guards every field; walkMu serializes the walks, which dial without
-// holding mu.
+// guards every field; walkMu serializes the walks and the probe, which dial
+// without holding mu.
 type paths struct {
 	walkMu sync.Mutex
 
@@ -98,6 +103,8 @@ type paths struct {
 	// cleared by the next dial that succeeds.
 	unreachable bool
 	walk        *walkRun
+	// wake signals RunPathProbe, without blocking, on every SetUplinks.
+	wake chan struct{}
 }
 
 // initPaths ranks route 0 and the local uplink routes and makes route 0
@@ -107,6 +114,7 @@ func (c *ControlPlane) initPaths(kind string, local []UplinkRoute) {
 	p.route0 = &route{kind: kind}
 	p.local = local
 	p.failing = map[routeID]bool{}
+	p.wake = make(chan struct{}, 1)
 	p.active = p.route0
 	p.rankLocked()
 	path := p.route0.path()
@@ -167,8 +175,8 @@ func compareBool(a, b bool) int {
 // SetUplinks replaces the pull's uplink routes with routes, and keeps the
 // local ones. The active route stays active when the new ranking holds a
 // route of its identity, and takes that route's addresses, port, pin and
-// key; otherwise the top route becomes active. It is safe for concurrent
-// use.
+// key; otherwise the top route becomes active. It wakes RunPathProbe. It is
+// safe for concurrent use.
 func (c *ControlPlane) SetUplinks(routes []UplinkRoute) {
 	pulled := make([]UplinkRoute, len(routes))
 	for i, r := range routes {
@@ -183,6 +191,10 @@ func (c *ControlPlane) SetUplinks(routes []UplinkRoute) {
 	p.mu.Unlock()
 	if changed {
 		c.httpClient.CloseIdleConnections()
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -417,4 +429,62 @@ func (c *ControlPlane) makeActive(r *route, dialed, reason string) {
 	}
 	c.logger.Info("control plane path changed", append(attrs, "reason", reason)...)
 	c.httpClient.CloseIdleConnections()
+}
+
+// RunPathProbe returns the client to a better path. Every
+// pathReprobeInterval, and whenever SetUplinks ran, it tries each route
+// ranked above the active one, in order, with the dial requests use and
+// under the walk's lock, closes the connection, and makes the first that
+// works active. While the active route is the top one it dials nothing. It
+// returns when ctx ends.
+func (c *ControlPlane) RunPathProbe(ctx context.Context) {
+	ticker := time.NewTicker(pathReprobeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-c.paths.wake:
+		}
+		c.probePaths(ctx)
+	}
+}
+
+// probePaths runs one probe of the routes ranked above the active one.
+func (c *ControlPlane) probePaths(ctx context.Context) {
+	p := &c.paths
+	if len(c.routesAbove()) == 0 {
+		return
+	}
+	p.walkMu.Lock()
+	defer p.walkMu.Unlock()
+	for _, r := range c.routesAbove() {
+		if ctx.Err() != nil {
+			return
+		}
+		conn, dialed, err := c.dialRoute(ctx, r, c.cpAddress)
+		if err != nil {
+			p.mu.Lock()
+			c.routeFailedLocked(r, err)
+			p.mu.Unlock()
+			continue
+		}
+		conn.Close()
+		c.routeWorked(r)
+		c.makeActive(r, dialed, "preferred")
+		return
+	}
+}
+
+// routesAbove returns the routes ranked above the active one, top first.
+func (c *ControlPlane) routesAbove() []*route {
+	p := &c.paths
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	i := slices.Index(p.ranked, p.active)
+	if i <= 0 {
+		return nil
+	}
+	return slices.Clone(p.ranked[:i])
 }
