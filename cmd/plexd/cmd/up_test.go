@@ -599,6 +599,42 @@ func TestSigningKeyDispatchHandler(t *testing.T) {
 	})
 }
 
+// A pull that carries the persisted key with the statements that lead to it
+// neither commits nor logs: key_changes prove a key, they are not part of
+// it. A rejected key is logged once whatever statements come with it.
+func TestSigningKeyDispatchHandler_KeyChangesDoNotCount(t *testing.T) {
+	const rejected = "signing key from state pull rejected"
+	statement := func(id string) api.Envelope {
+		return api.Envelope{ID: id, Type: api.EventTypeSigningKeyChange, KeyID: "kid-older", Payload: json.RawMessage(`{}`), Signature: "AAAA"}
+	}
+	dataDir := t.TempDir()
+	seedIdentity(t, dataDir, upTestNodeID, upTestNSK)
+	path := filepath.Join(dataDir, "identity.json")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newSigningKeyFixture(t, dataDir)
+
+	f.handle(&api.NodeStateSigningKey{KeyID: upTestSigningKID, PublicKey: upTestSigningKey, KeyChanges: []api.Envelope{statement("st-1")}})
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("identity.json was written again for the persisted key")
+	}
+	if n := f.rec.countAt(slog.LevelInfo) + f.rec.countAt(slog.LevelWarn); n != 0 {
+		t.Errorf("logged %d Info or Warn records, want none", n)
+	}
+
+	f.handle(&api.NodeStateSigningKey{KeyID: "kid-bad", PublicKey: "AAAA", KeyChanges: []api.Envelope{statement("st-1")}})
+	f.handle(&api.NodeStateSigningKey{KeyID: "kid-bad", PublicKey: "AAAA", KeyChanges: []api.Envelope{statement("st-1"), statement("st-2")}})
+	if n := f.rec.count(slog.LevelWarn, rejected); n != 1 {
+		t.Errorf("Warn %q logged %d times for one key with other statements, want 1", rejected, n)
+	}
+}
+
 // TestDeliveryModePublisher verifies the publisher surfaces the delivery mode as
 // the delivery_mode metadata key, that a later transition overwrites it, and
 // that it is held apart from the snapshot-owned metadata map so a reconcile that

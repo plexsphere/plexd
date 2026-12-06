@@ -116,6 +116,16 @@ func (v *Ed25519Verifier) Install(key NodeStateSigningKey) (bool, error) {
 	return true, nil
 }
 
+// Current returns the current key id and public key: the pair the key
+// changes of a state pull are walked from. The key is not copied; Install
+// and Rotate replace it rather than change it, and a caller must not change
+// it either.
+func (v *Ed25519Verifier) Current() (string, ed25519.PublicKey) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.currentKID, v.currentKey
+}
+
 // TrustedKeys returns the signing keys a session token may be signed with at
 // now: the current key, plus the previous key while its rotation grace window
 // is open. The slice is fresh on every call, so a caller may keep it. It is

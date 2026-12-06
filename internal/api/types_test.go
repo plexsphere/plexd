@@ -4890,3 +4890,77 @@ func TestValidIngressReason(t *testing.T) {
 		}
 	}
 }
+
+// The signing_key example of the contract's "### Key changes"
+// (docs/reference/api/plexd-agent-contract.md in plexsphere at a22bb46e).
+const contractKeyChangesExample = `{"signing_key": {
+  "key_id": "domain-2026-05",
+  "public_key": "…",
+  "key_changes": [
+    {
+      "id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+      "type": "signing_key_change",
+      "scope": "domain:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1",
+      "key_id": "domain-2026-04",
+      "issued_at": "2026-05-01T12:00:00Z",
+      "payload": {
+        "key_id": "domain-2026-05",
+        "public_key": "…"
+      },
+      "signature": "…"
+    }
+  ]
+}}`
+
+func TestNodeStateSigningKey_DecodesContractExample(t *testing.T) {
+	var snap NodeStateSnapshot
+	if err := json.Unmarshal([]byte(contractKeyChangesExample), &snap); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	sk := snap.SigningKey
+	if sk == nil || sk.KeyID != "domain-2026-05" || sk.PublicKey != "…" || len(sk.KeyChanges) != 1 {
+		t.Fatalf("signing_key = %+v, want domain-2026-05 with one statement", sk)
+	}
+	st := sk.KeyChanges[0]
+	want := Envelope{
+		ID:        "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+		Type:      EventTypeSigningKeyChange,
+		Scope:     "domain:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a1",
+		KeyID:     "domain-2026-04",
+		IssuedAt:  time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC),
+		Signature: "…",
+	}
+	payload := st.Payload
+	st.Payload = nil
+	if !reflect.DeepEqual(st, want) {
+		t.Errorf("statement = %+v, want %+v", st, want)
+	}
+	var p SigningKeyChangePayload
+	if err := json.Unmarshal(payload, &p); err != nil || p != (SigningKeyChangePayload{KeyID: "domain-2026-05", PublicKey: "…"}) {
+		t.Errorf("payload %s = %+v (%v), want domain-2026-05", payload, p, err)
+	}
+
+	for doc, wantNil := range map[string]bool{
+		`{"key_id":"k","public_key":"p","key_changes":[]}`: false,
+		`{"key_id":"k","public_key":"p"}`:                  true,
+	} {
+		var sk NodeStateSigningKey
+		if err := json.Unmarshal([]byte(doc), &sk); err != nil {
+			t.Fatalf("decode %s: %v", doc, err)
+		}
+		if (sk.KeyChanges == nil) != wantNil || len(sk.KeyChanges) != 0 {
+			t.Errorf("%s: key_changes = %#v, want nil %v and empty", doc, sk.KeyChanges, wantNil)
+		}
+	}
+
+	for doc, want := range map[string]bool{
+		`{"node_id":"n","pull_signed":true}`:  true,
+		`{"node_id":"n","pull_signed":false}`: false,
+		`{"node_id":"n"}`:                     false,
+	} {
+		var resp RegisterResponse
+		if err := json.Unmarshal([]byte(doc), &resp); err != nil || resp.PullSigned != want {
+			t.Errorf("%s: PullSigned = %v (%v), want %v", doc, resp.PullSigned, err, want)
+		}
+	}
+}

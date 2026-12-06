@@ -344,9 +344,16 @@ func (c *ControlPlane) ReportPolicyStatus(ctx context.Context, nodeID string, re
 
 // FetchState retrieves the desired-state snapshot for a node.
 // GET /v1/nodes/{node_id}/state
+//
+// Under SetPullVerification it sends a nonce and checks the answer's
+// Plexsphere-Pull-Signature (see pullsig.go): a pull that fails a check
+// returns an error wrapping ErrPullRefused, and no snapshot.
 func (c *ControlPlane) FetchState(ctx context.Context, nodeID string) (*NodeStateSnapshot, error) {
-	var resp NodeStateSnapshot
 	path := fmt.Sprintf("/v1/nodes/%s/state", url.PathEscape(nodeID))
+	if v := c.pullVerify.Load(); v != nil {
+		return c.fetchVerifiedState(ctx, path, nodeID, v)
+	}
+	var resp NodeStateSnapshot
 	if err := c.doRequest(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}

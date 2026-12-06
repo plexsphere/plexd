@@ -1746,7 +1746,7 @@ func TestState_CarriesTheSigningKey(t *testing.T) {
 	reg := registerMock(t, ts.URL)
 	want := api.NodeStateSigningKey{KeyID: reg.SigningKeyID, PublicKey: reg.SigningPublicKey}
 
-	if got := getState(t, ts.URL).SigningKey; got == nil || *got != want {
+	if got := getState(t, ts.URL).SigningKey; got == nil || got.KeyID != want.KeyID || got.PublicKey != want.PublicKey {
 		t.Fatalf("signing_key = %+v, want register's %+v", got, want)
 	}
 
@@ -1761,7 +1761,7 @@ func TestState_CarriesTheSigningKey(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("configure-state status = %d, want %d", resp.StatusCode, http.StatusNoContent)
 	}
-	if got := getState(t, ts.URL).SigningKey; got == nil || *got != want {
+	if got := getState(t, ts.URL).SigningKey; got == nil || got.KeyID != want.KeyID || got.PublicKey != want.PublicKey {
 		t.Errorf("signing_key after configure-state = %+v, want register's %+v", got, want)
 	}
 }
@@ -2121,7 +2121,7 @@ func TestRotateSigningKey_RoundTrip(t *testing.T) {
 		t.Fatalf("public_key %q decodes to %d bytes (err %v), want 32", key.PublicKey, len(pub), err)
 	}
 	pulled := getState(t, ts.URL).SigningKey
-	if pulled == nil || *pulled != key {
+	if pulled == nil || pulled.KeyID != key.KeyID || pulled.PublicKey != key.PublicKey {
 		t.Fatalf("pull's signing_key = %+v, want the rotated %+v", pulled, key)
 	}
 
