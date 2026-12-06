@@ -64,8 +64,9 @@ type ServerConfig struct {
 	// BaseURL is api.base_url: its host and port are a destination of
 	// every role.
 	BaseURL string
-	// Dial connects a tunnel to its destination, on the path the node
-	// itself takes to the control plane: (*api.ControlPlane).DialTunnel.
+	// Dial connects a tunnel to its destination, on the node's
+	// first-ranked path and never through another uplink Node:
+	// (*api.ControlPlane).DialTunnel.
 	Dial func(ctx context.Context, address string) (net.Conn, error)
 	// ConnectTimeout bounds Dial, api.connect_timeout; 0 sets no bound.
 	ConnectTimeout time.Duration
