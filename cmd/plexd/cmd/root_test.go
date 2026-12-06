@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -171,6 +172,50 @@ func TestNoteIgnoredProxyEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyAPIEnvOverrides_PinnedKeys(t *testing.T) {
+	const (
+		a = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio="
+		b = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+		c = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+	)
+	file := []string{c}
+	tests := []struct {
+		name  string
+		unset bool
+		value string
+		want  []string
+	}{
+		{name: "two entries", value: " " + a + " , " + b + " ", want: []string{a, b}},
+		{name: "unset", unset: true, want: file},
+		{name: "empty", value: "", want: file},
+		{name: "blank", value: "  ", want: file},
+		{name: "a trailing comma", value: a + ",", want: []string{a, ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_API_PINNED_KEYS", tt.value)
+			if tt.unset {
+				os.Unsetenv("PLEXD_API_PINNED_KEYS")
+			}
+			cfg := api.Config{BaseURL: "https://cp.example", PinnedKeys: slices.Clone(file)}
+			applyAPIEnvOverrides(&cfg)
+			if !slices.Equal(cfg.PinnedKeys, tt.want) {
+				t.Errorf("PinnedKeys = %q, want %q", cfg.PinnedKeys, tt.want)
+			}
+		})
+	}
+
+	t.Run("validation names the empty entry", func(t *testing.T) {
+		t.Setenv("PLEXD_API_PINNED_KEYS", a+",")
+		cfg := api.Config{BaseURL: "https://cp.example"}
+		applyAPIEnvOverrides(&cfg)
+		const want = "api: config: pinned_keys[1]: not 44 characters of padded standard base64 of 32 bytes"
+		if err := cfg.Validate(); err == nil || err.Error() != want {
+			t.Errorf("Validate() = %v, want %q", err, want)
+		}
+	})
 }
 
 // TestRootCommand_ConfigFlagDefault pins the --config default to the platform
