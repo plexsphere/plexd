@@ -309,6 +309,17 @@ type Server struct {
 	plainProxy *proxytest.Proxy
 	tlsProxy   *proxytest.Proxy
 
+	// Uplink stand-ins: TLS CONNECT proxies a suite starts and stops with
+	// PUT and DELETE /test/uplink-standins/{name}, so a node can reach the
+	// control plane through an uplink Node and lose it. Each name keeps its
+	// key for the mock's life. SetUplinkStandins sets the context they
+	// serve under and where their tunnels lead. Guarded by standinsMu.
+	standinsMu       sync.Mutex
+	standinsCtx      context.Context
+	standinsUpstream string
+	standinsTarget   string
+	standins         map[string]*uplinkStandin
+
 	mux *http.ServeMux
 }
 
@@ -826,6 +837,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /test/bearer", s.handleBearer)
 	s.mux.HandleFunc("GET /test/tls-ca", s.handleTLSCA)
 	s.mux.HandleFunc("GET /test/proxy", s.handleProxyStats)
+	s.mux.HandleFunc("PUT /test/uplink-standins/{name}", s.handlePutUplinkStandin)
+	s.mux.HandleFunc("DELETE /test/uplink-standins/{name}", s.handleDeleteUplinkStandin)
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
@@ -872,6 +885,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/inject-event", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-token", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-connect", methodNotAllowed)
+	s.mux.HandleFunc("/test/uplink-standins/{name}", methodNotAllowed)
 	s.mux.HandleFunc("/test/rotate-signing-key", methodNotAllowed)
 	s.mux.HandleFunc("/test/readdress", methodNotAllowed)
 }
@@ -6581,8 +6595,9 @@ func (s *Server) handleProxyStats(w http.ResponseWriter, _ *http.Request) {
 	s.proxiesMu.RUnlock()
 
 	var stats struct {
-		Plain proxytest.Stats `json:"plain"`
-		TLS   proxytest.Stats `json:"tls"`
+		Plain          proxytest.Stats            `json:"plain"`
+		TLS            proxytest.Stats            `json:"tls"`
+		UplinkStandins map[string]proxytest.Stats `json:"uplink_standins"`
 	}
 	if plain != nil {
 		stats.Plain = plain.Stats()
@@ -6590,7 +6605,194 @@ func (s *Server) handleProxyStats(w http.ResponseWriter, _ *http.Request) {
 	if tls != nil {
 		stats.TLS = tls.Stats()
 	}
+	stats.UplinkStandins = s.uplinkStandinStats()
 	writeJSON(w, http.StatusOK, stats)
+}
+
+// uplinkStandin is one name's uplink stand-in: its certificate and
+// fingerprint, made at the name's first PUT, the run that serves now, nil
+// while none does, and the counts of the runs a DELETE ended.
+type uplinkStandin struct {
+	cert        tls.Certificate
+	fingerprint string
+	run         *standinRun
+	ended       proxytest.Stats
+}
+
+// standinRun is one run of a stand-in: its proxy, the cancel of the context
+// it serves under, and done, closed once Serve returned.
+type standinRun struct {
+	proxy  *proxytest.Proxy
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// uplinkStandinRequest is the body of PUT /test/uplink-standins/{name}.
+type uplinkStandinRequest struct {
+	Port      int `json:"port"`
+	AccessKey *struct {
+		Name   string `json:"name"`
+		Secret string `json:"secret"`
+	} `json:"access_key"`
+}
+
+// SetUplinkStandins lets PUT /test/uplink-standins/{name} start stand-ins.
+// They serve until ctx ends or a DELETE stops them, admit a CONNECT to
+// target alone, and lead every tunnel they admit to upstream. An empty
+// upstream or target leaves the stand-ins unavailable.
+func (s *Server) SetUplinkStandins(ctx context.Context, upstream, target string) {
+	s.standinsMu.Lock()
+	defer s.standinsMu.Unlock()
+	s.standinsCtx, s.standinsUpstream, s.standinsTarget = ctx, upstream, target
+}
+
+// handlePutUplinkStandin serves PUT /test/uplink-standins/{name}. It starts
+// the stand-in name on the body's port: a TLS CONNECT proxy whose
+// certificate is over an ECDSA P-256 key made at the name's first PUT and
+// kept for the mock's life, and which asks for the body's access key as
+// Basic credentials when it names one. It answers 200 with the key's
+// fingerprint, the SHA-256 over the leaf's SubjectPublicKeyInfo in
+// standard base64. A body with an unknown member, a port out of range or an
+// access key without a name or a secret is 400, a name that runs is 409
+// standin_running, a mock without SetUplinkStandins, an upstream or a
+// target, or whose context ended, is 503 standins_unavailable, and a port
+// that does not bind is 500.
+func (s *Server) handlePutUplinkStandin(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req uplinkStandinRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.More() || req.Port < 1 || req.Port > 65535 ||
+		(req.AccessKey != nil && (req.AccessKey.Name == "" || req.AccessKey.Secret == "")) {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_standin_request",
+			`body must be {"port": 1-65535, "access_key": {"name": "...", "secret": "..."}}, access_key optional`)
+		return
+	}
+
+	s.standinsMu.Lock()
+	defer s.standinsMu.Unlock()
+	if s.standinsCtx == nil || s.standinsCtx.Err() != nil || s.standinsUpstream == "" || s.standinsTarget == "" {
+		writeProblem(w, r, http.StatusServiceUnavailable, "standins_unavailable",
+			"the mock runs without -api-tls-addr or -proxy-target, or is shutting down")
+		return
+	}
+	st := s.standins[name]
+	if st != nil && st.run != nil {
+		writeProblem(w, r, http.StatusConflict, "standin_running", "stand-in "+name+" already runs")
+		return
+	}
+	if st == nil {
+		cert, fingerprint, err := standinCertificate()
+		if err != nil {
+			writeProblem(w, r, http.StatusInternalServerError, "", err.Error())
+			return
+		}
+		st = &uplinkStandin{cert: cert, fingerprint: fingerprint}
+		if s.standins == nil {
+			s.standins = map[string]*uplinkStandin{}
+		}
+		s.standins[name] = st
+	}
+
+	opts := proxytest.Options{
+		TLS:      &tls.Config{Certificates: []tls.Certificate{st.cert}},
+		Target:   s.standinsTarget,
+		Upstream: s.standinsUpstream,
+	}
+	if req.AccessKey != nil {
+		opts.Username, opts.Password = req.AccessKey.Name, req.AccessKey.Secret
+	}
+	proxy, err := proxytest.Listen(net.JoinHostPort("", strconv.Itoa(req.Port)), opts)
+	if err != nil {
+		writeProblem(w, r, http.StatusInternalServerError, "", err.Error())
+		return
+	}
+	ctx, cancel := context.WithCancel(s.standinsCtx)
+	run := &standinRun{proxy: proxy, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(run.done)
+		if err := proxy.Serve(ctx); err != nil {
+			slog.Error("uplink stand-in serve failed", "name", name, "error", err)
+		}
+	}()
+	st.run = run
+	writeJSON(w, http.StatusOK, map[string]string{"fingerprint": st.fingerprint})
+}
+
+// handleDeleteUplinkStandin serves DELETE /test/uplink-standins/{name}. It
+// stops the stand-in, which closes its listener and every tunnel, keeps its
+// counts for GET /test/proxy, and answers 204, or 404 for a name that does
+// not run.
+func (s *Server) handleDeleteUplinkStandin(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	s.standinsMu.Lock()
+	defer s.standinsMu.Unlock()
+	st := s.standins[name]
+	if st == nil || st.run == nil {
+		writeProblem(w, r, http.StatusNotFound, "standin_not_running", "stand-in "+name+" does not run")
+		return
+	}
+	st.run.cancel()
+	<-st.run.done
+	st.ended = addProxyStats(st.ended, st.run.proxy.Stats())
+	st.run = nil
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// uplinkStandinStats returns the counts of each stand-in name, summed over
+// every run of the name.
+func (s *Server) uplinkStandinStats() map[string]proxytest.Stats {
+	s.standinsMu.Lock()
+	defer s.standinsMu.Unlock()
+	out := make(map[string]proxytest.Stats, len(s.standins))
+	for name, st := range s.standins {
+		stats := st.ended
+		if st.run != nil {
+			stats = addProxyStats(stats, st.run.proxy.Stats())
+		}
+		out[name] = stats
+	}
+	return out
+}
+
+// addProxyStats returns the sum of a and b, with the targets of both,
+// sorted and each once.
+func addProxyStats(a, b proxytest.Stats) proxytest.Stats {
+	targets := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(a.Targets), b.Targets...))))
+	return proxytest.Stats{
+		Tunnels:       a.Tunnels + b.Tunnels,
+		RefusedAuth:   a.RefusedAuth + b.RefusedAuth,
+		RefusedTarget: a.RefusedTarget + b.RefusedTarget,
+		OtherRequests: a.OtherRequests + b.OtherRequests,
+		Targets:       targets,
+	}
+}
+
+// standinCertificate makes a stand-in's certificate, self-signed over a
+// new ECDSA P-256 key, and the fingerprint a client pins it with.
+func standinCertificate() (tls.Certificate, string, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("stand-in key: %w", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "mockapi uplink stand-in"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(1, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("stand-in certificate: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("stand-in certificate: %w", err)
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
 // validateLocalAuth checks the Authorization header for the expected bearer token.
