@@ -1851,7 +1851,11 @@ echo "=== Phase 7b PASSED: policy_updated SSE event ==="
 # control plane does not sign with, and learns the Domain key only from the
 # pull's signing_key block. The mock switches keys; a pull hands plexd the new
 # one, an event signed with it is verified and dispatched, and the key survives
-# a restart because plexd persisted it. Every check here fails the suite.
+# a restart because plexd persisted it. The mock chains the rotation with a
+# statement the outgoing key signs, so plexd's walk of key_changes accepts the
+# pull that carries the new key, and the phase ends by wanting no more
+# "state pull refused" lines than it started with. Every check here fails the
+# suite.
 echo "=== Testing signing key installation from the state pull ==="
 
 SIGKEY_INSTALLED="installed signing key from state pull"
@@ -1904,6 +1908,7 @@ sigkey_inject_and_check() {
 }
 
 # 1. Switch the mock to a fresh Domain key.
+SIGKEY_REFUSED_BEFORE=$(sigkey_log_count "state pull refused" "state pull refused")
 ROTATE_RESP=$(curl -sf -X POST "http://localhost:18080/test/rotate-signing-key" 2>/dev/null || true)
 NEW_KID=$(echo "${ROTATE_RESP}" | jq -r '.key_id // empty')
 if [ -z "${NEW_KID}" ]; then
@@ -1983,6 +1988,11 @@ if [ "${INSTALL_LINES}" != "1" ]; then
     fail "plexd logged '${SIGKEY_INSTALLED}' for ${NEW_KID} ${INSTALL_LINES} times, want 1: the restart did not start from the persisted key"
 fi
 echo "  PASS: the restarted plexd started from the persisted key"
+SIGKEY_REFUSED_AFTER=$(sigkey_log_count "state pull refused" "state pull refused")
+if [ "${SIGKEY_REFUSED_AFTER}" != "${SIGKEY_REFUSED_BEFORE}" ]; then
+    fail "plexd logged $((SIGKEY_REFUSED_AFTER - SIGKEY_REFUSED_BEFORE)) 'state pull refused' line(s) since the rotation, want none: the walk of key_changes did not accept ${NEW_KID}"
+fi
+echo "  PASS: no state pull was refused since the rotation"
 
 echo "=== Phase 7c PASSED: the state pull installs a new signing key ==="
 
@@ -8487,6 +8497,203 @@ fi
 echo "  PASS: [area restore] the mock serves the saved peers and policy again, with area null and 15s"
 
 echo "=== Phase 12i PASSED: Area routes ==="
+
+# ===================================================================
+# Phase 12j: Signed pull
+# ===================================================================
+# The mock signs every state pull, and registration told plexd so: plexd
+# refuses a pull whose Plexsphere-Pull-Signature it cannot verify, and applies
+# and installs nothing from it. The phase switches the heartbeat's reconcile
+# hint off first, as Phase 12g does, so only its nudges bring a pull: each is a
+# node_state_updated event injected as splice_state injects one. The hint goes
+# on again last.
+#
+#   (1) identity.json holds "pull_signature_required": true, and the phase
+#       keeps its signing_key_id
+#   (2) a nudge raises nonced_pull_count and signed_pull_count within 20 s
+#   (3) the phase saves the policy block the mock serves, sets the mock's pull
+#       mode to omit and serves a one-rule policy under revision ...cc, which
+#       no other phase uses
+#   (4) omit, wrong-body, replay and unchained-key, each set and followed by
+#       a nudge, add a "FetchState failed" line carrying the mode's reason
+#       within 60 s
+#   (5) no "policy ruleset applied" line names revision ...cc until the mode
+#       goes back to sign, and a nudge then applies it
+#   (6) identity.json still holds the key of (1), and no pull installed a
+#       signing key since (3)
+#   (7) the saved policy block is served again and applied, so the phases
+#       after this one meet the fixture they expect
+#
+# Every check fails the suite.
+echo "=== Testing the signed pull ==="
+
+PULLSIG_REV="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0cc"
+PULLSIG_FAILED_MSG='msg="FetchState failed"'
+PULLSIG_INSTALLED_MSG='msg="installed signing key from state pull"'
+PULLSIG_NUDGES=0
+
+# pullsig_nudge <tag> injects a node_state_updated event the way splice_state
+# does, under an event id no other nudge uses.
+pullsig_nudge() {
+    local status payload
+    PULLSIG_NUDGES=$((PULLSIG_NUDGES + 1))
+    payload=$(printf '{"id":"evt-e2e-pullsig-%d","type":"node_state_updated","scope":"node","payload":"{\\"node_id\\":\\"e2e-node-1\\"}"}' "${PULLSIG_NUDGES}")
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "${payload}" \
+        "http://localhost:18080/test/inject-event" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[$1] nudge injection returned status ${status}, want 204"
+    fi
+}
+
+# pullsig_mode <tag> <mode> sets how the mock answers the state pull.
+pullsig_mode() {
+    local status
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "{\"mode\":\"$2\"}" \
+        "http://localhost:18080/test/configure-pull-signature" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[$1] configure-pull-signature with mode $2 returned status ${status}, want 204"
+    fi
+    echo "  the mock answers pulls in mode $2"
+}
+
+# pullsig_log <tag> leaves the plexd log in PULLSIG_LOG.
+pullsig_log() {
+    PULLSIG_LOG=$(dc logs plexd 2>&1) || fail "[$1] dc logs plexd failed: ${PULLSIG_LOG}"
+}
+
+# pullsig_identity <tag> leaves identity.json, read as Phase 7c reads it, in
+# PULLSIG_IDENTITY and its signing_key_id in PULLSIG_IDENTITY_KID.
+pullsig_identity() {
+    PULLSIG_IDENTITY=$(dc exec -T plexd head -c 8192 /var/lib/plexd/identity.json 2>&1) \
+        || fail "[$1] reading identity.json failed: ${PULLSIG_IDENTITY}"
+    PULLSIG_IDENTITY_KID=$(printf '%s' "${PULLSIG_IDENTITY}" | jq -r '.signing_key_id // empty' 2>&1) \
+        || fail "[$1] jq could not read identity.json: ${PULLSIG_IDENTITY}"
+}
+
+# pullsig_wait_refused <tag> <reason> <baseline> reads the plexd log every 2 s
+# for up to 60 s until it holds more than baseline "FetchState failed" lines
+# that carry reason.
+pullsig_wait_refused() {
+    local tag=$1 reason=$2 base=$3 start=${SECONDS} n
+    while :; do
+        pullsig_log "${tag}"
+        n=$(count_log_lines "${PULLSIG_LOG}" "${PULLSIG_FAILED_MSG}" "${reason}")
+        if [ "${n}" -gt "${base}" ]; then
+            echo "  PASS: [${tag}] plexd refused the pull: ${reason}"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge 60 ]; then
+            fail "[${tag}] 60s on, the plexd log holds ${n} 'FetchState failed' line(s) with '${reason}', want more than ${base}"
+        fi
+        sleep 2
+    done
+}
+
+readdr_heartbeat_hint "signed pull" false
+
+# (1) The requirement and the key plexd holds.
+pullsig_identity "signed pull identity"
+case "${PULLSIG_IDENTITY}" in
+    *'"pull_signature_required": true'*) ;;
+    *) fail "[signed pull identity] identity.json does not hold \"pull_signature_required\": true: ${PULLSIG_IDENTITY}" ;;
+esac
+PULLSIG_KID=${PULLSIG_IDENTITY_KID}
+if [ -z "${PULLSIG_KID}" ]; then
+    fail "[signed pull identity] identity.json holds no signing_key_id: ${PULLSIG_IDENTITY}"
+fi
+echo "  PASS: [signed pull identity] identity.json requires signed pulls and holds ${PULLSIG_KID}"
+
+# (2) A nudge brings a pull that sent a nonce and was answered signed.
+PULLSIG_COUNTERS=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
+PULLSIG_NONCED_BEFORE=$(get_counter "${PULLSIG_COUNTERS}" nonced_pull_count)
+PULLSIG_SIGNED_BEFORE=$(get_counter "${PULLSIG_COUNTERS}" signed_pull_count)
+pullsig_nudge "signed pull counters"
+PULLSIG_START=${SECONDS}
+while :; do
+    PULLSIG_COUNTERS=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
+    PULLSIG_NONCED=$(get_counter "${PULLSIG_COUNTERS}" nonced_pull_count)
+    PULLSIG_SIGNED=$(get_counter "${PULLSIG_COUNTERS}" signed_pull_count)
+    if [ "${PULLSIG_NONCED}" -gt "${PULLSIG_NONCED_BEFORE}" ] && [ "${PULLSIG_SIGNED}" -gt "${PULLSIG_SIGNED_BEFORE}" ]; then
+        break
+    fi
+    if [ $((SECONDS - PULLSIG_START)) -ge 20 ]; then
+        fail "[signed pull counters] 20s after the nudge, nonced_pull_count is ${PULLSIG_NONCED} (before ${PULLSIG_NONCED_BEFORE}) and signed_pull_count ${PULLSIG_SIGNED} (before ${PULLSIG_SIGNED_BEFORE}), want both higher"
+    fi
+    sleep 1
+done
+echo "  PASS: [signed pull counters] nonced_pull_count ${PULLSIG_NONCED_BEFORE} -> ${PULLSIG_NONCED}, signed_pull_count ${PULLSIG_SIGNED_BEFORE} -> ${PULLSIG_SIGNED}"
+
+# (3) The saved policy block, then a one-rule policy no pull may apply.
+PULLSIG_STATE=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3/state" 2>&1) \
+    || fail "[signed pull] reading the live node state snapshot failed: ${PULLSIG_STATE}"
+PULLSIG_SAVED_POLICY=$(printf '%s' "${PULLSIG_STATE}" | jq -c '.policy' 2>&1) \
+    || fail "[signed pull] jq could not read the policy block of the live snapshot: ${PULLSIG_SAVED_POLICY}"
+PULLSIG_SAVED_REV=$(printf '%s' "${PULLSIG_SAVED_POLICY}" | jq -r '.revision_id // empty' 2>&1) \
+    || fail "[signed pull] jq could not read the revision of the saved policy: ${PULLSIG_SAVED_REV}"
+PULLSIG_SAVED_RULES=$(printf '%s' "${PULLSIG_SAVED_POLICY}" | jq -r '.rules | length' 2>&1) \
+    || fail "[signed pull] jq could not count the rules of the saved policy: ${PULLSIG_SAVED_RULES}"
+if [ -z "${PULLSIG_SAVED_REV}" ]; then
+    fail "[signed pull] the mock serves no policy revision to save: ${PULLSIG_SAVED_POLICY}"
+fi
+pullsig_log "signed pull omit"
+PULLSIG_INSTALLED_BASE=$(count_log_lines "${PULLSIG_LOG}" "${PULLSIG_INSTALLED_MSG}")
+PULLSIG_OMIT_BASE=$(count_log_lines "${PULLSIG_LOG}" "${PULLSIG_FAILED_MSG}" "no Plexsphere-Pull-Signature header")
+pullsig_mode "signed pull omit" omit
+PULLSIG_RULES=$(jq -cn --arg src "${MESH_PEER_IP}/32" --arg dst "${MESH_NODE_IP}/32" \
+    '[{protocol: "tcp", source_cidr: $src, destination_cidr: $dst, ports: {from: 7001, to: 7001}}]' 2>&1) \
+    || fail "[signed pull] could not build the rules of the policy: ${PULLSIG_RULES}"
+serve_policy "signed-pull-policy" "${PULLSIG_REV}" "${PULLSIG_RULES}"
+pullsig_wait_refused "signed pull policy" "no Plexsphere-Pull-Signature header" "${PULLSIG_OMIT_BASE}"
+
+# (4) Each mode draws its refusal.
+for PULLSIG_CASE in \
+    "omit|no Plexsphere-Pull-Signature header" \
+    "wrong-body|body_sha256 differs from the body received" \
+    "replay|nonce differs from the one sent" \
+    "unchained-key|no key change path from ${PULLSIG_KID} to did:web:plexsphere.com#key-e2e-unchained"; do
+    PULLSIG_MODE=${PULLSIG_CASE%%|*}
+    PULLSIG_REASON=${PULLSIG_CASE#*|}
+    pullsig_log "signed pull ${PULLSIG_MODE}"
+    PULLSIG_BASE=$(count_log_lines "${PULLSIG_LOG}" "${PULLSIG_FAILED_MSG}" "${PULLSIG_REASON}")
+    pullsig_mode "signed pull ${PULLSIG_MODE}" "${PULLSIG_MODE}"
+    pullsig_nudge "signed pull ${PULLSIG_MODE}"
+    pullsig_wait_refused "signed pull ${PULLSIG_MODE}" "${PULLSIG_REASON}" "${PULLSIG_BASE}"
+done
+
+# (5) Nothing applied the policy until the mode goes back to sign.
+pullsig_log "signed pull sign"
+PULLSIG_APPLIED=$(count_log_lines "${PULLSIG_LOG}" 'msg="policy ruleset applied"' "revision_id=${PULLSIG_REV}")
+if [ "${PULLSIG_APPLIED}" -ne 0 ]; then
+    fail "[signed pull sign] plexd logged ${PULLSIG_APPLIED} 'policy ruleset applied' line(s) with revision_id=${PULLSIG_REV} while the mock's pulls were refused, want none"
+fi
+echo "  PASS: [signed pull sign] no refused pull applied revision ${PULLSIG_REV}"
+pullsig_mode "signed pull sign" sign
+pullsig_nudge "signed pull sign"
+expect_policy_applied "signed pull sign" "${PULLSIG_REV}" 1
+
+# (6) The refused pulls left the signing key alone.
+pullsig_identity "signed pull key"
+if [ "${PULLSIG_IDENTITY_KID}" != "${PULLSIG_KID}" ]; then
+    fail "[signed pull key] identity.json holds signing_key_id '${PULLSIG_IDENTITY_KID}', want ${PULLSIG_KID} from step (1)"
+fi
+pullsig_log "signed pull key"
+PULLSIG_INSTALLED=$(count_log_lines "${PULLSIG_LOG}" "${PULLSIG_INSTALLED_MSG}")
+if [ "${PULLSIG_INSTALLED}" != "${PULLSIG_INSTALLED_BASE}" ]; then
+    fail "[signed pull key] plexd logged $((PULLSIG_INSTALLED - PULLSIG_INSTALLED_BASE)) 'installed signing key from state pull' line(s) since step (3), want none"
+fi
+echo "  PASS: [signed pull key] identity.json still holds ${PULLSIG_KID}, and no pull installed a signing key"
+
+# (7) The saved policy block again, then the heartbeat's hint.
+PULLSIG_RESTORE_BASE=$(count_log_lines "${PULLSIG_LOG}" 'msg="policy ruleset applied"' "revision_id=${PULLSIG_SAVED_REV}")
+splice_state "signed-pull-restore" '.policy = $v' "${PULLSIG_SAVED_POLICY}"
+expect_policy_applied "signed pull restore" "${PULLSIG_SAVED_REV}" "${PULLSIG_SAVED_RULES}" "${PULLSIG_RESTORE_BASE}"
+readdr_heartbeat_hint "signed pull restore" true
+
+echo "=== Phase 12j PASSED: signed pull ==="
 
 # ===================================================================
 # Phase 13: Converge cycle (full envelope mutation)
