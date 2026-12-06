@@ -2,12 +2,19 @@ package api
 
 import (
 	"cmp"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/plexsphere/plexd/internal/proxytest"
 )
 
 func TestConfig_Defaults(t *testing.T) {
@@ -359,6 +366,68 @@ func TestConfig_Uplinks(t *testing.T) {
 					t.Errorf("Validate() = %v, want %q", err, want)
 				}
 			})
+		}
+	})
+
+	t.Run("NewControlPlane", func(t *testing.T) {
+		entry := func(id string) UplinkConfig {
+			return UplinkConfig{NodeID: id, Addresses: []string{"192.0.2.10"}, Port: 8443, Fingerprint: uplinkFingerprint}
+		}
+		c := newProxyClient(t, Config{BaseURL: "https://cp.example", Uplinks: []UplinkConfig{entry(strings.ToUpper(uplinkA))}}, discardLogger())
+		if got := c.paths.local[0]; got.Priority != DefaultUplinkPriority || got.NodeID != uplinkA {
+			t.Errorf("local route = priority %d, node id %q, want %d and %q", got.Priority, got.NodeID, DefaultUplinkPriority, uplinkA)
+		}
+
+		dir := t.TempDir()
+		withSecret := func(file string) Config {
+			u := entry(uplinkA)
+			u.AccessKey = &UplinkAccessKeyConfig{Name: "site-a", SecretFile: file}
+			return Config{BaseURL: "https://cp.example", Uplinks: []UplinkConfig{u}}
+		}
+		_, err := NewControlPlane(withSecret(filepath.Join(dir, "missing")), "1.2.3", discardLogger())
+		if prefix := "api: config: uplinks[0]: access_key: secret_file:"; err == nil || !strings.HasPrefix(err.Error(), prefix) {
+			t.Errorf("NewControlPlane with a missing secret file = %v, want it to start %q", err, prefix)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("NewControlPlane with a missing secret file = %v, want it to wrap fs.ErrNotExist", err)
+		}
+
+		short := filepath.Join(dir, "short")
+		if err := os.WriteFile(short, []byte(strings.Repeat("s", 31)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = NewControlPlane(withSecret(short), "1.2.3", discardLogger())
+		if suffix := "holds no secret of 32 to 256 bytes of 0x21 to 0x7E"; err == nil || !strings.HasSuffix(err.Error(), suffix) {
+			t.Errorf("NewControlPlane with a 31-byte secret = %v, want it to end %q", err, suffix)
+		}
+	})
+
+	// The stand-in admits the secret alone, so a line end the file holds
+	// would be refused with 407.
+	t.Run("secret file line end", func(t *testing.T) {
+		r := newUplinkRig(t, Config{})
+		s := r.startStandin(t, proxytest.Options{Username: "site-a", Password: uplinkKeySecret})
+		host, port := splitAddr(t, s.front.addr())
+		file := filepath.Join(t.TempDir(), "secret")
+		if err := os.WriteFile(file, []byte(uplinkKeySecret+"\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := newProxyClient(t, Config{
+			BaseURL:   r.cp.URL,
+			TLSCAFile: r.ca.File(),
+			Uplinks: []UplinkConfig{{
+				NodeID: uplinkA, Addresses: []string{host}, Port: port,
+				Fingerprint: base64.StdEncoding.EncodeToString(s.pin[:]),
+				AccessKey:   &UplinkAccessKeyConfig{Name: "site-a", SecretFile: file},
+			}},
+		}, discardLogger())
+		gateDirect(t, c).down.Store(true)
+
+		if err := getHealth(c); err != nil {
+			t.Fatalf("GetJSON through the local route: %v", err)
+		}
+		if stats := s.proxy.Stats(); stats.Tunnels != 1 || stats.RefusedAuth != 0 {
+			t.Errorf("stand-in stats = %+v, want 1 tunnel and no 407", stats)
 		}
 	})
 }

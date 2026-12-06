@@ -133,8 +133,8 @@ func TestProxy_UnsetLeavesTheTransportDirect(t *testing.T) {
 }
 
 // TestControlPlane_Path pins the path the heartbeat reports: direct without
-// a proxy, and proxy with one, which names neither the proxy's host nor its
-// credentials.
+// a proxy, proxy with one, which names neither the proxy's host nor its
+// credentials, and an uplink Node by its id alone.
 func TestControlPlane_Path(t *testing.T) {
 	direct := newProxyClient(t, Config{BaseURL: "https://cp.example"}, discardLogger())
 	if got, want := direct.Path(), (ControlPlanePath{Kind: ControlPlanePathDirect}); got != want {
@@ -157,6 +157,20 @@ func TestControlPlane_Path(t *testing.T) {
 		if bytes.Contains(data, []byte(leak)) {
 			t.Errorf("the marshaled path %s holds %q", data, leak)
 		}
+	}
+
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{Username: uplinkKeyName, Password: uplinkKeySecret})
+	r.direct.down.Store(true)
+	r.c.SetUplinks([]UplinkRoute{withKey(a.route(t, uplinkA))})
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON through the uplink: %v", err)
+	}
+	if data, err = json.Marshal(r.c.Path()); err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"kind":"uplink","uplink_node_id":"` + uplinkA + `"}`; string(data) != want {
+		t.Errorf("the marshaled uplink path = %s, want %s", data, want)
 	}
 }
 

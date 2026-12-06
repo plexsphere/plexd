@@ -15,9 +15,11 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// DialTunnel returns a byte stream to address, a host:port, on the path the
-// client itself takes to the control plane. An uplink Node forwards its
-// tunnels with it, so a tunnel never takes a path the node does not use.
+// DialTunnel returns a byte stream to address, a host:port, on the node's
+// first-ranked path, route 0: through the proxy when one is set and direct
+// otherwise, never through another uplink Node, whatever path the client's
+// own requests take. An uplink Node forwards its tunnels with it, so a
+// tunnel never chains through a second uplink Node.
 //
 // Without a proxy it dials address with the client's dialer, so a tunnel to
 // the control plane's name falls back to its last address as the client's
