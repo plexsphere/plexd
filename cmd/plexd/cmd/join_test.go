@@ -119,6 +119,36 @@ func TestJoinCommand_ProxyFromEnvIsValidated(t *testing.T) {
 	}
 }
 
+// TestJoinCommand_UplinksNeedAnHTTPSBaseURL pins that plexd join validates
+// api.uplinks with the merged configuration: uplinks cannot be combined
+// with a plain-HTTP base URL. As with the proxy, the error lacks the
+// "create client" of a constructor's error, because the validation runs
+// before the client is built.
+func TestJoinCommand_UplinksNeedAnHTTPSBaseURL(t *testing.T) {
+	oldCfgFile := cfgFile
+	oldAPIURL := apiURL
+	t.Cleanup(func() {
+		cfgFile = oldCfgFile
+		apiURL = oldAPIURL
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := "api:\n  uplinks:\n    - node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1\n      addresses: [192.0.2.10]\n      port: 8443\n      fingerprint: KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := executeCmd(t, "join", "--config", cfgPath, "--api=http://cp.example")
+
+	rootCmd.SetOut(nil)
+	rootCmd.SetErr(nil)
+
+	const want = "plexd join: api: config: uplinks need an https base_url"
+	if err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
 // TestJoinCommand_MalformedConfig pins that an unparsable config file stays a
 // hard error at command level and names the offending path.
 func TestJoinCommand_MalformedConfig(t *testing.T) {

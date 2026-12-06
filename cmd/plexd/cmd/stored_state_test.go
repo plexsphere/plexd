@@ -3,6 +3,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,6 +28,7 @@ import (
 	"github.com/plexsphere/plexd/internal/policy"
 	"github.com/plexsphere/plexd/internal/reconcile"
 	"github.com/plexsphere/plexd/internal/statestore"
+	"github.com/plexsphere/plexd/internal/uplink"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -560,5 +564,146 @@ func TestRestoreStoredState_HandsTheStoredAreaToTheReconcileHandlers(t *testing.
 				t.Errorf("the reconcile handler ran %d times, want once", calls)
 			}
 		})
+	}
+}
+
+// The uplink Node and access key the stored-state tests store.
+const (
+	storedUplinkID     = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b7"
+	storedUplinkKeyID  = "0190a8b8-a0c0-7a0a-8a0a-00000000b701"
+	storedUplinkSecret = "stored-uplink-secret-0123456789-abcdef"
+	uplinksRestoredMsg = "uplink: uplink Nodes restored"
+)
+
+// storedUplinkEntry is an uplink entry whose access key is
+// storedUplinkKeyID, or none when withKey is false.
+func storedUplinkEntry(withKey bool) api.NodeStateUplinkEntry {
+	e := api.NodeStateUplinkEntry{
+		NodeID:      storedUplinkID,
+		Addresses:   []string{"192.0.2.10"},
+		Port:        8443,
+		Priority:    100,
+		Fingerprint: "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+	}
+	if withKey {
+		e.AccessKey = &api.UplinkAccessKeyRef{ID: storedUplinkKeyID, Name: "site-b"}
+	}
+	return e
+}
+
+// withStoredUplinks returns f holding storedUplinkEntry and its access
+// key, sealed under the test NSK as the control plane seals it for the
+// node.
+func withStoredUplinks(t *testing.T, f statestore.File) statestore.File {
+	t.Helper()
+	block, err := aes.NewCipher(upTestNSKBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	aad := "plexsphere/tenancy/uplink-access-key/v1|" + upTestNodeID + "|" + storedUplinkID + "|" + storedUplinkKeyID
+	entries := []api.NodeStateUplinkEntry{storedUplinkEntry(true)}
+	f.Uplinks = &entries
+	f.UplinkAccessKeys = []uplink.SealedAccessKey{{
+		UplinkNodeID: storedUplinkID,
+		KeyID:        storedUplinkKeyID,
+		Name:         "site-b",
+		Envelope:     gcm.Seal(nonce, nonce, []byte(storedUplinkSecret), []byte(aad)),
+	}}
+	return f
+}
+
+// logIndex returns the position of the first record msg in logs, -1 when
+// there is none.
+func logIndex(logs *recordingHandler, msg string) int {
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	return slices.IndexFunc(logs.records, func(r loggedRecord) bool { return r.msg == msg })
+}
+
+// The stored uplink Nodes are restored at step 4b, before the rest of the
+// stored state, while the control plane refuses every pull.
+func TestRunUp_RestoresTheStoredUplinkNodes(t *testing.T) {
+	apiBase, pulls := unavailableControlPlane(t)
+	rig := newStoredStateRig(t, apiBase, storedStateYAML(t))
+	seedStoredState(t, rig.dataDir, withStoredUplinks(t, storedFile(t, time.Now().Add(-time.Hour), 0)))
+	shutdown := startRunUpDaemon(t)
+	defer shutdown()
+
+	waitUntil(t, "the restore and a refused pull", func() bool {
+		return rig.logs.count(slog.LevelInfo, storedRestoredMsg) == 1 && pulls.Load() > 0
+	})
+	attrs := rig.logs.attrsOf(slog.LevelInfo, uplinksRestoredMsg)
+	if attrs["entries"] != "1" || attrs["keys"] != "1" {
+		t.Errorf("%q = %v, want entries=1 keys=1", uplinksRestoredMsg, attrs)
+	}
+	if i, j := logIndex(rig.logs, uplinksRestoredMsg), logIndex(rig.logs, storedRestoredMsg); i < 0 || i > j {
+		t.Errorf("%q at %d, %q at %d, want the uplink Nodes first", uplinksRestoredMsg, i, storedRestoredMsg, j)
+	}
+	if got := rig.logs.messagesContaining(storedUplinkSecret); len(got) != 0 {
+		t.Errorf("logged the access key's secret in %v", got)
+	}
+}
+
+// The restore marker discards the stored state at step 18, after step 4b
+// restored the uplink Nodes from it.
+func TestRunUp_RestoresUplinkNodesAfterAnInterruptedRestore(t *testing.T) {
+	rig := checkStoredStateSkipped(t, func(t *testing.T, dataDir string) {
+		seedStoredState(t, dataDir, withStoredUplinks(t, storedFile(t, time.Now().Add(-time.Minute), 0)))
+		if err := os.WriteFile(filepath.Join(dataDir, statestore.MarkerName), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}, "stored state discarded, the previous restore did not complete")
+	if n := rig.logs.count(slog.LevelInfo, uplinksRestoredMsg); n != 1 {
+		t.Errorf("%q logged %d times, want once", uplinksRestoredMsg, n)
+	}
+	if _, err := os.Stat(filepath.Join(rig.dataDir, statestore.FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s after the start: %v, want it removed", statestore.FileName, err)
+	}
+}
+
+// A pull's uplink block lands in the stored state.
+func TestRunUp_StoresTheUplinkNodesOfAPull(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	cp, apiBase := newPSKControlPlane(t)
+	cp.serveUplink(&api.NodeStateUplink{Uplinks: []api.NodeStateUplinkEntry{storedUplinkEntry(false)}})
+	useWGController(t, &recordingWGController{})
+	dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t))
+	shutdown := startRunUp(t)
+	defer shutdown()
+
+	var f statestore.File
+	waitUntil(t, "a stored state with the uplink entry", func() bool {
+		data, err := os.ReadFile(filepath.Join(dataDir, statestore.FileName))
+		if err != nil {
+			return false
+		}
+		f = statestore.File{}
+		return json.Unmarshal(data, &f) == nil && f.Uplinks != nil
+	})
+	if want := []api.NodeStateUplinkEntry{storedUplinkEntry(false)}; !reflect.DeepEqual(*f.Uplinks, want) || len(f.UplinkAccessKeys) != 0 {
+		t.Errorf("stored uplinks = %+v, keys %+v, want %+v and no key", *f.Uplinks, f.UplinkAccessKeys, want)
+	}
+}
+
+// Another node's stored state restores no uplink Node.
+func TestRunUp_SkipsTheStoredUplinkNodesOfAnotherNode(t *testing.T) {
+	rig := checkStoredStateSkipped(t, func(t *testing.T, dataDir string) {
+		f := withStoredUplinks(t, storedFile(t, time.Now().Add(-time.Minute), 0))
+		f.NodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff"
+		seedStoredState(t, dataDir, f)
+	}, "stored uplink Nodes not read")
+	if attrs := rig.logs.attrsOf(slog.LevelWarn, "stored uplink Nodes not read"); attrs["component"] != "statestore" || !strings.Contains(attrs["error"], "another node") {
+		t.Errorf("Warn attributes = %v, want component=statestore and the error", attrs)
+	}
+	if n := rig.logs.count(slog.LevelInfo, uplinksRestoredMsg); n != 0 {
+		t.Errorf("%q logged %d times, want never", uplinksRestoredMsg, n)
 	}
 }
