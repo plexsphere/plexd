@@ -1,9 +1,13 @@
 package api
 
 import (
+	"cmp"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestConfig_Defaults(t *testing.T) {
@@ -247,5 +251,135 @@ func TestConfig_ValidateProxyNeedsHTTPSBaseURL(t *testing.T) {
 	const want = "api: config: proxy_url needs an https base_url"
 	if err := cfg.Validate(); err == nil || err.Error() != want {
 		t.Errorf("Validate() = %v, want %q", err, want)
+	}
+}
+
+// uplinkFingerprint is a valid fingerprint: 32 bytes of 0x2a in padded
+// standard base64.
+const uplinkFingerprint = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio="
+
+// uplinksConfig parses doc, the api section of a configuration file, as
+// plexd reads it.
+func uplinksConfig(t *testing.T, doc string) Config {
+	t.Helper()
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
+		t.Fatalf("yaml: %v", err)
+	}
+	return cfg
+}
+
+func TestConfig_Uplinks(t *testing.T) {
+	t.Run("accepted", func(t *testing.T) {
+		for name, doc := range map[string]string{
+			"no uplinks key":  "base_url: https://cp.example\n",
+			"an empty list":   "base_url: https://cp.example\nuplinks: []\n",
+			"every member":    "base_url: https://cp.example\nuplinks:\n  - node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1\n    addresses: [192.0.2.10, 2001:db8::10, uplink.example]\n    port: 8443\n    priority: 0\n    fingerprint: " + uplinkFingerprint + "\n    access_key:\n      name: site-a\n      secret_file: /etc/plexd/uplink-a.secret\n",
+			"no priority":     "base_url: https://cp.example\nuplinks:\n  - {node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1, addresses: [192.0.2.10], port: 8443, fingerprint: " + uplinkFingerprint + "}\n",
+			"no access_key":   "base_url: https://cp.example\nuplinks:\n  - {node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1, addresses: [192.0.2.10], port: 8443, priority: 65535, fingerprint: " + uplinkFingerprint + "}\n",
+			"uppercase id":    "base_url: https://cp.example\nuplinks:\n  - {node_id: 0190A8B8-A0C0-7A0A-8A0A-A0A0A0A0A0D1, addresses: [192.0.2.10], port: 8443, fingerprint: " + uplinkFingerprint + "}\n",
+			"an IPv6 literal": "base_url: https://cp.example\nuplinks:\n  - {node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1, addresses: [\"2001:db8::1\"], port: 1, fingerprint: " + uplinkFingerprint + "}\n",
+			"a host name":     "base_url: https://cp.example\nuplinks:\n  - {node_id: 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1, addresses: [uplink-a.site.example], port: 65535, fingerprint: " + uplinkFingerprint + "}\n",
+		} {
+			cfg := uplinksConfig(t, doc)
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("%s: Validate() = %v, want nil", name, err)
+			}
+		}
+	})
+
+	t.Run("refused", func(t *testing.T) {
+		valid := func() UplinkConfig {
+			return UplinkConfig{
+				NodeID:      "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1",
+				Addresses:   []string{"192.0.2.10"},
+				Port:        8443,
+				Fingerprint: uplinkFingerprint,
+				AccessKey:   &UplinkAccessKeyConfig{Name: "site-a", SecretFile: "/etc/plexd/uplink-a.secret"},
+			}
+		}
+		with := func(change func(*UplinkConfig)) []UplinkConfig {
+			u := valid()
+			change(&u)
+			return []UplinkConfig{u}
+		}
+		seventeen := make([]UplinkConfig, 17)
+		for i := range seventeen {
+			seventeen[i] = valid()
+			seventeen[i].NodeID = fmt.Sprintf("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0%02x", i)
+		}
+		other := valid()
+		other.NodeID = "0190A8B8-A0C0-7A0A-8A0A-A0A0A0A0A0D1"
+		priority := func(p int) *int { return &p }
+		// The valid fingerprint in its unpadded and URL-safe forms, and 31
+		// bytes in 44 characters with == padding.
+		fp := "+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/8="
+		if _, err := ParseUplinkFingerprint(fp); err != nil {
+			t.Fatalf("the test's fingerprint %q is not valid: %v", fp, err)
+		}
+		const fpMsg = "fingerprint: not 44 characters of padded standard base64 of 32 bytes"
+
+		tests := []struct {
+			name    string
+			baseURL string
+			uplinks []UplinkConfig
+			want    string
+		}{
+			{"17 entries", "", seventeen, "uplinks holds 17 entries, at most 16"},
+			{"http base URL", "http://cp.example", []UplinkConfig{valid()}, "uplinks need an https base_url"},
+			{"no UUID", "", with(func(u *UplinkConfig) { u.NodeID = "not-a-uuid" }), `uplinks[0]: node_id "not-a-uuid" is not a UUID`},
+			{"ids differ in case only", "", []UplinkConfig{valid(), other}, `uplinks[1]: node_id "0190A8B8-A0C0-7A0A-8A0A-A0A0A0A0A0D1" is already the node_id of uplinks[0]`},
+			{"0 addresses", "", with(func(u *UplinkConfig) { u.Addresses = nil }), "uplinks[0]: addresses holds 0 entries, want 1 to 8"},
+			{"9 addresses", "", with(func(u *UplinkConfig) { u.Addresses = make([]string, 9) }), "uplinks[0]: addresses holds 9 entries, want 1 to 8"},
+			{"empty address", "", with(func(u *UplinkConfig) { u.Addresses = []string{""} }), `uplinks[0]: addresses[0]: "" is not an IP literal or a host name`},
+			{"address with a port", "", with(func(u *UplinkConfig) { u.Addresses = []string{"192.0.2.1", "10.0.0.1:8443"} }), `uplinks[0]: addresses[1]: "10.0.0.1:8443" is not an IP literal or a host name`},
+			{"bracketed IPv6", "", with(func(u *UplinkConfig) { u.Addresses = []string{"[2001:db8::1]"} }), `uplinks[0]: addresses[0]: "[2001:db8::1]" is not an IP literal or a host name`},
+			{"zone", "", with(func(u *UplinkConfig) { u.Addresses = []string{"fe80::1%eth0"} }), `uplinks[0]: addresses[0]: "fe80::1%eth0" is not an IP literal or a host name`},
+			{"space", "", with(func(u *UplinkConfig) { u.Addresses = []string{"a b"} }), `uplinks[0]: addresses[0]: "a b" is not an IP literal or a host name`},
+			{"port 0", "", with(func(u *UplinkConfig) { u.Port = 0 }), "uplinks[0]: port 0 is not 1 to 65535"},
+			{"port 65536", "", with(func(u *UplinkConfig) { u.Port = 65536 }), "uplinks[0]: port 65536 is not 1 to 65535"},
+			{"priority -1", "", with(func(u *UplinkConfig) { u.Priority = priority(-1) }), "uplinks[0]: priority -1 is not 0 to 65535"},
+			{"priority 65536", "", with(func(u *UplinkConfig) { u.Priority = priority(65536) }), "uplinks[0]: priority 65536 is not 0 to 65535"},
+			{"empty fingerprint", "", with(func(u *UplinkConfig) { u.Fingerprint = "" }), "uplinks[0]: " + fpMsg},
+			{"43 characters", "", with(func(u *UplinkConfig) { u.Fingerprint = uplinkFingerprint[:43] }), "uplinks[0]: " + fpMsg},
+			{"31 bytes", "", with(func(u *UplinkConfig) { u.Fingerprint = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKg==" }), "uplinks[0]: " + fpMsg},
+			{"unpadded", "", with(func(u *UplinkConfig) { u.Fingerprint = strings.TrimSuffix(fp, "=") }), "uplinks[0]: " + fpMsg},
+			{"URL-safe", "", with(func(u *UplinkConfig) {
+				u.Fingerprint = strings.NewReplacer("+", "-", "/", "_").Replace(fp)
+			}), "uplinks[0]: " + fpMsg},
+			{"empty key name", "", with(func(u *UplinkConfig) { u.AccessKey.Name = "" }), "uplinks[0]: access_key: name is required"},
+			{"key name with a colon", "", with(func(u *UplinkConfig) { u.AccessKey.Name = "site:a" }), `uplinks[0]: access_key: name "site:a" holds a ':'`},
+			{"no secret file", "", with(func(u *UplinkConfig) { u.AccessKey.SecretFile = "" }), "uplinks[0]: access_key: secret_file is required"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := Config{BaseURL: cmp.Or(tt.baseURL, "https://cp.example"), Uplinks: tt.uplinks}
+				err := cfg.Validate()
+				if want := "api: config: " + tt.want; err == nil || err.Error() != want {
+					t.Errorf("Validate() = %v, want %q", err, want)
+				}
+			})
+		}
+	})
+}
+
+func TestValidUplinkAccessKeySecret(t *testing.T) {
+	tests := []struct {
+		s    string
+		want bool
+	}{
+		{strings.Repeat("a", 31), false},
+		{strings.Repeat("a", 32), true},
+		{strings.Repeat("~", 256), true},
+		{strings.Repeat("!", 257), false},
+		{strings.Repeat("a", 31) + " ", false},
+		{strings.Repeat("a", 31) + "\x7f", false},
+		{strings.Repeat("a", 31) + "\n", false},
+		{strings.Repeat("a", 31) + "é", false},
+	}
+	for _, tt := range tests {
+		if got := ValidUplinkAccessKeySecret([]byte(tt.s)); got != tt.want {
+			t.Errorf("ValidUplinkAccessKeySecret(%q) = %v, want %v", tt.s, got, tt.want)
+		}
 	}
 }
