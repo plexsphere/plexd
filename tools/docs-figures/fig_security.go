@@ -89,14 +89,17 @@ func securityKeyRotation() *Figure {
 }
 
 // securitySigningKeyRotation draws how a node picks up a rotated
-// Domain signing key from its next state pull, for
+// Domain signing key from its next signed state pull, for
 // docs/guide/security.md (Signing Key Rotation).
 func securitySigningKeyRotation() *Figure {
-	f := &Figure{Name: "security-signing-key-rotation", Title: "Picking up a rotated signing key from the state pull"}
+	f := &Figure{Name: "security-signing-key-rotation", Title: "Picking up a rotated signing key from a signed state pull"}
 	s := secParts(f)
-	s.note(1, body("Operator rotates the"), body("Domain's signing key"))
-	s.msg(call, 0, 1, code("GET /v1/nodes/{node_id}/state"), body("(reconcile)"))
-	s.msg(reply, 1, 0, code("{..., signing_key: {key_id, public_key}}"))
+	s.note(1, body("Operator rotates the Domain's"), body("signing key; the old key signs"), body("a key change statement"))
+	s.msg(call, 0, 1, code("GET /v1/nodes/{node_id}/state"), code("Plexsphere-Pull-Nonce: <fresh nonce>"))
+	s.msg(reply, 1, 0, code("Plexsphere-Pull-Signature: <node_state>"), code("{..., signing_key: {key_id, public_key,"), code("key_changes: [old key to new key]}}"))
+	s.self(0, body("Walk key_changes from the held key:"), body("each statement verifies under the"), body("key before it and names the next"))
+	s.self(0, body("Verify the header under the new key,"), body("then its node_id, nonce and the"), body("body's SHA-256"))
+	s.self(0, body("Any check fails: refuse the pull,"), body("apply and install nothing"))
 	s.self(0, body("Install as the only trusted key"), body("(no grace window)"))
 	s.self(0, body("Persist to signing_public_key"), body("and identity.json"))
 	s.end()
