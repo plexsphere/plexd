@@ -198,20 +198,21 @@ carry `component=hostinfo`:
 
 After the read, `plexd up` logs once at Info
 `heartbeat reports the node platform and control-plane path` with `os`, `arch`,
-`kernel`, `distribution` and `control_plane_path`, the path's kind. This line
-carries no `component` key.
+`kernel` and `distribution`. The path is left out: it can change while plexd
+runs. This line carries no `component` key.
 
 `ControlPlanePath` is the path the node reaches the control plane on. The
 request builder reads it from the client for every heartbeat with
-`client.Path()`, which costs one field read. `ControlPlane.Path()` returns
-`{"kind":"proxy"}` when the client was built with a `ProxyURL` (`api.proxy_url`,
-`--api-proxy` or `PLEXD_API_PROXY`), since every connection then goes through
-the proxy, and `{"kind":"direct"}` otherwise (see
-[HTTP Proxy](control-plane-client.md#http-proxy)). It never names the proxy, so
-no URL, host or credentials reach the heartbeat. plexd sends no `uplink` kind
-and no `uplink_node_id` yet:
-[#263](https://github.com/plexsphere/plexd/issues/263) adds them by changing
-what `Path` returns. The control plane refuses a `kind` that does not match
+`client.Path()`, one atomic load, so each heartbeat names the path the client
+moved to since the last one. `ControlPlane.Path()` returns the path of the
+active route (see
+[Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane)):
+`{"kind":"direct"}`, `{"kind":"proxy"}` when that route is the HTTP proxy
+(`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`), or
+`{"kind":"uplink","uplink_node_id":"<id>"}` when it is an uplink Node. It never
+names the proxy or an address, so no URL, host or credentials reach the
+heartbeat, and the client never ranks a route through the node itself.
+The control plane refuses a `kind` that does not match
 `^[a-z][a-z0-9_]{0,31}$`, an `uplink_node_id` on another kind than `uplink`,
 and for `uplink` an `uplink_node_id` that is missing, is not a UUID of 36
 characters or is the Node's own id, with `400 invalid_control_plane_path`.

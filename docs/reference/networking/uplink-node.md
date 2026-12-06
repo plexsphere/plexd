@@ -7,7 +7,7 @@ package: internal/uplink
 
 A site may let only one or two machines reach the outside. Its other machines then cannot reach the control plane, so they can neither join nor be managed. An uplink Node is a node that may reach the control plane and carries the control-plane traffic of its site's nodes: it serves a TLS listener that answers `CONNECT` only, admits the source ranges and access keys that both its operator and the control plane allow, and connects only to the control plane and to the destinations the control plane lists. It copies the bytes of each tunnel without ending the TLS session inside it, so it reads none of what it forwards.
 
-The control plane assigns the role in the pull's `uplink` block. plexd serves it only when the node's own configuration consents with `uplink.enabled: true`. This page covers the serving side, `internal/uplink`. Using an uplink Node, from a node or from an install, is not plexd's part yet, apart from the [curl recipe](#installing-through-an-uplink-node) below.
+The control plane assigns the role in the pull's `uplink` block. plexd serves it only when the node's own configuration consents with `uplink.enabled: true`. This page covers the serving side, `internal/uplink`, and the client side: how a node reaches the control plane through uplink Nodes and moves between them (see [Reaching the Control Plane Through Uplink Nodes](#reaching-the-control-plane-through-uplink-nodes)). An install fetches through an uplink Node with the [curl recipe](#installing-through-an-uplink-node) below.
 
 ## Consent and the Role
 
@@ -79,7 +79,7 @@ A connection runs through these steps in order. Each refusal ends it and names a
 4. When the role holds a key, from the pull or from the configuration, the request must carry `Proxy-Authorization: Basic` whose user-id names a key and whose password equals its secret, compared in constant time. Otherwise `407` with `Proxy-Authenticate: Basic realm="plexd uplink"` (reason `auth`). A pull key whose secret could not be fetched is still required and matches nothing. A pull key and a local key of the same name each match with their own secret.
 5. The request target must be `host:port` with a port of 1 to 65535 and name a destination, the host compared without case. Otherwise the answer is `403` (reason `destination`, with `target`).
 6. At 4096 open tunnels (`maxTunnels`) the answer is `503` (reason `capacity`).
-7. The tunnel is dialed on the node's own path to the control plane, through `api.proxy_url` when it is set (see [`DialTunnel`](../core/control-plane-client.md#dialtunnel)), bounded by `api.connect_timeout`. A failure is answered `502` (reason `dial`, with `error`).
+7. The tunnel is dialed on the node's first-ranked path to the control plane, through `api.proxy_url` when it is set and directly otherwise, never through another uplink Node, even while the node's own requests go through one (see [`DialTunnel`](../core/control-plane-client.md#dialtunnel)), bounded by `api.connect_timeout`. A tunnel therefore never chains through a second uplink Node. A failure is answered `502` (reason `dial`, with `error`).
 8. The answer is `HTTP/1.1 200 Connection established`. The deadlines are cleared and the bytes are copied both ways with 16 KiB buffers from a pool, the bytes the client sent behind its request first, so `maxTunnels` bounds the buffers at 128 MiB. EOF on one side half-closes the other, and the tunnel ends when both directions ended. No idle timeout applies, so an event stream lasts. Go's default TCP keepalive stays on for both sides.
 
 `maxPending`, `maxTunnels` and `handshakeTimeout` are constants. `NewServer` copies them into the server, where tests lower them.
@@ -90,7 +90,7 @@ Every apply checks the open tunnels against the new role and closes those whose 
 
 ## Access Keys
 
-A pull key arrives as an id and a name; its secret does not travel in the pull. On each apply that serves, plexd fetches each id it does not hold yet with [`FetchUplinkAccessKey`](../core/api-endpoints.md#get-uplink-access-key), its own node id as the uplink Node, one key after the other under one budget of 20 s per apply. The envelope opens with AES-256-GCM under the node's NSK with the additional data `plexsphere/tenancy/uplink-access-key/v1|<node_id>|<node_id>|<key_id>`, the ids lowercase. A secret outside 32 to 256 bytes of 0x21 to 0x7E counts as an envelope that does not open.
+A pull key arrives as an id and a name; its secret does not travel in the pull. On each apply that serves, plexd fetches each id it does not hold yet with [`FetchUplinkAccessKey`](../core/api-endpoints.md#get-uplink-access-key), its own node id as the uplink Node, one key after the other under one budget of 20 s per apply. The envelope opens with AES-256-GCM under the node's NSK with the additional data `plexsphere/tenancy/uplink-access-key/v1|<node_id>|<uplink_node_id>|<key_id>`, the ids lowercase; on the serving side both node ids are its own. A secret outside 32 to 256 bytes of 0x21 to 0x7E counts as an envelope that does not open.
 
 A failed fetch skips the key for this apply, and the next pull tries again:
 
@@ -101,7 +101,7 @@ A failed fetch skips the key for this apply, and the next pull tries again:
 | a control plane that does not serve the operation | Info `uplink: control plane does not serve access keys`; the remaining fetches of the apply are skipped, the local keys still work |
 | an envelope that does not open | Warn `uplink: access key envelope does not open` with `key_id` |
 
-An id the pull no longer names is dropped and its secret cleared at that apply. Secrets stay in memory: nothing is written to disk.
+An id the pull no longer names is dropped and its secret cleared at that apply. The serving side's secrets stay in memory: nothing is written to disk.
 
 Local keys come from `uplink.access_keys` and are read once at start-up.
 
@@ -140,6 +140,37 @@ On Linux `plexd up` hands the [host firewall guard](./host-firewall.md#the-input
 
 macOS and Windows build no guard. There, allow inbound TCP to `listen_port` from the effective sources in the host's firewall yourself.
 
+## Reaching the Control Plane Through Uplink Nodes
+
+A node behind an uplink Node reaches the control plane through its listener, a TLS CONNECT proxy whose key the node pins. The control plane's TLS session runs inside the tunnel, verified as on a direct connection, so the uplink Node forwards ciphertext. The node learns its uplink Nodes from two places: the local [`api.uplinks`](../core/configuration.md#uplink-nodes) entries, read at start, and the `uplinks` list of every pull, the serving uplink Nodes of its Area. Both need an `https` `api.base_url`.
+
+**Ranking.** The client ranks its routes: route 0, the direct connection or the [HTTP proxy](../core/configuration.md#http-proxy), first; then the uplink Nodes by `priority`, the lower first, at an equal priority the pull's entry before the local one, then the lower `node_id`. An entry for the node's own id is never ranked. A pull entry whose access key plexd does not hold yet is left out until the key is fetched. See [Paths to the Control Plane](../core/control-plane-client.md#paths-to-the-control-plane).
+
+**The dial.** For an uplink Node the client tries its addresses in order. It checks the listener's key against the pinned `fingerprint` first and sends nothing to a listener whose key does not match: no CONNECT, no access key. It then sends the CONNECT to the control plane's `host:port` with the access key as `Proxy-Authorization: Basic`, when the entry has one, and runs the control plane's TLS handshake inside the tunnel. Each address that fails gives an [`*UplinkError`](../core/control-plane-client.md#error-types) naming the uplink Node and the address, `api: uplink Node <id> at <address>: the listener's key does not match the pinned fingerprint` for a wrong pin and `api: uplink Node <id> at <address> refused CONNECT to <host:port>: 407 Proxy Authentication Required` for a refused key; the route's error joins those of all its addresses. No error names the key or carries its secret.
+
+**Failover.** A request takes the active route. When its dial fails and more than one route is ranked, the client walks the ranking from the top and makes the first route that works active. Requests that fail during the walk wait for it. A node whose uplink Node reboots therefore moves to another at its next dial, a heartbeat or a pull at the latest.
+
+**Return.** While the active route is not the top one, a probe tries the routes above it every 60 s and at once after each pull, and returns to the first that works. A node therefore returns within about a minute after a better path comes back. The probe dials nothing while the top route is in use.
+
+**The pull's list.** `uplink.RoutesDispatchHandler` applies the pull's list on every successful pull. A pull without the block or the list, or with `null`, changes nothing. A list `uplink.ValidateUplinks` refuses (more than 16 entries, a `node_id` that is no lowercase UUID or repeats, no address or more than 8, a port, priority or fingerprint out of bounds, or an `access_key` without a lowercase UUID or with a `:` in its name) changes nothing and logs Warn `uplink: uplink Nodes not applied`. Otherwise plexd fetches each access key it does not hold with [`FetchUplinkAccessKey`](../core/api-endpoints.md#get-uplink-access-key), the entry's `node_id` as the uplink Node, under one budget of 20 s per pull, and opens it as the serving side does. A held key is kept until the list no longer names it, and is replaced only by a fetch that succeeds. A failed fetch logs as on the serving side, with `uplink_node_id`, and is tried again at the next pull.
+
+**The retained entry.** When a pull leaves out the uplink Node the client uses, or lists it with a key plexd does not hold, plexd keeps the entry and key it held for that Node and logs Info `uplink: the uplink Node in use is no longer listed, kept while it works` with `uplink_node_id`. The client keeps the route while it is active, so a node whose only path is that Node keeps a path to pull a corrected list through. Once the client uses another route, the next pull drops the entry. The retained entry is stored with the list.
+
+**Stored.** The state store keeps the list as plexd holds it, the retained entry included, and the access keys' envelopes, still sealed under the NSK, in `desired-state.json` (see [Stored state](../core/reconciliation.md#stored-state)). `plexd up` restores them at step 4b, before anything else needs the control plane, ignoring the restore marker and the maximum age, so a node that restarts at a site without egress comes back through the uplink Nodes it stored, without a fetch. An envelope that does not open logs Warn `uplink: access key envelope does not open` and its entry is left out. A withdrawal at the [maximum age](../core/reconciliation.md#withdrawal) keeps the list.
+
+A known limit: after an interrupted restore, step 18 removes `desired-state.json`. The list restored at step 4b stays held for that run and is stored again at its first successful pull, but a second restart before any pull starts with the local `api.uplinks` entries alone.
+
+The client logs its paths with `component=api`:
+
+| Level | Message | Attributes |
+|---|---|---|
+| Warn | `control plane path failed` | `path`, `uplink_node_id` for an uplink Node, `error`; once per route until it works again |
+| Info | `control plane path changed` | `from`, `to`, `from_uplink_node_id`, `to_uplink_node_id`, `address`, `reason` (`failover` or `preferred`) |
+| Warn | `control plane unreachable on every path` | `paths` |
+| Info | `control plane reachable again` | `path`, `uplink_node_id` |
+
+The heartbeat names the active path in `control_plane_path`, `{"kind":"uplink","uplink_node_id":"<id>"}` for an uplink Node.
+
 ## Installing Through an Uplink Node
 
 A machine that reaches the control plane only through an uplink Node can fetch through it with curl:
@@ -172,10 +203,14 @@ All carry `component=uplink`.
 | Error | `uplink: TLS key unusable` | `path`, `error` |
 | Warn | `uplink: invalid uplink block, keeping the role held` | `error` |
 | Warn | `uplink: the control plane assigns the uplink role, but uplink.enabled is false` | `listen_port` |
-| Warn | `uplink: access key not found` | `key_id` |
-| Info | `uplink: access key fetch failed, retrying with the next pull` | `key_id`, `error` |
+| Warn | `uplink: access key not found` | `key_id`, and `uplink_node_id` for a key of the pull's `uplinks` list |
+| Info | `uplink: access key fetch failed, retrying with the next pull` | `key_id`, `error`, and `uplink_node_id` for a key of the pull's `uplinks` list |
 | Info | `uplink: control plane does not serve access keys` | |
-| Warn | `uplink: access key envelope does not open` | `key_id` |
+| Warn | `uplink: access key envelope does not open` | `key_id`, and `uplink_node_id` for a key of the pull's `uplinks` list |
+| Warn | `uplink: uplink Nodes not applied` | `error` |
+| Info | `uplink: the uplink Node in use is no longer listed, kept while it works` | `uplink_node_id` |
+| Warn | `uplink: stored uplink Nodes not restored` | `error` |
+| Info | `uplink: uplink Nodes restored` | `entries`, `keys` |
 | Info | `uplink status: reported` | `state`, `listen_port`, `fingerprint`, `addresses`, on a change of what is reported |
 | Warn | `uplink: no address to report, reporting stopped` | `listen_port` |
 | Info | `uplink status: control plane does not accept uplink status reports, retrying every interval` | |
@@ -185,11 +220,13 @@ All carry `component=uplink`.
 | Info | `uplink status: reported stopped at shutdown` | |
 | Warn | `uplink status: shutdown report failed` | `error` |
 
-No line carries a secret or a `Proxy-Authorization` value.
+No line carries a secret or a `Proxy-Authorization` value. The client's path lines carry `component=api` and are listed in [Reaching the Control Plane Through Uplink Nodes](#reaching-the-control-plane-through-uplink-nodes).
 
 ## Wiring in plexd up
 
 `plexd up` builds the server after the host firewall guard, from the `uplink` section, `data_dir`, `api.base_url`, `api.connect_timeout`, the client's `DialTunnel`, the mesh interface's name and the mesh IP, which it reads at every scan because it moves with a readdress. It registers the dispatch handler for every node, since the control plane may assign the role to any node, and starts the reporter as goroutine 17h. At shutdown it stops the server before it closes the guard, so the guard's sweep runs after the listener is gone. A stopped server serves no pull the reconciler still applies.
+
+For the client side, `plexd up` hands the client the node's id with `SetNodeID` after registration and builds `uplink.NewRoutes` at step 4b, where it restores the stored list with `statestore.ReadUplinks` and `Restore`. It registers `RoutesDispatchHandler` beside the serving side's handler, passes `Routes.Stored` to the state store's observer, and runs the client's path probe as goroutine 17i.
 
 ```go
 func NewServer(cfg ServerConfig) (*Server, error)
@@ -201,6 +238,12 @@ func NewKeys(fetcher AccessKeyFetcher, nodeID string, nsk []byte, logger *slog.L
 func DispatchHandler(srv *Server, keys *Keys, consent bool, logger *slog.Logger) reconcile.DispatchHandler
 func NewStatusReporter(interval time.Duration, nodeID string, client StatusClient, tracker *StatusTracker, srv *Server, logger *slog.Logger) *StatusReporter
 
+func NewRoutes(client PathClient, nodeID string, nsk []byte, logger *slog.Logger) *Routes
+func RoutesDispatchHandler(r *Routes) reconcile.DispatchHandler
+func (r *Routes) Restore(entries *[]api.NodeStateUplinkEntry, keys []SealedAccessKey)
+func (r *Routes) Stored() (*[]api.NodeStateUplinkEntry, []SealedAccessKey)
+func ValidateUplinks(entries []api.NodeStateUplinkEntry) error
+
 func LoadOrGenerateKey(dataDir string, logger *slog.Logger) (*ecdsa.PrivateKey, error)
 func Fingerprint(pub crypto.PublicKey) (string, error)
 ```
@@ -210,3 +253,5 @@ func Fingerprint(pub crypto.PublicKey) (string, error)
 ## Tests
 
 `internal/uplink` tests the configuration, the key and its fingerprint against an `openssl` vector, every admission step and refusal against a real listener, revocation, a port change, a failed bind, the access key fetches against a sealed envelope, the dispatch handler's table, and the reporter on a fake clock. `cmd/plexd/cmd` tests that `plexd up` hands the guard the port and `nil` after `serve: null`, and that a bad section stops it. Phase 21 of the [systemd E2E test](../development/systemd-e2e-test.md#_21-serving-as-an-uplink-node) runs the listener under the unit with curl as the client.
+
+The client side is tested in `internal/api` (`uplinkdial_test.go` dials through a `proxytest` stand-in in front of a TLS control plane: the pin, the key, the addresses in order, the bounds, and that no secret reaches an error or a log; `paths_test.go` covers the ranking, the walk, the probe and the four path lines), in `internal/uplink` (`routes_test.go`: the pull's list, the key fetches, the retained entry, `Stored` and `Restore`), in `internal/statestore` (the two stored members and `ReadUplinks`), and in `cmd/plexd/cmd` (the restore at step 4b, also after an interrupted restore, the store of a pull's list, and another node's file). Phase 22 of the [systemd E2E test](../development/systemd-e2e-test.md#_22-reaching-the-control-plane-through-uplink-nodes) runs the unit through two of the mock's uplink stand-ins: failover, return, restore and the retained entry; phase 23 joins through one.

@@ -43,7 +43,7 @@ Builds the mock-api image, the systemd container image, and cross-compiles the p
 
 ### 4. Network and container startup
 
-Creates a Docker bridge network and starts the mock API and the systemd container on it; phase 16 starts the ingress target and Pebble on the same network, phase 17 the mesh node and the device, phase 18 the site, and phase 19 the area node. The mock API runs with `-addr :8080 -dns-addr :53 -api-tls-addr :8444 -proxy-addr :8445 -proxy-tls-addr :8446 -proxy-target mock-api:8444 -proxy-credentials e2e:proxy-secret`, so it also serves its DNS stub (see [the mock API server](mock-api-server.md)) on UDP and TCP port 53, which step 5b of the mesh DNS phase forwards to, and the control plane API over TLS on port 8444, which phase 22 reaches through the [CONNECT proxies](mock-api-server.md#get-test-proxy) on ports 8445 and 8446 and phase 23 reaches directly. The image runs as uid 65534, and Docker sets `net.ipv4.ip_unprivileged_port_start` to `0` in the container, so the port binds. The systemd container runs with `--privileged`, `--cgroupns=host`, and cgroup volume mounts for full systemd functionality.
+Creates a Docker bridge network and starts the mock API and the systemd container on it; phase 16 starts the ingress target and Pebble on the same network, phase 17 the mesh node and the device, phase 18 the site, and phase 19 the area node. The mock API runs with `-addr :8080 -dns-addr :53 -api-tls-addr :8444 -proxy-addr :8445 -proxy-tls-addr :8446 -proxy-target mock-api:8444 -proxy-credentials e2e:proxy-secret`, so it also serves its DNS stub (see [the mock API server](mock-api-server.md)) on UDP and TCP port 53, which step 5b of the mesh DNS phase forwards to, and the control plane API over TLS on port 8444, which phase 22 reaches through the mock's [uplink stand-ins](mock-api-server.md#put-test-uplink-standins-name), started at run time on ports 8447 and 8448, phase 23 through the [CONNECT proxies](mock-api-server.md#get-test-proxy) on ports 8445 and 8446 and a stand-in on port 8449, and phase 24 directly. The image runs as uid 65534, and Docker sets `net.ipv4.ip_unprivileged_port_start` to `0` in the container, so the port binds. The systemd container runs with `--privileged`, `--cgroupns=host`, and cgroup volume mounts for full systemd functionality.
 
 ### 5. Service installation
 
@@ -276,7 +276,7 @@ The phase checks the [stored state](../core/reconciliation.md#stored-state) and 
 
 ### 21. Serving as an uplink Node
 
-The phase serves the [uplink role](../networking/uplink-node.md) on the unit's plexd and drives the listener with curl 8.14.1, which enforces a proxy pin, from a fresh container of `plexd-ingress-target:e2e` on the suite's network per run, with `--max-time 20`. It runs after every other phase that runs the unit and before the proxy phase, whose joins must come last. `UL_IP` is the systemd container's address on the network and `UL_NET` the network's subnet. Before the first step the phase configures the pull key `site-e2e`, id `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1`, with a 40-character secret for the node through `POST /test/configure-uplink-keys`. A splice serves the `uplink` block in the live snapshot and nudges plexd with a `node_state_updated` event, through the Areas phase's `area_splice`. The role serves port 8443, the sources `[UL_NET]`, the key `site-e2e` and the destination `plexd-e2e-mockapi:8444`. A report check waits until the mock's `uplink_status_count` has grown past a count taken before and the last `uplink-status` body matches. A restart stops the unit, takes that count 2 seconds later and starts it again, so no report of the old process counts for the new one.
+The phase serves the [uplink role](../networking/uplink-node.md) on the unit's plexd and drives the listener with curl 8.14.1, which enforces a proxy pin, from a fresh container of `plexd-ingress-target:e2e` on the suite's network per run, with `--max-time 20`. It runs after every other phase that runs the unit but phase 22, and before the proxy phase, whose joins must come last. `UL_IP` is the systemd container's address on the network and `UL_NET` the network's subnet. Before the first step the phase configures the pull key `site-e2e`, id `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1`, with a 40-character secret for the node through `POST /test/configure-uplink-keys`. A splice serves the `uplink` block in the live snapshot and nudges plexd with a `node_state_updated` event, through the Areas phase's `area_splice`. The role serves port 8443, the sources `[UL_NET]`, the key `site-e2e` and the destination `plexd-e2e-mockapi:8444`. A report check waits until the mock's `uplink_status_count` has grown past a count taken before and the last `uplink-status` body matches. A restart stops the unit, takes that count 2 seconds later and starts it again, so no report of the old process counts for the new one.
 
 1. **No consent.** The splice serves the role. Within 90 seconds the last report must be `{"state":"not_consented"}` and the journal must hold a new `uplink: the control plane assigns the uplink role, but uplink.enabled is false` with `listen_port=8443`.
 2. **Consent.** The phase writes `/etc/plexd/uplink-local.key` with mode 0600 and a second 40-character secret, fails if the config has an `uplink:` line, appends the block below and restarts. Within 90 seconds the last report must be `running` on 8443 with a 44-character fingerprint, kept as `UL_FP`, and `addresses` must hold `UL_IP` and not the node's mesh IP. `/var/lib/plexd/uplink-tls.key` must have mode 600.
@@ -302,7 +302,25 @@ uplink:
       secret_file: /etc/plexd/uplink-local.key
 ```
 
-### 22. Control plane through an HTTP proxy
+### 22. Reaching the control plane through uplink Nodes
+
+The phase runs the unit's plexd through the mock's [uplink stand-ins](mock-api-server.md#put-test-uplink-standins-name), TLS CONNECT proxies it starts and stops with `PUT` and `DELETE /test/uplink-standins/{name}`. Each admits a tunnel to `mock-api:8444` alone, asks for its access key, and keeps its key, and so its fingerprint, for the mock's life. A is `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1`, stand-in `a` on port 8447 with the key `site-a` (`...a0c2`); B is `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d2`, stand-in `b` on port 8448 with the key `site-b` (`...a0c3`). `POST /test/configure-uplink-keys` serves both keys, each with a 41-character secret, to the node. "The path" is the last heartbeat's `control_plane_path`, which the helper `uc_wait_path` polls every 2 seconds until it matches. The pull's entries carry the mock container's address. A restart stops the unit, reads the counters 2 seconds later and starts it again, with the helpers of phase 23, which this phase defines because it runs first.
+
+First, `getent hosts mock-api` must exit 2 in the systemd container: only an uplink Node reaches the control plane's name.
+
+1. **A local entry.** The phase copies `/etc/plexd/config.yaml` and `/etc/plexd/environment`, writes A's secret to `/etc/plexd/uplink-site-a.key` with mode 0600, inserts the line below under `api:` after its `base_url` line, appends `PLEXD_API=https://mock-api:8444` and `PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem` to the environment file, and restarts. Within 90 seconds `heartbeat_count`, `state_count` and `events_request_count` must grow, `registration_count` must not change, and the path must read `{"kind":"uplink","uplink_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1"}`. The new process's journal must hold Warn `control plane path failed` with `path=direct` and Info `control plane path changed` with `to=uplink`, A's id as `to_uplink_node_id` and `reason=failover`, and neither secret. `uplink_standins.a` must count new tunnels to `mock-api:8444` alone, and `uplink_standins.b` nothing new.
+2. **The pull's list.** A splice serves A (priority 100) and B (priority 200) with their keys. Within 90 seconds `uplink_access_key_count` must grow by exactly 2, and `/var/lib/plexd/desired-state.json` must hold 2 `uplinks` and 2 `uplink_access_keys`, and neither secret in clear or in base64.
+3. **Failover.** The phase stops stand-in `a`. Within 90 seconds the path must read B, the journal must hold `control plane path changed` from A to B with `reason=failover`, and `uplink_standins.b` must count new tunnels.
+4. **Return.** The phase starts stand-in `a` again, which must answer the fingerprint it answered before. Within 90 seconds the path must read A, and the journal must hold a new `control plane path changed` to A with `reason=preferred`.
+5. **Restore.** The phase restores `config.yaml`, which drops the local entry, removes the key file, and restarts. The journal must hold `uplink: uplink Nodes restored` with `entries=2 keys=2`, the path must read A, and `uplink_access_key_count` must not change through the first pull after the restart, which the phase knows is over when a second pull arrived.
+6. **The entry in use.** A splice serves B alone. The journal must log `uplink: the uplink Node in use is no longer listed, kept while it works` with A's id within 90 seconds, and the next heartbeat must still name A. After the phase stops stand-in `a`, the path must read B within 90 seconds.
+7. **Back to the start.** The phase stops stand-in `b`, restores the environment file or removes it when there was none, checks that `config.yaml` reads as before step 1, serves `{"keys":[]}` and the block `{"serve":null,"uplinks":[]}`, and restarts. Within 90 seconds the path must read `{"kind":"direct"}`, and the unit must be active with the process the restart started. The phase ends with `systemctl reset-failed plexd`, as phase 21 does: it starts the unit three times, and the proxy phase after it twice within a minute.
+
+```yaml
+  uplinks: [{node_id: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", addresses: [plexd-e2e-mockapi], port: 8447, fingerprint: "<a's fingerprint>", access_key: {name: site-a, secret_file: /etc/plexd/uplink-site-a.key}}]
+```
+
+### 23. Control plane through an HTTP proxy
 
 The phase runs plexd through the mock's two [CONNECT proxies](mock-api-server.md#get-test-proxy), a plain one on port 8445 and a TLS one on port 8446. They ask for the credentials `e2e:proxy-secret`, admit a tunnel to `mock-api:8444` alone, and connect it to the mock's TLS listener. The mock's leaf names `mock-api`, and the suite's network does not resolve that name, so only a client that uses a proxy reaches `https://mock-api:8444`. The phase reads the proxies' counters from `GET /test/proxy` and fails on a body that lacks one, and it does the same with the assertion counters it compares.
 
@@ -322,7 +340,7 @@ PLEXD_API_PROXY_CA_FILE=/etc/plexd/mock-ca.pem
 PLEXD_API_PROXY_PASSWORD_FILE=/etc/plexd/proxy-password
 ```
 
-Part two runs `plexd join` seven times outside the unit, with the helper `ca_join` that phase 23 describes, against `https://mock-api:8444` and with `tls_ca_file: /etc/plexd/mock-ca.pem`. A join that must fail has to exit non-zero and leave `registration_count` unchanged. A join that must register has to exit `0`, print `node_id:`, and raise `registration_count` by exactly 1.
+Part two runs `plexd join` nine times outside the unit, with the helper `ca_join` that phase 24 describes, against `https://mock-api:8444` and with `tls_ca_file: /etc/plexd/mock-ca.pem`. A join that must fail has to exit non-zero and leave `registration_count` unchanged. A join that must register has to exit `0`, print `node_id:`, and raise `registration_count` by exactly 1.
 
 1. **`direct`.** Without a proxy, and with `HTTPS_PROXY=http://plexd-e2e-mockapi:8445` in the environment of the `docker exec`, join must fail. Its stderr must contain `lookup mock-api` and `HTTPS_PROXY is set but the control plane client does not read it`, and neither proxy's counters may change.
 2. **`http-base-url`.** With `base_url: http://plexd-e2e-mockapi:8080` and the plain proxy, join must fail with `api: config: proxy_url needs an https base_url`, and neither proxy's counters may change.
@@ -331,10 +349,12 @@ Part two runs `plexd join` seven times outside the unit, with the helper `ca_joi
 5. **`tls-proxy-without-ca`.** With the TLS proxy, its credentials and no `proxy_ca_file`, join must fail, although `tls_ca_file` names the CA that signed the proxy's certificate. One line of its stderr must contain `proxyconnect` and `x509: certificate signed by unknown authority`, stderr must not contain `proxy-secret`, and the TLS proxy must count no new tunnel.
 6. **`plain-proxy`.** With the plain proxy and its credentials, join must register. stderr must not contain `proxy-secret`, and the plain proxy must count a new tunnel.
 7. **`tls-proxy`.** With the URL of `tls-proxy-without-ca` and `proxy_ca_file: /etc/plexd/mock-ca.pem`, join must register, and the TLS proxy must count a new tunnel.
+8. **`uplink-wrong-pin`.** The phase starts stand-in `join` on port 8449 with the key `site-join` and writes its 41-character secret to `/etc/plexd/uplink-join.key`. With an `uplinks` entry for `plexd-e2e-mockapi:8449` that names that key and pins stand-in `a`'s fingerprint from phase 22, join must fail. One line of its stderr must contain both `uplink Node` and `the listener's key does not match the pinned fingerprint`, and `uplink_standins.join` must count no tunnel, no refused credentials and no other request: the pin stops the dial before a CONNECT, so the key never goes.
+9. **`uplink`.** With the same entry and stand-in `join`'s own fingerprint, join must register, and `uplink_standins.join.tunnels` must grow. The phase then stops the stand-in and removes the key file.
 
 Part one comes first because a join that registers replaces the public key the mock compares key rotations against, which the unit must not see.
 
-### 23. Custom CA for the control plane
+### 24. Custom CA for the control plane
 
 The phase runs `plexd join` four times as root through `docker exec` in the systemd container, outside the unit, against `https://plexd-e2e-mockapi:8444`, the mock's TLS listener for the control plane API. Its leaf names `mock-api`, `localhost` and `plexd-e2e-mockapi`, the mock's CA signed it, and no trust store of the container holds that CA. Each run works in `/tmp/plexd-ca-join/<case>` with a `config.yaml` of the shape below, whose `api` section each case changes, and its own copy of the bootstrap token of phase 5, because a join that registers removes the token file it read. The phase reads `registration_count` from `GET /test/assertions` before and after each run. It redirects the run's stdout and stderr to two files on the host, with no pipe after the command, so the exit code it records is the one of `plexd join`.
 
@@ -354,13 +374,13 @@ registration:
 3. **Both options.** With the CA file and `tls_insecure_skip_verify: true`, join must exit non-zero and its stderr must contain `tls_ca_file and tls_insecure_skip_verify are mutually exclusive`.
 4. **The CA file.** With the CA file alone, join must exit `0`, its stdout must contain `node_id:`, and `registration_count` must grow by exactly 1.
 
-The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 22 included. Like the joins of phase 22, its registration replaces the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit. Every phase but 22 and 23 reaches the control plane over plain HTTP on port 8080.
+The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 23 included. Like the joins of phase 23, its registration replaces the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit. Every phase but 22, 23 and 24 reaches the control plane over plain HTTP on port 8080.
 
-### 24. Shutdown verification
+### 25. Shutdown verification
 
 Stops the service with `systemctl stop plexd`, verifies `inactive` state and exit code 0, checks `journalctl -u plexd` for absence of crash indicators (`core dumped`, `segfault`, `SIGABRT`, `SIGKILL`), and verifies the shutdown message was logged. The crash check leaves out the lines `plexd.service: Sent signal SIGKILL to main process <pid> (plexd) on client request.` with which systemd records the deliberate kills of step 7 of phase 17 and step 7 of phase 18, and checks every other line. It runs with the opt-out of phase 15, the bridge mode, environment file and ingress opt-out of phase 16, the user access opt-out of phase 17 and the site-to-site opt-out of phase 18 in place, so it stops a bridge that opts out of public ingress, of user access and of site-to-site tunnels.
 
-### 25. Cleanup
+### 26. Cleanup
 
 The `cleanup` function runs on `EXIT` trap (both success and failure). It unpauses the mock API if the mesh DNS phase left it paused, prints diagnostics on failure, then removes the eight containers and the Docker network.
 
@@ -439,7 +459,7 @@ audit_fwd:
     tls_ca_file: /etc/plexd/mock-ca.pem
 ```
 
-The bootstrap token is written to `/etc/plexd/bootstrap-token` (mode 0600) before the service starts, and the mock's CA to `/etc/plexd/mock-ca.pem` (mode 0644) before the config. No environment file exists until phase 16 writes `/etc/plexd/environment` with `SSL_CERT_FILE=/etc/plexd/pebble.minica.pem`, which the unit reads through `EnvironmentFile=-/etc/plexd/environment`. Phase 22 appends its proxy variables to that file for its first part and then restores it.
+The bootstrap token is written to `/etc/plexd/bootstrap-token` (mode 0600) before the service starts, and the mock's CA to `/etc/plexd/mock-ca.pem` (mode 0644) before the config. No environment file exists until phase 16 writes `/etc/plexd/environment` with `SSL_CERT_FILE=/etc/plexd/pebble.minica.pem`, which the unit reads through `EnvironmentFile=-/etc/plexd/environment`. Phase 22 appends `PLEXD_API` and `PLEXD_API_TLS_CA_FILE` to that file and restores it at its end, and phase 23 appends its proxy variables for its first part and then restores it.
 
 The config sets no `dns` key, so the mesh DNS resolver runs with its defaults, enabled on port 5354, until phase 15 appends:
 
@@ -455,7 +475,7 @@ policy:
   open_host_firewall: false
 ```
 
-Step 5e of the same phase removes the block again. Step 2 of phase 21 appends the `uplink` block shown there, and step 13 removes it.
+Step 5e of the same phase removes the block again. Step 2 of phase 21 appends the `uplink` block shown there, and step 13 removes it. Step 1 of phase 22 inserts an `uplinks` line under `api:`, and step 5 restores the file.
 
 ## Configuration Variables
 

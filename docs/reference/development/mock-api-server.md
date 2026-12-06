@@ -18,7 +18,7 @@ A fixture-based mock of the Central API for end-to-end testing. Returns static r
 | DNS stub listen address | `-dns-addr` | none | empty | UDP and TCP address (`host:port`) of the [DNS stub](#dns-stub). Empty runs no stub and binds no DNS socket |
 | Proxy listen address | `-proxy-addr` | none | empty | TCP address (`host:port`) of a plain [CONNECT proxy](#get-test-proxy) in front of the `-api-tls-addr` listener. Empty runs no such proxy |
 | TLS proxy listen address | `-proxy-tls-addr` | none | empty | TLS address (`host:port`) of a second CONNECT proxy, which presents the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such proxy |
-| Proxy target | `-proxy-target` | none | empty | The only `host:port` both proxies admit in a CONNECT. Empty admits any |
+| Proxy target | `-proxy-target` | none | empty | The only `host:port` both proxies and the [uplink stand-ins](#put-test-uplink-standins-name) admit in a CONNECT. Empty admits any at the proxies, and leaves the stand-ins unavailable |
 | Proxy credentials | `-proxy-credentials` | none | empty | The `user:password` both proxies ask for. Empty asks for none |
 
 The binary prints `MOCKAPI_ADDR=<address>` to stdout on startup, which allows test scripts to discover the dynamically assigned port when using `:0`.
@@ -221,14 +221,17 @@ The binary generates a new CA at every start, so a script fetches it from the ru
 
 ### `GET /test/proxy`
 
-Returns what the CONNECT proxies of `-proxy-addr` and `-proxy-tls-addr` have answered since the mock started, so a test script can prove that a client came through a proxy or did not. Like every `/test/` route it needs no credential.
+Returns what the CONNECT proxies of `-proxy-addr` and `-proxy-tls-addr`, and the [uplink stand-ins](#put-test-uplink-standins-name), have answered since the mock started, so a test script can prove that a client came through a proxy or did not. Like every `/test/` route it needs no credential.
 
 **Response:** `200 OK`
 
 ```json
 {
   "plain": { "tunnels": 0, "refused_auth": 1, "refused_target": 0, "other_requests": 0, "targets": null },
-  "tls": { "tunnels": 2, "refused_auth": 0, "refused_target": 0, "other_requests": 0, "targets": ["mock-api:8444"] }
+  "tls": { "tunnels": 2, "refused_auth": 0, "refused_target": 0, "other_requests": 0, "targets": ["mock-api:8444"] },
+  "uplink_standins": {
+    "a": { "tunnels": 3, "refused_auth": 0, "refused_target": 0, "other_requests": 0, "targets": ["mock-api:8444"] }
+  }
 }
 ```
 
@@ -240,9 +243,35 @@ Returns what the CONNECT proxies of `-proxy-addr` and `-proxy-tls-addr` have ans
 | `other_requests` | Requests other than CONNECT, answered `405` |
 | `targets` | The distinct `host:port` of the CONNECTs answered `200`, sorted; `null` before the first |
 
-A proxy that does not run reads as zero counts. A CONNECT whose upstream the proxy cannot connect to is answered `502` and counted nowhere. Each answer is counted before it is sent, so the counts include every answer a client has read.
+A proxy that does not run reads as zero counts. `uplink_standins` holds every name a `PUT` started, with the counts of all its runs summed, also after a `DELETE`, and is `{}` before the first. A CONNECT whose upstream the proxy cannot connect to is answered `502` and counted nowhere. Each answer is counted before it is sent, so the counts include every answer a client has read.
 
 Both proxies are `internal/proxytest` proxies. They connect every admitted tunnel to the `-api-tls-addr` listener over `127.0.0.1`, whatever host the CONNECT names. A script can therefore name a target that its own network does not resolve, which only a client that uses the proxy reaches. Without `-api-tls-addr`, either proxy address stops the binary with exit status 1, and so do credentials without a colon and an address that cannot be bound. The binary logs `proxy started` and `TLS proxy started` with the address each proxy got. Go callers hand the proxies to the server through `(*Server).SetProxies(plain, tls)`, with `nil` for one that does not run.
+
+### `PUT /test/uplink-standins/{name}`
+
+Starts the uplink stand-in `{name}`: a TLS CONNECT proxy, an `internal/proxytest` proxy like the two above, that stands in for an uplink Node's listener, so a suite can let a node reach the control plane through an uplink Node and take it away while plexd runs. It admits a CONNECT to `-proxy-target` alone and connects every admitted tunnel to the `-api-tls-addr` listener over `127.0.0.1`. Its certificate is self-signed over an ECDSA P-256 key the mock makes at the name's first `PUT` and keeps for its life, so a `PUT` after a `DELETE` serves the fingerprint a node pinned.
+
+**Request body** (strict: an unknown member is refused):
+
+```json
+{ "port": 8447, "access_key": { "name": "site-a", "secret": "..." } }
+```
+
+`port` is 1 to 65535, and the stand-in listens on it on every address. `access_key` is optional; with it the stand-in asks for `name` and `secret` as Basic credentials and answers `407` without them, as an uplink Node does for its access key. Both are required when `access_key` is present.
+
+**Response:** `200 OK` with the fingerprint a client pins, the SHA-256 of the leaf's SubjectPublicKeyInfo in standard base64:
+
+```json
+{ "fingerprint": "<44 characters>" }
+```
+
+**Errors:** `400 malformed_standin_request` for a body that is not one object of that shape; `409 standin_running` for a name that runs; `503 standins_unavailable` when the mock runs without `-api-tls-addr` or `-proxy-target`, or is shutting down; `500` when the port cannot be bound.
+
+Every stand-in stops when the mock shuts down. Go callers enable the route with `(*Server).SetUplinkStandins(ctx, upstream, target)`: the stand-ins serve until `ctx` ends, and lead their tunnels to `upstream`; an empty `upstream` or `target` leaves them unavailable.
+
+### `DELETE /test/uplink-standins/{name}`
+
+Stops the stand-in `{name}`: it closes its listener and every open tunnel, and keeps its counts and its key for `GET /test/proxy` and a later `PUT`. **Response:** `204 No Content`. **Error:** `404 standin_not_running` for a name that does not run.
 
 ## Endpoints
 
