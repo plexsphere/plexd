@@ -10,9 +10,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -101,6 +103,37 @@ func (ca *CA) ServerTLSConfig(t testing.TB) *tls.Config {
 	t.Helper()
 
 	return &tls.Config{Certificates: []tls.Certificate{ca.leaf(t)}}
+}
+
+// ServerTLSConfigWithExtra is ServerTLSConfig with extra's CA certificate
+// presented after the leaf, as a server that sends a CA certificate beside
+// a chain of its own does. extra did not sign the leaf, so a client that
+// verifies the chain never puts that certificate into a verified chain.
+func (ca *CA) ServerTLSConfigWithExtra(t testing.TB, extra *CA) *tls.Config {
+	t.Helper()
+
+	leaf := ca.leaf(t)
+	leaf.Certificate = append(leaf.Certificate, extra.cert.Raw)
+	return &tls.Config{Certificates: []tls.Certificate{leaf}}
+}
+
+// Pin returns the pin of the CA's key: the SHA-256 of its certificate's
+// SubjectPublicKeyInfo in padded standard base64, the form of
+// api.pinned_keys.
+func (ca *CA) Pin() string {
+	return pinOf(ca.cert)
+}
+
+// CertPin returns the pin of the key of cert's leaf. cert.Leaf is set, as it
+// is on every certificate this package makes.
+func CertPin(cert tls.Certificate) string {
+	return pinOf(cert.Leaf)
+}
+
+// pinOf returns the pin of cert's key.
+func pinOf(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // leaf issues a fresh server certificate signed by the CA.

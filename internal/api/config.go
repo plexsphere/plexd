@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -75,6 +76,16 @@ type Config struct {
 	// or the proxy. They need an https BaseURL and cannot be used with
 	// TLSInsecureSkipVerify. At most MaxUplinks.
 	Uplinks []UplinkConfig `yaml:"uplinks"`
+
+	// PinnedKeys are pins of keys in the control plane's certificate chain:
+	// each the SHA-256 of a certificate's SubjectPublicKeyInfo in padded
+	// standard base64, 44 characters, the form of an uplink fingerprint.
+	// With any, the client accepts a TLS session with the control plane's
+	// host and port only when a certificate of a chain it verified carries a
+	// pinned key, on every path. They need an https BaseURL and cannot be
+	// used with TLSInsecureSkipVerify. Empty means no pins. At most
+	// MaxPinnedKeys.
+	PinnedKeys []string `yaml:"pinned_keys"`
 }
 
 // UplinkConfig is an uplink Node of the local configuration, as the pull's
@@ -112,6 +123,9 @@ const (
 	MaxUplinkAddresses = 8
 	// DefaultUplinkPriority is the priority of an uplinks entry without one.
 	DefaultUplinkPriority = 100
+	// MaxPinnedKeys is the most pinned_keys entries a configuration holds,
+	// as the control plane publishes at most 8 pins.
+	MaxPinnedKeys = 8
 )
 
 // DefaultConnectTimeout is the default TCP connect timeout.
@@ -174,10 +188,44 @@ func (c *Config) Validate() error {
 	if c.TLSInsecureSkipVerify && len(c.Uplinks) > 0 {
 		return errors.New("api: config: tls_insecure_skip_verify cannot be used with uplinks")
 	}
+	if err := c.validatePinnedKeys(); err != nil {
+		return err
+	}
 	if err := c.validateProxy(); err != nil {
 		return err
 	}
 	return c.validateUplinks()
+}
+
+// validatePinnedKeys checks the pinned_keys entries. A pin is matched only
+// against a chain the client verified, so it needs verification on, and an
+// http base URL has no chain at all.
+func (c *Config) validatePinnedKeys() error {
+	if n := len(c.PinnedKeys); n > MaxPinnedKeys {
+		return fmt.Errorf("api: config: pinned_keys holds %d entries, at most %d", n, MaxPinnedKeys)
+	}
+	for i, pin := range c.PinnedKeys {
+		if _, err := ParseUplinkFingerprint(pin); err != nil {
+			return fmt.Errorf("api: config: pinned_keys[%d]: %w", i, err)
+		}
+	}
+	// Every entry is in the one encoding ParseUplinkFingerprint accepts, so
+	// equal keys are equal strings.
+	for i, pin := range c.PinnedKeys {
+		if j := slices.Index(c.PinnedKeys[:i], pin); j >= 0 {
+			return fmt.Errorf("api: config: pinned_keys[%d]: already pinned_keys[%d]", i, j)
+		}
+	}
+	if len(c.PinnedKeys) == 0 {
+		return nil
+	}
+	if base, err := url.Parse(c.BaseURL); err != nil || base.Scheme != "https" {
+		return errors.New("api: config: pinned_keys need an https base_url")
+	}
+	if c.TLSInsecureSkipVerify {
+		return errors.New("api: config: pinned_keys and tls_insecure_skip_verify are mutually exclusive")
+	}
+	return nil
 }
 
 // validateUplinks checks the uplinks entries without opening a file.

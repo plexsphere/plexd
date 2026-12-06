@@ -128,6 +128,11 @@ var ErrHandshakeReportTooMany = fmt.Errorf("handshake report exceeds %d peers", 
 // candidates.
 var ErrEndpointCandidatesTooMany = fmt.Errorf("endpoint candidate report exceeds %d candidates", MaxEndpointCandidates)
 
+// ErrControlPlaneKeyNotPinned fails a TLS handshake with the control plane
+// when the client holds pins and no certificate of a chain it verified
+// carries a pinned key, as a TLS-inspecting proxy's chain does not.
+var ErrControlPlaneKeyNotPinned = errors.New("api: no certificate in the control plane's verified chain has a pinned key")
+
 // ErrUplinkAccessKeyEnvelope is wrapped by FetchUplinkAccessKey's error for a
 // 200 whose body is outside the envelope's bounds or that lacks the key name
 // header. No such error quotes the body.

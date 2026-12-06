@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/base64"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +201,56 @@ func TestConfig_ValidateSkipVerifyBehindAnIntermediary(t *testing.T) {
 			cfg := tt.cfg
 			cfg.BaseURL = "https://api.example.com"
 			cfg.TLSInsecureSkipVerify = true
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("Validate() = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfig_ValidatePinnedKeys(t *testing.T) {
+	// pin returns a valid pin of 32 bytes of b.
+	pin := func(b byte) string {
+		return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
+	}
+	eight := []string{pin(1), pin(2), pin(3), pin(4), pin(5), pin(6), pin(7), pin(8)}
+	notAPin := func(i int) string {
+		return fmt.Sprintf("api: config: pinned_keys[%d]: not 44 characters of padded standard base64 of 32 bytes", i)
+	}
+	tests := []struct {
+		name       string
+		baseURL    string
+		skipVerify bool
+		pins       []string
+		wantErr    string
+	}{
+		{name: "nil", pins: nil},
+		{name: "empty", pins: []string{}},
+		{name: "one", pins: []string{uplinkFingerprint}},
+		{name: "eight", pins: eight},
+		{name: "nine", pins: append(slices.Clone(eight), pin(9)), wantErr: "api: config: pinned_keys holds 9 entries, at most 8"},
+		{name: "43 characters", pins: []string{pin(1), uplinkFingerprint[:43]}, wantErr: notAPin(1)},
+		{name: "unpadded", pins: []string{base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))}, wantErr: notAPin(0)},
+		{name: "URL-safe", pins: []string{pin(1), pin(2), base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{0xff}, 32))}, wantErr: notAPin(2)},
+		{name: "31 bytes", pins: []string{base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 31))}, wantErr: notAPin(0)},
+		{name: "a duplicate", pins: []string{pin(1), pin(1)}, wantErr: "api: config: pinned_keys[1]: already pinned_keys[0]"},
+		{name: "an http base URL", baseURL: "http://api.example.com", pins: []string{pin(1)}, wantErr: "api: config: pinned_keys need an https base_url"},
+		{name: "skip verify", skipVerify: true, pins: []string{pin(1)}, wantErr: "api: config: pinned_keys and tls_insecure_skip_verify are mutually exclusive"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				BaseURL:               cmp.Or(tt.baseURL, "https://api.example.com"),
+				TLSInsecureSkipVerify: tt.skipVerify,
+				PinnedKeys:            tt.pins,
+			}
 			err := cfg.Validate()
 			if tt.wantErr == "" {
 				if err != nil {
