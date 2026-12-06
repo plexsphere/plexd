@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
@@ -34,12 +35,15 @@ const (
 )
 
 // relay forwards every connection it accepts on a loopback port to target
-// and counts the connections it accepted and those that ended.
+// and counts the connections it accepted and those that ended. While down it
+// closes each connection it accepts at once, and setDown closes the open
+// ones, so a dial through it fails after its TCP connect.
 type relay struct {
 	ln       net.Listener
 	target   string
 	accepted atomic.Int64
 	ended    atomic.Int64
+	down     atomic.Bool
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -67,6 +71,14 @@ func startRelay(t *testing.T, target string) *relay {
 // addr is the relay's host:port.
 func (r *relay) addr() string { return r.ln.Addr().String() }
 
+// setDown takes the relay down, closing every open connection, or up.
+func (r *relay) setDown(down bool) {
+	r.down.Store(down)
+	if down {
+		r.closeAll()
+	}
+}
+
 func (r *relay) closeAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -75,11 +87,17 @@ func (r *relay) closeAll() {
 	}
 }
 
-// track adds conn to the open connections.
-func (r *relay) track(conn net.Conn) {
+// track adds conn to the open connections, and reports false, closing
+// conn, when the relay is down.
+func (r *relay) track(conn net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.down.Load() {
+		_ = conn.Close()
+		return false
+	}
 	r.conns[conn] = struct{}{}
+	return true
 }
 
 func (r *relay) untrack(conns ...net.Conn) {
@@ -107,13 +125,18 @@ func (r *relay) serve() {
 func (r *relay) forward(in net.Conn) {
 	defer r.wg.Done()
 	defer r.ended.Add(1)
-	r.track(in)
+	if !r.track(in) {
+		return
+	}
 	out, err := net.Dial("tcp", r.target)
 	if err != nil {
 		r.untrack(in)
 		return
 	}
-	r.track(out)
+	if !r.track(out) {
+		r.untrack(in)
+		return
+	}
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(out, in); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(in, out); done <- struct{}{} }()
@@ -186,15 +209,25 @@ type uplinkRig struct {
 	direct *directGate
 }
 
-// newUplinkRig starts a control plane and builds a client of it from cfg,
-// whose BaseURL and TLSCAFile it sets.
+// newUplinkRig starts a control plane that answers every request with {}
+// and builds a client of it from cfg; see newUplinkRigServing.
 func newUplinkRig(t *testing.T, cfg Config) *uplinkRig {
 	t.Helper()
+	return newUplinkRigServing(t, cfg, okJSONHandler())
+}
+
+// newUplinkRigServing starts a control plane that serves handler and builds
+// a client of it from cfg, whose BaseURL it sets, and its TLSCAFile unless
+// cfg skips the verification.
+func newUplinkRigServing(t *testing.T, cfg Config, handler http.Handler) *uplinkRig {
+	t.Helper()
 	r := &uplinkRig{ca: tlstest.NewCA(t), logs: &logCapture{}}
-	r.cp = r.ca.Server(t, okJSONHandler())
+	r.cp = r.ca.Server(t, handler)
 	r.cpAddr = strings.TrimPrefix(r.cp.URL, "https://")
 	cfg.BaseURL = r.cp.URL
-	cfg.TLSCAFile = r.ca.File()
+	if !cfg.TLSInsecureSkipVerify {
+		cfg.TLSCAFile = r.ca.File()
+	}
 	r.c = newProxyClient(t, cfg, slog.New(r.logs))
 	r.direct = gateDirect(t, r.c)
 	return r

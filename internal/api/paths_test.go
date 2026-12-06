@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -357,5 +359,290 @@ func TestPaths_UploadHostTakesTheActiveRouteOnce(t *testing.T) {
 	}
 	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
 		t.Errorf("Path() = %+v, want %+v", got, want)
+	}
+}
+
+// keepAlive sends a request through r's client and reads the whole
+// answer, so its connection stays open and idle after it. getHealth closes
+// the body unread, which closes the connection.
+func keepAlive(t *testing.T, r *uplinkRig) {
+	t.Helper()
+	resp, err := r.c.httpClient.Get(r.cp.URL + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read the answer: %v", err)
+	}
+}
+
+// runProbe runs c's probe every interval until the test ends.
+func runProbe(t *testing.T, c *ControlPlane, interval time.Duration) {
+	t.Helper()
+	old := pathReprobeInterval
+	pathReprobeInterval = interval
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.RunPathProbe(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		pathReprobeInterval = old
+	})
+}
+
+// waitFor fails the test unless cond holds within limit, and returns how
+// long it took.
+func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) time.Duration {
+	t.Helper()
+	start := time.Now()
+	for !cond() {
+		if time.Since(start) > limit {
+			t.Fatalf("%s: not within %v", what, limit)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return time.Since(start)
+}
+
+// pathIs returns a condition that holds while c's path is want.
+func pathIs(c *ControlPlane, want ControlPlanePath) func() bool {
+	return func() bool { return c.Path() == want }
+}
+
+// waitForChanges waits for the line "control plane path changed" whose
+// attribute key is value, which a client logs after its path changed, and
+// fails unless exactly one such line is logged.
+func waitForChanges(t *testing.T, logs *logCapture, key, value string) capturedLog {
+	t.Helper()
+	var lines []capturedLog
+	find := func() bool {
+		lines = lines[:0]
+		for _, e := range logs.find("control plane path changed") {
+			if e.attrs[key] == value {
+				lines = append(lines, e)
+			}
+		}
+		return len(lines) > 0
+	}
+	waitFor(t, 5*time.Second, "the path change line with "+key+"="+value, find)
+	if len(lines) != 1 {
+		t.Fatalf("logged %d path changes with %s=%s, want 1: %+v", len(lines), key, value, lines)
+	}
+	return lines[0]
+}
+
+// linesFor returns the lines msg that logs holds for the route path names.
+func linesFor(logs *logCapture, msg, path string) []capturedLog {
+	var out []capturedLog
+	for _, e := range logs.find(msg) {
+		if e.attrs["path"] == path {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The probe's timing is the test's subject, so the client skips the
+// certificate verification, which macOS and Windows hand to the system's
+// verifier at a cost of its own.
+func TestPaths_ReturnsToThePreferredRoute(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	r := newUplinkRig(t, Config{TLSInsecureSkipVerify: true})
+	a := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
+	runProbe(t, r.c, interval)
+	// The failover closes the idle connections, and net/http then also
+	// closes the one its request took once that is done; the second request
+	// leaves a connection through A idle.
+	keepAlive(t, r)
+	keepAlive(t, r)
+	uplinkPath := ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}
+	if got := r.c.Path(); got != uplinkPath {
+		t.Fatalf("Path() = %+v, want %+v", got, uplinkPath)
+	}
+
+	// The probe dials the failing direct route every interval, and its
+	// failure stays logged once.
+	time.Sleep(5 * interval)
+	if n := len(linesFor(r.logs, "control plane path failed", "direct")); n != 1 {
+		t.Errorf("logged the direct route's failure %d times while it kept failing, want once", n)
+	}
+
+	if open := a.back.accepted.Load() - a.back.ended.Load(); open != 1 {
+		t.Fatalf("%d of A's tunnels are open before the return, want its idle one", open)
+	}
+
+	r.direct.down.Store(false)
+	took := waitFor(t, 5*time.Second, "the return to the direct route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathDirect}))
+	if took > 5*interval {
+		t.Errorf("returned to the direct route after %v, want within 5 probe intervals (%v)", took, 5*interval)
+	}
+	// The path changes before its line is logged.
+	preferred := waitForChanges(t, r.logs, "reason", "preferred")
+	wantAttrs(t, preferred, map[string]string{
+		"component": "api", "from": "uplink", "from_uplink_node_id": uplinkA, "to": "direct",
+	})
+	waitFor(t, 5*time.Second, "A's idle tunnel to close", func() bool {
+		return a.back.accepted.Load() > 0 && a.back.ended.Load() == a.back.accepted.Load()
+	})
+
+	// Once it has worked, the direct route's next failure is logged again.
+	r.direct.down.Store(true)
+	r.c.httpClient.CloseIdleConnections()
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after the direct route failed again: %v", err)
+	}
+	time.Sleep(5 * interval)
+	if n := len(linesFor(r.logs, "control plane path failed", "direct")); n != 2 {
+		t.Errorf("logged the direct route's failure %d times, want twice", n)
+	}
+}
+
+func TestPaths_ProbeDialsNothingAtTheTop(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
+	runProbe(t, r.c, interval)
+
+	time.Sleep(10 * interval)
+	if got := r.direct.dials.Load(); got != 0 {
+		t.Errorf("the direct route was dialed %d times, want never", got)
+	}
+	if got := a.front.accepted.Load(); got != 0 {
+		t.Errorf("A was dialed %d times, want never", got)
+	}
+}
+
+func TestPaths_SetUplinksWakesTheProbe(t *testing.T) {
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	b := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	routeA := a.route(t, uplinkA)
+	r.c.SetUplinks([]UplinkRoute{routeA})
+	runProbe(t, r.c, time.Hour)
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+
+	routeB := b.route(t, uplinkB)
+	routeB.Priority = 0
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	waitFor(t, time.Second, "B to become the active route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkB}))
+	toB := waitForChanges(t, r.logs, "to_uplink_node_id", uplinkB)
+	wantAttrs(t, toB, map[string]string{"reason": "preferred", "from_uplink_node_id": uplinkA})
+}
+
+func TestPaths_ProbeEndsWithItsContext(t *testing.T) {
+	c := newProxyClient(t, Config{BaseURL: "https://cp.example"}, discardLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.RunPathProbe(ctx)
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunPathProbe did not return after its context ended")
+	}
+}
+
+// A retained A ranks above B, so the probe would try it again if it were
+// still ranked once B took over.
+func TestPaths_DropsARetainedRouteOnceAnotherIsActive(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	b := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	routeA, routeB := a.route(t, uplinkA), b.route(t, uplinkB)
+	routeB.Priority = 200
+	r.c.SetUplinks([]UplinkRoute{routeA})
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	routeA.Retained = true
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	runProbe(t, r.c, interval)
+
+	a.front.setDown(true)
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after A failed: %v", err)
+	}
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkB}); got != want {
+		t.Fatalf("Path() after A failed = %+v, want %+v", got, want)
+	}
+	dials := a.front.accepted.Load()
+	a.front.setDown(false)
+	time.Sleep(10 * interval)
+	if got := a.front.accepted.Load() - dials; got != 0 {
+		t.Errorf("A was dialed %d times after B took over, want never", got)
+	}
+}
+
+func TestPaths_EventStreamKeepsItsPath(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	mux := http.NewServeMux()
+	mux.Handle("/", okJSONHandler())
+	mux.HandleFunc("GET /v1/nodes/n1/events", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for {
+			if _, err := io.WriteString(w, "data: tick\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-time.After(20 * time.Millisecond):
+			case <-req.Context().Done():
+				return
+			}
+		}
+	})
+	r := newUplinkRigServing(t, Config{}, mux)
+	a := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
+
+	resp, err := r.c.ConnectSSE(context.Background(), "n1", "")
+	if err != nil {
+		t.Fatalf("ConnectSSE: %v", err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	readTick := func(when string) {
+		t.Helper()
+		if line, err := stream.ReadString('\n'); err != nil || line != "data: tick\n" {
+			t.Fatalf("read %q (%v) from the stream %s, want a tick", line, err, when)
+		}
+		_, _ = stream.ReadString('\n')
+	}
+	readTick("through A")
+
+	r.direct.down.Store(false)
+	runProbe(t, r.c, interval)
+	waitFor(t, 5*time.Second, "the return to the direct route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathDirect}))
+	for range 3 {
+		readTick("after the return")
+	}
+
+	tunnels, dials := a.proxy.Stats().Tunnels, r.direct.dials.Load()
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after the return: %v", err)
+	}
+	if got := a.proxy.Stats().Tunnels; got != tunnels {
+		t.Errorf("A carried %d new tunnels, want none", got-tunnels)
+	}
+	if r.direct.dials.Load() == dials {
+		t.Error("the request after the return did not dial the direct route")
 	}
 }
