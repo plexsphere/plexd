@@ -193,28 +193,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		s.localSources = append(s.localSources, p.Masked())
 	}
 	for i, k := range cfg.Config.AccessKeys {
-		secret, err := readSecretFile(k.SecretFile)
+		secret, err := api.ReadUplinkAccessKeySecretFile(k.SecretFile)
 		if err != nil {
 			return nil, fmt.Errorf("uplink: config: access_keys[%d]: secret_file: %w", i, err)
 		}
 		s.localKeys = append(s.localKeys, localKey{name: k.Name, secret: secret})
 	}
 	return s, nil
-}
-
-// readSecretFile returns the secret in the file at path, without trailing
-// line ends.
-func readSecretFile(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	secret := []byte(strings.TrimRight(string(data), "\r\n"))
-	clear(data)
-	if !validSecret(secret) {
-		return "", fmt.Errorf("%s holds no secret of 32 to 256 bytes of 0x21 to 0x7E", path)
-	}
-	return string(secret), nil
 }
 
 // loadKey loads the listener's TLS key and makes its certificate, once. A

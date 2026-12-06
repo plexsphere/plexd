@@ -341,24 +341,3 @@ func TestKeys_DropsWhatThePullNoLongerNames(t *testing.T) {
 		t.Errorf("Apply without keys = %v, want none", got)
 	}
 }
-
-func TestValidSecret(t *testing.T) {
-	tests := []struct {
-		s    string
-		want bool
-	}{
-		{strings.Repeat("a", 31), false},
-		{strings.Repeat("a", 32), true},
-		{strings.Repeat("~", 256), true},
-		{strings.Repeat("!", 257), false},
-		{strings.Repeat("a", 31) + " ", false},
-		{strings.Repeat("a", 31) + "\x7f", false},
-		{strings.Repeat("a", 31) + "\n", false},
-		{strings.Repeat("a", 31) + "é", false},
-	}
-	for _, tt := range tests {
-		if got := validSecret([]byte(tt.s)); got != tt.want {
-			t.Errorf("validSecret(%q) = %v, want %v", tt.s, got, tt.want)
-		}
-	}
-}

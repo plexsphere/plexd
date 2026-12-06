@@ -1,14 +1,21 @@
 package api
 
 import (
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"strings"
 	"time"
 )
 
 // Config holds the configuration for the ControlPlane client.
 // Config is passed as a constructor argument: this package reads no
 // configuration file, and the only files it opens are the CA bundles that
-// LoadRootCAs reads and the proxy's password file.
+// LoadRootCAs reads, the proxy's password file and the secret files of the
+// uplink access keys.
 type Config struct {
 	// BaseURL is the control plane API base URL (required).
 	// Example: "https://api.plexsphere.com"
@@ -25,9 +32,10 @@ type Config struct {
 	// system roots alone.
 	TLSCAFile string `yaml:"tls_ca_file"`
 
-	// ProxyURL is the HTTP proxy every connection of the client goes through,
-	// as a CONNECT tunnel: an http or https URL, with the proxy's credentials
-	// as its userinfo. It needs an https BaseURL. Empty means a direct
+	// ProxyURL is the HTTP proxy the client reaches the control plane
+	// through, as a CONNECT tunnel, in place of a direct connection: an http
+	// or https URL, with the proxy's credentials as its userinfo. It needs an
+	// https BaseURL. Uplink Nodes are ranked after it. Empty means a direct
 	// connection; HTTPS_PROXY and NO_PROXY are never read.
 	ProxyURL string `yaml:"proxy_url"`
 
@@ -59,7 +67,49 @@ type Config struct {
 	// endpoint after the control plane descoped it.
 	// Default: 10m
 	SSEReprobeInterval time.Duration `yaml:"sse_reprobe_interval"`
+
+	// Uplinks are uplink Nodes the client may reach the control plane
+	// through, ranked with those the pull lists after the direct connection
+	// or the proxy. They need an https BaseURL. At most MaxUplinks.
+	Uplinks []UplinkConfig `yaml:"uplinks"`
 }
+
+// UplinkConfig is an uplink Node of the local configuration, as the pull's
+// uplinks list names one: the node, the addresses to dial in order, the
+// listener's port, the priority (lower first), the fingerprint of the
+// listener's key, and the access key to present, nil for none.
+type UplinkConfig struct {
+	// NodeID is the uplink Node's id, a UUID in any letter case.
+	NodeID string `yaml:"node_id"`
+	// Addresses are 1 to MaxUplinkAddresses IP literals or host names.
+	Addresses []string `yaml:"addresses"`
+	// Port is the listener's TCP port.
+	Port int `yaml:"port"`
+	// Priority is 0 to 65535; nil means DefaultUplinkPriority.
+	Priority *int `yaml:"priority"`
+	// Fingerprint is the SHA-256 of the listener key's SubjectPublicKeyInfo
+	// in padded standard base64, 44 characters, as the pull carries it.
+	Fingerprint string `yaml:"fingerprint"`
+	// AccessKey is the key to present; nil presents none.
+	AccessKey *UplinkAccessKeyConfig `yaml:"access_key"`
+}
+
+// UplinkAccessKeyConfig is an access key to present to an uplink Node: its
+// name and the file that holds its secret. No secret is written inline.
+type UplinkAccessKeyConfig struct {
+	Name       string `yaml:"name"`
+	SecretFile string `yaml:"secret_file"`
+}
+
+const (
+	// MaxUplinks is the most uplinks entries a configuration holds, as the
+	// pull's list holds at most 16.
+	MaxUplinks = 16
+	// MaxUplinkAddresses is the most addresses an uplinks entry holds.
+	MaxUplinkAddresses = 8
+	// DefaultUplinkPriority is the priority of an uplinks entry without one.
+	DefaultUplinkPriority = 100
+)
 
 // DefaultConnectTimeout is the default TCP connect timeout.
 const DefaultConnectTimeout = 10 * time.Second
@@ -112,5 +162,138 @@ func (c *Config) Validate() error {
 	if c.TLSCAFile != "" && c.TLSInsecureSkipVerify {
 		return errors.New("api: config: tls_ca_file and tls_insecure_skip_verify are mutually exclusive")
 	}
-	return c.validateProxy()
+	if err := c.validateProxy(); err != nil {
+		return err
+	}
+	return c.validateUplinks()
+}
+
+// validateUplinks checks the uplinks entries without opening a file.
+func (c *Config) validateUplinks() error {
+	if n := len(c.Uplinks); n > MaxUplinks {
+		return fmt.Errorf("api: config: uplinks holds %d entries, at most %d", n, MaxUplinks)
+	}
+	if len(c.Uplinks) == 0 {
+		return nil
+	}
+	// A plain-HTTP control plane would be spoken to in the clear through
+	// the uplink Node, bearer token included.
+	if base, err := url.Parse(c.BaseURL); err != nil || base.Scheme != "https" {
+		return errors.New("api: config: uplinks need an https base_url")
+	}
+	for i, u := range c.Uplinks {
+		// The id may be written in either letter case; the client
+		// lowercases it.
+		if !isCanonicalUUID(strings.ToLower(u.NodeID)) {
+			return fmt.Errorf("api: config: uplinks[%d]: node_id %q is not a UUID", i, u.NodeID)
+		}
+		for j, other := range c.Uplinks[:i] {
+			if strings.EqualFold(other.NodeID, u.NodeID) {
+				return fmt.Errorf("api: config: uplinks[%d]: node_id %q is already the node_id of uplinks[%d]", i, u.NodeID, j)
+			}
+		}
+		if n := len(u.Addresses); n < 1 || n > MaxUplinkAddresses {
+			return fmt.Errorf("api: config: uplinks[%d]: addresses holds %d entries, want 1 to %d", i, n, MaxUplinkAddresses)
+		}
+		for j, a := range u.Addresses {
+			if !ValidUplinkAddress(a) {
+				return fmt.Errorf("api: config: uplinks[%d]: addresses[%d]: %q is not an IP literal or a host name", i, j, a)
+			}
+		}
+		if u.Port < 1 || u.Port > 65535 {
+			return fmt.Errorf("api: config: uplinks[%d]: port %d is not 1 to 65535", i, u.Port)
+		}
+		if u.Priority != nil && (*u.Priority < 0 || *u.Priority > 65535) {
+			return fmt.Errorf("api: config: uplinks[%d]: priority %d is not 0 to 65535", i, *u.Priority)
+		}
+		if _, err := ParseUplinkFingerprint(u.Fingerprint); err != nil {
+			return fmt.Errorf("api: config: uplinks[%d]: fingerprint: %w", i, err)
+		}
+		if k := u.AccessKey; k != nil {
+			switch {
+			case k.Name == "":
+				return fmt.Errorf("api: config: uplinks[%d]: access_key: name is required", i)
+			case strings.Contains(k.Name, ":"):
+				return fmt.Errorf("api: config: uplinks[%d]: access_key: name %q holds a ':'", i, k.Name)
+			case k.SecretFile == "":
+				return fmt.Errorf("api: config: uplinks[%d]: access_key: secret_file is required", i)
+			}
+		}
+	}
+	return nil
+}
+
+// errUplinkFingerprint is the error of ParseUplinkFingerprint.
+var errUplinkFingerprint = errors.New("not 44 characters of padded standard base64 of 32 bytes")
+
+// ParseUplinkFingerprint returns the 32 bytes of an uplink listener's
+// fingerprint: 44 characters of padded standard base64, the form the pull
+// carries and curl's --pinnedpubkey sha256// takes. The unpadded and the
+// URL-safe forms are refused.
+func ParseUplinkFingerprint(s string) ([32]byte, error) {
+	var fp [32]byte
+	if len(s) != 44 {
+		return fp, errUplinkFingerprint
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(b) != len(fp) || base64.StdEncoding.EncodeToString(b) != s {
+		return fp, errUplinkFingerprint
+	}
+	copy(fp[:], b)
+	return fp, nil
+}
+
+// ValidUplinkAddress reports whether s is an address an uplinks entry may
+// name: an IP literal without a zone or brackets, or a host name of 1 to
+// 253 bytes of letters, digits, '-' and '.' that starts and ends with a
+// letter or a digit.
+func ValidUplinkAddress(s string) bool {
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip.Zone() == ""
+	}
+	if len(s) < 1 || len(s) > 253 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		switch {
+		case alnum:
+		case (c == '-' || c == '.') && i > 0 && i < len(s)-1:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidUplinkAccessKeySecret reports whether s is a secret the control
+// plane issues for an uplink access key: 32 to 256 bytes, each a printable
+// ASCII character other than space, 0x21 to 0x7E.
+func ValidUplinkAccessKeySecret(s []byte) bool {
+	if len(s) < 32 || len(s) > 256 {
+		return false
+	}
+	for _, c := range s {
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadUplinkAccessKeySecretFile returns the access key secret in the file
+// at path, without trailing line ends. A file whose content is no valid
+// secret is an error that names the path and never the content.
+func ReadUplinkAccessKeySecretFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	secret := []byte(strings.TrimRight(string(data), "\r\n"))
+	clear(data)
+	if !ValidUplinkAccessKeySecret(secret) {
+		return "", fmt.Errorf("%s holds no secret of 32 to 256 bytes of 0x21 to 0x7E", path)
+	}
+	return string(secret), nil
 }

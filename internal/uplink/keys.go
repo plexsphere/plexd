@@ -21,13 +21,6 @@ const accessKeyAADPrefix = "plexsphere/tenancy/uplink-access-key/v1|"
 // fetchBudget bounds the fetches of one Apply.
 const fetchBudget = 20 * time.Second
 
-// The bounds of an access key's secret, the control plane's: 32 to 256
-// bytes, each a printable ASCII character other than space.
-const (
-	minSecretLen = 32
-	maxSecretLen = 256
-)
-
 // errAccessKeyOpen is returned for every way an envelope fails to open or
 // holds a secret out of bounds. It carries no detail: the inputs are key
 // material.
@@ -196,22 +189,9 @@ func openAccessKey(nsk, data []byte, nodeID, keyID string) ([]byte, error) {
 	if err != nil {
 		return nil, errAccessKeyOpen
 	}
-	if !validSecret(secret) {
+	if !api.ValidUplinkAccessKeySecret(secret) {
 		clear(secret)
 		return nil, errAccessKeyOpen
 	}
 	return secret, nil
-}
-
-// validSecret reports whether s is 32 to 256 bytes of 0x21 to 0x7E.
-func validSecret(s []byte) bool {
-	if len(s) < minSecretLen || len(s) > maxSecretLen {
-		return false
-	}
-	for _, c := range s {
-		if c < 0x21 || c > 0x7e {
-			return false
-		}
-	}
-	return true
 }
