@@ -3,6 +3,8 @@ package api
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +12,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -729,5 +733,643 @@ func TestPaths_EventStreamKeepsItsPath(t *testing.T) {
 	}
 	if r.direct.dials.Load() == dials {
 		t.Error("the request after the return did not dial the direct route")
+	}
+}
+
+// uplinkD is a fourth uplink Node, which the discovery tests use.
+const uplinkD = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d4"
+
+// discoverCall is one call of a fakeDiscoverer: its controlPlane argument,
+// when it came, and its context's deadline.
+type discoverCall struct {
+	controlPlane string
+	at           time.Time
+	deadline     time.Time
+	hasDeadline  bool
+}
+
+// fakeDiscoverer is a Discoverer that records each call and returns its
+// routes. With block set a call returns nothing once its context ends; with
+// hold set it returns its routes after hold, or earlier when its context
+// ends. before, when set, runs at the start of each call.
+type fakeDiscoverer struct {
+	routes []UplinkRoute
+	block  bool
+	hold   time.Duration
+	before func()
+
+	mu    sync.Mutex
+	calls []discoverCall
+}
+
+func (d *fakeDiscoverer) Discover(ctx context.Context, controlPlane string) []UplinkRoute {
+	call := discoverCall{controlPlane: controlPlane, at: time.Now()}
+	call.deadline, call.hasDeadline = ctx.Deadline()
+	d.mu.Lock()
+	d.calls = append(d.calls, call)
+	d.mu.Unlock()
+	if d.before != nil {
+		d.before()
+	}
+	switch {
+	case d.block:
+		<-ctx.Done()
+		return nil
+	case d.hold > 0:
+		select {
+		case <-time.After(d.hold):
+		case <-ctx.Done():
+		}
+	}
+	return slices.Clone(d.routes)
+}
+
+// recorded returns the calls so far.
+func (d *fakeDiscoverer) recorded() []discoverCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.calls)
+}
+
+// waitOutInterval returns once the discovery of the last call started at
+// least discoveryInterval ago, so the next failed dial discovers again.
+func (d *fakeDiscoverer) waitOutInterval(t *testing.T) {
+	t.Helper()
+	calls := d.recorded()
+	if len(calls) == 0 {
+		t.Fatal("no discovery ran, want one to wait out")
+	}
+	time.Sleep(time.Until(calls[len(calls)-1].at.Add(discoveryInterval)))
+}
+
+// shortenDiscovery sets discoveryInterval to 200 ms, and discoveryTimeout to
+// timeout unless that is zero, until the test ends.
+func shortenDiscovery(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	oldInterval, oldTimeout := discoveryInterval, discoveryTimeout
+	discoveryInterval = 200 * time.Millisecond
+	if timeout != 0 {
+		discoveryTimeout = timeout
+	}
+	t.Cleanup(func() { discoveryInterval, discoveryTimeout = oldInterval, oldTimeout })
+}
+
+// discovered returns u as a route a discovery found from source.
+func discovered(u UplinkRoute, source string) UplinkRoute {
+	u.Discovered = source
+	return u
+}
+
+// closedRoute returns a route for nodeID at a closed loopback port, whose
+// fingerprint pins a key no listener holds.
+func closedRoute(t *testing.T, nodeID string) UplinkRoute {
+	t.Helper()
+	host, port := splitAddr(t, closedAddr(t))
+	_, pin := standinTLS(t)
+	return UplinkRoute{NodeID: nodeID, Addresses: []string{host}, Port: port, Priority: 100, Fingerprint: pin}
+}
+
+// wantOwnDialError fails unless err holds the direct route's *net.OpError
+// with Op dial and no join of several routes' errors.
+func wantOwnDialError(t *testing.T, err error) {
+	t.Helper()
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		t.Errorf("error = %v, want the direct route's *net.OpError with Op dial", err)
+	}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		t.Errorf("error = %v, want the direct route's own error, not a join", err)
+	}
+}
+
+// joinedErrors returns the errors that err joins, failing the test when it
+// joins none.
+func joinedErrors(t *testing.T, err error) []error {
+	t.Helper()
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) {
+		t.Fatalf("error %v joins no errors", err)
+	}
+	return joined.Unwrap()
+}
+
+// uplinkErrorsOf returns every *UplinkError in err's tree, depth first.
+func uplinkErrorsOf(err error) []*UplinkError {
+	var out []*UplinkError
+	var walk func(error)
+	walk = func(err error) {
+		if uerr, ok := err.(*UplinkError); ok {
+			out = append(out, uerr)
+			return
+		}
+		switch e := err.(type) {
+		case interface{ Unwrap() []error }:
+			for _, inner := range e.Unwrap() {
+				walk(inner)
+			}
+		case interface{ Unwrap() error }:
+			if inner := e.Unwrap(); inner != nil {
+				walk(inner)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+func TestPaths_DiscoveryFindingNothingKeepsTheRouteError(t *testing.T) {
+	shortenDiscovery(t, 0)
+	logs := &logCapture{}
+	addr := closedAddr(t)
+	c := newProxyClient(t, Config{BaseURL: "https://" + addr}, slog.New(logs))
+	d := &fakeDiscoverer{}
+	c.SetDiscoverer(d)
+
+	wantOwnDialError(t, getHealth(c))
+	if n := pathLineCount(logs); n != 0 {
+		t.Errorf("logged %d path lines, want none", n)
+	}
+	calls := d.recorded()
+	if len(calls) != 1 || calls[0].controlPlane != addr {
+		t.Errorf("Discover calls = %+v, want one with %q", calls, addr)
+	}
+}
+
+func TestPaths_DiscoveryRunsOncePerInterval(t *testing.T) {
+	shortenDiscovery(t, 0)
+	c := newProxyClient(t, Config{BaseURL: "https://" + closedAddr(t)}, discardLogger())
+	d := &fakeDiscoverer{}
+	c.SetDiscoverer(d)
+
+	for i := range 2 {
+		wantOwnDialError(t, getHealth(c))
+		if n := len(d.recorded()); n != 1 {
+			t.Fatalf("Discover called %d times after request %d, want once", n, i+1)
+		}
+	}
+	d.waitOutInterval(t)
+	wantOwnDialError(t, getHealth(c))
+	if n := len(d.recorded()); n != 2 {
+		t.Errorf("Discover called %d times after the interval, want twice", n)
+	}
+}
+
+func TestPaths_DiscoveredRouteCarriesTheRequest(t *testing.T) {
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	d := &fakeDiscoverer{routes: []UplinkRoute{discovered(a.route(t, uplinkA), "dns")}}
+	r.c.SetDiscoverer(d)
+
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Errorf("Path() = %+v, want %+v", got, want)
+	}
+	if calls := d.recorded(); len(calls) != 1 || calls[0].controlPlane != r.cpAddr {
+		t.Errorf("Discover calls = %+v, want one with %q", calls, r.cpAddr)
+	}
+	if got := a.proxy.Stats().Tunnels; got != 1 {
+		t.Errorf("stand-in tunnels = %d, want 1", got)
+	}
+	failed := wantLine(t, r.logs, "control plane path failed")
+	if failed.level != slog.LevelWarn {
+		t.Errorf("path failed at %v, want WARN", failed.level)
+	}
+	wantAttrs(t, failed, map[string]string{"component": "api", "path": "direct"})
+	if v, ok := failed.attrs["discovered"]; ok {
+		t.Errorf("the direct route's failure carries discovered=%q, want none", v)
+	}
+	changed := wantLine(t, r.logs, "control plane path changed")
+	if changed.level != slog.LevelInfo {
+		t.Errorf("path changed at %v, want INFO", changed.level)
+	}
+	wantAttrs(t, changed, map[string]string{
+		"component": "api", "from": "direct", "to": "uplink", "to_uplink_node_id": uplinkA,
+		"to_discovered": "dns", "address": a.front.addr(), "reason": "failover",
+	})
+}
+
+func TestPaths_DiscoveryIsBounded(t *testing.T) {
+	shortenDiscovery(t, 300*time.Millisecond)
+	c := newProxyClient(t, Config{BaseURL: "https://" + closedAddr(t)}, discardLogger())
+	d := &fakeDiscoverer{block: true}
+	c.SetDiscoverer(d)
+
+	start := time.Now()
+	err := getHealth(c)
+	if elapsed := time.Since(start); elapsed > discoveryTimeout+time.Second {
+		t.Errorf("the request failed after %v, want within %v", elapsed, discoveryTimeout+time.Second)
+	}
+	wantOwnDialError(t, err)
+	calls := d.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("Discover called %d times, want once", len(calls))
+	}
+	if !calls[0].hasDeadline {
+		t.Fatal("Discover's context has no deadline")
+	}
+	if away := calls[0].deadline.Sub(calls[0].at); away > discoveryTimeout {
+		t.Errorf("Discover's deadline was %v away, want at most %v", away, discoveryTimeout)
+	}
+}
+
+func TestPaths_DiscoveryNeverRuns(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  func(addr string) Config
+		set  func(c *ControlPlane, d Discoverer)
+	}{
+		{
+			name: "without a discoverer",
+			cfg:  func(addr string) Config { return Config{BaseURL: "https://" + addr} },
+			set:  func(*ControlPlane, Discoverer) {},
+		},
+		{
+			name: "after SetDiscoverer(nil)",
+			cfg:  func(addr string) Config { return Config{BaseURL: "https://" + addr} },
+			set: func(c *ControlPlane, d Discoverer) {
+				c.SetDiscoverer(d)
+				c.SetDiscoverer(nil)
+			},
+		},
+		{
+			name: "with tls_insecure_skip_verify",
+			cfg:  func(addr string) Config { return Config{BaseURL: "https://" + addr, TLSInsecureSkipVerify: true} },
+			set:  func(c *ControlPlane, d Discoverer) { c.SetDiscoverer(d) },
+		},
+		{
+			name: "with an http base URL",
+			cfg:  func(addr string) Config { return Config{BaseURL: "http://" + addr} },
+			set:  func(c *ControlPlane, d Discoverer) { c.SetDiscoverer(d) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shortenDiscovery(t, 0)
+			logs := &logCapture{}
+			c := newProxyClient(t, tt.cfg(closedAddr(t)), slog.New(logs))
+			d := &fakeDiscoverer{}
+			tt.set(c, d)
+
+			for range 2 {
+				wantOwnDialError(t, getHealth(c))
+			}
+			if n := len(d.recorded()); n != 0 {
+				t.Errorf("Discover called %d times, want never", n)
+			}
+			if n := pathLineCount(logs); n != 0 {
+				t.Errorf("logged %d path lines, want none", n)
+			}
+		})
+	}
+
+	t.Run("while a local route works", func(t *testing.T) {
+		shortenDiscovery(t, 0)
+		r := newUplinkRig(t, Config{})
+		s := r.startStandin(t, proxytest.Options{})
+		host, port := splitAddr(t, s.front.addr())
+		c := newProxyClient(t, Config{
+			BaseURL:   r.cp.URL,
+			TLSCAFile: r.ca.File(),
+			Uplinks: []UplinkConfig{{
+				NodeID: uplinkA, Addresses: []string{host}, Port: port,
+				Fingerprint: base64.StdEncoding.EncodeToString(s.pin[:]),
+			}},
+		}, discardLogger())
+		gateDirect(t, c).down.Store(true)
+		d := &fakeDiscoverer{}
+		c.SetDiscoverer(d)
+
+		for i := range 3 {
+			c.httpClient.CloseIdleConnections()
+			if err := getHealth(c); err != nil {
+				t.Fatalf("GetJSON %d through the local route: %v", i+1, err)
+			}
+		}
+		if got, want := c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+			t.Errorf("Path() = %+v, want %+v", got, want)
+		}
+		if n := len(d.recorded()); n != 0 {
+			t.Errorf("Discover called %d times while the local route works, want never", n)
+		}
+	})
+}
+
+// The local route C and the pull route A fail before the discovery runs,
+// and both discovered routes fail after it.
+func TestPaths_DiscoveryAfterEveryKnownRouteFailed(t *testing.T) {
+	shortenDiscovery(t, 0)
+	local := closedRoute(t, uplinkC)
+	r := newUplinkRig(t, Config{Uplinks: []UplinkConfig{{
+		NodeID: local.NodeID, Addresses: local.Addresses, Port: local.Port,
+		Fingerprint: base64.StdEncoding.EncodeToString(local.Fingerprint[:]),
+	}}})
+	a := r.startStandin(t, proxytest.Options{})
+	pull := a.route(t, uplinkA)
+	_, pull.Fingerprint = standinTLS(t)
+	r.c.SetUplinks([]UplinkRoute{pull})
+	b := r.startStandin(t, proxytest.Options{})
+	viaDNS := b.route(t, uplinkB)
+	_, viaDNS.Fingerprint = standinTLS(t)
+
+	failedBefore := -1
+	d := &fakeDiscoverer{
+		routes: []UplinkRoute{discovered(viaDNS, "dns"), discovered(closedRoute(t, uplinkD), "mdns")},
+		before: func() { failedBefore = len(r.logs.find("control plane path failed")) },
+	}
+	r.direct.down.Store(true)
+	r.c.SetDiscoverer(d)
+
+	err := getHealth(r.c)
+	if n := len(d.recorded()); n != 1 {
+		t.Fatalf("Discover called %d times, want once", n)
+	}
+	if failedBefore != 3 {
+		t.Errorf("%d path failures were logged when Discover ran, want 3: direct, A and C", failedBefore)
+	}
+	if got := b.front.accepted.Load(); got == 0 {
+		t.Error("the discovered route through B was not tried")
+	}
+
+	errs := joinedErrors(t, err)
+	if len(errs) != 5 {
+		t.Fatalf("GetJSON joins %d errors, want 5: %v", len(errs), err)
+	}
+	var opErr *net.OpError
+	if !errors.As(errs[0], &opErr) || opErr.Op != "dial" || len(uplinkErrorsOf(errs[0])) != 0 {
+		t.Errorf("error 1 = %v, want the direct route's", errs[0])
+	}
+	for i, id := range []string{uplinkA, uplinkC, uplinkB, uplinkD} {
+		if got := uplinkErrorOf(t, errs[i+1]).NodeID; got != id {
+			t.Errorf("error %d names uplink Node %s, want %s", i+2, got, id)
+		}
+	}
+
+	unreachable := wantLine(t, r.logs, "control plane unreachable on every path")
+	wantAttrs(t, unreachable, map[string]string{"component": "api", "paths": "5"})
+	for id, source := range map[string]string{uplinkB: "dns", uplinkD: "mdns"} {
+		var lines []capturedLog
+		for _, e := range r.logs.find("control plane path failed") {
+			if e.attrs["uplink_node_id"] == id {
+				lines = append(lines, e)
+			}
+		}
+		if len(lines) != 1 {
+			t.Errorf("logged the failure of %s %d times, want once", id, len(lines))
+			continue
+		}
+		wantAttrs(t, lines[0], map[string]string{"path": "uplink", "discovered": source})
+	}
+}
+
+func TestPaths_DiscoveredRoutesRankLast(t *testing.T) {
+	shortenDiscovery(t, 0)
+	const local = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a000"
+	priority := 65535
+	localRoute := closedRoute(t, local)
+	r := newUplinkRig(t, Config{Uplinks: []UplinkConfig{{
+		NodeID: local, Addresses: localRoute.Addresses, Port: localRoute.Port, Priority: &priority,
+		Fingerprint: base64.StdEncoding.EncodeToString(localRoute.Fingerprint[:]),
+	}}})
+	pullA, pullB := closedRoute(t, uplinkA), closedRoute(t, uplinkB)
+	pullA.Priority, pullB.Priority = 65535, 0
+	r.c.SetUplinks([]UplinkRoute{pullA, pullB})
+	first := closedRoute(t, uplinkC)
+	first.Priority = 0
+	d := &fakeDiscoverer{routes: []UplinkRoute{discovered(first, "dns")}}
+	r.direct.down.Store(true)
+	r.c.SetDiscoverer(d)
+
+	if err := getHealth(r.c); err == nil {
+		t.Fatal("GetJSON = nil, want every route to fail")
+	}
+	uplink := func(id string) ControlPlanePath {
+		return ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: id}
+	}
+	want := []ControlPlanePath{{Kind: ControlPlanePathDirect}, uplink(uplinkB), uplink(uplinkA), uplink(local), uplink(uplinkC)}
+	if got := r.c.rankedPaths(); !slices.Equal(got, want) {
+		t.Errorf("ranking = %v, want %v", got, want)
+	}
+}
+
+// The local route to A fails, and the discovery finds A's listener under
+// another node id.
+func TestPaths_DiscoveredRouteTakesTheKeyOfItsFingerprint(t *testing.T) {
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	s := r.startStandin(t, proxytest.Options{Username: uplinkKeyName, Password: uplinkKeySecret})
+	_, closedPort := splitAddr(t, closedAddr(t))
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte(uplinkKeySecret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &logCapture{}
+	c := newProxyClient(t, Config{
+		BaseURL:   r.cp.URL,
+		TLSCAFile: r.ca.File(),
+		Uplinks: []UplinkConfig{{
+			NodeID: uplinkA, Addresses: []string{"127.0.0.1"}, Port: closedPort,
+			Fingerprint: base64.StdEncoding.EncodeToString(s.pin[:]),
+			AccessKey:   &UplinkAccessKeyConfig{Name: uplinkKeyName, SecretFile: secret},
+		}},
+	}, slog.New(logs))
+	gateDirect(t, c).down.Store(true)
+	c.SetDiscoverer(&fakeDiscoverer{routes: []UplinkRoute{discovered(s.route(t, uplinkB), "dns")}})
+
+	before := s.proxy.Stats()
+	err := getHealth(c)
+	if err != nil {
+		t.Fatalf("GetJSON through the discovered route: %v", err)
+	}
+	after := s.proxy.Stats()
+	if after.Tunnels-before.Tunnels != 1 || after.RefusedAuth != before.RefusedAuth {
+		t.Errorf("stand-in stats %+v after %+v, want one more tunnel and no 407", after, before)
+	}
+	if got, want := c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Errorf("Path() = %+v, want %+v", got, want)
+	}
+	changed := wantLine(t, logs, "control plane path changed")
+	wantAttrs(t, changed, map[string]string{"to_uplink_node_id": uplinkA, "to_discovered": "dns", "reason": "failover"})
+	wantNoSecrets(t, logs, err)
+}
+
+// A pull route with a key fails, and the discovered listener's key is one
+// no route pins. The record itself carries a key, which the client drops.
+func TestPaths_DiscoveredRouteWithAnUnknownFingerprintGetsNoKey(t *testing.T) {
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	cfg, pin := standinTLS(t)
+	type connect struct {
+		method        string
+		authorization bool
+	}
+	seen := make(chan connect, 4)
+	listener := fakeControlPlaneListener(t, func(conn net.Conn) {
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		tlsConn := tls.Server(conn, cfg)
+		req, err := http.ReadRequest(bufio.NewReader(tlsConn))
+		if err != nil {
+			return
+		}
+		_, authorization := req.Header["Proxy-Authorization"]
+		seen <- connect{req.Method, authorization}
+		_, _ = io.WriteString(tlsConn, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
+			"Proxy-Authenticate: Basic realm=\"uplink\"\r\nContent-Length: 0\r\n\r\n")
+	})
+	host, port := splitAddr(t, strings.TrimPrefix(listener, "http://"))
+	r.c.SetUplinks([]UplinkRoute{withKey(closedRoute(t, uplinkA))})
+	r.c.SetDiscoverer(&fakeDiscoverer{routes: []UplinkRoute{withKey(UplinkRoute{
+		NodeID: uplinkB, Addresses: []string{host}, Port: port, Priority: 100, Fingerprint: pin, Discovered: "dns",
+	})}})
+	r.direct.down.Store(true)
+
+	err := getHealth(r.c)
+	var refusal *UplinkError
+	for _, uerr := range uplinkErrorsOf(err) {
+		if uerr.NodeID == uplinkB {
+			refusal = uerr
+		}
+	}
+	if refusal == nil || refusal.StatusCode != 407 {
+		t.Errorf("GetJSON = %v, want B's *UplinkError with StatusCode 407", err)
+	}
+	select {
+	case got := <-seen:
+		if got.method != http.MethodConnect || got.authorization {
+			t.Errorf("the listener read %+v, want a CONNECT without Proxy-Authorization", got)
+		}
+	default:
+		t.Fatal("the listener read no request")
+	}
+	if n := len(seen); n != 0 {
+		t.Errorf("the listener read %d more requests, want none", n)
+	}
+	wantNoSecrets(t, r.logs, err)
+}
+
+func TestPaths_DiscoveryContradictingAPullRouteIsNotDialed(t *testing.T) {
+	const contradicts = "discovered uplink Node contradicts a known one"
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	s := r.startStandin(t, proxytest.Options{})
+	pull := closedRoute(t, uplinkA)
+	r.c.SetUplinks([]UplinkRoute{pull})
+	d := &fakeDiscoverer{routes: []UplinkRoute{discovered(s.route(t, uplinkA), "mdns")}}
+	r.direct.down.Store(true)
+	r.c.SetDiscoverer(d)
+
+	if err := getHealth(r.c); err == nil {
+		t.Fatal("GetJSON = nil, want every route to fail")
+	}
+	line := wantLine(t, r.logs, contradicts)
+	if line.level != slog.LevelWarn {
+		t.Errorf("%q at %v, want WARN", contradicts, line.level)
+	}
+	wantAttrs(t, line, map[string]string{"uplink_node_id": uplinkA, "discovered": "mdns"})
+	want := []ControlPlanePath{{Kind: ControlPlanePathDirect}, {Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}}
+	if got := r.c.rankedPaths(); !slices.Equal(got, want) {
+		t.Errorf("ranking = %v, want %v", got, want)
+	}
+
+	// Ranking again and failing again within the interval log nothing
+	// more; the next discovery run logs again.
+	r.c.SetUplinks([]UplinkRoute{pull})
+	if err := getHealth(r.c); err == nil {
+		t.Fatal("second GetJSON = nil, want every route to fail")
+	}
+	if n := len(r.logs.find(contradicts)); n != 1 {
+		t.Errorf("logged %q %d times within one discovery run, want once", contradicts, n)
+	}
+	d.waitOutInterval(t)
+	if err := getHealth(r.c); err == nil {
+		t.Fatal("third GetJSON = nil, want every route to fail")
+	}
+	if calls, n := len(d.recorded()), len(r.logs.find(contradicts)); calls != 2 || n != 2 {
+		t.Errorf("logged %q %d times over %d discovery runs, want once per run of 2", contradicts, n, calls)
+	}
+	if got := s.front.accepted.Load(); got != 0 {
+		t.Errorf("the contradicting listener was dialed %d times, want never", got)
+	}
+}
+
+func TestPaths_DiscoveryNeverRanksTheNodeItself(t *testing.T) {
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	s := r.startStandin(t, proxytest.Options{})
+	r.c.SetNodeID(strings.ToUpper(uplinkA))
+	d := &fakeDiscoverer{routes: []UplinkRoute{discovered(s.route(t, uplinkA), "dns")}}
+	r.direct.down.Store(true)
+	r.c.SetDiscoverer(d)
+
+	wantOwnDialError(t, getHealth(r.c))
+	if n := len(d.recorded()); n != 1 {
+		t.Errorf("Discover called %d times, want once", n)
+	}
+	if got := s.front.accepted.Load(); got != 0 {
+		t.Errorf("the node's own listener was dialed %d times, want never", got)
+	}
+	if got, want := r.c.rankedPaths(), []ControlPlanePath{{Kind: ControlPlanePathDirect}}; !slices.Equal(got, want) {
+		t.Errorf("ranking = %v, want %v", got, want)
+	}
+	if n := pathLineCount(r.logs); n != 0 {
+		t.Errorf("logged %d path lines, want none", n)
+	}
+}
+
+// The probe's timing is the test's subject, so the client verifies with Go's
+// own verifier on every platform (see trustOnly).
+func TestPaths_ReturnsToTheDirectRouteFromADiscoveredOne(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	trustOnly(t, r.c, r.ca)
+	a := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	d := &fakeDiscoverer{routes: []UplinkRoute{discovered(a.route(t, uplinkA), "dns")}}
+	r.c.SetDiscoverer(d)
+	runProbe(t, r.c, interval)
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Fatalf("Path() = %+v, want %+v", got, want)
+	}
+
+	r.direct.down.Store(false)
+	waitFor(t, 5*time.Second, "the return to the direct route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathDirect}))
+	preferred := waitForChanges(t, r.logs, "reason", "preferred")
+	wantAttrs(t, preferred, map[string]string{
+		"component": "api", "from": "uplink", "from_uplink_node_id": uplinkA, "from_discovered": "dns", "to": "direct",
+	})
+	if n := len(d.recorded()); n != 1 {
+		t.Errorf("Discover called %d times, want once: the probe never discovers", n)
+	}
+}
+
+func TestPaths_OneDiscoveryForConcurrentRequests(t *testing.T) {
+	shortenDiscovery(t, 0)
+	c := newProxyClient(t, Config{BaseURL: "https://" + closedAddr(t)}, discardLogger())
+	d := &fakeDiscoverer{hold: 100 * time.Millisecond}
+	c.SetDiscoverer(d)
+
+	start := make(chan struct{})
+	errs := make(chan error, 10)
+	for range 10 {
+		go func() {
+			<-start
+			errs <- getHealth(c)
+		}()
+	}
+	close(start)
+	for range 10 {
+		wantOwnDialError(t, <-errs)
+	}
+	if n := len(d.recorded()); n != 1 {
+		t.Errorf("Discover called %d times for ten concurrent requests, want once", n)
 	}
 }
