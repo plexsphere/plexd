@@ -70,8 +70,48 @@ jobs:
       - name: Run unit tests
         run: go test -race -count=1 ./...
 
+      # The mDNS test TestMDNS_RealHost runs a Responder and BrowseMDNS on the
+      # runner's own links while the host's mDNS service holds UDP 5353,
+      # mDNSResponder on macOS and the DNS Client on Windows. The browse must
+      # find the Responder's service within its 2 s read. The test is the only
+      # proof that the reuse options plexd sets share the port with those
+      # services, and on Windows, whose reads report no arrival interface,
+      # that the answer reaches the querier. Binding 5353 needs neither root
+      # nor Administrator, but macOS 15 and later put multicast under local
+      # network privacy (Apple's TN3179). It allows a launchd daemon, a
+      # program running as root and a command-line tool started from
+      # Terminal or over SSH, and the runner's go test is none of them: run
+      # as the runner's user, its sendmsg to the mDNS group failed with "no
+      # route to host" on en0 in both families. plexd runs as a root launchd
+      # daemon, so on macOS the step runs go test as root through sudo, with
+      # the go path and the two cache variables resolved before sudo resets
+      # PATH and the environment, as in the privileged macOS step below.
+      # Answering and asking on the host's links is the reason for the gate
+      # PLEXD_TEST_REAL_MDNS: without it the test skips, also in the step
+      # above. One step serves both runners in bash, Git Bash on Windows,
+      # with pipefail, so a failed go test fails it through tee. It also
+      # fails unless the PASS line is in the output: a skip would pass
+      # otherwise. It runs before the privileged steps below, so it meets the
+      # runner's own settings, which the Windows steps change by turning the
+      # firewall profiles off.
+      - name: Run real mDNS tests
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        env:
+          PLEXD_TEST_REAL_MDNS: '1'
+        run: |
+          set -o pipefail
+          gotest=(go test)
+          if [ "$RUNNER_OS" = macOS ]; then
+            gotest=(sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" \
+              PLEXD_TEST_REAL_MDNS=1 "$(command -v go)" test)
+          fi
+          "${gotest[@]}" -count=1 -v -run '^TestMDNS_RealHost$' ./internal/dnssd/ \
+            | tee "$RUNNER_TEMP/real-mdns.txt"
+          grep -q -- '--- PASS: TestMDNS_RealHost ' "$RUNNER_TEMP/real-mdns.txt"
+
       # Creating network namespaces and loading nftables rules need root, so
-      # thirteen of the fourteen Linux tests against the real kernel skip in the
+      # fourteen of the fifteen Linux tests against the real kernel skip in the
       # unprivileged run above. They build their namespaces, links and TUN
       # devices themselves and leave the runner's own links and ruleset alone.
       # The traffic test TestNftablesController_RealTraffic runs the same
@@ -156,9 +196,17 @@ jobs:
       # create a legacy filter table. The legacy case fails rather than
       # skips without the binary, so the step installs the iptables package
       # first when iptables-legacy is missing.
+      # The mDNS test TestMDNS_RealNetns in ./internal/dnssd/ shares the gate.
+      # It joins two namespaces with a veth pair and holds UDP 5353 of each
+      # family in the responder's namespace with a foreign socket that sets
+      # SO_REUSEADDR alone before the Responder binds. It proves that the
+      # Responder shares the port, that BrowseMDNS in the other namespace
+      # finds the service with both its addresses, again with udp4 refused,
+      # and that a query from a port the system picks gets a unicast reply
+      # with its ID and TTL 10.
       # The absolute go path is resolved before sudo resets PATH, and the two
       # cache variables let root reuse what the step above downloaded and
-      # built. The step fails unless all fourteen tests passed: a skip would
+      # built. The step fails unless all fifteen tests passed: a skip would
       # pass as well otherwise, so it greps the -v output for each PASS line.
       # The space after each name keeps one test's line from matching
       # another's.
@@ -174,7 +222,7 @@ jobs:
           grep -q -- '--- PASS: TestNftablesController_RealTraffic ' "$RUNNER_TEMP/real-nftables.txt"
           grep -q -- '--- PASS: TestNftablesController_RealConnLog ' "$RUNNER_TEMP/real-nftables.txt"
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_LINKS=1 \
-            "$(command -v go)" test -race -count=1 -v -run '^(TestNetlinkVPNController_RealLinks|TestNetlinkRouteController_RealRoutes|TestRTTProbe_RealAnswersOnlyTheMeshInterface|TestSession_RealAcceptsOnlyMeshAndLocal|TestServer_RealAnswersNoOtherNetwork|TestNetlinkController_RealReplaceAddress|TestNetlinkController_RealClampMSS|TestRelay_SocketBuffers|TestRelayKernel_Real|TestAreaForwarding_Real|TestGuard_Real)$' ./internal/bridge/ ./internal/wireguard/ ./internal/tunnel/ ./internal/meshdns/ ./internal/hostfw/ \
+            "$(command -v go)" test -race -count=1 -v -run '^(TestNetlinkVPNController_RealLinks|TestNetlinkRouteController_RealRoutes|TestRTTProbe_RealAnswersOnlyTheMeshInterface|TestSession_RealAcceptsOnlyMeshAndLocal|TestServer_RealAnswersNoOtherNetwork|TestNetlinkController_RealReplaceAddress|TestNetlinkController_RealClampMSS|TestRelay_SocketBuffers|TestRelayKernel_Real|TestAreaForwarding_Real|TestGuard_Real|TestMDNS_RealNetns)$' ./internal/bridge/ ./internal/wireguard/ ./internal/tunnel/ ./internal/meshdns/ ./internal/hostfw/ ./internal/dnssd/ \
             | tee "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestNetlinkVPNController_RealLinks ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestNetlinkRouteController_RealRoutes ' "$RUNNER_TEMP/real-links.txt"
@@ -187,6 +235,7 @@ jobs:
           grep -q -- '--- PASS: TestRelayKernel_Real ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestAreaForwarding_Real ' "$RUNNER_TEMP/real-links.txt"
           grep -q -- '--- PASS: TestGuard_Real ' "$RUNNER_TEMP/real-links.txt"
+          grep -q -- '--- PASS: TestMDNS_RealNetns ' "$RUNNER_TEMP/real-links.txt"
 
       # Creating a utun device needs root, and so do altering the routing table
       # and the forwarding sysctl, so the eleven macOS tests against the real
