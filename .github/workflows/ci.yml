@@ -293,14 +293,16 @@ jobs:
       # TestPFController_RealMeshSourceRewrite in the first command also do.
       # Two test processes that restore it at different times would switch it
       # off under each other. The step fails unless both PASS lines are in
-      # that command's output.
+      # that command's output. The first command has -p 1 for the same
+      # reason: its two tests are in different packages, and go test
+      # otherwise runs the test binaries of several packages at once.
       - name: Run privileged macOS tests
         if: runner.os == 'macOS'
         run: |
           set -o pipefail
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" \
             PLEXD_TEST_REAL_PF=1 PLEXD_TEST_REAL_RESOLVER=1 \
-            "$(command -v go)" test -race -count=1 -v \
+            "$(command -v go)" test -race -count=1 -v -p 1 \
             -run '^(TestDarwinController_RealUTUN|TestDarwinController_RealReplaceAddress|TestDarwinRouteController_Real|TestPFController_Real|TestPFController_RealTraffic|TestPFController_RealConnLog|TestPFController_RealMeshSourceRewrite|TestWGControllers_RealUTUN|TestPeerRoutes_RealUTUN|TestSessionHelper_PTYBelongsToLoginUser|TestSessionHelper_RefusedPTYKeepsItsOwner|TestScutilRegistrar_Real)$' \
             ./internal/wireguard/ ./internal/bridge/ ./internal/policy/ ./internal/tunnel/ ./internal/meshdns/ \
             | tee "$RUNNER_TEMP/real-darwin.txt"
