@@ -59,6 +59,33 @@ Until registration completes the node API is not up, so `plexd status` reports t
 
 A log line `registration rate limited by the bootstrap token policy, waiting` does not mean the enrolment is broken. The bootstrap token is valid, and the BootstrapToken policy it was issued under limits how often it is redeemed, for example once per hour for a fleet that shares one token. plexd waits until the `retry_at` time the line names and then registers again on its own, as often as the policy asks; no action is needed. Meanwhile `/readyz` on the health listener answers `not ready: registration rate limited` (`curl -s http://127.0.0.1:9101/readyz` with the default `health.listen`). When the Project administrator loosens the policy, restart plexd to ask again at once instead of waiting.
 
+## A node does not find an uplink Node
+
+```bash
+plexd logs | grep -E 'uplink discovery|control plane path'  # What discovery found and which paths failed
+dig PTR _plexd-uplink._tcp.<domain>                          # The site's DNS, for each search domain of the host
+avahi-browse -rt _plexd-uplink._tcp                          # The uplink Nodes that answer mDNS on the link (Linux)
+```
+
+A node looks for uplink Nodes with DNS-SD in the site's DNS and with mDNS on its links only when every path it knows has failed: the direct connection or the proxy, every `api.uplinks` entry and every uplink Node the state pull lists. It looks at most once a minute. Discovery is off with an `http` `api.base_url`, with `api.tls_insecure_skip_verify: true` and with `api.discovery.enabled: false`; an explicit `api.discovery.enabled: true` beside an `http` base URL or `tls_insecure_skip_verify` stops plexd with `api: config: discovery needs an https base_url` or `api: config: tls_insecure_skip_verify cannot be used with discovery`. See [Discovering Uplink Nodes](../reference/networking/uplink-node.md#discovering-uplink-nodes).
+
+Each discovery ends in one of two lines at Info, with `component=discovery`:
+
+- `uplink discovery found uplink Nodes` names how many it found in the site's DNS (`dns`) and on the links (`mdns`), and their node ids (`uplink_node_ids`). plexd then tries them after every other path. A Warn `control plane path failed` with `discovered=dns` or `discovered=mdns` names why one did not work, with the errors of [Agent fails to register](#agent-fails-to-register). A discovered uplink Node whose fingerprint is that of no `api.uplinks` entry and of no uplink Node the pull lists gets no access key, so a listener that asks for one answers `407`: add an `api.uplinks` entry with that fingerprint and its `access_key`. Warn `discovered uplink Node contradicts a known one` means a record names the node id of a known uplink Node with another fingerprint; plexd does not dial it. Correct the record's `fp`, or the entry's `fingerprint` when the uplink Node has a new key.
+- `uplink discovery found no uplink Node` counts the search domains it browsed (`domains`) and the interfaces it asked on (`interfaces`). `domains=0` means the host has no search domain, or only `local`: plexd browses the last `search` or `domain` line of `/etc/resolv.conf`, and on Windows the adapters' search list. `interfaces=0` means no interface is up, multicast-capable and neither loopback nor point-to-point, or plexd could send its query out of none of them.
+
+Both lines are logged at the first discovery and then only when the result changes. With `PLEXD_LOG_LEVEL=debug`, plexd also logs why it left something out:
+
+- `uplink discovery: record skipped` names the `instance` and the `reason`, such as `fp missing or malformed` for a fingerprint that is not 44 characters of padded standard base64, or `no usable address` for an mDNS answer without an address plexd keeps.
+- `uplink discovery: DNS query failed` names the `server`s asked, the `name` and `type` of the query and the `error`.
+- `uplink discovery: resolver configuration not read` means plexd browsed no DNS domain.
+- `uplink discovery: mDNS port 5353 taken, asking from another port` is harmless: the uplink Nodes then reply to that port.
+- `uplink discovery: mDNS not used` names an `interface` and `family` plexd could not ask on.
+
+`dig PTR _plexd-uplink._tcp.<domain>` should list one instance per uplink Node, and `dig SRV` and `dig TXT` of each instance its port, its target and its `id=`, `fp=` and `cp=` strings. The SRV target has to resolve on the node, because plexd dials it through the host's resolver.
+
+`avahi-browse -rt _plexd-uplink._tcp` lists the uplink Nodes that answer on the link, each named by its node id. An uplink Node answers only while it serves the role, when `uplink.announce` is not `false`; its log shows `uplink: answering mDNS queries`, and Warn `uplink: mDNS responder cannot listen` when it cannot open UDP port 5353. mDNS needs UDP 5353 inbound and outbound on the link, on the node that asks and on the uplink Node that answers. plexd's host firewall guard does not open it, so a host firewall that drops it hides the uplink Nodes: allow UDP 5353 from the link and to `224.0.0.251` and `ff02::fb`. mDNS does not cross a router, so an uplink Node on another subnet has to be published in the site's DNS.
+
 ## Control plane key not pinned
 
 ```text
