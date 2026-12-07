@@ -9,7 +9,9 @@
 // serves it only with the operator's consent, uplink.enabled, and within
 // the bounds of its uplink section. The same block lists the uplink Nodes
 // a node may reach the control plane through, which Routes hands to the
-// client.
+// client. While a role is served, the node answers mDNS queries for its
+// listener on its links, unless uplink.announce is false, so that nodes of
+// its site can discover it.
 package uplink
 
 import (
@@ -28,8 +30,8 @@ const (
 
 // Config is the uplink section of the agent configuration: the operator's
 // consent to serve a role the pull assigns, and the local bounds of that
-// role. AllowedSources and AccessKeys apply only while a role is served;
-// with Enabled false they change nothing. Config is passed as a
+// role. AllowedSources, AccessKeys and Announce apply only while a role is
+// served; with Enabled false they change nothing. Config is passed as a
 // constructor argument: this package reads the secret files in NewServer.
 type Config struct {
 	// Enabled is the consent to serve a role the pull assigns.
@@ -43,6 +45,17 @@ type Config struct {
 
 	// AccessKeys are keys the listener accepts beside the pull's.
 	AccessKeys []AccessKeyConfig `yaml:"access_keys"`
+
+	// Announce answers mDNS queries for the listener on the node's links
+	// while a role is served. Nil means true. It counts only with Enabled.
+	// Default: true
+	Announce *bool `yaml:"announce"`
+}
+
+// AnnounceEnabled reports whether a served role is announced over mDNS:
+// true unless announce is false.
+func (c *Config) AnnounceEnabled() bool {
+	return c.Announce == nil || *c.Announce
 }
 
 // AccessKeyConfig is a local access key: its name and the file that holds

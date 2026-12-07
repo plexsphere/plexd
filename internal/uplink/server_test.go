@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/dnssd"
 	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
@@ -1203,5 +1204,292 @@ func TestServer_ApplyWithAnUnusableKey(t *testing.T) {
 	if c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second); err == nil {
 		c.Close()
 		t.Error("a listener runs without a key")
+	}
+}
+
+// announcedNodeID is the node id of the announcing test servers.
+const announcedNodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+
+// recordingAnnouncer records each service a server announces, nil
+// included, and checks in each call that the server does not hold its
+// lock.
+type recordingAnnouncer struct {
+	t   *testing.T
+	srv *Server
+
+	mu    sync.Mutex
+	calls []*dnssd.Service
+}
+
+func (a *recordingAnnouncer) Announce(svc *dnssd.Service) {
+	free := make(chan struct{})
+	go func() {
+		a.srv.addresses()
+		close(free)
+	}()
+	select {
+	case <-free:
+	case <-time.After(5 * time.Second):
+		a.t.Error("Announce was called while the server held its lock")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, svc)
+}
+
+// take returns the calls since the last take.
+func (a *recordingAnnouncer) take() []*dnssd.Service {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	calls := a.calls
+	a.calls = nil
+	return calls
+}
+
+// expect checks that the calls since the last take are want, in order.
+func (a *recordingAnnouncer) expect(t *testing.T, step string, want ...*dnssd.Service) {
+	t.Helper()
+	if got := a.take(); !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: announced %s, want %s", step, describeServices(got), describeServices(want))
+	}
+}
+
+// describeServices prints announced services with their fields, nil as
+// nil.
+func describeServices(svcs []*dnssd.Service) string {
+	parts := make([]string, len(svcs))
+	for i, svc := range svcs {
+		parts[i] = "nil"
+		if svc != nil {
+			parts[i] = fmt.Sprintf("%+v", *svc)
+		}
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// newAnnouncingServer builds a test server of node announcedNodeID for the
+// base URL https://cp.example, which announces through the returned
+// recorder. ifaces, when not nil, is the interface list of every scan.
+func newAnnouncingServer(t *testing.T, ifaces func() []netInterface) (*testServer, *recordingAnnouncer) {
+	t.Helper()
+	rec := &recordingAnnouncer{t: t}
+	ts := newTestServer(t, ServerConfig{
+		BaseURL:       "https://cp.example",
+		NodeID:        announcedNodeID,
+		Announcer:     rec,
+		MeshInterface: "plexd0",
+	}, func(s *Server) {
+		if ifaces != nil {
+			s.interfaces = func() ([]netInterface, error) { return ifaces(), nil }
+		}
+		rec.srv = s
+	})
+	return ts, rec
+}
+
+// service is what ts announces for a listener on port with addresses.
+func (ts *testServer) service(port int, addresses []netip.Addr) *dnssd.Service {
+	return &dnssd.Service{
+		NodeID:       announcedNodeID,
+		Port:         port,
+		Fingerprint:  ts.keyFingerprint(),
+		ControlPlane: "cp.example:443",
+		Addresses:    addresses,
+	}
+}
+
+func TestServer_AnnouncesTheListener(t *testing.T) {
+	ts, rec := newAnnouncingServer(t, func() []netInterface {
+		return []netInterface{
+			{name: "eth0", flags: net.FlagUp, addrs: addrs("2001:db8::10", "192.0.2.10")},
+			{name: "plexd0", flags: net.FlagUp, addrs: addrs("100.64.0.7")},
+		}
+	})
+	rec.expect(t, "NewServer")
+	port := freePort(t)
+	ts.apply(serveOn(port), nil)
+	if got := ts.listenPort(); got != port {
+		t.Fatalf("listener on port %d, want %d", got, port)
+	}
+	// The listener presents the key of the fingerprint the server holds.
+	conn, err := ts.dialTLS("127.0.0.1")
+	if err != nil {
+		t.Fatalf("dial the listener: %v", err)
+	}
+	conn.Close()
+	if st, _ := ts.status.Get(); st.Fingerprint != ts.keyFingerprint() {
+		t.Fatalf("status fingerprint %q, want %q", st.Fingerprint, ts.keyFingerprint())
+	}
+	rec.expect(t, "the first Apply", ts.service(port, addrs("192.0.2.10", "2001:db8::10")))
+
+	ts.apply(serveOn(port), nil)
+	rec.expect(t, "a second Apply with the same role")
+	ts.RefreshAddresses()
+	rec.expect(t, "a refresh of an unchanged set")
+}
+
+func TestServer_AnnouncesAMovedListener(t *testing.T) {
+	ts, rec := newAnnouncingServer(t, nil)
+	oldPort := freePort(t)
+	ts.apply(serveOn(oldPort), nil)
+	rec.expect(t, "the first Apply", ts.service(oldPort, addrs("192.0.2.10")))
+
+	newPort := freePort(t)
+	ts.apply(serveOn(newPort), nil)
+	rec.expect(t, "an Apply on another port", ts.service(newPort, addrs("192.0.2.10")))
+}
+
+func TestServer_AnnouncesChangedAddresses(t *testing.T) {
+	var mu sync.Mutex
+	ifaces := []netInterface{{name: "eth0", flags: net.FlagUp, addrs: addrs("192.0.2.10")}}
+	setInterfaces := func(list []netInterface) {
+		mu.Lock()
+		defer mu.Unlock()
+		ifaces = list
+	}
+	ts, rec := newAnnouncingServer(t, func() []netInterface {
+		mu.Lock()
+		defer mu.Unlock()
+		return ifaces
+	})
+	port := freePort(t)
+	ts.apply(serveOn(port), nil)
+	rec.expect(t, "the first Apply", ts.service(port, addrs("192.0.2.10")))
+
+	setInterfaces([]netInterface{
+		{name: "eth0", flags: net.FlagUp, addrs: addrs("192.0.2.10")},
+		{name: "eth1", flags: net.FlagUp, addrs: addrs("198.51.100.4")},
+	})
+	if got := ts.RefreshAddresses(); !reflect.DeepEqual(got, addrs("192.0.2.10", "198.51.100.4")) {
+		t.Errorf("RefreshAddresses = %v, want 192.0.2.10 and 198.51.100.4", got)
+	}
+	rec.expect(t, "a refresh of a changed set", ts.service(port, addrs("192.0.2.10", "198.51.100.4")))
+
+	// Without a listener a changed set announces nothing.
+	ts.apply(nil, nil)
+	rec.expect(t, "serve: null", nil)
+	setInterfaces([]netInterface{{name: "eth1", flags: net.FlagUp, addrs: addrs("198.51.100.4")}})
+	if got := ts.RefreshAddresses(); !reflect.DeepEqual(got, addrs("198.51.100.4")) {
+		t.Errorf("RefreshAddresses without a listener = %v, want 198.51.100.4", got)
+	}
+	rec.expect(t, "a refresh without a listener")
+}
+
+func TestServer_AnnouncesNilWhenTheListenerStops(t *testing.T) {
+	t.Run("serve: null", func(t *testing.T) {
+		ts, rec := newAnnouncingServer(t, nil)
+		port := freePort(t)
+		ts.apply(serveOn(port), nil)
+		rec.expect(t, "Apply", ts.service(port, addrs("192.0.2.10")))
+		ts.apply(nil, nil)
+		rec.expect(t, "serve: null", nil)
+		ts.apply(nil, nil)
+		rec.expect(t, "a second serve: null")
+		ts.RefreshAddresses()
+		rec.expect(t, "a refresh after serve: null")
+
+		// The next Apply announces again.
+		ts.apply(serveOn(port), nil)
+		rec.expect(t, "an Apply after serve: null", ts.service(port, addrs("192.0.2.10")))
+	})
+	t.Run("Stop", func(t *testing.T) {
+		ts, rec := newAnnouncingServer(t, nil)
+		port := freePort(t)
+		ts.apply(serveOn(port), nil)
+		rec.expect(t, "Apply", ts.service(port, addrs("192.0.2.10")))
+		ts.Stop()
+		rec.expect(t, "Stop", nil)
+		ts.Stop()
+		if err := ts.Apply(serveOn(port), nil); !errors.Is(err, ErrStopped) {
+			t.Errorf("Apply after Stop = %v, want ErrStopped", err)
+		}
+		ts.RefreshAddresses()
+		rec.expect(t, "a second Stop, an Apply and a refresh after Stop")
+	})
+	t.Run("Stop without a listener", func(t *testing.T) {
+		ts, rec := newAnnouncingServer(t, nil)
+		ts.Stop()
+		rec.expect(t, "Stop")
+	})
+}
+
+func TestServer_AnnouncesNoServiceForAPortThatDoesNotBind(t *testing.T) {
+	holder, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer holder.Close()
+	held := holder.Addr().(*net.TCPAddr).Port
+	ts, rec := newAnnouncingServer(t, nil)
+
+	if err := ts.Apply(serveOn(held), nil); err == nil {
+		t.Fatal("Apply on a held port = nil, want the bind error")
+	}
+	rec.expect(t, "an Apply on a held port")
+
+	port := freePort(t)
+	ts.apply(serveOn(port), nil)
+	rec.expect(t, "an Apply on a free port", ts.service(port, addrs("192.0.2.10")))
+	if err := ts.Apply(serveOn(held), nil); err == nil {
+		t.Fatal("Apply that moves the listener to a held port = nil, want the bind error")
+	}
+	rec.expect(t, "a move to a held port", nil)
+	if err := ts.Apply(serveOn(held), nil); err == nil {
+		t.Fatal("a second Apply on a held port = nil, want the bind error")
+	}
+	rec.expect(t, "a second Apply on a held port")
+
+	holder.Close()
+	ts.apply(serveOn(held), nil)
+	rec.expect(t, "an Apply once the port is free", ts.service(held, addrs("192.0.2.10")))
+}
+
+// Announcements made beside each other reach the Announcer in order: no
+// call repeats the one before it, and the last names the server's state.
+func TestServer_AnnouncementsKeepTheirOrder(t *testing.T) {
+	var mu sync.Mutex
+	scans := 0
+	sets := [2][]netInterface{
+		{{name: "eth0", flags: net.FlagUp, addrs: addrs("192.0.2.10")}},
+		{{name: "eth0", flags: net.FlagUp, addrs: addrs("192.0.2.10", "198.51.100.4")}},
+	}
+	ts, rec := newAnnouncingServer(t, func() []netInterface {
+		mu.Lock()
+		defer mu.Unlock()
+		scans++
+		return sets[scans%2]
+	})
+	port := freePort(t)
+	ts.apply(serveOn(port), nil)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				ts.RefreshAddresses()
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 20 {
+			if err := ts.Apply(serveOn(port), nil); err != nil {
+				t.Errorf("Apply: %v", err)
+				return
+			}
+		}
+	})
+	wg.Wait()
+
+	calls := rec.take()
+	if len(calls) == 0 {
+		t.Fatal("nothing was announced")
+	}
+	for i := 1; i < len(calls); i++ {
+		if reflect.DeepEqual(calls[i], calls[i-1]) {
+			t.Errorf("call %d repeats call %d: %s", i, i-1, describeServices(calls[i-1:i+1]))
+		}
+	}
+	if last, want := calls[len(calls)-1], ts.service(port, ts.addresses()); !reflect.DeepEqual(last, want) {
+		t.Errorf("last call %s, want %s", describeServices(calls[len(calls)-1:]), describeServices([]*dnssd.Service{want}))
 	}
 }

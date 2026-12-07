@@ -102,3 +102,31 @@ func TestConfig_Validate(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_AnnounceEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"no announce key", "uplink:\n  enabled: true\n", true},
+		{"announce: false", "uplink:\n  enabled: true\n  announce: false\n", false},
+		{"announce: true", "uplink:\n  enabled: true\n  announce: true\n", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var doc struct {
+				Uplink Config `yaml:"uplink"`
+			}
+			if err := yaml.Unmarshal([]byte(tt.yaml), &doc); err != nil {
+				t.Fatalf("yaml.Unmarshal: %v", err)
+			}
+			if got := doc.Uplink.AnnounceEnabled(); got != tt.want {
+				t.Errorf("AnnounceEnabled() = %v, want %v", got, tt.want)
+			}
+			if err := doc.Uplink.Validate(); err != nil {
+				t.Errorf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
