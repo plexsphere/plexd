@@ -45,6 +45,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/dnssd"
 	"github.com/plexsphere/plexd/internal/proxytest"
 )
 
@@ -342,6 +343,13 @@ type Server struct {
 	standinsUpstream string
 	standinsTarget   string
 	standins         map[string]*uplinkStandin
+
+	// dnsStub is the DNS stub that PUT and DELETE /test/dnssd/{domain}
+	// publish DNS-SD domains on and GET /test/dnssd reads the counts of
+	// (issue #264), nil while the mock runs none. Guarded by dnsStubMu, as
+	// tlsCA is by tlsCAMu.
+	dnsStubMu sync.RWMutex
+	dnsStub   *DNSStub
 
 	mux *http.ServeMux
 }
@@ -872,6 +880,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /test/proxy", s.handleProxyStats)
 	s.mux.HandleFunc("PUT /test/uplink-standins/{name}", s.handlePutUplinkStandin)
 	s.mux.HandleFunc("DELETE /test/uplink-standins/{name}", s.handleDeleteUplinkStandin)
+	s.mux.HandleFunc("PUT /test/dnssd/{domain}", s.handlePutDNSSD)
+	s.mux.HandleFunc("DELETE /test/dnssd/{domain}", s.handleDeleteDNSSD)
+	s.mux.HandleFunc("GET /test/dnssd", s.handleDNSSDQueries)
+	s.mux.HandleFunc("GET /test/mdns-browse", handleMDNSBrowse)
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
@@ -920,6 +932,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/session-token", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-connect", methodNotAllowed)
 	s.mux.HandleFunc("/test/uplink-standins/{name}", methodNotAllowed)
+	s.mux.HandleFunc("/test/dnssd/{domain}", methodNotAllowed)
+	s.mux.HandleFunc("/test/dnssd", methodNotAllowed)
+	s.mux.HandleFunc("/test/mdns-browse", methodNotAllowed)
 	s.mux.HandleFunc("/test/rotate-signing-key", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-pull-signature", methodNotAllowed)
 	s.mux.HandleFunc("/test/readdress", methodNotAllowed)
@@ -6909,12 +6924,35 @@ type uplinkStandin struct {
 }
 
 // standinRun is one run of a stand-in: its proxy, the cancel of the context
-// it serves under, and done, closed once Serve returned.
+// it serves under, done, closed once Serve returned, and the responder that
+// answers mDNS queries for it, nil for a run whose PUT named no announce.
 type standinRun struct {
-	proxy  *proxytest.Proxy
-	cancel context.CancelFunc
-	done   chan struct{}
+	proxy     *proxytest.Proxy
+	cancel    context.CancelFunc
+	done      chan struct{}
+	responder standinAnnouncer
 }
+
+// standinAnnouncer answers mDNS queries for a stand-in: a *dnssd.Responder
+// outside the tests. Announce with a service starts answering for it, and
+// Announce(nil) stops.
+type standinAnnouncer interface {
+	Announce(svc *dnssd.Service)
+}
+
+// newStandinResponder returns the responder a stand-in whose PUT names
+// announce answers mDNS queries through. Its lines go to the default
+// logger, so a responder that cannot listen leaves its Warn in the mock's
+// output. A var, so the tests replace it and never send mDNS on the host's
+// links.
+var newStandinResponder = func() standinAnnouncer {
+	return dnssd.NewResponder(dnssd.ResponderConfig{Logger: slog.Default()})
+}
+
+// standinAddresses lists the mock's interface addresses, which
+// announceAddresses picks the addresses a stand-in announces from. A var,
+// so the tests replace it and never read the host's links.
+var standinAddresses = net.InterfaceAddrs
 
 // uplinkStandinRequest is the body of PUT /test/uplink-standins/{name}.
 type uplinkStandinRequest struct {
@@ -6923,12 +6961,46 @@ type uplinkStandinRequest struct {
 		Name   string `json:"name"`
 		Secret string `json:"secret"`
 	} `json:"access_key"`
+	// Announce makes the stand-in answer mDNS queries as the uplink Node
+	// NodeID, a UUID, that forwards to the control plane at ControlPlane,
+	// a host:port.
+	Announce *struct {
+		NodeID       string `json:"node_id"`
+		ControlPlane string `json:"control_plane"`
+	} `json:"announce"`
+}
+
+// valid reports whether req is a stand-in request the PUT serves: a port of
+// 1 to 65535, an access key, when present, with a name and a secret, and an
+// announce, when present, with a node id in UUID form and a control plane
+// that validControlPlane accepts.
+func (req *uplinkStandinRequest) valid() bool {
+	if req.Port < 1 || req.Port > 65535 {
+		return false
+	}
+	if req.AccessKey != nil && (req.AccessKey.Name == "" || req.AccessKey.Secret == "") {
+		return false
+	}
+	return req.Announce == nil || (uuidRe.MatchString(req.Announce.NodeID) && validControlPlane(req.Announce.ControlPlane))
+}
+
+// validControlPlane reports whether s is a host:port with a host and a
+// decimal port of 1 to 65535.
+func validControlPlane(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" {
+		return false
+	}
+	p, err := strconv.Atoi(port)
+	return err == nil && p >= 1 && p <= 65535
 }
 
 // SetUplinkStandins lets PUT /test/uplink-standins/{name} start stand-ins.
 // They serve until ctx ends or a DELETE stops them, admit a CONNECT to
 // target alone, and lead every tunnel they admit to upstream. An empty
-// upstream or target leaves the stand-ins unavailable.
+// upstream or target leaves the stand-ins unavailable. A stand-in that
+// announces answers mDNS queries until its DELETE: the end of ctx stops its
+// proxy alone.
 func (s *Server) SetUplinkStandins(ctx context.Context, upstream, target string) {
 	s.standinsMu.Lock()
 	defer s.standinsMu.Unlock()
@@ -6941,8 +7013,18 @@ func (s *Server) SetUplinkStandins(ctx context.Context, upstream, target string)
 // kept for the mock's life, and which asks for the body's access key as
 // Basic credentials when it names one. It answers 200 with the key's
 // fingerprint, the SHA-256 over the leaf's SubjectPublicKeyInfo in
-// standard base64. A body with an unknown member, a port out of range or an
-// access key without a name or a secret is 400, a name that runs is 409
+// standard base64.
+//
+// With announce, once the proxy listens, the stand-in also answers mDNS
+// queries through a responder from newStandinResponder, as the uplink Node
+// with announce's node id, lowercased, on the body's port, with that
+// fingerprint, announce's control_plane and the addresses
+// announceAddresses returns. A responder that cannot listen logs its Warn
+// and the PUT still answers 200.
+//
+// A body with an unknown member, a port out of range, an access key without
+// a name or a secret, or an announce whose node_id is not a UUID or whose
+// control_plane is not a host:port is 400, a name that runs is 409
 // standin_running, a mock without SetUplinkStandins, an upstream or a
 // target, or whose context ended, is 503 standins_unavailable, and a port
 // that does not bind is 500.
@@ -6951,10 +7033,10 @@ func (s *Server) handlePutUplinkStandin(w http.ResponseWriter, r *http.Request) 
 	var req uplinkStandinRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() || req.Port < 1 || req.Port > 65535 ||
-		(req.AccessKey != nil && (req.AccessKey.Name == "" || req.AccessKey.Secret == "")) {
+	if err := dec.Decode(&req); err != nil || dec.More() || !req.valid() {
 		writeProblem(w, r, http.StatusBadRequest, "malformed_standin_request",
-			`body must be {"port": 1-65535, "access_key": {"name": "...", "secret": "..."}}, access_key optional`)
+			`body must be {"port": 1-65535, "access_key": {"name": "...", "secret": "..."}, `+
+				`"announce": {"node_id": "<uuid>", "control_plane": "<host>:<port>"}}, access_key and announce optional`)
 		return
 	}
 
@@ -7004,14 +7086,65 @@ func (s *Server) handlePutUplinkStandin(w http.ResponseWriter, r *http.Request) 
 			slog.Error("uplink stand-in serve failed", "name", name, "error", err)
 		}
 	}()
+	if req.Announce != nil {
+		// The proxy is bound to the body's port, which is never 0, so the
+		// responder names the port that already listens.
+		run.responder = newStandinResponder()
+		run.responder.Announce(&dnssd.Service{
+			NodeID:       strings.ToLower(req.Announce.NodeID),
+			Port:         req.Port,
+			Fingerprint:  st.fingerprint,
+			ControlPlane: req.Announce.ControlPlane,
+			Addresses:    announceAddresses(),
+		})
+	}
 	st.run = run
 	writeJSON(w, http.StatusOK, map[string]string{"fingerprint": st.fingerprint})
+}
+
+// announceAddresses returns the addresses a stand-in announces: the mock's
+// own unicast addresses that standinAddresses lists and that are neither
+// loopback nor link-local, IPv4 before IPv6, each family in ascending
+// order, and each address once. When the list cannot be read it logs a
+// Warn and returns none, and the responder then answers no query.
+func announceAddresses() []netip.Addr {
+	listed, err := standinAddresses()
+	if err != nil {
+		slog.Warn("uplink stand-in: interface addresses not read", "error", err)
+		return nil
+	}
+	var addrs []netip.Addr
+	for _, a := range listed {
+		var ip net.IP
+		switch a := a.(type) {
+		case *net.IPNet:
+			ip = a.IP
+		case *net.IPAddr:
+			ip = a.IP
+		default:
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		// IsGlobalUnicast is false for loopback, link-local, multicast
+		// and unspecified addresses, and true for private ones.
+		if addr = addr.Unmap(); addr.IsGlobalUnicast() {
+			addrs = append(addrs, addr)
+		}
+	}
+	// Compare sorts IPv4 before IPv6.
+	slices.SortFunc(addrs, netip.Addr.Compare)
+	return slices.Compact(addrs)
 }
 
 // handleDeleteUplinkStandin serves DELETE /test/uplink-standins/{name}. It
 // stops the stand-in, which closes its listener and every tunnel, keeps its
 // counts for GET /test/proxy, and answers 204, or 404 for a name that does
-// not run.
+// not run. A stand-in that announces stops answering mDNS queries first,
+// with Announce(nil), and its proxy stops after that, so no answer the
+// stand-in gives names a port that no longer listens.
 func (s *Server) handleDeleteUplinkStandin(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	s.standinsMu.Lock()
@@ -7020,6 +7153,9 @@ func (s *Server) handleDeleteUplinkStandin(w http.ResponseWriter, r *http.Reques
 	if st == nil || st.run == nil {
 		writeProblem(w, r, http.StatusNotFound, "standin_not_running", "stand-in "+name+" does not run")
 		return
+	}
+	if st.run.responder != nil {
+		st.run.responder.Announce(nil)
 	}
 	st.run.cancel()
 	<-st.run.done
@@ -7082,6 +7218,219 @@ func standinCertificate() (tls.Certificate, string, error) {
 	}
 	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, base64.StdEncoding.EncodeToString(sum[:]), nil
+}
+
+// maxDNSSDBody bounds the body of PUT /test/dnssd/{domain}. A larger body
+// fails its decode and answers 400.
+const maxDNSSDBody = 1 << 20
+
+// dnssdRequestShape is the detail of 400 malformed_dnssd_request.
+const dnssdRequestShape = `body must be {"instances": [{"name": "<label>", "target": "<label>", ` +
+	`"address": "<IPv4>", "port": 1-65535, "priority": 0-65535, "weight": 0-65535, ` +
+	`"txt": ["<at most 255 bytes>", ...]}]}, instances present and possibly empty, ` +
+	`a label being 1 to 63 bytes without a dot, and the domain a name of at most 253 bytes made of labels`
+
+// dnssdRequest is the body of PUT /test/dnssd/{domain}. Instances is nil
+// for a body without the member or with null, and an empty slice for [].
+type dnssdRequest struct {
+	Instances []DNSSDInstance `json:"instances"`
+}
+
+// SetDNSStub sets the DNS stub that PUT and DELETE /test/dnssd/{domain}
+// publish DNS-SD domains on and GET /test/dnssd reads the counts of. While
+// none is set, those routes answer 503 dns_stub_unavailable.
+func (s *Server) SetDNSStub(stub *DNSStub) {
+	s.dnsStubMu.Lock()
+	s.dnsStub = stub
+	s.dnsStubMu.Unlock()
+}
+
+// dnsStubOrUnavailable returns the DNS stub SetDNSStub set or, when none
+// is, answers 503 dns_stub_unavailable and returns nil.
+func (s *Server) dnsStubOrUnavailable(w http.ResponseWriter, r *http.Request) *DNSStub {
+	s.dnsStubMu.RLock()
+	stub := s.dnsStub
+	s.dnsStubMu.RUnlock()
+	if stub == nil {
+		writeProblem(w, r, http.StatusServiceUnavailable, "dns_stub_unavailable", "the mock runs without -dns-addr")
+	}
+	return stub
+}
+
+// handlePutDNSSD serves PUT /test/dnssd/{domain}. It makes the DNS stub
+// publish the body's instances under the domain, in place of what it
+// published there, and answers 204. A mock without a DNS stub answers
+// every PUT with 503 dns_stub_unavailable, before it reads the body. A
+// body that decodeDNSSDRequest refuses, or a domain that validDNSSDDomain
+// refuses, is 400 malformed_dnssd_request, and leaves the stub as it was.
+func (s *Server) handlePutDNSSD(w http.ResponseWriter, r *http.Request) {
+	stub := s.dnsStubOrUnavailable(w, r)
+	if stub == nil {
+		return
+	}
+	domain := r.PathValue("domain")
+	instances, ok := decodeDNSSDRequest(http.MaxBytesReader(w, r.Body, maxDNSSDBody))
+	if !ok || !validDNSSDDomain(domain) {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_dnssd_request", dnssdRequestShape)
+		return
+	}
+	stub.SetDNSSDDomain(domain, instances)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeDNSSDRequest decodes the body of PUT /test/dnssd/{domain} into the
+// instances it publishes. It reports false for a body that is not exactly
+// one object of the dnssdRequest shape: an unknown member at any level, a
+// value of the wrong JSON type, data after the object, and an instances
+// member that is missing or null are refused, and so is an instance that
+// validDNSSDInstance refuses. An empty list of instances is valid.
+func decodeDNSSDRequest(body io.Reader) ([]DNSSDInstance, bool) {
+	var req dnssdRequest
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	if req.Instances == nil {
+		return nil, false
+	}
+	for _, in := range req.Instances {
+		if !validDNSSDInstance(in) {
+			return nil, false
+		}
+	}
+	return req.Instances, true
+}
+
+// validDNSSDInstance reports whether in is an instance the stub can
+// publish: a name and a target that are one DNS label each, an IPv4
+// address, a port of 1 to 65535, a priority and a weight of 0 to 65535,
+// and TXT strings of at most 255 bytes each.
+func validDNSSDInstance(in DNSSDInstance) bool {
+	if !validDNSSDLabel(in.Name) || !validDNSSDLabel(in.Target) {
+		return false
+	}
+	if addr, err := netip.ParseAddr(in.Address); err != nil || !addr.Is4() {
+		return false
+	}
+	if in.Port < 1 || in.Port > math.MaxUint16 ||
+		in.Priority < 0 || in.Priority > math.MaxUint16 ||
+		in.Weight < 0 || in.Weight > math.MaxUint16 {
+		return false
+	}
+	for _, txt := range in.TXT {
+		if len(txt) > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// validDNSSDLabel reports whether s is one DNS label: 1 to 63 bytes
+// without a dot.
+func validDNSSDLabel(s string) bool {
+	return s != "" && len(s) <= 63 && !strings.Contains(s, ".")
+}
+
+// validDNSSDDomain reports whether domain is a DNS name of at most 253
+// bytes whose labels validDNSSDLabel accepts, so neither an empty label
+// nor a trailing dot.
+func validDNSSDDomain(domain string) bool {
+	if len(domain) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if !validDNSSDLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// handleDeleteDNSSD serves DELETE /test/dnssd/{domain}. It makes the DNS
+// stub stop publishing under the domain and answers 204, or 404
+// dnssd_domain_not_set for a domain that is not set. A mock without a DNS
+// stub answers 503 dns_stub_unavailable.
+func (s *Server) handleDeleteDNSSD(w http.ResponseWriter, r *http.Request) {
+	stub := s.dnsStubOrUnavailable(w, r)
+	if stub == nil {
+		return
+	}
+	domain := r.PathValue("domain")
+	if !stub.DeleteDNSSDDomain(domain) {
+		writeProblem(w, r, http.StatusNotFound, "dnssd_domain_not_set", "DNS-SD domain "+domain+" is not set")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDNSSDQueries serves GET /test/dnssd. It answers 200 with how many
+// PTR, SRV and TXT queries asked the DNS stub for a name in a set DNS-SD
+// domain, as {"queries": {"PTR": n, "SRV": n, "TXT": n}} with every key
+// present. A mock without a DNS stub answers 503 dns_stub_unavailable.
+func (s *Server) handleDNSSDQueries(w http.ResponseWriter, r *http.Request) {
+	stub := s.dnsStubOrUnavailable(w, r)
+	if stub == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]map[string]int{"queries": stub.DNSSDQueries()})
+}
+
+// mdnsBrowseTimeout bounds the mDNS browse of GET /test/mdns-browse.
+const mdnsBrowseTimeout = 2 * time.Second
+
+// browseMDNS asks the mock's local links for uplink Nodes with mDNS, for GET
+// /test/mdns-browse. A var, so the tests replace it and never send mDNS on
+// the host's links.
+var browseMDNS = func(ctx context.Context) []dnssd.Record {
+	return dnssd.NewDiscoverer(dnssd.DiscovererConfig{}).BrowseMDNS(ctx)
+}
+
+// mdnsBrowseRecord is one record of the answer of GET /test/mdns-browse: a
+// dnssd.Record with its fingerprint in padded standard base64.
+type mdnsBrowseRecord struct {
+	Source       string   `json:"source"`
+	Instance     string   `json:"instance"`
+	NodeID       string   `json:"node_id"`
+	Addresses    []string `json:"addresses"`
+	Port         int      `json:"port"`
+	Priority     int      `json:"priority"`
+	Weight       int      `json:"weight"`
+	Fingerprint  string   `json:"fingerprint"`
+	ControlPlane string   `json:"control_plane"`
+}
+
+// handleMDNSBrowse serves GET /test/mdns-browse. It browses the mock's
+// local links with browseMDNS for at most mdnsBrowseTimeout, or until the
+// request ends, and answers 200 with the records found, in the order the
+// browse returned them, as a JSON array: [] when it found none. Like every
+// /test/ route it needs no credential.
+func handleMDNSBrowse(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), mdnsBrowseTimeout)
+	defer cancel()
+	records := browseMDNS(ctx)
+	out := make([]mdnsBrowseRecord, 0, len(records))
+	for _, rec := range records {
+		addrs := rec.Addresses
+		if addrs == nil {
+			addrs = []string{}
+		}
+		out = append(out, mdnsBrowseRecord{
+			Source:       rec.Source,
+			Instance:     rec.Instance,
+			NodeID:       rec.NodeID,
+			Addresses:    addrs,
+			Port:         rec.Port,
+			Priority:     rec.Priority,
+			Weight:       rec.Weight,
+			Fingerprint:  base64.StdEncoding.EncodeToString(rec.Fingerprint[:]),
+			ControlPlane: rec.ControlPlane,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // validateLocalAuth checks the Authorization header for the expected bearer token.

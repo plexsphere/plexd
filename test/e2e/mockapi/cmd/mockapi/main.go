@@ -99,6 +99,9 @@ func main() {
 		logger.Error("DNS stub listen failed", "addr", *dnsAddr, "error", err)
 		os.Exit(1)
 	}
+	// PUT and DELETE /test/dnssd/{domain} publish DNS-SD domains on the
+	// stub. Without -dns-addr they answer 503.
+	srv.SetDNSStub(dnsStub)
 
 	plainProxy, tlsProxy, err := startProxies(proxies, apiTLSBound, tlsCfg, logger)
 	if err != nil {

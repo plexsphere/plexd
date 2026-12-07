@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"reflect"
@@ -37,8 +38,10 @@ import (
 
 	"github.com/coder/websocket"
 	"go.uber.org/goleak"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/dnssd"
 	"github.com/plexsphere/plexd/internal/nodeapi"
 	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/tunnel"
@@ -13243,6 +13246,570 @@ func TestUplinkStandins_StopWithTheContext(t *testing.T) {
 				t.Fatalf("port %d still accepts 5s after the end", port)
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// standinAnnounceID is the node id the announcing stand-ins of these tests
+// name, in upper case, which the stand-in announces lowercased.
+const standinAnnounceID = "0190A8B8-A0C0-7A0A-8A0A-A0A0A0A0A0D5"
+
+// recordingAnnouncer stands in for the mDNS responder of a stand-in. It
+// records a copy of each service the stand-in announces, nil for
+// Announce(nil), and whether the port of the last service announced
+// accepted a connection on 127.0.0.1 at that moment.
+type recordingAnnouncer struct {
+	mu        sync.Mutex
+	services  []*dnssd.Service
+	listening []bool
+	port      int
+}
+
+// Announce records svc and whether the stand-in's port accepts.
+func (a *recordingAnnouncer) Announce(svc *dnssd.Service) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if svc != nil {
+		c := *svc
+		c.Addresses = slices.Clone(svc.Addresses)
+		a.services = append(a.services, &c)
+		a.port = svc.Port
+	} else {
+		a.services = append(a.services, nil)
+	}
+	accepted := false
+	if a.port != 0 {
+		if conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(a.port)), 2*time.Second); err == nil {
+			conn.Close()
+			accepted = true
+		}
+	}
+	a.listening = append(a.listening, accepted)
+}
+
+// calls returns the services recorded so far and, for each call, whether
+// the stand-in's port accepted.
+func (a *recordingAnnouncer) calls() ([]*dnssd.Service, []bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.services), slices.Clone(a.listening)
+}
+
+// describeServices formats services for a failure message, nil as nil.
+func describeServices(services []*dnssd.Service) string {
+	parts := make([]string, len(services))
+	for i, svc := range services {
+		parts[i] = "nil"
+		if svc != nil {
+			parts[i] = fmt.Sprintf("%+v", *svc)
+		}
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// recordStandinResponders makes every stand-in that announces take a new
+// recordingAnnouncer until the test ends, and returns a function that lists
+// those made so far, in order. Called before the test builds its mock, the
+// replacement outlives the mock's cleanups.
+func recordStandinResponders(t *testing.T) func() []*recordingAnnouncer {
+	t.Helper()
+	var mu sync.Mutex
+	var made []*recordingAnnouncer
+	mockapi.ReplaceNewStandinResponder(t, func() mockapi.StandinAnnouncer {
+		a := &recordingAnnouncer{}
+		mu.Lock()
+		made = append(made, a)
+		mu.Unlock()
+		return a
+	})
+	return func() []*recordingAnnouncer {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(made)
+	}
+}
+
+// standinInterfaceAddrs is what the announcing stand-ins of these tests
+// read as the mock's interface addresses: loopback and link-local ones of
+// both families, which they leave out, one IPv4 address in its 16-byte and
+// its 4-byte form, and both net.Addr types the platforms return, out of
+// order.
+func standinInterfaceAddrs() ([]net.Addr, error) {
+	return []net.Addr{
+		&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+		&net.IPNet{IP: net.ParseIP("2001:db8::7"), Mask: net.CIDRMask(64, 128)},
+		&net.IPNet{IP: net.ParseIP("192.0.2.7"), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("fe80::7"), Mask: net.CIDRMask(64, 128)},
+		&net.IPNet{IP: net.ParseIP("::1"), Mask: net.CIDRMask(128, 128)},
+		&net.IPNet{IP: net.ParseIP("169.254.0.7"), Mask: net.CIDRMask(16, 32)},
+		&net.IPAddr{IP: net.ParseIP("10.0.0.7")},
+		&net.IPNet{IP: net.ParseIP("192.0.2.7").To4(), Mask: net.CIDRMask(24, 32)},
+	}, nil
+}
+
+// A stand-in PUT with announce makes a responder once its proxy listens,
+// which announces the node id, lowercased, the stand-in's port and the
+// fingerprint the PUT answers, the control plane, and the mock's unicast
+// addresses without loopback and link-local ones, each once and IPv4
+// first. Its DELETE announces nil while the proxy still listens. A PUT
+// without announce makes no responder.
+func TestUplinkStandins_AnnounceAnswersMDNSUntilTheDelete(t *testing.T) {
+	responders := recordStandinResponders(t)
+	mockapi.ReplaceStandinAddresses(t, standinInterfaceAddrs)
+	rig := newStandinRig(t)
+	port := freeStandinPort(t)
+
+	status, body := rig.do(t, http.MethodPut, "m",
+		fmt.Sprintf(`{"port": %d, "announce": {"node_id": %q, "control_plane": "mock-api:8444"}}`, port, standinAnnounceID))
+	if status != http.StatusOK {
+		t.Fatalf("PUT m: status %d, want 200 (body: %s)", status, body)
+	}
+	var put struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := json.Unmarshal(body, &put); err != nil {
+		t.Fatalf("PUT m: decode %s: %v", body, err)
+	}
+	made := responders()
+	if len(made) != 1 {
+		t.Fatalf("the PUT made %d responders, want 1", len(made))
+	}
+	want := []*dnssd.Service{{
+		NodeID:       strings.ToLower(standinAnnounceID),
+		Port:         port,
+		Fingerprint:  put.Fingerprint,
+		ControlPlane: "mock-api:8444",
+		Addresses: []netip.Addr{
+			netip.MustParseAddr("10.0.0.7"),
+			netip.MustParseAddr("192.0.2.7"),
+			netip.MustParseAddr("2001:db8::7"),
+		},
+	}}
+	services, listening := made[0].calls()
+	if !reflect.DeepEqual(services, want) {
+		t.Fatalf("after the PUT the responder got %s, want %s", describeServices(services), describeServices(want))
+	}
+	if !reflect.DeepEqual(listening, []bool{true}) {
+		t.Errorf("the stand-in's port accepted %v at each call, want [true]: the stand-in announces once its proxy listens", listening)
+	}
+
+	if status, body := rig.do(t, http.MethodDelete, "m", ""); status != http.StatusNoContent {
+		t.Fatalf("DELETE m: status %d, want 204 (body: %s)", status, body)
+	}
+	want = append(want, nil)
+	services, listening = made[0].calls()
+	if !reflect.DeepEqual(services, want) {
+		t.Errorf("after the DELETE the responder got %s, want %s", describeServices(services), describeServices(want))
+	}
+	if !reflect.DeepEqual(listening, []bool{true, true}) {
+		t.Errorf("the stand-in's port accepted %v at each call, want [true true]: the DELETE stops answering before it stops the proxy", listening)
+	}
+
+	rig.put(t, "a", freeStandinPort(t))
+	if n := len(responders()); n != 1 {
+		t.Errorf("after a PUT without announce %d responders were made, want still 1", n)
+	}
+}
+
+// A stand-in PUT whose announce does not hold a node id in UUID form and a
+// control plane that is a host:port is 400 malformed_standin_request and
+// makes no responder.
+func TestUplinkStandins_PutRefusesABadAnnounce(t *testing.T) {
+	responders := recordStandinResponders(t)
+	rig := newStandinRig(t)
+	id := strings.ToLower(standinAnnounceID)
+	for _, tc := range []struct {
+		name     string
+		announce string
+	}{
+		{"a node id that is not a UUID", `{"node_id": "m", "control_plane": "mock-api:8444"}`},
+		{"a node id one digit short", fmt.Sprintf(`{"node_id": %q, "control_plane": "mock-api:8444"}`, id[:35])},
+		{"a node id in braces", fmt.Sprintf(`{"node_id": "{%s}", "control_plane": "mock-api:8444"}`, id)},
+		{"no node id", `{"control_plane": "mock-api:8444"}`},
+		{"no control plane", fmt.Sprintf(`{"node_id": %q}`, id)},
+		{"a control plane without a port", fmt.Sprintf(`{"node_id": %q, "control_plane": "mock-api"}`, id)},
+		{"a control plane without a host", fmt.Sprintf(`{"node_id": %q, "control_plane": ":8444"}`, id)},
+		{"a control plane with port 0", fmt.Sprintf(`{"node_id": %q, "control_plane": "mock-api:0"}`, id)},
+		{"a control plane with port 65536", fmt.Sprintf(`{"node_id": %q, "control_plane": "mock-api:65536"}`, id)},
+		{"an unknown member", fmt.Sprintf(`{"node_id": %q, "control_plane": "mock-api:8444", "port": 8452}`, id)},
+		{"not an object", `"m"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := rig.do(t, http.MethodPut, "m", `{"port": 8447, "announce": `+tc.announce+`}`)
+			wantProblem(t, tc.announce, status, body, http.StatusBadRequest, "malformed_standin_request")
+		})
+	}
+	if n := len(responders()); n != 0 {
+		t.Errorf("the refused PUTs made %d responders, want none", n)
+	}
+}
+
+// getMDNSBrowse sends GET /test/mdns-browse to ts and returns the body of
+// its 200 answer, failing the test on any other status or a content type
+// that is not JSON.
+func getMDNSBrowse(t *testing.T, ts *httptest.Server) []byte {
+	t.Helper()
+	status, body, contentType := testRouteWithType(t, ts, http.MethodGet, "/test/mdns-browse", "")
+	if status != http.StatusOK || contentType != "application/json" {
+		t.Fatalf("GET /test/mdns-browse: %d %q, want 200 application/json (body: %s)", status, contentType, body)
+	}
+	return body
+}
+
+// GET /test/mdns-browse runs browseMDNS under a deadline of at most 2 s and
+// answers its records in its order as the JSON objects of the issue's
+// boundary 11: the fingerprint in padded standard base64, the addresses a
+// list even when a record holds none, and the control plane empty when a
+// record names none.
+func TestMDNSBrowse_AnswersTheBrowsedRecords(t *testing.T) {
+	fpM := sha256.Sum256([]byte("stand-in m"))
+	fpN := sha256.Sum256([]byte("uplink n"))
+	left := make(chan time.Duration, 1)
+	mockapi.ReplaceBrowseMDNS(t, func(ctx context.Context) []dnssd.Record {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			left <- -1
+		} else {
+			left <- time.Until(deadline)
+		}
+		return []dnssd.Record{
+			{
+				Source: "mdns", Instance: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5._plexd-uplink._tcp.local",
+				NodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5", Addresses: []string{"192.0.2.7", "2001:db8::7"},
+				Port: 8452, Priority: 100, Weight: 0, Fingerprint: fpM, ControlPlane: "mock-api:8444",
+			},
+			{
+				Source: "mdns", Instance: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d6._plexd-uplink._tcp.local",
+				NodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d6",
+				Port:   8453, Priority: 7, Weight: 3, Fingerprint: fpN,
+			},
+		}
+	})
+	_, ts := newTestServer(t)
+
+	body := getMDNSBrowse(t, ts)
+	var got []map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+	want := []map[string]any{
+		{
+			"source": "mdns", "instance": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5._plexd-uplink._tcp.local",
+			"node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5", "addresses": []any{"192.0.2.7", "2001:db8::7"},
+			"port": float64(8452), "priority": float64(100), "weight": float64(0),
+			"fingerprint": base64.StdEncoding.EncodeToString(fpM[:]), "control_plane": "mock-api:8444",
+		},
+		{
+			"source": "mdns", "instance": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d6._plexd-uplink._tcp.local",
+			"node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d6", "addresses": []any{},
+			"port": float64(8453), "priority": float64(7), "weight": float64(3),
+			"fingerprint": base64.StdEncoding.EncodeToString(fpN[:]), "control_plane": "",
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("GET /test/mdns-browse = %s, want %v", body, want)
+	}
+	if d := <-left; d <= 0 || d > 2*time.Second {
+		t.Errorf("the browse had %v left of its deadline, want a deadline at most 2s away", d)
+	}
+}
+
+// GET /test/mdns-browse answers [] when the browse finds no record.
+func TestMDNSBrowse_AnswersAnEmptyListForNone(t *testing.T) {
+	mockapi.ReplaceBrowseMDNS(t, func(context.Context) []dnssd.Record { return nil })
+	_, ts := newTestServer(t)
+	if body := getMDNSBrowse(t, ts); strings.TrimSpace(string(body)) != "[]" {
+		t.Errorf("GET /test/mdns-browse = %s, want []", body)
+	}
+}
+
+// testRouteWithType sends method to path on ts with body and returns the
+// status, the body and the content type of the answer.
+func testRouteWithType(t *testing.T, ts *httptest.Server, method, path, body string) (int, []byte, string) {
+	t.Helper()
+	resp := doRequest(t, method, ts.URL+path, body)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("%s %s: read the answer: %v", method, path, err)
+	}
+	return resp.StatusCode, data, resp.Header.Get("Content-Type")
+}
+
+// testRoute sends method to path on ts with body and returns the status and
+// the body of the answer.
+func testRoute(t *testing.T, ts *httptest.Server, method, path, body string) (int, []byte) {
+	t.Helper()
+	status, data, _ := testRouteWithType(t, ts, method, path, body)
+	return status, data
+}
+
+// dnssdRig is a mock whose /test/dnssd routes reach a DNS stub that serves
+// on 127.0.0.1 until the test ends.
+type dnssdRig struct {
+	stub *mockapi.DNSStub
+	ts   *httptest.Server
+}
+
+// newDNSSDRig builds a dnssdRig.
+func newDNSSDRig(t *testing.T) *dnssdRig {
+	t.Helper()
+	stub := serveDNSStub(t)
+	srv := mockapi.New()
+	srv.SetDNSStub(stub)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return &dnssdRig{stub: stub, ts: ts}
+}
+
+// put sends PUT /test/dnssd/domain with body and fails the test unless the
+// mock answers 204.
+func (rig *dnssdRig) put(t *testing.T, domain, body string) {
+	t.Helper()
+	if status, data := testRoute(t, rig.ts, http.MethodPut, "/test/dnssd/"+domain, body); status != http.StatusNoContent {
+		t.Fatalf("PUT /test/dnssd/%s: status %d, want 204 (body: %s)", domain, status, data)
+	}
+}
+
+// queries returns the counts GET /test/dnssd answers, failing the test on
+// any status but 200.
+func (rig *dnssdRig) queries(t *testing.T) map[string]int {
+	t.Helper()
+	status, body := testRoute(t, rig.ts, http.MethodGet, "/test/dnssd", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET /test/dnssd: status %d, want 200 (body: %s)", status, body)
+	}
+	var got struct {
+		Queries map[string]int `json:"queries"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("GET /test/dnssd: decode %s: %v", body, err)
+	}
+	return got.Queries
+}
+
+// dnssdTXT are the TXT strings of the instance dnssdInstanceJSON returns.
+var dnssdTXT = []string{
+	"id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d3",
+	"fp=" + base64.StdEncoding.EncodeToString(make([]byte, 32)),
+	"cp=mock-api:8444",
+}
+
+// dnssdInstanceJSON returns a valid instance of the body of PUT
+// /test/dnssd/{domain}, as a map a test changes before it marshals it.
+func dnssdInstanceJSON() map[string]any {
+	return map[string]any{
+		"name": "node-a", "target": "host-a", "address": "192.0.2.10",
+		"port": 8450, "priority": 10, "weight": 5, "txt": dnssdTXT,
+	}
+}
+
+// dnssdBody returns the body of PUT /test/dnssd/{domain} with instances, an
+// empty list when there are none.
+func dnssdBody(t *testing.T, instances ...map[string]any) string {
+	t.Helper()
+	if instances == nil {
+		instances = []map[string]any{}
+	}
+	data, err := json.Marshal(map[string]any{"instances": instances})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// PUT /test/dnssd/site.e2e answers 204 and makes the stub publish the
+// body's instance under site.e2e: the PTR record at the service name, the
+// SRV and TXT records at the instance name and the A record at the target.
+// A second PUT with an empty list keeps the domain set, with no instance.
+func TestDNSSD_PutPublishesTheDomain(t *testing.T) {
+	rig := newDNSSDRig(t)
+	rig.put(t, "site.e2e", dnssdBody(t, dnssdInstanceJSON()))
+
+	const service = "_plexd-uplink._tcp.site.e2e."
+	const instance = "node-a." + service
+	addr := rig.stub.Addr()
+	checkReply(t, askStub(t, addr, "udp", 1, service, dnsmessage.TypePTR), 1, service, dnsmessage.TypePTR,
+		dnsmessage.RCodeSuccess, ptrRecord(instance))
+	checkReply(t, askStub(t, addr, "udp", 2, instance, dnsmessage.TypeSRV), 2, instance, dnsmessage.TypeSRV,
+		dnsmessage.RCodeSuccess, srvRecord(10, 5, 8450, "host-a.site.e2e."))
+	checkReply(t, askStub(t, addr, "udp", 3, instance, dnsmessage.TypeTXT), 3, instance, dnsmessage.TypeTXT,
+		dnsmessage.RCodeSuccess, txtRecord(dnssdTXT...))
+	checkReply(t, askStub(t, addr, "udp", 4, "host-a.site.e2e.", dnsmessage.TypeA), 4, "host-a.site.e2e.", dnsmessage.TypeA,
+		dnsmessage.RCodeSuccess, aRecord("192.0.2.10"))
+
+	rig.put(t, "site.e2e", dnssdBody(t))
+	checkReply(t, askStub(t, addr, "udp", 5, service, dnsmessage.TypePTR), 5, service, dnsmessage.TypePTR,
+		dnsmessage.RCodeSuccess)
+	checkReply(t, askStub(t, addr, "udp", 6, "host-a.site.e2e.", dnsmessage.TypeA), 6, "host-a.site.e2e.", dnsmessage.TypeA,
+		dnsmessage.RCodeNameError)
+}
+
+// PUT /test/dnssd/{domain} takes each rule at its edge: labels of 63 bytes,
+// a domain of 253 bytes and one of a single label, port 1 and 65535,
+// priority and weight 0 and 65535, a TXT string of 255 bytes, and an
+// instance without txt.
+func TestDNSSD_PutTakesTheEdges(t *testing.T) {
+	rig := newDNSSDRig(t)
+	long := dnssdInstanceJSON()
+	long["name"] = strings.Repeat("n", 63)
+	long["target"] = strings.Repeat("t", 63)
+	long["port"], long["priority"], long["weight"] = 65535, 0, 65535
+	long["txt"] = []string{strings.Repeat("x", 255)}
+	short := dnssdInstanceJSON()
+	short["port"], short["priority"], short["weight"] = 1, 65535, 0
+	delete(short, "txt")
+	for _, tc := range []struct {
+		name   string
+		domain string
+		body   string
+	}{
+		{"a domain of 253 bytes", strings.Repeat(strings.Repeat("d", 63)+".", 3) + strings.Repeat("d", 61), dnssdBody(t, long, short)},
+		{"a domain of one label", "e2e", dnssdBody(t, short)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig.put(t, tc.domain, tc.body)
+			if !rig.stub.DeleteDNSSDDomain(tc.domain) {
+				t.Errorf("the PUT answered 204 and did not set the domain %q", tc.domain)
+			}
+		})
+	}
+}
+
+// A PUT /test/dnssd/{domain} whose body is not the strict shape, whose
+// instance breaks a rule, or whose domain is not a DNS name is 400
+// malformed_dnssd_request and sets no domain.
+func TestDNSSD_PutRefusesABadRequest(t *testing.T) {
+	rig := newDNSSDRig(t)
+	with := func(key string, value any) string {
+		in := dnssdInstanceJSON()
+		in[key] = value
+		return dnssdBody(t, in)
+	}
+	valid := dnssdBody(t, dnssdInstanceJSON())
+	for _, tc := range []struct {
+		name   string
+		domain string
+		body   string
+	}{
+		{"an unknown member", "site.e2e", `{"instances": [], "ttl": 10}`},
+		{"an unknown member in an instance", "site.e2e", with("ttl", 10)},
+		{"no instances", "site.e2e", `{}`},
+		{"null instances", "site.e2e", `{"instances": null}`},
+		{"instances that are not a list", "site.e2e", `{"instances": {}}`},
+		{"data after the object", "site.e2e", `{"instances": []} {}`},
+		{"a brace after the object", "site.e2e", `{"instances": []}}`},
+		{"no JSON", "site.e2e", `not json`},
+		{"no body", "site.e2e", ``},
+		{"an IPv6 address", "site.e2e", with("address", "2001:db8::10")},
+		{"an IPv4-mapped IPv6 address", "site.e2e", with("address", "::ffff:192.0.2.10")},
+		{"a host name as the address", "site.e2e", with("address", "host-a")},
+		{"no address", "site.e2e", with("address", "")},
+		{"port 0", "site.e2e", with("port", 0)},
+		{"port 65536", "site.e2e", with("port", 65536)},
+		{"a port that is a string", "site.e2e", with("port", "8450")},
+		{"priority -1", "site.e2e", with("priority", -1)},
+		{"priority 65536", "site.e2e", with("priority", 65536)},
+		{"weight -1", "site.e2e", with("weight", -1)},
+		{"weight 65536", "site.e2e", with("weight", 65536)},
+		{"a dotted name", "site.e2e", with("name", "node.a")},
+		{"an empty name", "site.e2e", with("name", "")},
+		{"a name of 64 bytes", "site.e2e", with("name", strings.Repeat("n", 64))},
+		{"a dotted target", "site.e2e", with("target", "host.a")},
+		{"an empty target", "site.e2e", with("target", "")},
+		{"a TXT string of 256 bytes", "site.e2e", with("txt", []string{"id=x", strings.Repeat("x", 256)})},
+		{"an empty label in the domain", "site..e2e", valid},
+		{"a trailing dot in the domain", "site.e2e.", valid},
+		{"a domain label of 64 bytes", strings.Repeat("d", 64) + ".e2e", valid},
+		{"a domain of 254 bytes", strings.Repeat(strings.Repeat("d", 63)+".", 3) + strings.Repeat("d", 62), valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := testRoute(t, rig.ts, http.MethodPut, "/test/dnssd/"+tc.domain, tc.body)
+			wantProblem(t, tc.name, status, body, http.StatusBadRequest, "malformed_dnssd_request")
+			if rig.stub.DeleteDNSSDDomain(tc.domain) {
+				t.Errorf("the refused PUT set the domain %q", tc.domain)
+			}
+		})
+	}
+}
+
+// DELETE /test/dnssd/site.e2e answers 204 and returns the stub to the
+// answers of a name under no set domain. A second DELETE, and one of a
+// domain never set, answer 404 dnssd_domain_not_set.
+func TestDNSSD_DeleteStopsPublishing(t *testing.T) {
+	rig := newDNSSDRig(t)
+	rig.put(t, "site.e2e", dnssdBody(t, dnssdInstanceJSON()))
+	if status, body := testRoute(t, rig.ts, http.MethodDelete, "/test/dnssd/site.e2e", ""); status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, want 204 (body: %s)", status, body)
+	}
+	addr := rig.stub.Addr()
+	const service = "_plexd-uplink._tcp.site.e2e."
+	checkReply(t, askStub(t, addr, "udp", 1, service, dnsmessage.TypePTR), 1, service, dnsmessage.TypePTR,
+		dnsmessage.RCodeSuccess)
+	checkReply(t, askStub(t, addr, "udp", 2, "host-a.site.e2e.", dnsmessage.TypeA), 2, "host-a.site.e2e.", dnsmessage.TypeA,
+		dnsmessage.RCodeSuccess, aRecord(mockapi.DNSStubAddress))
+
+	status, body := testRoute(t, rig.ts, http.MethodDelete, "/test/dnssd/site.e2e", "")
+	wantProblem(t, "second DELETE", status, body, http.StatusNotFound, "dnssd_domain_not_set")
+	status, body = testRoute(t, rig.ts, http.MethodDelete, "/test/dnssd/other.e2e", "")
+	wantProblem(t, "DELETE of a domain never set", status, body, http.StatusNotFound, "dnssd_domain_not_set")
+}
+
+// GET /test/dnssd answers the stub's PTR, SRV and TXT query counts for
+// names in set domains, with every key present and 0 before any query. A
+// query outside every set domain, and an A query, count nowhere.
+func TestDNSSD_GetCountsTheQueries(t *testing.T) {
+	rig := newDNSSDRig(t)
+	if got, want := rig.queries(t), map[string]int{"PTR": 0, "SRV": 0, "TXT": 0}; !reflect.DeepEqual(got, want) {
+		t.Errorf("before any query: queries = %v, want %v", got, want)
+	}
+	rig.put(t, "site.e2e", dnssdBody(t, dnssdInstanceJSON()))
+	addr := rig.stub.Addr()
+	const instance = "node-a._plexd-uplink._tcp.site.e2e."
+	askStub(t, addr, "udp", 1, "_plexd-uplink._tcp.site.e2e.", dnsmessage.TypePTR)
+	askStub(t, addr, "tcp", 2, instance, dnsmessage.TypeSRV)
+	askStub(t, addr, "udp", 3, instance, dnsmessage.TypeTXT)
+	askStub(t, addr, "udp", 4, "host-a.site.e2e.", dnsmessage.TypeA)
+	askStub(t, addr, "udp", 5, "_plexd-uplink._tcp.other.e2e.", dnsmessage.TypePTR)
+	if got, want := rig.queries(t), map[string]int{"PTR": 1, "SRV": 1, "TXT": 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after the queries: queries = %v, want %v", got, want)
+	}
+}
+
+// A mock without a DNS stub answers every PUT, whatever its body, every
+// DELETE and GET /test/dnssd with 503 dns_stub_unavailable.
+func TestDNSSD_UnavailableWithoutAStub(t *testing.T) {
+	_, ts := newTestServer(t)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPut, "/test/dnssd/site.e2e", dnssdBody(t, dnssdInstanceJSON())},
+		{http.MethodPut, "/test/dnssd/site.e2e", `{"instances": [], "ttl": 10}`},
+		{http.MethodDelete, "/test/dnssd/site.e2e", ""},
+		{http.MethodGet, "/test/dnssd", ""},
+	} {
+		status, body := testRoute(t, ts, tc.method, tc.path, tc.body)
+		wantProblem(t, tc.method+" "+tc.path+" "+tc.body, status, body, http.StatusServiceUnavailable, "dns_stub_unavailable")
+	}
+}
+
+// The DNS-SD and mDNS browse routes answer any other method with 405.
+func TestDNSSD_OtherMethodsAre405(t *testing.T) {
+	_, ts := newTestServer(t)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/test/dnssd/site.e2e"},
+		{http.MethodGet, "/test/dnssd/site.e2e"},
+		{http.MethodPost, "/test/dnssd"},
+		{http.MethodDelete, "/test/dnssd"},
+		{http.MethodPost, "/test/mdns-browse"},
+	} {
+		if status, body := testRoute(t, ts, tc.method, tc.path, ""); status != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s: status %d, want 405 (body: %s)", tc.method, tc.path, status, body)
 		}
 	}
 }

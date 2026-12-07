@@ -108,19 +108,21 @@ type DNSStub struct {
 type DNSSDInstance struct {
 	// Name is the instance's label, the one label in front of
 	// "_plexd-uplink._tcp.<domain>." that the PTR record points at.
-	Name string
+	Name string `json:"name"`
 	// Target is the SRV target relative to the domain: the SRV record
 	// names "<Target>.<domain>.", and an A query there gets Address.
-	Target string
+	Target string `json:"target"`
 	// Address is the IPv4 address of the A record at the target. One that
 	// is not an IPv4 address leaves the target without an A record.
-	Address string
+	Address string `json:"address"`
 	// Port, Priority and Weight are the fields of the SRV record.
-	Port, Priority, Weight int
+	Port     int `json:"port"`
+	Priority int `json:"priority"`
+	Weight   int `json:"weight"`
 	// TXT holds the strings of the TXT record. Without any, the record
 	// carries one empty string, the empty TXT record of RFC 6763 section
 	// 6.1.
-	TXT []string
+	TXT []string `json:"txt"`
 }
 
 // SetDNSSDDomain makes the stub publish instances under domain, in place of
