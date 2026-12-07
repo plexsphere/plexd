@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +22,12 @@ import (
 // name to it knows the answer came from the stub.
 const DNSStubAddress = "198.51.100.53"
 
-// dnsStubTTL is the TTL of the A record the stub answers with.
+// dnsStubTTL is the TTL of every record the stub answers with.
 const dnsStubTTL = 10
+
+// dnssdServiceType is the DNS-SD service type of uplink Nodes, the two labels
+// in front of a domain that its browse PTR record is at.
+const dnssdServiceType = "_plexd-uplink._tcp"
 
 // dnsStubIdleTimeout bounds how long a TCP connection may wait for its next
 // query before the stub closes it.
@@ -52,19 +58,129 @@ var dnsStubAddr = netip.MustParseAddr(DNSStubAddress)
 
 // DNSStub is a DNS server that stands in for the resolvers a forwarding
 // setting names, so the e2e suites can prove a query reaches them through the
-// agent. It answers over UDP and TCP on one address, from any source:
+// agent, and for a site DNS that publishes uplink Nodes with DNS-SD. It
+// answers over UDP and TCP on one address, from any source.
+//
+// For a domain D that SetDNSSDDomain set, a name equal to or under D gets:
+//
+//   - at "_plexd-uplink._tcp.D.", a PTR query gets one PTR record per
+//     instance, to "<Name>._plexd-uplink._tcp.D.";
+//   - at "<Name>._plexd-uplink._tcp.D.", an SRV query gets the instance's
+//     priority, weight and port with the target "<Target>.D.", and a TXT
+//     query gets one TXT record with the instance's strings;
+//   - at "<Target>.D.", an A query gets the instance's Address;
+//   - any other type at one of these names gets NOERROR with no record;
+//   - any other name gets NXDOMAIN.
+//
+// A name under two set domains is answered by the longer one. A name under
+// no set domain gets:
 //
 //   - a name whose first label is "nx", in any case, gets NXDOMAIN;
 //   - a name whose first label is "drop", in any case, gets no reply at all;
-//   - any other A query gets one A record, DNSStubAddress with a TTL of 10;
+//   - any other A query gets one A record, DNSStubAddress;
 //   - any other query gets NOERROR with no record.
 //
-// Every reply carries the query's ID, opcode, RD bit and question, with QR
-// and RA set, and an OPT record when the query carried one.
+// Names compare without regard to case. Every record has a TTL of 10 and
+// the question's name as its owner. Every reply carries the query's ID,
+// opcode, RD bit and question, with QR and RA set, and an OPT record when
+// the query carried one.
 type DNSStub struct {
 	udp  *net.UDPConn
 	tcp  *net.TCPListener
 	addr netip.AddrPort
+
+	// mu guards dnssd and dnssdQueries, which the serving goroutines and
+	// the DNS-SD methods reach from different goroutines.
+	mu sync.Mutex
+	// dnssd holds the instances of each set DNS-SD domain, keyed by the
+	// domain in lower case without a trailing dot. A stored slice is never
+	// changed, only replaced, so a reader may keep using one it took under
+	// mu after it lets go of mu.
+	dnssd map[string][]DNSSDInstance
+	// dnssdQueries counts the PTR, SRV and TXT queries for a name in a set
+	// domain, by type.
+	dnssdQueries map[dnsmessage.Type]int
+}
+
+// DNSSDInstance is one uplink Node a DNS-SD domain of the stub publishes:
+// the PTR record that names it, its SRV and TXT records, and the A record of
+// its target.
+type DNSSDInstance struct {
+	// Name is the instance's label, the one label in front of
+	// "_plexd-uplink._tcp.<domain>." that the PTR record points at.
+	Name string
+	// Target is the SRV target relative to the domain: the SRV record
+	// names "<Target>.<domain>.", and an A query there gets Address.
+	Target string
+	// Address is the IPv4 address of the A record at the target. One that
+	// is not an IPv4 address leaves the target without an A record.
+	Address string
+	// Port, Priority and Weight are the fields of the SRV record.
+	Port, Priority, Weight int
+	// TXT holds the strings of the TXT record. Without any, the record
+	// carries one empty string, the empty TXT record of RFC 6763 section
+	// 6.1.
+	TXT []string
+}
+
+// SetDNSSDDomain makes the stub publish instances under domain, in place of
+// what it published there before, and answer every other name under domain
+// with NXDOMAIN. The domain compares without regard to case, and a trailing
+// dot is dropped. The stub keeps a copy of instances, so a later change to
+// the slice does not reach it. An empty instances still sets the domain,
+// whose PTR query then gets no record. A record that DNS cannot carry, such
+// as one with a label longer than 63 bytes or a port above 65535, leaves the
+// query it answers without a reply. SetDNSSDDomain is safe to call while
+// the stub serves.
+func (s *DNSStub) SetDNSSDDomain(domain string, instances []DNSSDInstance) {
+	stored := make([]DNSSDInstance, len(instances))
+	for i, in := range instances {
+		in.TXT = slices.Clone(in.TXT)
+		stored[i] = in
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dnssd == nil {
+		s.dnssd = make(map[string][]DNSSDInstance)
+	}
+	s.dnssd[dnssdKey(domain)] = stored
+}
+
+// DeleteDNSSDDomain stops publishing under domain, compared as
+// SetDNSSDDomain compares it, and reports whether domain was set. Its names
+// then get the answers of the set domain they lie under, or those of a name
+// under no set domain. DeleteDNSSDDomain is safe to call while the stub
+// serves.
+func (s *DNSStub) DeleteDNSSDDomain(domain string) bool {
+	key := dnssdKey(domain)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.dnssd[key]; !ok {
+		return false
+	}
+	delete(s.dnssd, key)
+	return true
+}
+
+// DNSSDQueries returns how many PTR, SRV and TXT queries, over UDP and TCP,
+// asked for a name in a set domain since the stub was made, keyed "PTR",
+// "SRV" and "TXT". Every key is present. A query counts whatever its answer
+// was, NXDOMAIN included, and stays counted when its domain is deleted.
+// DNSSDQueries is safe to call while the stub serves.
+func (s *DNSStub) DNSSDQueries() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return map[string]int{
+		"PTR": s.dnssdQueries[dnsmessage.TypePTR],
+		"SRV": s.dnssdQueries[dnsmessage.TypeSRV],
+		"TXT": s.dnssdQueries[dnsmessage.TypeTXT],
+	}
+}
+
+// dnssdKey returns the form the stub keys a DNS-SD domain by: lower case,
+// without a trailing dot.
+func dnssdKey(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(domain), ".")
 }
 
 // ListenDNS binds UDP and TCP on addr, a host:port as net.Listen takes it,
@@ -162,7 +278,7 @@ func (s *DNSStub) serveUDP(stop <-chan struct{}) error {
 			}
 			return fmt.Errorf("mockapi: dns stub udp: %w", err)
 		}
-		if reply := dnsStubReply(nil, buf[:n]); reply != nil {
+		if reply := s.reply(nil, buf[:n]); reply != nil {
 			_, _ = s.udp.WriteToUDPAddrPort(reply, src)
 		}
 	}
@@ -188,15 +304,15 @@ func (s *DNSStub) serveTCP(conns *dnsStubConns, wg *sync.WaitGroup, stop <-chan 
 		}
 		wg.Go(func() {
 			defer conns.remove(conn)
-			serveDNSStubConn(conn)
+			s.serveConn(conn)
 		})
 	}
 }
 
-// serveDNSStubConn answers the queries of one TCP connection, each framed by
-// its two-byte length as RFC 7766 has it, until the client closes it, a read
-// or write fails, or dnsStubIdleTimeout passes without a complete query.
-func serveDNSStubConn(conn net.Conn) {
+// serveConn answers the queries of one TCP connection, each framed by its
+// two-byte length as RFC 7766 has it, until the client closes it, a read or
+// write fails, or dnsStubIdleTimeout passes without a complete query.
+func (s *DNSStub) serveConn(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	var size [2]byte
 	for {
@@ -210,7 +326,7 @@ func serveDNSStubConn(conn net.Conn) {
 		if _, err := io.ReadFull(conn, msg); err != nil {
 			return
 		}
-		reply := dnsStubReply(make([]byte, 2), msg)
+		reply := s.reply(make([]byte, 2), msg)
 		if reply == nil {
 			continue
 		}
@@ -221,11 +337,11 @@ func serveDNSStubConn(conn net.Conn) {
 	}
 }
 
-// dnsStubReply returns the stub's reply to the query msg appended to dst, or
-// nil when msg gets none: a name whose first label is "drop", a message that
-// does not parse, one without a question, and one with QR set, which is a
-// reply itself.
-func dnsStubReply(dst, msg []byte) []byte {
+// reply returns the stub's reply to the query msg appended to dst, or nil
+// when msg gets none: a name under no set DNS-SD domain whose first label is
+// "drop", a message that does not parse, one without a question, one with QR
+// set, which is a reply itself, and one whose answer DNS cannot carry.
+func (s *DNSStub) reply(dst, msg []byte) []byte {
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil || h.Response {
@@ -235,8 +351,10 @@ func dnsStubReply(dst, msg []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	name := dnssdKey(q.Name.String())
+	domain, instances, inDomain := s.dnssdQuery(name, q.Type)
 	label, _, _ := strings.Cut(q.Name.String(), ".")
-	if strings.EqualFold(label, "drop") {
+	if !inDomain && strings.EqualFold(label, "drop") {
 		return nil
 	}
 	edns := dnsStubHasOPT(&p)
@@ -248,8 +366,21 @@ func dnsStubReply(dst, msg []byte) []byte {
 		RecursionDesired:   h.RecursionDesired,
 		RecursionAvailable: true,
 	}
-	if strings.EqualFold(label, "nx") {
+	var answers []dnsmessage.ResourceBody
+	switch {
+	case inDomain:
+		var defined bool
+		answers, defined, err = dnssdAnswers(domain, instances, name, q.Type)
+		if err != nil {
+			return nil
+		}
+		if !defined {
+			reply.RCode = dnsmessage.RCodeNameError
+		}
+	case strings.EqualFold(label, "nx"):
 		reply.RCode = dnsmessage.RCodeNameError
+	case q.Type == dnsmessage.TypeA:
+		answers = []dnsmessage.ResourceBody{&dnsmessage.AResource{A: dnsStubAddr.As4()}}
 	}
 	b := dnsmessage.NewBuilder(dst, reply)
 	b.EnableCompression()
@@ -259,13 +390,15 @@ func dnsStubReply(dst, msg []byte) []byte {
 	if err := b.Question(q); err != nil {
 		return nil
 	}
-	if reply.RCode == dnsmessage.RCodeSuccess && q.Type == dnsmessage.TypeA {
+	if len(answers) > 0 {
 		if err := b.StartAnswers(); err != nil {
 			return nil
 		}
 		hdr := dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: dnsStubTTL}
-		if err := b.AResource(hdr, dnsmessage.AResource{A: dnsStubAddr.As4()}); err != nil {
-			return nil
+		for _, body := range answers {
+			if err := addDNSStubAnswer(&b, hdr, body); err != nil {
+				return nil
+			}
 		}
 	}
 	if edns {
@@ -285,6 +418,152 @@ func dnsStubReply(dst, msg []byte) []byte {
 		return nil
 	}
 	return out
+}
+
+// addDNSStubAnswer adds body to the answer section b builds, under hdr,
+// whose type the builder sets from body.
+func addDNSStubAnswer(b *dnsmessage.Builder, hdr dnsmessage.ResourceHeader, body dnsmessage.ResourceBody) error {
+	switch body := body.(type) {
+	case *dnsmessage.AResource:
+		return b.AResource(hdr, *body)
+	case *dnsmessage.PTRResource:
+		return b.PTRResource(hdr, *body)
+	case *dnsmessage.SRVResource:
+		return b.SRVResource(hdr, *body)
+	case *dnsmessage.TXTResource:
+		return b.TXTResource(hdr, *body)
+	default:
+		return fmt.Errorf("mockapi: dns stub: no answer of type %T", body)
+	}
+}
+
+// dnssdQuery returns the set DNS-SD domain that name is equal to or under,
+// the longest when several are, with its instances, and counts the query
+// when typ is PTR, SRV or TXT. name is in lower case without a trailing dot.
+// ok is false for a name under no set domain, whose query is not counted.
+func (s *DNSStub) dnssdQuery(name string, typ dnsmessage.Type) (domain string, instances []DNSSDInstance, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Try the suffixes of name, from name itself to the root, longest first.
+	domain = name
+	for {
+		if instances, ok = s.dnssd[domain]; ok {
+			break
+		}
+		if domain == "" {
+			return "", nil, false
+		}
+		_, domain, _ = strings.Cut(domain, ".")
+	}
+	switch typ {
+	case dnsmessage.TypePTR, dnsmessage.TypeSRV, dnsmessage.TypeTXT:
+		if s.dnssdQueries == nil {
+			s.dnssdQueries = make(map[dnsmessage.Type]int)
+		}
+		s.dnssdQueries[typ]++
+	}
+	return domain, instances, true
+}
+
+// dnssdAnswers returns the records of type typ that domain, with instances,
+// holds at name, and reports whether domain holds a record of any type
+// there. name and domain are in lower case without a trailing dot. A record
+// that repeats an earlier one, as the A records of two instances with one
+// target and address do, is left out. An SRV record whose port, priority or
+// weight does not fit 16 bits, and a name longer than DNS allows, return an
+// error.
+func dnssdAnswers(domain string, instances []DNSSDInstance, name string, typ dnsmessage.Type) (answers []dnsmessage.ResourceBody, defined bool, err error) {
+	service := dnssdJoin(dnssdServiceType, domain)
+	if name == service {
+		defined = true
+		if typ == dnsmessage.TypePTR {
+			for _, in := range instances {
+				ptr, err := dnsmessage.NewName(dnssdJoin(in.Name, service) + ".")
+				if err != nil {
+					return nil, false, err
+				}
+				answers = append(answers, &dnsmessage.PTRResource{PTR: ptr})
+			}
+		}
+	}
+	for _, in := range instances {
+		if name == strings.ToLower(dnssdJoin(in.Name, service)) {
+			defined = true
+			switch typ {
+			case dnsmessage.TypeSRV:
+				srv, err := dnssdSRV(in, domain)
+				if err != nil {
+					return nil, false, err
+				}
+				answers = append(answers, srv)
+			case dnsmessage.TypeTXT:
+				txt := in.TXT
+				if len(txt) == 0 {
+					txt = []string{""}
+				}
+				answers = append(answers, &dnsmessage.TXTResource{TXT: txt})
+			}
+		}
+		if name == strings.ToLower(dnssdJoin(in.Target, domain)) {
+			defined = true
+			if addr, err := netip.ParseAddr(in.Address); err == nil && addr.Is4() && typ == dnsmessage.TypeA {
+				answers = append(answers, &dnsmessage.AResource{A: addr.As4()})
+			}
+		}
+	}
+	return dnssdUnique(answers), defined, nil
+}
+
+// dnssdSRV returns the SRV record of in, whose target lies in domain, or an
+// error when its port, priority or weight does not fit 16 bits or its
+// target is longer than DNS allows.
+func dnssdSRV(in DNSSDInstance, domain string) (*dnsmessage.SRVResource, error) {
+	for _, v := range []int{in.Port, in.Priority, in.Weight} {
+		if v < 0 || v > math.MaxUint16 {
+			return nil, fmt.Errorf("mockapi: dns stub: SRV field %d of instance %q is outside 0 to 65535", v, in.Name)
+		}
+	}
+	target, err := dnsmessage.NewName(dnssdJoin(in.Target, domain) + ".")
+	if err != nil {
+		return nil, err
+	}
+	return &dnsmessage.SRVResource{
+		Priority: uint16(in.Priority),
+		Weight:   uint16(in.Weight),
+		Port:     uint16(in.Port),
+		Target:   target,
+	}, nil
+}
+
+// dnssdJoin joins the labels of a name, in order and leaving out the empty
+// ones, into its text form without a trailing dot, so an empty Target or the
+// root as a domain still makes a name that parses.
+func dnssdJoin(parts ...string) string {
+	var b strings.Builder
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(p)
+	}
+	return b.String()
+}
+
+// dnssdUnique returns answers without the records that repeat an earlier
+// one, keeping the order of the rest.
+func dnssdUnique(answers []dnsmessage.ResourceBody) []dnsmessage.ResourceBody {
+	seen := make(map[string]bool, len(answers))
+	kept := answers[:0]
+	for _, a := range answers {
+		if key := a.GoString(); !seen[key] {
+			seen[key] = true
+			kept = append(kept, a)
+		}
+	}
+	return kept
 }
 
 // dnsStubHasOPT reports whether the rest of the message p has read up to its
