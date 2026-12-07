@@ -23,8 +23,9 @@ type Config struct {
 	BaseURL string `yaml:"base_url"`
 
 	// TLSInsecureSkipVerify disables TLS certificate verification. It cannot
-	// be used with ProxyURL or Uplinks, and the pull's uplink Nodes are not
-	// ranked while it is set.
+	// be used with ProxyURL, Uplinks or a Discovery explicitly enabled, and
+	// neither the pull's nor the discovered uplink Nodes are ranked while it
+	// is set.
 	// WARNING: Only use for development/testing.
 	TLSInsecureSkipVerify bool `yaml:"tls_insecure_skip_verify"`
 
@@ -86,6 +87,40 @@ type Config struct {
 	// used with TLSInsecureSkipVerify. Empty means no pins. At most
 	// MaxPinnedKeys.
 	PinnedKeys []string `yaml:"pinned_keys"`
+
+	// Discovery turns the discovery of uplink Nodes on or off: when every
+	// ranked path has failed, the client looks for uplink Nodes with DNS-SD
+	// in the host's search domains and with mDNS on its links, and ranks
+	// them after every other route. It is on unless Enabled is false, and
+	// it does nothing without an https BaseURL or with
+	// TLSInsecureSkipVerify; see DiscoveryActive.
+	Discovery DiscoveryConfig `yaml:"discovery"`
+}
+
+// DiscoveryConfig is the api.discovery block.
+type DiscoveryConfig struct {
+	// Enabled turns the discovery of uplink Nodes off when false; nil means
+	// on. An explicit true is refused beside TLSInsecureSkipVerify and with
+	// a BaseURL that is not https.
+	Enabled *bool `yaml:"enabled"`
+}
+
+// IsEnabled reports whether discovery is enabled: Enabled is unset or true.
+func (d DiscoveryConfig) IsEnabled() bool {
+	return d.Enabled == nil || *d.Enabled
+}
+
+// DiscoveryActive reports whether the client discovers uplink Nodes:
+// discovery is enabled, the base URL is https and the certificate
+// verification is on. Without verification a discovered uplink Node would
+// hold the TLS session, and an http control plane would be spoken to in the
+// clear through it.
+func (c *Config) DiscoveryActive() bool {
+	if !c.Discovery.IsEnabled() || c.TLSInsecureSkipVerify {
+		return false
+	}
+	base, err := url.Parse(c.BaseURL)
+	return err == nil && base.Scheme == "https"
 }
 
 // UplinkConfig is an uplink Node of the local configuration, as the pull's
@@ -194,7 +229,26 @@ func (c *Config) Validate() error {
 	if err := c.validateProxy(); err != nil {
 		return err
 	}
-	return c.validateUplinks()
+	if err := c.validateUplinks(); err != nil {
+		return err
+	}
+	return c.validateDiscovery()
+}
+
+// validateDiscovery refuses an explicit enabled: true where discovery could
+// not run, so the configuration does not promise what the client will not
+// do. Left unset, discovery stays inert in those cases; see DiscoveryActive.
+func (c *Config) validateDiscovery() error {
+	if e := c.Discovery.Enabled; e == nil || !*e {
+		return nil
+	}
+	if c.TLSInsecureSkipVerify {
+		return errors.New("api: config: tls_insecure_skip_verify cannot be used with discovery")
+	}
+	if base, err := url.Parse(c.BaseURL); err != nil || base.Scheme != "https" {
+		return errors.New("api: config: discovery needs an https base_url")
+	}
+	return nil
 }
 
 // validatePinnedKeys checks the pinned_keys entries. A pin is matched only

@@ -522,6 +522,65 @@ func TestConfig_Uplinks(t *testing.T) {
 	})
 }
 
+// Discovery is on unless the configuration turns it off, and stays inert
+// where it could not run. Only an explicit enabled: true is refused there.
+func TestConfig_Discovery(t *testing.T) {
+	const (
+		httpsBase  = "base_url: https://cp.example\n"
+		httpBase   = "base_url: http://cp.example\n"
+		skipVerify = "tls_insecure_skip_verify: true\n"
+	)
+	tests := []struct {
+		name        string
+		doc         string
+		wantEnabled bool
+		wantActive  bool
+		wantErr     string
+	}{
+		{name: "no discovery key", doc: httpsBase, wantEnabled: true, wantActive: true},
+		{name: "an empty block", doc: httpsBase + "discovery: {}\n", wantEnabled: true, wantActive: true},
+		{name: "enabled", doc: httpsBase + "discovery: {enabled: true}\n", wantEnabled: true, wantActive: true},
+		{name: "disabled", doc: httpsBase + "discovery: {enabled: false}\n"},
+		{name: "an http base URL with the key unset", doc: httpBase, wantEnabled: true},
+		{name: "skip verify with the key unset", doc: httpsBase + skipVerify, wantEnabled: true},
+		{name: "disabled with an http base URL", doc: httpBase + "discovery: {enabled: false}\n"},
+		{name: "disabled beside skip verify", doc: httpsBase + skipVerify + "discovery: {enabled: false}\n"},
+		{
+			name: "enabled beside skip verify", doc: httpsBase + skipVerify + "discovery: {enabled: true}\n",
+			wantEnabled: true, wantErr: "api: config: tls_insecure_skip_verify cannot be used with discovery",
+		},
+		{
+			name: "enabled with an http base URL", doc: httpBase + "discovery: {enabled: true}\n",
+			wantEnabled: true, wantErr: "api: config: discovery needs an https base_url",
+		},
+		{
+			name: "enabled beside skip verify with an http base URL", doc: httpBase + skipVerify + "discovery: {enabled: true}\n",
+			wantEnabled: true, wantErr: "api: config: tls_insecure_skip_verify cannot be used with discovery",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := uplinksConfig(t, tt.doc)
+			if got := cfg.Discovery.IsEnabled(); got != tt.wantEnabled {
+				t.Errorf("IsEnabled() = %v, want %v", got, tt.wantEnabled)
+			}
+			if got := cfg.DiscoveryActive(); got != tt.wantActive {
+				t.Errorf("DiscoveryActive() = %v, want %v", got, tt.wantActive)
+			}
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("Validate() = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidUplinkAccessKeySecret(t *testing.T) {
 	tests := []struct {
 		s    string
