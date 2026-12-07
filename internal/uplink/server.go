@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/dnssd"
 	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
@@ -85,6 +86,21 @@ type ServerConfig struct {
 	Status *StatusTracker
 	// Logger receives the server's lines.
 	Logger *slog.Logger
+	// NodeID is the node's id, which the announcement names.
+	NodeID string
+	// Announcer answers mDNS queries for the running listener on the
+	// node's links. Nil announces nothing.
+	Announcer Announcer
+}
+
+// Announcer answers mDNS queries for the listener a Server runs. The
+// server calls Announce, never while it holds its own lock, with the
+// service of the running listener whenever that differs from the one it
+// announced last, and with nil once when the listener stops.
+type Announcer interface {
+	// Announce answers for svc from now on; nil stops announcing. It does
+	// not change svc.
+	Announce(svc *dnssd.Service)
 }
 
 // Server is the uplink listener: a TLS listener that answers CONNECT only,
@@ -98,6 +114,7 @@ type Server struct {
 	cfg          ServerConfig
 	logger       *slog.Logger
 	baseDest     string
+	hint         string // the control-plane hint the announcement carries
 	localSources []netip.Prefix
 	localKeys    []localKey
 
@@ -129,6 +146,12 @@ type Server struct {
 
 	logMu    sync.Mutex
 	refusals map[string]*refusalCount
+
+	// announceMu orders the calls of the Announcer, so that the last one
+	// names the last state; it is taken before mu. announced is the
+	// service announced last, nil while none is.
+	announceMu sync.Mutex
+	announced  *dnssd.Service
 }
 
 // localKey is an access key of the local configuration.
@@ -158,6 +181,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			port = "80"
 		}
 	}
+	hint, err := dnssd.ControlPlaneHint(cfg.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("uplink: control-plane hint: %w", err)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -174,6 +201,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg:              cfg,
 		logger:           cfg.Logger,
 		baseDest:         net.JoinHostPort(strings.ToLower(base.Hostname()), port),
+		hint:             hint,
 		maxPending:       maxPending,
 		maxTunnels:       maxTunnels,
 		handshakeTimeout: handshakeTimeout,
@@ -392,13 +420,17 @@ func (r *role) admits(t *tunnel) bool {
 // allows. A failed bind leaves no listener, records bind_failed and
 // returns the error; the next Apply binds again. A nil serve stops the
 // role, and the next Apply serves again. After Stop, Apply serves nothing
-// and returns ErrStopped.
+// and returns ErrStopped. Before it returns, Apply announces the listener
+// it leaves, or that none runs.
 func (s *Server) Apply(serve *api.NodeStateUplinkServe, pullKeys map[string]string) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if s.stopped {
 		return ErrStopped
 	}
+	// Deferred before s.mu is taken below, so it runs once s.mu is
+	// released.
+	defer s.announce()
 	if serve == nil {
 		s.stopRoleLocked()
 		return nil
@@ -467,13 +499,15 @@ func (s *Server) bindLocked(port int) error {
 var ErrStopped = errors.New("uplink: server stopped")
 
 // Stop closes the listener, every pending connection and every tunnel,
-// closes the port in the host firewall, and returns once every connection
-// goroutine has ended. It is for good: a later Apply serves nothing.
+// closes the port in the host firewall, returns once every connection
+// goroutine has ended, and then stops the announcement. It is for good: a
+// later Apply serves nothing.
 func (s *Server) Stop() {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.stopped = true
 	s.stopRoleLocked()
+	s.announce()
 }
 
 // stopRoleLocked closes everything Stop closes. The caller holds applyMu.
@@ -498,14 +532,55 @@ func (s *Server) stopRoleLocked() {
 
 // RefreshAddresses scans the addresses a status report names and returns
 // them. A changed set signals the status tracker and, while the listener
-// runs, opens the port on the interfaces that carry them.
+// runs, opens the port on the interfaces that carry them and announces
+// them.
 func (s *Server) RefreshAddresses() []netip.Addr {
 	addrs, names := s.scanAddresses()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.setAddressesLocked(addrs, names)
 	s.setInputPortLocked()
-	return slices.Clone(s.addrs)
+	out := slices.Clone(s.addrs)
+	s.mu.Unlock()
+	s.announce()
+	return out
+}
+
+// announce hands the Announcer the service of the running listener, or nil
+// while none runs, when that differs from the service it announced last.
+// The caller does not hold s.mu.
+func (s *Server) announce() {
+	if s.cfg.Announcer == nil {
+		return
+	}
+	s.announceMu.Lock()
+	defer s.announceMu.Unlock()
+	s.mu.Lock()
+	var svc *dnssd.Service
+	if s.ln != nil {
+		svc = &dnssd.Service{
+			NodeID:       s.cfg.NodeID,
+			Port:         s.port,
+			Fingerprint:  s.fingerprint,
+			ControlPlane: s.hint,
+			Addresses:    slices.Clone(s.addrs),
+		}
+	}
+	s.mu.Unlock()
+	if sameService(svc, s.announced) {
+		return
+	}
+	s.announced = svc
+	s.cfg.Announcer.Announce(svc)
+}
+
+// sameService reports whether a and b announce the same: both nil, or
+// equal in every field.
+func sameService(a, b *dnssd.Service) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.NodeID == b.NodeID && a.Port == b.Port && a.Fingerprint == b.Fingerprint &&
+		a.ControlPlane == b.ControlPlane && slices.Equal(a.Addresses, b.Addresses)
 }
 
 // addresses returns the addresses of the last scan.
