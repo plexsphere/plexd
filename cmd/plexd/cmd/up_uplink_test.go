@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,10 +11,15 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/plexsphere/plexd/internal/agent"
+	"github.com/plexsphere/plexd/internal/dnssd"
+	"github.com/plexsphere/plexd/internal/uplink"
 )
 
 // uplinkControlPlane is a control plane whose state pull answers the state
@@ -118,6 +124,93 @@ func TestRunUp_HandsTheGuardTheUplinkPort(t *testing.T) {
 	shutdown()
 	if _, _, closes := guard.lifecycle(); closes != 1 {
 		t.Errorf("guard closes = %d, want 1", closes)
+	}
+}
+
+// recordingAnnouncer is an uplink.Announcer that announces nothing. It
+// records a copy of every service it is handed, nil included, in order.
+type recordingAnnouncer struct {
+	mu    sync.Mutex
+	calls []*dnssd.Service
+}
+
+func (a *recordingAnnouncer) Announce(svc *dnssd.Service) {
+	if svc != nil {
+		c := *svc
+		c.Addresses = slices.Clone(svc.Addresses)
+		svc = &c
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, svc)
+}
+
+// recorded returns the calls so far.
+func (a *recordingAnnouncer) recorded() []*dnssd.Service {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.calls)
+}
+
+// useUplinkAnnouncer makes plexd up hand the uplink server a as its
+// announcer, in place of the nil TestMain installs, until the test ends.
+func useUplinkAnnouncer(t *testing.T, a uplink.Announcer) {
+	t.Helper()
+	old := newUplinkAnnouncer
+	t.Cleanup(func() { newUplinkAnnouncer = old })
+	newUplinkAnnouncer = func(*agent.AgentConfig, string, *slog.Logger) uplink.Announcer { return a }
+}
+
+// A pull that assigns the role to a node with uplink.enabled makes plexd up
+// announce the listener with the node's id and the role's port, and the
+// shutdown withdraws the announcement with nil, the last call. The
+// announcer is a recorder, so nothing answers on the host's links.
+func TestRunUp_AnnouncesTheUplinkListener(t *testing.T) {
+	// Outside a cluster no PlexdHook list runs; an ambient
+	// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+	port := freePort(t)
+	_, apiBase := newUplinkControlPlane(t, fmt.Sprintf(
+		`{"uplink":{"serve":{"listen_port":%d,"allowed_sources":["10.0.0.0/8"],"access_keys":[],"destinations":[]},"uplinks":[]}}`, port))
+	useWGController(t, &statsWGController{})
+	useHostFirewallGuard(t, &recordingHostFirewallGuard{})
+	announcer := &recordingAnnouncer{}
+	useUplinkAnnouncer(t, announcer)
+	dataDir := writeUpConfig(t, apiBase, upDaemonYAML(t)+
+		"reconcile:\n  interval: 1s\n"+
+		"uplink:\n  enabled: true\n"+
+		"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n")
+	seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
+	shutdown := startRunUp(t)
+
+	waitUntil(t, "an announcement of the uplink listener", func() bool {
+		return len(announcer.recorded()) > 0
+	})
+	// The control-plane hint is the base URL's host:port.
+	wantHint := strings.TrimPrefix(apiBase, "http://")
+	for i, svc := range announcer.recorded() {
+		if svc == nil {
+			t.Fatalf("call %d announced nil while the listener runs", i)
+		}
+		if svc.NodeID != upResumedNodeID || svc.Port != port || svc.ControlPlane != wantHint {
+			t.Errorf("call %d = %+v, want node %s, port %d and control plane %s", i, *svc, upResumedNodeID, port, wantHint)
+		}
+	}
+
+	shutdown()
+	calls := announcer.recorded()
+	if last := calls[len(calls)-1]; last != nil {
+		t.Errorf("last call = %+v, want nil at shutdown", *last)
+	}
+	nils := 0
+	for _, svc := range calls {
+		if svc == nil {
+			nils++
+		}
+	}
+	if nils != 1 {
+		t.Errorf("nil calls = %d of %d, want 1", nils, len(calls))
 	}
 }
 
