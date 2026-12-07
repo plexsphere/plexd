@@ -1807,8 +1807,8 @@ line ends. The serving side's `uplink.access_keys` uses the last two as well.
 
 **UplinkRoute**
 
-An uplink Node as the client ranks it, from `api.uplinks` or from the pull's
-list, which `plexd up` passes to `SetUplinks`.
+An uplink Node as the client ranks it, from `api.uplinks`, from the pull's
+list, which `plexd up` passes to `SetUplinks`, or from a `Discoverer`.
 
 | Field         | Type       | Description                                         |
 |---------------|------------|-----------------------------------------------------|
@@ -1821,6 +1821,36 @@ list, which `plexd up` passes to `SetUplinks`.
 | `KeySecret`   | `string`   | The access key's secret; never logged |
 | `Local`       | `bool`     | From `api.uplinks` rather than the pull |
 | `Retained`    | `bool`     | Kept while it is the active route although the pull no longer lists it usable; ranked only while active |
+| `Discovered`  | `string`   | `dns` or `mdns` for a route a `Discoverer` found, empty for a local or pull route. A discovered route and a local or pull route for one uplink Node are two routes |
+
+**Discoverer**
+
+```go
+type Discoverer interface {
+    Discover(ctx context.Context, controlPlane string) []UplinkRoute
+}
+```
+
+Finds uplink Nodes on the site's network for the control plane at
+`controlPlane`, the `host:port` the client dials, in the order they are to be
+tried. The client calls it when a discovery is due, with a context that ends
+after `discoveryTimeout` (5 s), and ignores a returned route without
+`Discovered`. `(*ControlPlane).SetDiscoverer(d Discoverer)` sets it, `nil`
+removes it. `*dnssd.Discoverer` implements it with DNS-SD and mDNS. See
+[Discovery](control-plane-client.md#discovery).
+
+**DiscoveryConfig**
+
+The `api.discovery` block (`Config.Discovery`), with YAML tags. See
+[Uplink discovery](configuration.md#uplink-discovery).
+
+| Field     | Type    | YAML Tag  | Description                                         |
+|-----------|---------|-----------|-----------------------------------------------------|
+| `Enabled` | `*bool` | `enabled` | `false` turns the discovery of uplink Nodes off; `nil` means on. An explicit `true` is refused beside `TLSInsecureSkipVerify` and with a `BaseURL` that is not `https` |
+
+`(DiscoveryConfig).IsEnabled() bool` reports whether `Enabled` is `nil` or
+`true`. `(*Config).DiscoveryActive() bool` reports whether the client
+discovers: `IsEnabled()`, an `https` `BaseURL` and no `TLSInsecureSkipVerify`.
 
 **UplinkError**
 

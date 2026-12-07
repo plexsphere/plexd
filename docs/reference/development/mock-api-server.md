@@ -15,7 +15,7 @@ A fixture-based mock of the Central API for end-to-end testing. Returns static r
 | Listen address | `-addr` | — | `:0` | TCP address (`host:port`) to listen on |
 | TLS listen address | `-tls-addr` | — | `:8443` | TLS address (`host:port`) for local endpoint handlers |
 | Control plane TLS listen address | `-api-tls-addr` | none | empty | TLS address (`host:port`) that serves the control plane API, the same handler as `-addr`, with the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such listener |
-| DNS stub listen address | `-dns-addr` | none | empty | UDP and TCP address (`host:port`) of the [DNS stub](#dns-stub). Empty runs no stub and binds no DNS socket |
+| DNS stub listen address | `-dns-addr` | none | empty | UDP and TCP address (`host:port`) of the [DNS stub](#dns-stub), which also serves the DNS-SD domains of [`PUT /test/dnssd/{domain}`](#put-test-dnssd-domain). Empty runs no stub and binds no DNS socket, and the `/test/dnssd` routes answer `503` |
 | Proxy listen address | `-proxy-addr` | none | empty | TCP address (`host:port`) of a plain [CONNECT proxy](#get-test-proxy) in front of the `-api-tls-addr` listener. Empty runs no such proxy |
 | TLS proxy listen address | `-proxy-tls-addr` | none | empty | TLS address (`host:port`) of a second CONNECT proxy, which presents the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such proxy |
 | Proxy target | `-proxy-target` | none | empty | The only `host:port` both proxies and the [uplink stand-ins](#put-test-uplink-standins-name) admit in a CONNECT. Empty admits any at the proxies, and leaves the stand-ins unavailable |
@@ -254,10 +254,16 @@ Starts the uplink stand-in `{name}`: a TLS CONNECT proxy, an `internal/proxytest
 **Request body** (strict: an unknown member is refused):
 
 ```json
-{ "port": 8447, "access_key": { "name": "site-a", "secret": "..." } }
+{
+  "port": 8447,
+  "access_key": { "name": "site-a", "secret": "..." },
+  "announce": { "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5", "control_plane": "mock-api:8444" }
+}
 ```
 
 `port` is 1 to 65535, and the stand-in listens on it on every address. `access_key` is optional; with it the stand-in asks for `name` and `secret` as Basic credentials and answers `407` without them, as an uplink Node does for its access key. Both are required when `access_key` is present.
+
+`announce` is optional; with it the stand-in also answers the mDNS queries for `_plexd-uplink._tcp` on the mock's links, as a serving uplink Node does, so a node can [discover](../networking/uplink-node.md#discovering-uplink-nodes) it. `node_id` is a UUID in any letter case, which the mock lowercases, and `control_plane` a `host:port` with a host and a port of 1 to 65535, the `cp` of the answers. Once the proxy listens, the mock starts a `dnssd.Responder` with the node id, the body's `port`, the stand-in's fingerprint, `control_plane`, and the mock's own unicast addresses that are neither loopback nor link-local, IPv4 before IPv6, each family ascending and each address once. A list of addresses that cannot be read logs Warn `uplink stand-in: interface addresses not read`, and the responder then answers nothing. A responder that cannot listen logs its Warn `uplink: mDNS responder cannot listen` in the mock's output, and the `PUT` still answers `200`.
 
 **Response:** `200 OK` with the fingerprint a client pins, the SHA-256 of the leaf's SubjectPublicKeyInfo in standard base64:
 
@@ -265,13 +271,94 @@ Starts the uplink stand-in `{name}`: a TLS CONNECT proxy, an `internal/proxytest
 { "fingerprint": "<44 characters>" }
 ```
 
-**Errors:** `400 malformed_standin_request` for a body that is not one object of that shape; `409 standin_running` for a name that runs; `503 standins_unavailable` when the mock runs without `-api-tls-addr` or `-proxy-target`, or is shutting down; `500` when the port cannot be bound.
+**Errors:** `400 malformed_standin_request` for a body that is not one object of that shape, an `announce` whose `node_id` is not a UUID or whose `control_plane` is not such a `host:port` included; `409 standin_running` for a name that runs; `503 standins_unavailable` when the mock runs without `-api-tls-addr` or `-proxy-target`, or is shutting down; `500` when the port cannot be bound.
 
-Every stand-in stops when the mock shuts down. Go callers enable the route with `(*Server).SetUplinkStandins(ctx, upstream, target)`: the stand-ins serve until `ctx` ends, and lead their tunnels to `upstream`; an empty `upstream` or `target` leaves them unavailable.
+Every stand-in stops when the mock shuts down. Go callers enable the route with `(*Server).SetUplinkStandins(ctx, upstream, target)`: the stand-ins serve until `ctx` ends, and lead their tunnels to `upstream`; an empty `upstream` or `target` leaves them unavailable. The end of `ctx` stops a stand-in's proxy alone: one that announces answers mDNS queries until its `DELETE`. The package's tests replace the variables `newStandinResponder`, `standinAddresses` and `browseMDNS`, so no test sends mDNS on the host's links or reads its addresses.
 
 ### `DELETE /test/uplink-standins/{name}`
 
-Stops the stand-in `{name}`: it closes its listener and every open tunnel, and keeps its counts and its key for `GET /test/proxy` and a later `PUT`. **Response:** `204 No Content`. **Error:** `404 standin_not_running` for a name that does not run.
+Stops the stand-in `{name}`: a stand-in that announces first stops answering mDNS queries, with `Announce(nil)`, so no answer names a port that no longer listens. Then it closes its listener and every open tunnel, and keeps its counts and its key for `GET /test/proxy` and a later `PUT`. **Response:** `204 No Content`. **Error:** `404 standin_not_running` for a name that does not run.
+
+### `PUT /test/dnssd/{domain}`
+
+Makes the [DNS stub](#dns-stub) publish uplink Nodes with DNS-SD under `{domain}`, in place of what it published there, so a suite can stand in for a site DNS that a node browses (see [Discovering Uplink Nodes](../networking/uplink-node.md#discovering-uplink-nodes)). Like every `/test/` route it needs no credential.
+
+**Request body** (strict: an unknown member at any level, a value of the wrong JSON type and data after the object are refused):
+
+```json
+{
+  "instances": [
+    {
+      "name": "d",
+      "target": "standin-d",
+      "address": "172.18.0.2",
+      "port": 8450,
+      "priority": 10,
+      "weight": 0,
+      "txt": ["id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d3", "fp=<44 characters>", "cp=mock-api:8444"]
+    }
+  ]
+}
+```
+
+`instances` must be present and may be empty, which sets the domain with no instance. Each instance needs:
+
+| Member | Rule |
+|--------|------|
+| `name` | The instance's label: 1 to 63 bytes without a dot |
+| `target` | The SRV target's label, relative to the domain: 1 to 63 bytes without a dot |
+| `address` | An IPv4 address, the `A` record at the target |
+| `port` | 1 to 65535 |
+| `priority`, `weight` | 0 to 65535 |
+| `txt` | The TXT record's strings, each at most 255 bytes; optional |
+
+`{domain}` is a DNS name of at most 253 bytes whose labels are 1 to 63 bytes, without a trailing dot. The body is read up to 1 MiB.
+
+**Response:** `204 No Content`.
+
+**Errors:** `400 malformed_dnssd_request` for a body or a domain that breaks these rules, which leaves the stub as it was; `503 dns_stub_unavailable` when the mock runs without `-dns-addr`, answered before the body is read.
+
+### `DELETE /test/dnssd/{domain}`
+
+Makes the DNS stub stop publishing under `{domain}`, compared in any letter case. **Response:** `204 No Content`. **Errors:** `404 dnssd_domain_not_set` for a domain that is not set; `503 dns_stub_unavailable` without `-dns-addr`.
+
+### `GET /test/dnssd`
+
+Returns how many `PTR`, `SRV` and `TXT` queries, over UDP and TCP, asked the DNS stub for a name in a set DNS-SD domain since the mock started, so a suite can prove a node browsed the site DNS.
+
+**Response:** `200 OK`, with every key present:
+
+```json
+{ "queries": { "PTR": 3, "SRV": 2, "TXT": 2 } }
+```
+
+**Error:** `503 dns_stub_unavailable` without `-dns-addr`.
+
+### `GET /test/mdns-browse`
+
+Browses the mock's links for uplink Nodes with mDNS, as a node does, so a suite can prove what an uplink Node answers on its link. The browse is that of `(*dnssd.Discoverer).BrowseMDNS` without a mesh interface: it reads answers for 1 s, bounded by 2 s for the whole browse or by the end of the request. Like every `/test/` route it needs no credential.
+
+**Response:** `200 OK` with the records found, in the order the browse returned them, and `[]` when it found none:
+
+```json
+[
+  {
+    "source": "mdns",
+    "instance": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5._plexd-uplink._tcp.local",
+    "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5",
+    "addresses": ["172.18.0.2"],
+    "port": 8452,
+    "priority": 100,
+    "weight": 0,
+    "fingerprint": "<44 characters>",
+    "control_plane": "mock-api:8444"
+  }
+]
+```
+
+`fingerprint` is in padded standard base64, the form a node pins, and `control_plane` is empty for a record without `cp`.
+
+A method other than the ones above on `/test/dnssd/{domain}`, `/test/dnssd` and `/test/mdns-browse` answers `405`.
 
 ## Endpoints
 
@@ -2553,8 +2640,10 @@ With `-dns-addr`, the server also runs a DNS server on that address, over UDP
 and TCP, that stands in for the resolvers a forwarding setting names. A suite
 configures a forward zone or a catch-all whose resolver is the mock's address,
 and a name that resolves to `198.51.100.53` (`DNSStubAddress`, from TEST-NET-2)
-has passed through the agent's resolver to the stub. The stub answers queries
-from any source:
+has passed through the agent's resolver to the stub. It also stands in for a
+site DNS that publishes uplink Nodes with DNS-SD, under the domains
+[`PUT /test/dnssd/{domain}`](#put-test-dnssd-domain) sets. The stub answers
+queries from any source. A name under no set DNS-SD domain gets:
 
 | Query | Reply |
 |-------|-------|
@@ -2563,6 +2652,31 @@ from any source:
 | Any other `A` query | `NOERROR`, one `A` record `198.51.100.53` with a TTL of 10, owned by the question's name |
 | Any other type | `NOERROR`, no record |
 | A message that does not parse, has no question, or has QR set | No reply |
+
+A name equal to or under a set DNS-SD domain `D` gets, for each instance of
+`D`:
+
+| Query | Reply |
+|-------|-------|
+| `PTR` at `_plexd-uplink._tcp.D.` | `NOERROR`, one `PTR` record per instance, to `<name>._plexd-uplink._tcp.D.`; none for a domain without instances |
+| `SRV` at `<name>._plexd-uplink._tcp.D.` | `NOERROR`, one `SRV` record with the instance's priority, weight and port and the target `<target>.D.` |
+| `TXT` at `<name>._plexd-uplink._tcp.D.` | `NOERROR`, one `TXT` record with the instance's strings, or one empty string for an instance without any (RFC 6763 §6.1) |
+| `A` at `<target>.D.` | `NOERROR`, one `A` record with the instance's address |
+| Any other type at one of these names | `NOERROR`, no record |
+| Any other name under `D`, `D` itself included | `NXDOMAIN`, no record |
+
+Names compare in any letter case, and every record has a TTL of 10 and the
+question's name as its owner. A name under two set domains is answered by the
+longer one. The `nx` and `drop` rules apply only to names under no set domain,
+so under `D` a name whose first label is `nx` or `drop` gets the rules of `D`.
+Two instances with one target and one address give one `A` record. Through the
+Go API, an instance whose `Address` is not an IPv4 address leaves its target
+without an `A` record, and a record that DNS cannot carry, such as a label
+longer than 63 bytes or a port above 65535, leaves the query it answers
+without a reply; the HTTP route refuses both. The stub counts every `PTR`,
+`SRV` and `TXT` query for a name under a set domain, over UDP and TCP and
+whatever its answer, `NXDOMAIN` included. The counts start at zero with the
+stub and survive the deletion of the domain.
 
 Every reply carries the query's ID, opcode, RD bit and question as received,
 sets QR and RA, and leaves AA clear. It carries an OPT record with a UDP payload
@@ -2575,7 +2689,27 @@ complete query within 10 seconds. The stub logs nothing itself.
 func ListenDNS(addr string) (*DNSStub, error)
 func (s *DNSStub) Addr() netip.AddrPort
 func (s *DNSStub) Serve(ctx context.Context) error
+
+type DNSSDInstance struct {
+    Name, Target, Address  string // Target is relative to the domain
+    Port, Priority, Weight int
+    TXT                    []string
+}
+
+func (s *DNSStub) SetDNSSDDomain(domain string, instances []DNSSDInstance)
+func (s *DNSStub) DeleteDNSSDDomain(domain string) bool
+func (s *DNSStub) DNSSDQueries() map[string]int // keys PTR, SRV and TXT
+
+func (s *Server) SetDNSStub(stub *DNSStub)
 ```
+
+`SetDNSSDDomain` replaces what the stub published under the domain, keeps a
+copy of the instances, and compares the domain in any letter case without its
+trailing dot. `DeleteDNSSDDomain` reports whether the domain was set; its names
+then get the answers of the set domain they lie under, or those of a name under
+no set domain. `DNSSDQueries` returns every key. All three are safe to call
+while the stub serves. `SetDNSStub` hands the stub to the `/test/dnssd` routes,
+which the binary does with `-dns-addr`.
 
 `ListenDNS` binds UDP first and TCP on the port UDP got. With port 0 the kernel
 chooses the UDP port, and when TCP refuses that port each later try draws a

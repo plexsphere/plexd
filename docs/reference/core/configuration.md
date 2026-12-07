@@ -78,13 +78,14 @@ Control plane HTTP client configuration.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `base_url` | string | — (required) | Control plane API base URL, e.g. `https://api.plexsphere.com`. Required in the merged configuration — the value may come from the file, `--api`, or `PLEXD_API`. |
-| `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. Refused beside `proxy_url`, `uplinks` or `pinned_keys`, and while it is set plexd uses no uplink Node the state pull lists. See [Control plane key pins](#control-plane-key-pins). |
+| `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. Refused beside `proxy_url`, `uplinks`, `pinned_keys` or an explicit `discovery.enabled: true`, and while it is set plexd uses no uplink Node the state pull lists and discovers none. See [Control plane key pins](#control-plane-key-pins). |
 | `tls_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. Only its certificates are used; other blocks are skipped. A relative path resolves against the working directory. `PLEXD_API_TLS_CA_FILE` overrides it. Mutually exclusive with `tls_insecure_skip_verify`. See [CA bundle](#ca-bundle). |
 | `pinned_keys` | list | `[]` | At most 8 pins of the control plane's keys: the SHA-256 of a certificate's SubjectPublicKeyInfo in padded standard base64, 44 characters. With any set, plexd accepts the control plane's TLS session only when a certificate of a chain it verified carries a pinned key. It needs an `https` `base_url` and is mutually exclusive with `tls_insecure_skip_verify`. `PLEXD_API_PINNED_KEYS` replaces the list. See [Control plane key pins](#control-plane-key-pins). |
 | `proxy_url` | string | — | HTTP proxy that plexd reaches the control plane through, as a CONNECT tunnel, before any uplink Node: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
 | `proxy_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots, and not for the control plane. `PLEXD_API_PROXY_CA_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `proxy_password_file` | string | — | Path to a file whose content, without trailing line ends, replaces the password in `proxy_url`. The URL must name a user. `PLEXD_API_PROXY_PASSWORD_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `uplinks` | list | `[]` | At most 16 uplink Nodes plexd may reach the control plane through when the direct connection or the proxy fails, ranked with the ones the state pull lists. Each names a `node_id`, `addresses`, a `port`, a `priority`, the `fingerprint` of the listener's key and an optional `access_key`. It needs an `https` `base_url`. See [Uplink Nodes](#uplink-nodes). |
+| `discovery` | object | enabled | The discovery of uplink Nodes with DNS-SD in the site's DNS and with mDNS on the node's links, the service type `_plexd-uplink._tcp`, when every ranked path to the control plane has failed. `discovery.enabled: false` turns it off; unset, it is on. It does nothing with an `http` `base_url` or with `tls_insecure_skip_verify`, and an explicit `enabled: true` is refused in both cases. See [Uplink discovery](#uplink-discovery). |
 | `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection: to the control plane, to the proxy when `proxy_url` is set, and to each address of an uplink Node |
 | `request_timeout` | duration | `30s` | Maximum time for a complete HTTP request/response cycle. On the SSE event stream it bounds only the setup: the wait for the response headers, and the problem body of a non-2xx answer. It does not cut an open stream. |
 | `sse_idle_timeout` | duration | `90s` | Maximum idle time on the SSE stream before reconnecting. It is the only bound on an open stream: any byte resets it, the control plane's keep-alive comments included. Must not be negative. |
@@ -282,6 +283,36 @@ plexd join: create client: api: config: uplinks[0]: access_key: secret_file: /et
 The key has no flag and no environment variable. A plexd release from before it ignores the key and never dials an uplink Node.
 
 Source: `internal/api/config.go`, `internal/api/paths.go`, `internal/api/uplinkdial.go`
+
+### Uplink discovery
+
+When every ranked path to the control plane has failed, plexd looks for uplink Nodes that no entry names: with DNS-SD (RFC 6763) under the host's search domains in the site's DNS, and with mDNS (RFC 6762) on the node's links. Both use the service type `_plexd-uplink._tcp`. A discovered uplink Node ranks after the direct connection or the proxy, after every `api.uplinks` entry and after every uplink Node the state pull lists, whatever its SRV priority. Discovery runs inside the request whose paths all failed, `plexd join`'s registration included, at most once a minute and for at most 5 seconds. [Discovering Uplink Nodes](../networking/uplink-node.md#discovering-uplink-nodes) describes the records, how a site's DNS team publishes them, both browses, the order and the access keys.
+
+```yaml
+api:
+  base_url: https://api.example.com
+  discovery:
+    enabled: false
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `true` | Discover uplink Nodes when every ranked path has failed. `false` turns discovery off; unset counts as `true`. |
+
+Discovery runs only while `enabled` is not `false`, `base_url` is `https` and `tls_insecure_skip_verify` is not set. Without verification a discovered uplink Node would hold the control plane's TLS session, and an `http` control plane would be spoken to in the clear through it. Left unset, `enabled` stays inert in those two cases. An explicit `enabled: true` is refused there, so the configuration does not promise what plexd will not do. Validation checks it after `uplinks`:
+
+| Condition | Error |
+|-----------|-------|
+| `enabled: true` beside `tls_insecure_skip_verify: true` | `api: config: tls_insecure_skip_verify cannot be used with discovery` |
+| `enabled: true` with a `base_url` that is not `https` | `api: config: discovery needs an https base_url` |
+
+A discovered uplink Node carries no trust. plexd dials it as any uplink Node: it checks the listener's key against the record's fingerprint before it sends anything, and verifies the control plane's TLS session inside the tunnel, `pinned_keys` included. It sends an access key only to a listener whose fingerprint is that of an `api.uplinks` entry or of an entry the pull lists, and only that entry's key. Discovered uplink Nodes are not stored, so a restart discovers again.
+
+Discovery reads `/etc/resolv.conf`, or on Windows the adapters' DNS servers and the registry's search list, and asks the host's resolvers. On the links it needs UDP 5353 inbound and outbound, which plexd's [host firewall guard](../networking/host-firewall.md) does not open. A node that serves the uplink role answers the mDNS queries for its listener unless [`uplink.announce`](#uplink) is `false`.
+
+The key has no flag and no environment variable. A plexd release from before it ignores the key and never discovers.
+
+Source: `internal/api/config.go`, `internal/api/paths.go`, `internal/dnssd/`
 
 ---
 
@@ -833,15 +864,16 @@ Source: `internal/meshdns/config.go`
 
 ## uplink
 
-Consent to serve the uplink role the state pull assigns, and the local bounds of that role. See [Uplink Node](../networking/uplink-node.md). Reaching the control plane through another node's uplink role is configured under [`api.uplinks`](#uplink-nodes).
+Consent to serve the uplink role the state pull assigns, and the local bounds of that role. See [Uplink Node](../networking/uplink-node.md). Reaching the control plane through another node's uplink role is configured under [`api.uplinks`](#uplink-nodes) and [`api.discovery`](#uplink-discovery).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Consent to serve a role the pull assigns. Without it plexd serves no role and reports `not_consented` when the pull assigns one, with a Warn. With it, a pull that assigns a role makes plexd bind a TLS `CONNECT` listener on the role's port that reaches only the control plane and the role's destinations. |
 | `allowed_sources` | list | `[]` | At most 32 prefixes without host bits. The listener admits only the part of the pull's ranges that lies inside them. Empty applies no local bound. |
 | `access_keys` | list | `[]` | At most 8 keys the listener accepts beside the pull's, each a `name` (the user-id a client sends: not empty, no `:`, not used twice) and a `secret_file`. With `enabled: true`, `plexd up` reads each file once at start and stops when one cannot be read or holds a secret that is not 32 to 256 bytes of 0x21 to 0x7E. No secret is written inline. |
+| `announce` | bool | `true` | While a role is served, answer the mDNS queries for the service type `_plexd-uplink._tcp` on the node's links, never on the mesh interface, so that nodes of the site can [discover](#uplink-discovery) the listener. The answers name the node's id, the listener's port and fingerprint, the control plane's `host:port` and the addresses of the status report. `false` answers nothing. It counts only with `enabled: true`. |
 
-With `enabled: false` the section changes nothing and the secret files are not read. The listener's TLS key is `<data_dir>/uplink-tls.key`, generated at first use with mode 0600. On Linux, plexd up hands the listener's port and effective sources to the [host firewall guard](../networking/host-firewall.md#the-input-port), which opens them under `policy.open_host_firewall`.
+With `enabled: false` the section changes nothing and the secret files are not read. The listener's TLS key is `<data_dir>/uplink-tls.key`, generated at first use with mode 0600. On Linux, plexd up hands the listener's port and effective sources to the [host firewall guard](../networking/host-firewall.md#the-input-port), which opens them under `policy.open_host_firewall`. The guard opens nothing for the mDNS answers of `announce`: they need UDP 5353 inbound and outbound on the node's links, which the host's firewall has to allow.
 
 Source: `internal/uplink/config.go`
 
@@ -873,6 +905,8 @@ api:
   #     access_key:              # optional
   #       name: site-a
   #       secret_file: /etc/plexd/uplink-site-a.key
+  # discovery:               # DNS-SD and mDNS discovery of uplink Nodes (_plexd-uplink._tcp); needs https
+  #   enabled: true            # false turns it off (default: on)
   connect_timeout: 10s
   request_timeout: 30s
   sse_idle_timeout: 90s
@@ -1018,6 +1052,7 @@ dns:
 #   access_keys:              # keys accepted beside the pull's
 #     - name: site-local
 #       secret_file: /etc/plexd/uplink-site-local.key
+#   announce: true            # answer mDNS queries for the listener (default: true)
 
 # bridge:                    # uncomment for bridge mode
 #   enabled: true
