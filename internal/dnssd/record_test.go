@@ -291,6 +291,17 @@ func (c *logCapture) lines() []capturedLog {
 	return slices.Clone(c.entries)
 }
 
+// find returns the lines that say msg, at any level.
+func (c *logCapture) find(msg string) []capturedLog {
+	var out []capturedLog
+	for _, e := range c.lines() {
+		if e.msg == msg {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func TestBrowseDomains(t *testing.T) {
 	long := strings.Repeat("a", 63)
 	tooLongName := strings.Join([]string{long, long, long, long}, ".") // 255 bytes
