@@ -251,6 +251,10 @@ func runAgent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("plexd up: create client: %w", err)
 	}
+	// The discoverer is set before registration, so a first registration
+	// whose every route fails looks for uplink Nodes on the site's network
+	// too.
+	client.SetDiscoverer(newUplinkDiscoverer(cfg, logger))
 
 	// 4. Register (or load existing identity).
 	registrar := newRegistrar(client, cfg.Registration, logger)
@@ -710,7 +714,9 @@ func runAgent(ctx context.Context) error {
 	// the host firewall drops it; off Linux there is no guard and nothing
 	// to open. The mesh interface and the mesh IP are never reported as
 	// its addresses; the mesh IP is read at every scan, because a
-	// readdress moves it.
+	// readdress moves it. While the listener runs, the announcer answers
+	// mDNS queries for it on the node's links, never on the mesh
+	// interface, unless uplink.announce is false.
 	uplinkStatus := uplink.NewStatusTracker()
 	uplinkSrv, err := uplink.NewServer(uplink.ServerConfig{
 		Config:         cfg.Uplink,
@@ -722,6 +728,8 @@ func runAgent(ctx context.Context) error {
 		MeshIP:         wgMgr.MeshIP,
 		Ports:          guard,
 		Status:         uplinkStatus,
+		NodeID:         identity.NodeID,
+		Announcer:      newUplinkAnnouncer(cfg, wgMgr.OSInterfaceName(), uplinkLogger),
 		Logger:         uplinkLogger,
 	})
 	if err != nil {
