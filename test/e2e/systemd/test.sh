@@ -95,6 +95,13 @@
 #     withdraws them by 200 s, a restart past the limit restores nothing, the
 #     next pull brings the peers back, and without a limit a restart with the
 #     mock paused restores the stored peer with its preshared key
+#   - Discovering uplink Nodes: the unit's plexd reaches the control plane
+#     through an uplink Node it finds with DNS-SD under the search domain of
+#     /etc/resolv.conf, which names the mock's DNS stub, sends a discovered
+#     listener with an unknown fingerprint no key and one with a local
+#     entry's fingerprint that entry's key, stores no discovered route,
+#     reaches the control plane through an uplink Node a stand-in announces
+#     over mDNS, and takes its direct path again once the setup goes back
 #   - Control plane through an HTTP proxy: the unit's plexd heartbeats, pulls,
 #     streams events and opens an ssh session's connection through the mock's
 #     TLS proxy, set in /etc/plexd/environment, and connects directly again
@@ -6475,7 +6482,11 @@ echo "=== Restart without the control plane PASSED ==="
 #   2. the uplink section with UL_NET and the local key site-local, and a
 #      restart: plexd reports running on 8443 with a fingerprint UL_FP and
 #      UL_IP among its addresses, not the mesh IP, and keeps its TLS key at
-#      mode 600
+#      mode 600. It answers mDNS queries for the listener: the mock's
+#      browse, GET /test/mdns-browse, finds one record, with the node id,
+#      port 8443, UL_FP, the control plane's address plexd-e2e-mockapi:8080
+#      and UL_IP among its addresses, not the mesh IP, and the new process
+#      logs that it answers mDNS queries on 8443
 #   3. curl pinned to UL_FP with the pull key reaches /v1/health of the
 #      control plane, and plexd logs the tunnel with its destination and key
 #   4. the local key works too
@@ -6489,12 +6500,18 @@ echo "=== Restart without the control plane PASSED ==="
 #      every source, and the range goes back
 #  10. a host firewall whose input chain drops: the guard opens the port for
 #      UL_NET at its head, and curl connects; the table goes again
-#  11. a restart keeps the fingerprint
+#  11. announce: false in the uplink section, and a restart: plexd reports
+#      running with the fingerprint it had, the mock's browse finds no
+#      record, and the new process logs no mDNS answering
 #  12. serve null stops the listener: plexd reports stopped and curl cannot
 #      connect (exit 7)
 #  13. the section, the key file, the pull key and the role go, and the
 #      restarted unit stays active; reset-failed then clears its start
 #      counter for the next phase
+#
+# The mock browses mDNS from its own container on the suite's network, for
+# 1 s per GET /test/mdns-browse, and answers what it found as JSON records
+# with the fingerprint in padded standard base64, as UL_FP is.
 #
 # The steps reuse area_splice, area_journal, area_wait_journal and
 # area_nft_file of the Areas phase. A restart stops the unit and starts it
@@ -6603,6 +6620,35 @@ ul_expect_connect() {
     echo "  PASS: [${tag}] curl exits ${rc} with http_connect ${code}"
 }
 
+# ul_wait_browse <tag> <timeout-s> <jq-filter> [<jq option>...] asks the mock
+# to browse mDNS with GET /test/mdns-browse, which reads for 1 s, every
+# second until the records it answers satisfy the filter, which jq reads
+# with the options. Any status but 200 fails at once, so a mock without the
+# route never passes for one that finds nothing. It leaves the records, as
+# compact JSON, in UL_BROWSE. The phase that discovers uplink Nodes uses it
+# too.
+ul_wait_browse() {
+    local tag=$1 timeout=$2 filter=$3 start=${SECONDS} response status
+    shift 3
+    while :; do
+        response=$(curl -s --max-time 20 -w '\n%{http_code}' "http://localhost:18080/test/mdns-browse" 2>/dev/null || true)
+        status=${response##*$'\n'}
+        response=${response%$'\n'*}
+        if [ "${status}" != "200" ]; then
+            fail "[${tag}] GET /test/mdns-browse answered ${status} '${response}', want 200"
+        fi
+        if jq -e "$@" "${filter}" >/dev/null 2>&1 <<< "${response}"; then
+            UL_BROWSE=$(jq -c . <<< "${response}")
+            echo "  PASS: [${tag}] GET /test/mdns-browse answered ${UL_BROWSE} $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, GET /test/mdns-browse answered '${response}', want records for which ${filter} holds"
+        fi
+        sleep 1
+    done
+}
+
 curl -sf -o /dev/null -X POST -H "Content-Type: application/json" \
     -d "{\"keys\":[{\"uplink_node_id\":\"${NODE_ID}\",\"key_id\":\"${UL_KEY_ID}\",\"name\":\"site-e2e\",\"secret\":\"${UL_SECRET}\"}]}" \
     "http://localhost:18080/test/configure-uplink-keys" || fail "POST /test/configure-uplink-keys failed"
@@ -6648,6 +6694,17 @@ if [ "${UL_MODE}" != "600" ]; then
     fail "[consent] ${UL_TLS_KEY} has mode ${UL_MODE}, want 600"
 fi
 echo "  PASS: [consent] ${UL_TLS_KEY} has mode 600"
+
+# The running listener is announced over mDNS: the mock's browse finds it
+# with the address the unit's base URL names, and the process the consent
+# restart started logs that it answers.
+ul_wait_browse browse 30 'length == 1 and (.[0] | .source == "mdns" and .node_id == $id and .port == $port
+    and .fingerprint == $fp and .control_plane == $cp
+    and (.addresses | any(. == $up)) and (.addresses | all(. != $mesh)))' \
+    --arg id "${NODE_ID}" --argjson port "${UL_PORT}" --arg fp "${UL_FP}" --arg cp "${MOCKAPI_CONTAINER}:8080" \
+    --arg up "${UL_IP}" --arg mesh "${UL_MESH_IP}"
+rs_main_pid
+area_wait_journal announce 30 0 "plexd[${RS_PID}]:" 'msg="uplink: answering mDNS queries"' "port=${UL_PORT}"
 
 # 3. The pull key reaches the control plane.
 UL_HEALTH=$(curl -sf "http://localhost:18080/v1/health" 2>/dev/null) || fail "could not read the mock's /v1/health directly"
@@ -6767,7 +6824,14 @@ echo "  PASS: [hostfw] curl connects through the opened port"
 UL_OUT=$(bridge_netns nft delete table inet filter 2>&1) || fail "[hostfw] nft delete table inet filter failed: ${UL_OUT}"
 echo "  table inet filter deleted"
 
-# 11. A restart keeps the key.
+# 11. A restart keeps the key, and announce: false ends the answers to mDNS
+# queries. The line goes into UL_BLOCK as well, so step 13 still finds the
+# block at the end of the file. plexd stops answering at once when it
+# stops, so the browse finds nothing within a few of its 1 s reads.
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> /etc/plexd/config.yaml' <<< "  announce: false" \
+    || fail "[restart] could not append announce: false to /etc/plexd/config.yaml"
+UL_BLOCK+=$'\n  announce: false'
+echo "  announce: false appended to the uplink block of /etc/plexd/config.yaml"
 ul_restart restart
 ul_wait_status restart 90 "${UL_BASE}" '.state == "running"'
 UL_FP_AFTER=$(jq -r '.fingerprint' <<< "${UL_STATUS}")
@@ -6775,6 +6839,13 @@ if [ "${UL_FP_AFTER}" != "${UL_FP}" ]; then
     fail "[restart] the fingerprint went from ${UL_FP} to ${UL_FP_AFTER}, want it kept"
 fi
 echo "  PASS: [restart] the fingerprint is still ${UL_FP}"
+ul_wait_browse no-announce 10 '. == []'
+rs_main_pid
+area_journal
+if [ "$(journal_count "${AREA_JOURNAL}" "plexd[${RS_PID}]:" 'msg="uplink: answering mDNS queries"')" != 0 ]; then
+    fail "[no-announce] plexd[${RS_PID}] logged that it answers mDNS queries, want no answering with announce: false"
+fi
+echo "  PASS: [no-announce] plexd[${RS_PID}] logged no mDNS answering"
 
 # 12. serve null stops the listener.
 ul_count
@@ -6791,9 +6862,9 @@ echo "  PASS: [stop] curl exits 7"
 UL_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UL_CONFIG_NOW}"
 case "${UL_CONFIG_NOW}" in
     *$'\n'"${UL_BLOCK}") ;;
-    *) fail "[restore] the last lines of /etc/plexd/config.yaml are not the uplink block step 2 appended: ${UL_CONFIG_NOW}" ;;
+    *) fail "[restore] the last lines of /etc/plexd/config.yaml are not the uplink block steps 2 and 11 appended: ${UL_CONFIG_NOW}" ;;
 esac
-docker exec "${SYSTEMD_CONTAINER}" sh -euc 'head -n -7 "$1" > "$1.e2e"; cat "$1.e2e" > "$1"; rm "$1.e2e"' sh /etc/plexd/config.yaml \
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'head -n -8 "$1" > "$1.e2e"; cat "$1.e2e" > "$1"; rm "$1.e2e"' sh /etc/plexd/config.yaml \
     || fail "[restore] could not remove the uplink block from /etc/plexd/config.yaml"
 UL_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UL_CONFIG_NOW}"
 if [ "${UL_CONFIG_NOW}" != "${UL_CONFIG}" ]; then
@@ -6846,7 +6917,8 @@ echo "=== Serving as an uplink Node PASSED ==="
 #   7. everything goes back, and the restarted unit takes its direct path;
 #      reset-failed clears its start counter for the next phase
 #
-# The px_* helpers below serve this phase and the proxy phase after it.
+# The px_* helpers below serve this phase, the discovery phase and the
+# proxy phase after it.
 echo "=== Testing reaching the control plane through uplink Nodes ==="
 
 # px_stats <tag> leaves the body of GET /test/proxy in PX_STATS. It refuses a
@@ -7245,11 +7317,381 @@ if [ "${UC_ACTIVE}" != "active" ] || [ "${RS_PID}" != "${PX_PID}" ]; then
     fail "[back] systemctl is-active plexd prints '${UC_ACTIVE}' and MainPID went from ${PX_PID} to ${RS_PID}, want active and the same process"
 fi
 echo "  PASS: [back] systemctl is-active plexd prints active"
-# The phase starts the unit three times, and the proxy phase after it twice
-# within a minute; reset-failed clears the start counter, as at the end of
-# the phase before (systemd.unit(5), StartLimitIntervalSec=).
+# The phase starts the unit three times, and the discovery phase after it
+# once within a minute; reset-failed clears the start counter, as at the
+# end of the phase before (systemd.unit(5), StartLimitIntervalSec=).
 docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
 echo "=== Reaching the control plane through uplink Nodes PASSED ==="
+
+# --- Discovering uplink Nodes ---
+# plexd finds uplink Nodes that no entry names with DNS-SD: in the site's
+# DNS, which the mock's DNS stub stands in for with the records PUT
+# /test/dnssd/{domain} publishes, and on the link with mDNS, which a stand-in
+# answers when its PUT carries announce. The unit runs with
+# PLEXD_API=https://mock-api:8444, as in the phase before, so discovery is
+# active. While steps 1 to 3 point /etc/resolv.conf at the stub, mock-api
+# resolves to 198.51.100.53, which nothing answers, so the direct path fails
+# after connect_timeout; in steps 4 and 5 the name does not resolve. D is
+# stand-in d on 8450 without a key, E stand-in e on 8451 with the key site-e,
+# and M stand-in m on 8452 without a key, which announces itself.
+#
+#   1. the stub publishes instance d under site.e2e, and /etc/resolv.conf
+#      names the stub and the search domain site.e2e: plexd asks the stub
+#      for PTR, SRV and TXT records, logs that discovery found D in the DNS,
+#      fails over from the direct path to D, reaches the control plane
+#      through stand-in d alone without registering again, and stores no
+#      discovered route
+#   2. instance e in place of d: no entry plexd holds has e's fingerprint,
+#      so plexd sends E no key, stand-in e refuses the tunnel, and plexd
+#      logs that the discovered path to E failed
+#   3. a local entry for E at 192.0.2.1, which nothing answers, with e's
+#      fingerprint and the key site-e: plexd presents that key to the
+#      discovered E, the only route that works, and logs no secret
+#   4. no DNS-SD domain, and the configuration and /etc/resolv.conf as
+#      before the phase: plexd finds M, which stand-in m announces, over
+#      mDNS and reaches the control plane through it
+#   5. everything goes back, and the restarted unit takes its direct path;
+#      the mock's browse finds no record, and reset-failed clears the
+#      unit's start counter for the next phase
+#
+# Each instance's label is its stand-in's name: plexd takes the node id
+# from the TXT record, and the label only names the instance. The SRV
+# record names the target standin-<name>.site.e2e., whose A record is the
+# mock's address. The phase writes /etc/resolv.conf in place with cat,
+# because Docker bind-mounts it, and restores it from a copy the same way.
+# It restarts the unit five times, each time with systemctl reset-failed
+# plexd first, because the unit allows 5 starts in 60 s and a fast runner
+# reaches that. It reuses the px_* and uc_* helpers of the phase before and
+# ul_wait_browse of the phase before that.
+echo "=== Testing discovering uplink Nodes ==="
+UD_D="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d3"
+UD_E="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d4"
+UD_M="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d5"
+UD_PORT_D=8450
+UD_PORT_E=8451
+UD_PORT_M=8452
+UD_SECRET_E="uplink-e2e-site-e-secret-0123456789abcdef"
+UD_KEY_FILE_E=/etc/plexd/uplink-site-e.key
+UD_DOMAIN=site.e2e
+UD_CP=mock-api:8444
+UD_RESOLV=/etc/resolv.conf
+UD_RESOLV_COPY=/etc/resolv.conf.before-discovery
+UD_CONFIG_COPY=/etc/plexd/config.yaml.before-discovery
+UD_ENV_COPY=/etc/plexd/environment.before-discovery
+UD_PATH_D="{\"kind\":\"uplink\",\"uplink_node_id\":\"${UD_D}\"}"
+UD_PATH_E="{\"kind\":\"uplink\",\"uplink_node_id\":\"${UD_E}\"}"
+UD_PATH_M="{\"kind\":\"uplink\",\"uplink_node_id\":\"${UD_M}\"}"
+UD_FOUND='msg="uplink discovery found uplink Nodes"'
+UD_FAILED='msg="control plane path failed"'
+
+# ud_restart <tag> clears the unit's start counter with reset-failed and
+# restarts it with px_restart.
+ud_restart() {
+    docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[$1] systemctl reset-failed plexd failed"
+    px_restart "$1"
+}
+
+# ud_dnssd_put <domain> <instances-json> makes the mock's DNS stub publish
+# the instances, a JSON array, under <domain>, in place of what it
+# published there before.
+ud_dnssd_put() {
+    local body response status
+    body=$(jq -cn --argjson i "$2" '{instances: $i}' 2>&1) || fail "[dnssd $1] could not build a body from '$2': ${body}"
+    response=$(curl -s -w '\n%{http_code}' -X PUT -H "Content-Type: application/json" -d "${body}" \
+        "http://localhost:18080/test/dnssd/$1" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "204" ]; then
+        fail "[dnssd $1] PUT /test/dnssd/$1 with '${body}' answered ${status} '${response}', want 204"
+    fi
+}
+
+# ud_dnssd_delete <domain> makes the stub stop publishing under <domain>.
+ud_dnssd_delete() {
+    local response status
+    response=$(curl -s -w '\n%{http_code}' -X DELETE "http://localhost:18080/test/dnssd/$1" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "204" ]; then
+        fail "[dnssd $1] DELETE /test/dnssd/$1 answered ${status} '${response}', want 204"
+    fi
+}
+
+# ud_dnssd_queries leaves the stub's counts of PTR, SRV and TXT queries
+# under its set domains in UD_PTR, UD_SRV and UD_TXT. Like px_stats it
+# refuses a body without every count.
+ud_dnssd_queries() {
+    local response status values
+    response=$(curl -s -w '\n%{http_code}' "http://localhost:18080/test/dnssd" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "200" ]; then
+        fail "[dnssd] GET /test/dnssd answered ${status} '${response}', want 200"
+    fi
+    values=$(jq -er '[.queries.PTR, .queries.SRV, .queries.TXT]
+        | if all(type == "number") then join(" ") else error("a count is missing") end' <<< "${response}" 2>&1) \
+        || fail "[dnssd] GET /test/dnssd answered '${response}', want the counts of PTR, SRV and TXT queries (${values})"
+    read -r UD_PTR UD_SRV UD_TXT <<< "${values}"
+}
+
+# ud_instance <name> <port> <node-id> <fingerprint> prints the DNS-SD
+# instance <name> for ud_dnssd_put: the target standin-<name> at the mock's
+# address, <port>, priority 10 and weight 0, and the TXT strings with the
+# node id, the fingerprint and the control plane's address.
+ud_instance() {
+    jq -cn --arg name "$1" --arg ip "${UC_MOCK_IP}" --argjson port "$2" --arg id "$3" --arg fp "$4" --arg cp "${UD_CP}" \
+        '{name: $name, target: ("standin-" + $name), address: $ip, port: $port, priority: 10, weight: 0,
+          txt: ["id=" + $id, "fp=" + $fp, "cp=" + $cp]}'
+}
+
+# ud_standin_put <name> <body-json> starts the mock's stand-in <name> with
+# that body, which may leave the access key out and carry announce, and
+# leaves the fingerprint it answered in UC_FINGERPRINT, as uc_standin_put
+# does.
+ud_standin_put() {
+    local response status
+    response=$(curl -s -w '\n%{http_code}' -X PUT -H "Content-Type: application/json" -d "$2" \
+        "http://localhost:18080/test/uplink-standins/$1" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "200" ]; then
+        fail "[standin $1] PUT /test/uplink-standins/$1 with '$2' answered ${status} '${response}', want 200"
+    fi
+    UC_FINGERPRINT=$(jq -er '.fingerprint' <<< "${response}" 2>/dev/null || true)
+    if [ "${#UC_FINGERPRINT}" -ne 44 ]; then
+        fail "[standin $1] PUT /test/uplink-standins/$1 answered '${response}', want a fingerprint of 44 characters"
+    fi
+}
+
+# ud_wait_stats <tag> <timeout-s> <what> <filter> reads PX_STATS every 2 s
+# until the jq filter holds for it, with $before bound to PX_STATS_BEFORE,
+# as px_check_stats checks it once. <what> says it in words.
+ud_wait_stats() {
+    local tag=$1 timeout=$2 what=$3 filter=$4 start=${SECONDS}
+    while :; do
+        px_stats "${tag}"
+        if jq -e --argjson before "${PX_STATS_BEFORE}" "${filter}" >/dev/null <<< "${PX_STATS}"; then
+            echo "  PASS: [${tag}] ${what} $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, GET /test/proxy went from '${PX_STATS_BEFORE}' to '${PX_STATS}', want ${what}"
+        fi
+        sleep 2
+    done
+}
+
+# ud_wait_journal <tag> <timeout-s> <needle>... reads the journal since
+# PX_SINCE with px_journal every 2 s until one line of plexd[PX_PID] carries
+# every needle.
+ud_wait_journal() {
+    local tag=$1 timeout=$2 start=${SECONDS}
+    shift 2
+    while :; do
+        px_journal "${tag}"
+        if journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "$@"; then
+            echo "  PASS: [${tag}] plexd[${PX_PID}] logged $* $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, no line of plexd[${PX_PID}] since ${PX_SINCE} carries $*: ${PX_JOURNAL}"
+        fi
+        sleep 2
+    done
+}
+
+# Prepare: copies of the configuration, the environment file and
+# /etc/resolv.conf, and the environment lines of the phase before, which
+# move the control plane to mock-api:8444.
+UD_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${UD_CONFIG}"
+UD_RESOLV_BEFORE=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UD_RESOLV}" 2>&1) || fail "could not read ${UD_RESOLV}: ${UD_RESOLV_BEFORE}"
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_CONFIG_FILE}" "${UD_CONFIG_COPY}" || fail "[prepare] could not copy ${UC_CONFIG_FILE}"
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UD_RESOLV}" "${UD_RESOLV_COPY}" || fail "[prepare] could not copy ${UD_RESOLV}"
+if docker exec "${SYSTEMD_CONTAINER}" test -e "${UC_ENV}"; then
+    docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_ENV}" "${UD_ENV_COPY}" || fail "[prepare] could not copy ${UC_ENV}"
+    UD_ENV_EXISTED=1
+else
+    UD_ENV_EXISTED=0
+fi
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> "$1"' sh "${UC_ENV}" <<UDENVEOF || fail "[prepare] could not append to ${UC_ENV}"
+PLEXD_API=https://mock-api:8444
+PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem
+UDENVEOF
+echo "  ${UC_CONFIG_FILE}, ${UD_RESOLV} and ${UC_ENV} copied, PLEXD_API=https://mock-api:8444 appended to ${UC_ENV}"
+
+# 1. The site's DNS publishes D, and /etc/resolv.conf names the stub alone
+# and site.e2e as its search domain.
+ud_standin_put d "$(jq -cn --argjson port "${UD_PORT_D}" '{port: $port}')"
+UD_FP_D=${UC_FINGERPRINT}
+ud_dnssd_put "${UD_DOMAIN}" "[$(ud_instance d "${UD_PORT_D}" "${UD_D}" "${UD_FP_D}")]"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat > "$1"' sh "${UD_RESOLV}" <<UDRESOLVEOF || fail "[dns] could not write ${UD_RESOLV}"
+nameserver ${UC_MOCK_IP}
+search ${UD_DOMAIN}
+UDRESOLVEOF
+echo "  stand-in d ${UD_FP_D} on ${UD_PORT_D}, instance d under ${UD_DOMAIN}, ${UD_RESOLV} names ${UC_MOCK_IP} and ${UD_DOMAIN}"
+ud_dnssd_queries
+UD_PTR_BEFORE=${UD_PTR}
+UD_SRV_BEFORE=${UD_SRV}
+UD_TXT_BEFORE=${UD_TXT}
+ud_restart dns
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+PX_REGISTRATIONS_BEFORE=${PX_REGISTRATIONS}
+uc_wait_path dns 90 "${UD_PATH_D}"
+# Pulls run one after another, so a second pull shows that the first one's
+# handlers, the stored state's among them, are done.
+uc_wait_counters dns 120 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+echo "  PASS: [dns] heartbeat_count grew and state_count grew by 2 or more within $((SECONDS - PX_START))s of the restart"
+if [ "${PX_REGISTRATIONS}" -ne "${PX_REGISTRATIONS_BEFORE}" ]; then
+    fail "[dns] registration_count went from ${PX_REGISTRATIONS_BEFORE} to ${PX_REGISTRATIONS}, want it unchanged"
+fi
+echo "  PASS: [dns] registration_count stayed at ${PX_REGISTRATIONS_BEFORE}"
+px_journal dns
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UD_FOUND}" "component=discovery" " dns=1" " mdns=0" "uplink_node_ids=${UD_D}"; then
+    fail "[dns] the journal since ${PX_SINCE} lacks ${UD_FOUND} with component=discovery, dns=1, mdns=0 and uplink_node_ids=${UD_D}: ${PX_JOURNAL}"
+fi
+echo "  PASS: [dns] plexd[${PX_PID}] logged that discovery found ${UD_D} in the DNS alone"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UC_CHANGED}" "to=uplink" "to_uplink_node_id=${UD_D}" "to_discovered=dns" "reason=failover"; then
+    fail "[dns] the journal since ${PX_SINCE} lacks ${UC_CHANGED} to ${UD_D} with to_discovered=dns and reason=failover: ${PX_JOURNAL}"
+fi
+echo "  PASS: [dns] plexd[${PX_PID}] logged the failover to ${UD_D}, discovered in the DNS"
+ud_dnssd_queries
+if [ "${UD_PTR}" -le "${UD_PTR_BEFORE}" ] || [ "${UD_SRV}" -le "${UD_SRV_BEFORE}" ] || [ "${UD_TXT}" -le "${UD_TXT_BEFORE}" ]; then
+    fail "[dns] the stub counted ${UD_PTR} PTR, ${UD_SRV} SRV and ${UD_TXT} TXT queries, ${UD_PTR_BEFORE}, ${UD_SRV_BEFORE} and ${UD_TXT_BEFORE} before the restart, want each count to grow"
+fi
+echo "  PASS: [dns] the stub's PTR, SRV and TXT counts grew to ${UD_PTR}, ${UD_SRV} and ${UD_TXT}"
+px_stats dns
+px_check_stats dns "new tunnels of stand-in d, to mock-api:8444 alone" \
+    '.uplink_standins.d.tunnels > $before.uplink_standins.d.tunnels and .uplink_standins.d.targets == ["mock-api:8444"]'
+UD_STORED=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_STORE}" 2>&1) || fail "[dns] could not read ${UC_STORE}: ${UD_STORED}"
+if ! jq -e 'type == "object"' >/dev/null 2>&1 <<< "${UD_STORED}"; then
+    fail "[dns] ${UC_STORE} holds '${UD_STORED:0:400}', want a JSON object"
+fi
+if [[ "${UD_STORED}" == *"${UD_D}"* ]]; then
+    fail "[dns] ${UC_STORE} holds ${UD_D}, want no discovered route stored: ${UD_STORED:0:400}"
+fi
+echo "  PASS: [dns] ${UC_STORE} does not hold ${UD_D}"
+
+# 2. Instance e in place of d. No entry plexd holds has e's fingerprint, so
+# plexd sends no key, and stand-in e, which asks for site-e, refuses the
+# tunnel.
+uc_standin_delete d
+uc_standin_put e "${UD_PORT_E}" site-e "${UD_SECRET_E}"
+UD_FP_E=${UC_FINGERPRINT}
+ud_dnssd_put "${UD_DOMAIN}" "[$(ud_instance e "${UD_PORT_E}" "${UD_E}" "${UD_FP_E}")]"
+echo "  stand-in d stopped, stand-in e ${UD_FP_E} on ${UD_PORT_E} with the key site-e, instance e under ${UD_DOMAIN} in place of d"
+ud_restart unknown-key
+ud_wait_stats unknown-key 90 "refused credentials at stand-in e" \
+    '.uplink_standins.e.refused_auth > $before.uplink_standins.e.refused_auth'
+px_check_stats unknown-key "no new tunnel of stand-in e" '.uplink_standins.e.tunnels == $before.uplink_standins.e.tunnels'
+ud_wait_journal unknown-key 30 "${UD_FAILED}" "path=uplink" " uplink_node_id=${UD_E}" " discovered=dns"
+
+# 3. A local entry for E at 192.0.2.1, which nothing answers, with e's
+# fingerprint and the key site-e, inserted under api: after its base_url
+# line as in the phase before. The discovered E has the entry's
+# fingerprint, so it takes the entry's key, and it is the only route that
+# reaches stand-in e.
+UD_LOCAL_LINE="  uplinks: [{node_id: \"${UD_E}\", addresses: [192.0.2.1], port: ${UD_PORT_E}, fingerprint: \"${UD_FP_E}\", access_key: {name: site-e, secret_file: ${UD_KEY_FILE_E}}}]"
+UD_LOCAL_CONFIG=""
+UD_IN_API=0
+UD_INSERTED=0
+while IFS= read -r UD_LINE; do
+    UD_LOCAL_CONFIG+="${UD_LINE}"$'\n'
+    case "${UD_LINE}" in
+        api:) UD_IN_API=1 ;;
+        "  base_url: "*)
+            if [ "${UD_IN_API}" -eq 1 ] && [ "${UD_INSERTED}" -eq 0 ]; then
+                UD_LOCAL_CONFIG+="${UD_LOCAL_LINE}"$'\n'
+                UD_INSERTED=1
+            fi
+            ;;
+        [!\ ]*) UD_IN_API=0 ;;
+    esac
+done <<< "${UD_CONFIG}"
+if [ "${UD_INSERTED}" -ne 1 ]; then
+    fail "[known-key] ${UC_CONFIG_FILE} has no base_url line under api: ${UD_CONFIG}"
+fi
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && cat > "$1"' sh "${UD_KEY_FILE_E}" <<< "${UD_SECRET_E}" \
+    || fail "[known-key] could not write ${UD_KEY_FILE_E}"
+printf '%s' "${UD_LOCAL_CONFIG}" | docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat > "$1"' sh "${UC_CONFIG_FILE}" \
+    || fail "[known-key] could not write ${UC_CONFIG_FILE}"
+echo "  the key of site-e in ${UD_KEY_FILE_E}, a local entry for ${UD_E} at 192.0.2.1 in ${UC_CONFIG_FILE}"
+ud_restart known-key
+uc_wait_path known-key 90 "${UD_PATH_E}"
+px_journal known-key
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UC_CHANGED}" "to=uplink" "to_uplink_node_id=${UD_E}" "to_discovered=dns" "reason=failover"; then
+    fail "[known-key] the journal since ${PX_SINCE} lacks ${UC_CHANGED} to ${UD_E} with to_discovered=dns and reason=failover: ${PX_JOURNAL}"
+fi
+echo "  PASS: [known-key] plexd[${PX_PID}] logged the failover to ${UD_E}, discovered in the DNS"
+if journal_has "${PX_JOURNAL}" "${UD_SECRET_E}"; then
+    fail "[known-key] the journal since the restart holds the secret of site-e"
+fi
+echo "  PASS: [known-key] no journal line since the restart holds the secret of site-e"
+px_stats known-key
+px_check_stats known-key "new tunnels of stand-in e" '.uplink_standins.e.tunnels > $before.uplink_standins.e.tunnels'
+
+# 4. The configuration and /etc/resolv.conf as before the phase, no key file
+# and no DNS-SD domain, so mock-api does not resolve and the site's DNS
+# publishes nothing. Stand-in m announces M over mDNS.
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UD_CONFIG_COPY}" "${UC_CONFIG_FILE}" || fail "[mdns] could not restore ${UC_CONFIG_FILE}"
+docker exec "${SYSTEMD_CONTAINER}" sh -c 'cat "$1" > "$2"' sh "${UD_RESOLV_COPY}" "${UD_RESOLV}" \
+    || fail "[mdns] could not restore ${UD_RESOLV}"
+docker exec "${SYSTEMD_CONTAINER}" rm "${UD_KEY_FILE_E}" || fail "[mdns] could not remove ${UD_KEY_FILE_E}"
+ud_dnssd_delete "${UD_DOMAIN}"
+uc_standin_delete e
+ud_standin_put m "$(jq -cn --argjson port "${UD_PORT_M}" --arg id "${UD_M}" --arg cp "${UD_CP}" \
+    '{port: $port, announce: {node_id: $id, control_plane: $cp}}')"
+UD_FP_M=${UC_FINGERPRINT}
+echo "  ${UC_CONFIG_FILE} and ${UD_RESOLV} restored, ${UD_DOMAIN} and stand-in e gone, stand-in m ${UD_FP_M} on ${UD_PORT_M} announces ${UD_M}"
+ud_restart mdns
+uc_wait_path mdns 90 "${UD_PATH_M}"
+px_journal mdns
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UD_FOUND}" "component=discovery" " dns=0" " mdns=1" "uplink_node_ids=${UD_M}"; then
+    fail "[mdns] the journal since ${PX_SINCE} lacks ${UD_FOUND} with component=discovery, dns=0, mdns=1 and uplink_node_ids=${UD_M}: ${PX_JOURNAL}"
+fi
+echo "  PASS: [mdns] plexd[${PX_PID}] logged that discovery found ${UD_M} over mDNS alone"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${UC_CHANGED}" "to=uplink" "to_uplink_node_id=${UD_M}" "to_discovered=mdns" "reason=failover"; then
+    fail "[mdns] the journal since ${PX_SINCE} lacks ${UC_CHANGED} to ${UD_M} with to_discovered=mdns and reason=failover: ${PX_JOURNAL}"
+fi
+echo "  PASS: [mdns] plexd[${PX_PID}] logged the failover to ${UD_M}, discovered over mDNS"
+px_stats mdns
+px_check_stats mdns "new tunnels of stand-in m, to mock-api:8444 alone" \
+    '.uplink_standins.m.tunnels > $before.uplink_standins.m.tunnels and .uplink_standins.m.targets == ["mock-api:8444"]'
+
+# 5. Back to the start: no stand-in, no DNS-SD domain, the environment, the
+# configuration and /etc/resolv.conf as they were, and the unit on its
+# direct path.
+uc_standin_delete m
+if [ "${UD_ENV_EXISTED}" -eq 1 ]; then
+    docker exec "${SYSTEMD_CONTAINER}" mv "${UD_ENV_COPY}" "${UC_ENV}" || fail "[back] could not restore ${UC_ENV}"
+else
+    docker exec "${SYSTEMD_CONTAINER}" rm "${UC_ENV}" || fail "[back] could not remove ${UC_ENV}"
+fi
+UD_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${UD_CONFIG_NOW}"
+if [ "${UD_CONFIG_NOW}" != "${UD_CONFIG}" ]; then
+    fail "[back] ${UC_CONFIG_FILE} reads '${UD_CONFIG_NOW}', want what it read before the phase: '${UD_CONFIG}'"
+fi
+UD_RESOLV_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UD_RESOLV}" 2>&1) || fail "could not read ${UD_RESOLV}: ${UD_RESOLV_NOW}"
+if [ "${UD_RESOLV_NOW}" != "${UD_RESOLV_BEFORE}" ]; then
+    fail "[back] ${UD_RESOLV} reads '${UD_RESOLV_NOW}', want what it read before the phase: '${UD_RESOLV_BEFORE}'"
+fi
+echo "  PASS: [back] ${UC_CONFIG_FILE} and ${UD_RESOLV} read as before the phase"
+ud_restart back
+uc_wait_path back 90 '{"kind":"direct"}'
+UD_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+rs_main_pid
+if [ "${UD_ACTIVE}" != "active" ] || [ "${RS_PID}" != "${PX_PID}" ]; then
+    fail "[back] systemctl is-active plexd prints '${UD_ACTIVE}' and MainPID went from ${PX_PID} to ${RS_PID}, want active and the same process"
+fi
+echo "  PASS: [back] systemctl is-active plexd prints active"
+ul_wait_browse back 10 '. == []'
+# The proxy phase after this one starts the unit twice within a minute;
+# reset-failed clears the counter of this phase's starts, as at the end of
+# the phase before (systemd.unit(5), StartLimitIntervalSec=).
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
+docker exec "${SYSTEMD_CONTAINER}" rm "${UD_CONFIG_COPY}" "${UD_RESOLV_COPY}" \
+    || fail "[back] could not remove ${UD_CONFIG_COPY} and ${UD_RESOLV_COPY}"
+echo "=== Discovering uplink Nodes PASSED ==="
 
 # --- Control plane through an HTTP proxy ---
 # The mock's two CONNECT proxies, a plain one on 8445 and a TLS one on 8446,
@@ -7264,7 +7706,8 @@ echo "=== Reaching the control plane through uplink Nodes PASSED ==="
 # its cases 8 and 9 join through the mock's uplink stand-in join. Part one
 # comes first: a join that registers replaces the public key the mock
 # compares key rotations against, which the unit must not see. The px_*
-# helpers are defined at the start of the uplink phase before this one.
+# helpers are defined at the start of the phase that reaches the control
+# plane through uplink Nodes.
 #
 # CA_PIN, the pin of the mock's CA, serves part one's unit and the pin cases
 # of the custom CA phase after this one. It is the base64 of the SHA-256 of
