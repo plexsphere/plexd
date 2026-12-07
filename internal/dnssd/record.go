@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -236,4 +237,66 @@ func newRecord(source, instance string, srvs []dnsmessage.SRVResource, txts []dn
 // instance, the instance's name without its trailing dot, for reason.
 func logSkipped(logger *slog.Logger, source, instance, reason string) {
 	logger.Debug("uplink discovery: record skipped", "source", source, "instance", instance, "reason", reason)
+}
+
+// The most resolvers and browse domains the browse takes from the host's
+// resolver configuration: three servers, as many as glibc asks, and six
+// domains.
+const (
+	maxResolvers = 3
+	maxDomains   = 6
+)
+
+// resolverConfig is what the unicast browse reads from the host's resolver
+// configuration: the servers it asks, in order, and the domains it browses,
+// in order, each lowercased and without its trailing dot.
+type resolverConfig struct {
+	servers []netip.AddrPort
+	domains []string
+}
+
+// readResolvers returns the host's resolver configuration, leaving out the
+// mesh interface named meshInterface where the platform names interfaces.
+// The package's tests replace it, so no test reads this host's resolvers.
+var readResolvers = systemResolvers
+
+// browseDomains returns the domains to browse from search, the host's
+// search domains in their order. Each is lowercased and loses a trailing
+// dot. It is dropped when it is then empty, local or a name under .local,
+// which mDNS covers, a repeat, or not a DNS name validDomain accepts. At
+// most maxDomains are kept.
+func browseDomains(search []string) []string {
+	var domains []string
+	for _, d := range search {
+		d = strings.TrimSuffix(strings.ToLower(d), ".")
+		if d == "local" || strings.HasSuffix(d, ".local") || !validDomain(d) || slices.Contains(domains, d) {
+			continue
+		}
+		domains = append(domains, d)
+		if len(domains) == maxDomains {
+			break
+		}
+	}
+	return domains
+}
+
+// validDomain reports whether name is a DNS name the browse asks under: at
+// most 253 bytes of labels joined by '.', each 1 to 63 letters, digits, '-'
+// and '_'. The empty name is none.
+func validDomain(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return false
+			}
+		}
+	}
+	return true
 }

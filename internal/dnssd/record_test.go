@@ -290,3 +290,26 @@ func (c *logCapture) lines() []capturedLog {
 	defer c.mu.Unlock()
 	return slices.Clone(c.entries)
 }
+
+func TestBrowseDomains(t *testing.T) {
+	long := strings.Repeat("a", 63)
+	tooLongName := strings.Join([]string{long, long, long, long}, ".") // 255 bytes
+	tests := []struct {
+		name   string
+		search []string
+		want   []string
+	}{
+		{name: "nil", search: nil, want: nil},
+		{name: "lowercased without trailing dot", search: []string{"Site.Example.", "_srv.example"}, want: []string{"site.example", "_srv.example"}},
+		{name: "local and repeats dropped", search: []string{"local.", "LOCAL", "a.Local", "a.example", "A.EXAMPLE."}, want: []string{"a.example"}},
+		{name: "names that are no DNS name dropped", search: []string{"", ".", "a..example", "a b", "a.example/x", strings.Repeat("a", 64) + ".example", tooLongName, "ok.example"}, want: []string{"ok.example"}},
+		{name: "63-byte label kept", search: []string{long + ".example"}, want: []string{long + ".example"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := browseDomains(tc.search); !slices.Equal(got, tc.want) {
+				t.Errorf("browseDomains(%q) = %q, want %q", tc.search, got, tc.want)
+			}
+		})
+	}
+}
