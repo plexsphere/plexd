@@ -4560,12 +4560,20 @@ func TestRunUp_CapabilityManifestAndHeartbeatAreContractShaped(t *testing.T) {
 			t.Errorf("builtin %q has no description", a.Name)
 		}
 		if a.Name == "service.upgrade" {
+			// The checksum may be left out on the platforms the control
+			// plane's mirror serves, so the macOS and Windows jobs want it.
+			checksumRequired := runtime.GOOS != "linux" ||
+				(runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" && runtime.GOARCH != "mipsle")
 			var params []string
 			for _, p := range a.Parameters {
 				params = append(params, fmt.Sprintf("%s:%t", p.Name, p.Required))
 			}
-			if want := []string{"version:true", "checksum:true"}; !reflect.DeepEqual(params, want) {
+			if want := []string{"version:true", fmt.Sprintf("checksum:%t", checksumRequired)}; !reflect.DeepEqual(params, want) {
 				t.Errorf("service.upgrade parameters = %v, want %v", params, want)
+			}
+			const wantDescription = "Expected SHA-256 checksum; may be left out when the state pull's plexd_release names the version and this platform"
+			if len(a.Parameters) == 2 && a.Parameters[1].Description != wantDescription {
+				t.Errorf("service.upgrade checksum description = %q, want %q", a.Parameters[1].Description, wantDescription)
 			}
 		}
 	}

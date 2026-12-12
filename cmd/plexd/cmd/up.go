@@ -1247,8 +1247,11 @@ func runAgent(ctx context.Context) error {
 	// the controller both service actions restart the daemon through: systemd
 	// here, launchd on macOS, the Service Control Manager on Windows. The
 	// empty InstallConfig is the default installation, which is the one this
-	// process is running from.
+	// process is running from. The release holder holds the state pull's
+	// plexd_release block: a service.upgrade of the version it pins for this
+	// host downloads from the control plane's mirror instead of the channel.
 	upgradeFetcher := upgrade.NewFetcher(cfg.Upgrade)
+	releaseHolder := upgrade.NewReleaseHolder(logger.With("component", "upgrade"))
 	upgradeVerifier, err := upgrade.NewVerifier(cfg.Upgrade)
 	if err != nil {
 		return fmt.Errorf("plexd up: upgrade verifier: %w", err)
@@ -1283,8 +1286,9 @@ func runAgent(ctx context.Context) error {
 	executor.RegisterBuiltin("service.upgrade", "Upgrade plexd to a specified version",
 		[]api.ActionParam{
 			{Name: "version", Type: "string", Required: true, Description: "Target version"},
-			{Name: "checksum", Type: "string", Required: true, Description: "Expected SHA-256 checksum"},
-		}, actions.ServiceUpgrade(upgradeFetcher, nil, upgradeVerifier, svcCtl))
+			{Name: "checksum", Type: "string", Required: upgrade.ChecksumRequired(),
+				Description: "Expected SHA-256 checksum; may be left out when the state pull's plexd_release names the version and this platform"},
+		}, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl))
 	executor.RegisterBuiltin("system.info", "Report OS, kernel, hardware, and runtime info", nil, actions.GatherInfo(nodeInfo))
 	executor.RegisterBuiltin("health.check", "Run all health checks and report status",
 		[]api.ActionParam{
@@ -1558,7 +1562,10 @@ func runAgent(ctx context.Context) error {
 	// Action dispatches are consumed from the pull's executions block on every
 	// successful cycle, drift or not: the block is a delivery queue that
 	// redelivers each entry until its execution settles through the callback.
+	// The release holder takes the pull's plexd_release block right before,
+	// so a service.upgrade reads the block of the pull that carried it.
 	dispatcher := actions.NewDispatcher(executor, identity.NodeID, logger)
+	reconciler.RegisterDispatchHandler(releaseHolder.Handle)
 	reconciler.RegisterDispatchHandler(dispatcher.Handle)
 
 	// Mediated-access sessions are consumed from the pull's sessions block on
