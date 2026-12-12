@@ -1284,7 +1284,7 @@ func runAgent(ctx context.Context) error {
 		[]api.ActionParam{
 			{Name: "version", Type: "string", Required: true, Description: "Target version"},
 			{Name: "checksum", Type: "string", Required: true, Description: "Expected SHA-256 checksum"},
-		}, actions.ServiceUpgrade(upgradeFetcher, upgradeVerifier, svcCtl))
+		}, actions.ServiceUpgrade(upgradeFetcher, nil, upgradeVerifier, svcCtl))
 	executor.RegisterBuiltin("system.info", "Report OS, kernel, hardware, and runtime info", nil, actions.GatherInfo(nodeInfo))
 	executor.RegisterBuiltin("health.check", "Run all health checks and report status",
 		[]api.ActionParam{

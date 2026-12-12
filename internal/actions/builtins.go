@@ -58,6 +58,14 @@ type ReleaseFetcher interface {
 	FetchBundle(ctx context.Context, version string) ([]byte, error)
 }
 
+// PinnedReleases looks up the plexd release the last state pull pins.
+type PinnedReleases interface {
+	// Pinned returns the fetcher of the release pinned for version on this
+	// host and the SHA-256 of its binary, 64 lowercase hex digits; ok is
+	// false when no release is pinned for version and this host.
+	Pinned(version string) (fetcher ReleaseFetcher, sha256 string, ok bool)
+}
+
 // ServiceController drives the plexd service through the host's service
 // manager. packaging.Service implements it.
 type ServiceController interface {
@@ -419,20 +427,29 @@ var resolveExecutable = os.Executable
 var upgradeMu sync.Mutex
 
 // ServiceUpgrade returns a BuiltinFunc that performs an in-place binary upgrade
-// from the GitHub release channel.
+// from the GitHub release channel, or from the control plane's mirror when the
+// state pull pins the dispatched version for this host.
 //
 // It downloads the target release binary, verifies its SHA-256 checksum against
-// the dispatched value, then downloads and verifies the release's Sigstore
+// the expected value, then downloads and verifies the release's Sigstore
 // bundle against the fetched binary's digest. Only after both checks pass is the
 // current binary made executable, replaced, and a restart triggered through the
 // host's service manager. A release without a bundle asset (the fetch fails) or
 // one whose bundle fails verification is refused, and the on-disk binary is
 // left untouched.
 //
-// Required parameters:
-//   - version: target version string (e.g. "1.5.0")
-//   - checksum: expected SHA-256 checksum of the new binary (hex-encoded, with or without "sha256:" prefix)
-func ServiceUpgrade(fetcher ReleaseFetcher, verifier BundleVerifier, ctl ServiceController) BuiltinFunc {
+// When pinned, which may be nil, pins the version, the binary and the bundle
+// come from the fetcher it returns, and the expected checksum is the pinned
+// SHA-256: a dispatched checksum may be left out, and one that differs from
+// the pinned SHA-256 returns the checksum_mismatch result before anything is
+// downloaded. Otherwise they come from fetcher, and the dispatched checksum is
+// the expected one.
+//
+// Parameters:
+//   - version: target version string (e.g. "1.5.0"), required
+//   - checksum: expected SHA-256 checksum of the new binary (hex-encoded, with
+//     or without "sha256:" prefix), required unless pinned pins the version
+func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier BundleVerifier, ctl ServiceController) BuiltinFunc {
 	return func(ctx context.Context, params map[string]string) (string, string, int, error) {
 		upgradeMu.Lock()
 		defer upgradeMu.Unlock()
@@ -441,12 +458,32 @@ func ServiceUpgrade(fetcher ReleaseFetcher, verifier BundleVerifier, ctl Service
 		if version == "" {
 			return "", "", 1, fmt.Errorf("missing required parameter: version")
 		}
-		checksum := params["checksum"]
-		if checksum == "" {
-			return "", "", 1, fmt.Errorf("missing required parameter: checksum")
-		}
+		dispatched := params["checksum"]
 		// Strip optional "sha256:" prefix.
-		checksum = strings.TrimPrefix(checksum, "sha256:")
+		checksum := strings.TrimPrefix(dispatched, "sha256:")
+		source := fetcher
+		var pinnedSum string
+		var isPinned bool
+		if pinned != nil {
+			var pinnedFetcher ReleaseFetcher
+			if pinnedFetcher, pinnedSum, isPinned = pinned.Pinned(version); isPinned {
+				source = pinnedFetcher
+			}
+		}
+		switch {
+		case !isPinned && dispatched == "":
+			return "", "", 1, fmt.Errorf("missing required parameter: checksum")
+		case isPinned && dispatched != "" && checksum != pinnedSum:
+			result := serviceUpgradeResult{
+				Status:  "checksum_mismatch",
+				Message: fmt.Sprintf("dispatched checksum %s differs from the pinned release's %s", checksum, pinnedSum),
+				Version: version,
+			}
+			data, _ := json.MarshalIndent(result, "", "  ")
+			return string(data), "", 1, nil
+		case isPinned:
+			checksum = pinnedSum
+		}
 
 		// Determine current binary path.
 		binaryPath, err := resolveExecutable()
@@ -458,8 +495,8 @@ func ServiceUpgrade(fetcher ReleaseFetcher, verifier BundleVerifier, ctl Service
 			return "", "", 1, fmt.Errorf("resolve symlinks: %w", err)
 		}
 
-		// Download the new binary from the release channel.
-		rc, err := fetcher.FetchBinary(ctx, version)
+		// Download the new binary from the release channel or the mirror.
+		rc, err := source.FetchBinary(ctx, version)
 		if err != nil {
 			return "", "", 1, fmt.Errorf("download binary: %w", err)
 		}
@@ -496,7 +533,7 @@ func ServiceUpgrade(fetcher ReleaseFetcher, verifier BundleVerifier, ctl Service
 			return "", "", 1, fmt.Errorf("close temp file: %w", err)
 		}
 
-		// Verify the download's checksum against the dispatched value.
+		// Verify the download's checksum against the expected value.
 		actualChecksum := hex.EncodeToString(hasher.Sum(nil))
 		if actualChecksum != checksum {
 			result := serviceUpgradeResult{
@@ -511,7 +548,7 @@ func ServiceUpgrade(fetcher ReleaseFetcher, verifier BundleVerifier, ctl Service
 		// Download and verify the release's Sigstore bundle against the fetched
 		// binary's digest. A missing bundle asset fails the fetch, which is how
 		// unsigned releases are refused.
-		bundle, err := fetcher.FetchBundle(ctx, version)
+		bundle, err := source.FetchBundle(ctx, version)
 		if err != nil {
 			return "", "", 1, fmt.Errorf("download bundle: %w", err)
 		}

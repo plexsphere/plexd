@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/metrics"
 )
@@ -481,7 +482,7 @@ func TestBuiltinTraceroutePeer_InvalidPeerID(t *testing.T) {
 }
 
 func TestBuiltinServiceUpgrade_MissingVersion(t *testing.T) {
-	fn := ServiceUpgrade(nil, nil, nil)
+	fn := ServiceUpgrade(nil, nil, nil, nil)
 	_, _, exitCode, err := fn(context.Background(), nil)
 
 	if err == nil {
@@ -493,7 +494,7 @@ func TestBuiltinServiceUpgrade_MissingVersion(t *testing.T) {
 }
 
 func TestBuiltinServiceUpgrade_MissingChecksum(t *testing.T) {
-	fn := ServiceUpgrade(nil, nil, nil)
+	fn := ServiceUpgrade(nil, nil, nil, nil)
 	params := map[string]string{"version": "1.5.0"}
 	_, _, exitCode, err := fn(context.Background(), params)
 
@@ -506,18 +507,20 @@ func TestBuiltinServiceUpgrade_MissingChecksum(t *testing.T) {
 }
 
 // fakeReleaseFetcher is a configurable ReleaseFetcher for upgrade tests. It
-// serves fixed binary/bundle bytes or errors and records whether FetchBundle
-// was called.
+// serves fixed binary/bundle bytes or errors and records whether FetchBinary
+// and FetchBundle were called.
 type fakeReleaseFetcher struct {
 	binary       []byte
 	binaryReader io.Reader
 	binaryErr    error
+	binaryCalled bool
 	bundle       []byte
 	bundleErr    error
 	bundleCalled bool
 }
 
 func (f *fakeReleaseFetcher) FetchBinary(_ context.Context, _ string) (io.ReadCloser, error) {
+	f.binaryCalled = true
 	if f.binaryErr != nil {
 		return nil, f.binaryErr
 	}
@@ -589,7 +592,7 @@ func TestBuiltinServiceUpgrade_HappyPath(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, verifier, &fakeServiceController{available: false})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: false})
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": "sha256:" + checksum,
@@ -653,7 +656,7 @@ func TestBuiltinServiceUpgrade_SweepsOrphanedTempFiles(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
 	if _, _, _, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -708,11 +711,11 @@ func TestBuiltinServiceUpgrade_SerializesConcurrentUpgrades(t *testing.T) {
 	first := ServiceUpgrade(&fakeReleaseFetcher{
 		binaryReader: &blockingReader{data: newBinary, parked: parked, release: release},
 		bundle:       []byte(`{"bundle":true}`),
-	}, &fakeBundleVerifier{}, &fakeServiceController{available: true})
+	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true})
 	second := ServiceUpgrade(&fakeReleaseFetcher{
 		binary: newBinary,
 		bundle: []byte(`{"bundle":true}`),
-	}, &fakeBundleVerifier{}, &fakeServiceController{available: true})
+	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true})
 
 	var wg sync.WaitGroup
 	var errFirst, errSecond error
@@ -762,7 +765,7 @@ func TestBuiltinServiceUpgrade_ChecksumMismatch(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: []byte{}}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": strings.Repeat("ab", 32),
@@ -810,7 +813,7 @@ func TestBuiltinServiceUpgrade_BundleVerificationFailed(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{err: fmt.Errorf("upgrade: verify bundle: untrusted signer")}
 
-	fn := ServiceUpgrade(fetcher, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -858,7 +861,7 @@ func TestBuiltinServiceUpgrade_BundleFetchError(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundleErr: fmt.Errorf("unexpected status 404")}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
 	_, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -1240,6 +1243,7 @@ func TestBuiltinServiceUpgrade_Restarts(t *testing.T) {
 	ctl := &fakeServiceController{available: true}
 	fn := ServiceUpgrade(
 		&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)},
+		nil,
 		&fakeBundleVerifier{},
 		ctl,
 	)
@@ -1286,6 +1290,7 @@ func TestBuiltinServiceUpgrade_RestartFails(t *testing.T) {
 	ctl := &fakeServiceController{available: true, err: errors.New("packaging: launchctl kickstart: Could not find service: exit status 113")}
 	fn := ServiceUpgrade(
 		&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)},
+		nil,
 		&fakeBundleVerifier{},
 		ctl,
 	)
@@ -1464,6 +1469,7 @@ func testBuiltinsStopped(t *testing.T, ctx context.Context, stop error) {
 				ctl := &fakeServiceController{available: true, err: errors.New("packaging: systemctl restart: signal: killed")}
 				fn := ServiceUpgrade(
 					&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)},
+					nil,
 					&fakeBundleVerifier{},
 					ctl,
 				)
@@ -1559,5 +1565,205 @@ func TestBuiltinDiagnosticsCollect_ReaderCutShort(t *testing.T) {
 	var result map[string]any
 	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
 		t.Fatalf("stdout is not the partial JSON: %v\nstdout: %s", err, stdout)
+	}
+}
+
+// fakePinnedReleases pins version to fetcher and sha256, and no other
+// version.
+type fakePinnedReleases struct {
+	version string
+	fetcher ReleaseFetcher
+	sha256  string
+}
+
+func (p *fakePinnedReleases) Pinned(version string) (ReleaseFetcher, string, bool) {
+	if version != p.version {
+		return nil, "", false
+	}
+	return p.fetcher, p.sha256, true
+}
+
+// pinnedUpgrade is a service.upgrade of version 9.9.7, which the state pull
+// pins to the mirror fetcher, beside a channel fetcher that must not be
+// used.
+type pinnedUpgrade struct {
+	newBinary []byte
+	sum       string
+	path      string
+	channel   *fakeReleaseFetcher
+	mirror    *fakeReleaseFetcher
+	verifier  *fakeBundleVerifier
+	fn        BuiltinFunc
+}
+
+func newPinnedUpgrade(t *testing.T) *pinnedUpgrade {
+	t.Helper()
+	u := &pinnedUpgrade{newBinary: []byte("pinned-plexd-binary-bytes")}
+	digest := sha256.Sum256(u.newBinary)
+	u.sum = hex.EncodeToString(digest[:])
+	u.path = upgradeSeamFile(t, []byte("old binary"))
+	u.channel = &fakeReleaseFetcher{binaryErr: errors.New("the channel must not be used"), bundleErr: errors.New("the channel must not be used")}
+	u.mirror = &fakeReleaseFetcher{binary: u.newBinary, bundle: []byte(`{"bundle":"pinned"}`)}
+	u.verifier = &fakeBundleVerifier{}
+	u.fn = ServiceUpgrade(u.channel, &fakePinnedReleases{version: "9.9.7", fetcher: u.mirror, sha256: u.sum},
+		u.verifier, &fakeServiceController{available: false})
+	return u
+}
+
+// run dispatches the upgrade with params and decodes its result.
+func (u *pinnedUpgrade) run(t *testing.T, params map[string]string) (serviceUpgradeResult, int, error) {
+	t.Helper()
+	stdout, _, exitCode, err := u.fn(context.Background(), params)
+	var result serviceUpgradeResult
+	if err == nil {
+		if jerr := json.Unmarshal([]byte(stdout), &result); jerr != nil {
+			t.Fatalf("stdout is not valid JSON: %v\nstdout: %s", jerr, stdout)
+		}
+	}
+	return result, exitCode, err
+}
+
+// wantBinary fails t unless the binary at the seam path holds want.
+func (u *pinnedUpgrade) wantBinary(t *testing.T, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(u.path)
+	if err != nil {
+		t.Fatalf("read binary: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("binary = %q, want %q", got, want)
+	}
+}
+
+// A dispatch of only the version the pull pins takes the binary and the
+// bundle from the mirror, verifies the bundle against the pinned SHA-256,
+// never touches the channel, and replaces the binary.
+func TestBuiltinServiceUpgrade_PinnedVersionOnly(t *testing.T) {
+	u := newPinnedUpgrade(t)
+	result, exitCode, err := u.run(t, map[string]string{"version": "9.9.7"})
+	if err != nil || exitCode != 0 || result.Status != "upgraded_restart_pending" {
+		t.Fatalf("upgrade = %+v, exit %d, %v, want upgraded_restart_pending, exit 0", result, exitCode, err)
+	}
+	if !u.mirror.binaryCalled || !u.mirror.bundleCalled {
+		t.Errorf("mirror calls: binary %v, bundle %v, want both", u.mirror.binaryCalled, u.mirror.bundleCalled)
+	}
+	if u.channel.binaryCalled || u.channel.bundleCalled {
+		t.Errorf("channel calls: binary %v, bundle %v, want none", u.channel.binaryCalled, u.channel.bundleCalled)
+	}
+	if u.verifier.gotHex != u.sum {
+		t.Errorf("verifier digest = %q, want the pinned %q", u.verifier.gotHex, u.sum)
+	}
+	u.wantBinary(t, u.newBinary)
+}
+
+// A dispatched checksum equal to the pinned SHA-256 upgrades, with and
+// without the sha256: prefix.
+func TestBuiltinServiceUpgrade_PinnedWithTheSameChecksum(t *testing.T) {
+	for name, prefix := range map[string]string{"bare": "", "with sha256:": "sha256:"} {
+		t.Run(name, func(t *testing.T) {
+			u := newPinnedUpgrade(t)
+			result, exitCode, err := u.run(t, map[string]string{"version": "9.9.7", "checksum": prefix + u.sum})
+			if err != nil || exitCode != 0 || result.Status != "upgraded_restart_pending" {
+				t.Fatalf("upgrade = %+v, exit %d, %v, want upgraded_restart_pending, exit 0", result, exitCode, err)
+			}
+			u.wantBinary(t, u.newBinary)
+		})
+	}
+}
+
+// A dispatched checksum that differs from the pinned SHA-256 returns
+// checksum_mismatch before the executable is resolved or anything is
+// downloaded.
+func TestBuiltinServiceUpgrade_PinnedChecksumDiffers(t *testing.T) {
+	u := newPinnedUpgrade(t)
+	resolved := false
+	seam := resolveExecutable
+	resolveExecutable = func() (string, error) {
+		resolved = true
+		return seam()
+	}
+	t.Cleanup(func() { resolveExecutable = seam })
+
+	other := strings.Repeat("0", 64)
+	result, exitCode, err := u.run(t, map[string]string{"version": "9.9.7", "checksum": "sha256:" + other})
+	if err != nil || exitCode != 1 || result.Status != "checksum_mismatch" {
+		t.Fatalf("upgrade = %+v, exit %d, %v, want checksum_mismatch, exit 1", result, exitCode, err)
+	}
+	if want := "dispatched checksum " + other + " differs from the pinned release's " + u.sum; result.Message != want {
+		t.Errorf("message = %q, want %q", result.Message, want)
+	}
+	if resolved {
+		t.Error("the executable was resolved before the checksums were compared")
+	}
+	if u.mirror.binaryCalled || u.mirror.bundleCalled || u.channel.binaryCalled || u.channel.bundleCalled {
+		t.Error("a fetcher was called for a checksum that differs from the pinned one")
+	}
+	assertNoUpgradeTempFiles(t, filepath.Dir(u.path))
+	u.wantBinary(t, []byte("old binary"))
+}
+
+// A mirror binary whose digest differs from the pinned SHA-256 returns
+// checksum_mismatch and leaves the binary untouched.
+func TestBuiltinServiceUpgrade_PinnedBinaryDigestDiffers(t *testing.T) {
+	u := newPinnedUpgrade(t)
+	u.mirror.binary = []byte("a tampered binary")
+	digest := sha256.Sum256(u.mirror.binary)
+	result, exitCode, err := u.run(t, map[string]string{"version": "9.9.7"})
+	if err != nil || exitCode != 1 || result.Status != "checksum_mismatch" {
+		t.Fatalf("upgrade = %+v, exit %d, %v, want checksum_mismatch, exit 1", result, exitCode, err)
+	}
+	if want := "expected " + u.sum + ", got " + hex.EncodeToString(digest[:]); result.Message != want {
+		t.Errorf("message = %q, want %q", result.Message, want)
+	}
+	if u.mirror.bundleCalled {
+		t.Error("the bundle was fetched for a binary whose digest differs")
+	}
+	assertNoUpgradeTempFiles(t, filepath.Dir(u.path))
+	u.wantBinary(t, []byte("old binary"))
+}
+
+// A mirror bundle that fails verification returns
+// bundle_verification_failed.
+func TestBuiltinServiceUpgrade_PinnedBundleFailsVerification(t *testing.T) {
+	u := newPinnedUpgrade(t)
+	u.verifier.err = errors.New("upgrade: verify bundle: certificate identity mismatch")
+	result, exitCode, err := u.run(t, map[string]string{"version": "9.9.7"})
+	if err != nil || exitCode != 1 || result.Status != "bundle_verification_failed" {
+		t.Fatalf("upgrade = %+v, exit %d, %v, want bundle_verification_failed, exit 1", result, exitCode, err)
+	}
+	u.wantBinary(t, []byte("old binary"))
+}
+
+// A cold mirror's 502 fails the run with the *api.APIError inside
+// "download binary: ", and leaves the binary untouched.
+func TestBuiltinServiceUpgrade_PinnedMirrorUnavailable(t *testing.T) {
+	u := newPinnedUpgrade(t)
+	cold := &api.APIError{StatusCode: 502, Code: "plexd_download_upstream_unavailable", Message: "the upstream release is unavailable"}
+	u.mirror.binaryErr = cold
+	_, exitCode, err := u.run(t, map[string]string{"version": "9.9.7"})
+	if err == nil || exitCode != 1 || !strings.HasPrefix(err.Error(), "download binary: ") {
+		t.Fatalf("upgrade = exit %d, %v, want exit 1 and an error starting with \"download binary: \"", exitCode, err)
+	}
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr != cold {
+		t.Errorf("errors.As(err) = %v, want the mirror's *api.APIError", apiErr)
+	}
+	u.wantBinary(t, []byte("old binary"))
+}
+
+// Without a pinned release, from a lookup that pins another version or
+// without a lookup at all, the checksum stays required.
+func TestBuiltinServiceUpgrade_NotPinnedNeedsTheChecksum(t *testing.T) {
+	for name, pinned := range map[string]PinnedReleases{
+		"another version pinned": &fakePinnedReleases{version: "9.9.6"},
+		"no lookup":              nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fn := ServiceUpgrade(nil, pinned, nil, nil)
+			_, _, exitCode, err := fn(context.Background(), map[string]string{"version": "9.9.7"})
+			if exitCode != 1 || err == nil || err.Error() != "missing required parameter: checksum" {
+				t.Errorf("upgrade = exit %d, %v, want exit 1 and \"missing required parameter: checksum\"", exitCode, err)
+			}
+		})
 	}
 }
