@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -75,6 +76,24 @@ func (r *route) id() routeID {
 	return routeID{kind: r.kind, nodeID: r.uplink.NodeID, local: r.uplink.Local, discovered: r.uplink.Discovered != ""}
 }
 
+// pathKey is what a pathConn compares with the active route: the route's
+// identity and, for route 0, the route itself, which SetProxy replaces with
+// a route of the same identity when one proxy follows another. An uplink
+// route is compared by identity alone, because every ranking builds its
+// uplink routes anew.
+type pathKey struct {
+	id   routeID
+	zero *route
+}
+
+// key returns r's pathKey.
+func (r *route) key() pathKey {
+	if r.uplink == nil {
+		return pathKey{id: r.id(), zero: r}
+	}
+	return pathKey{id: r.id()}
+}
+
 // path is the heartbeat's form of r.
 func (r *route) path() ControlPlanePath {
 	if r.uplink == nil {
@@ -127,7 +146,11 @@ type paths struct {
 	// cleared by the next dial that succeeds.
 	unreachable bool
 	walk        *walkRun
-	// wake signals RunPathProbe, without blocking, on every SetUplinks.
+	// activeKey is the key of the active route, set with it under mu and
+	// read without mu by the first write of each request on a pathConn.
+	activeKey atomic.Pointer[pathKey]
+	// wake signals RunPathProbe, without blocking, on every SetUplinks and
+	// SetProxy.
 	wake chan struct{}
 	// skipVerify is set for a client that skips the verification of the
 	// control plane's certificate, which ranks no uplink route, and
@@ -155,9 +178,7 @@ func (c *ControlPlane) initPaths(kind string, local []UplinkRoute) {
 	p.failing = map[routeID]bool{}
 	p.wake = make(chan struct{}, 1)
 	p.active = p.route0
-	p.rankLocked()
-	path := p.route0.path()
-	c.pathValue.Store(&path)
+	c.rerankLocked()
 }
 
 // rankLocked ranks the routes: route 0 first, then the local and pull
@@ -396,14 +417,47 @@ func (c *ControlPlane) discover(ctx context.Context) bool {
 }
 
 // rerankLocked ranks the routes again and publishes the active route's
-// path. It reports whether the active route changed its identity.
+// path and key. It reports whether the active route changed its identity.
 func (c *ControlPlane) rerankLocked() bool {
 	p := &c.paths
 	before := p.active.id()
 	p.rankLocked()
+	key := p.active.key()
+	p.activeKey.Store(&key)
 	path := p.active.path()
 	c.pathValue.Store(&path)
 	return p.active.id() != before
+}
+
+// replaceRoute0 makes z route 0. Routes are read without p.mu, so route 0
+// is replaced by a new route of z's kind, never changed, and the new route
+// is the active one when the old one was. A failure of the new route is
+// logged even when the old one's was. The path and the active key are
+// published, the idle connections are closed and RunPathProbe is woken.
+func (c *ControlPlane) replaceRoute0(z *zeroRoute) {
+	p := &c.paths
+	p.mu.Lock()
+	c.zero.Store(z)
+	old := p.route0
+	p.route0 = &route{kind: z.kind}
+	if p.active == old {
+		p.active = p.route0
+	}
+	delete(p.failing, old.id())
+	delete(p.failing, p.route0.id())
+	p.gen++
+	c.rerankLocked()
+	p.mu.Unlock()
+	c.httpClient.CloseIdleConnections()
+	c.wakeProbe()
+}
+
+// wakeProbe signals RunPathProbe without blocking.
+func (c *ControlPlane) wakeProbe() {
+	select {
+	case c.paths.wake <- struct{}{}:
+	default:
+	}
 }
 
 // rankedPaths returns the ranked routes' paths, route 0 first.
@@ -618,13 +672,93 @@ func (c *ControlPlane) walkPaths(ctx context.Context, address string, failed *ro
 }
 
 // dialRoute dials address on r and returns the connection with the
-// uplink address that carried it, empty for route 0.
+// uplink address that carried it, empty for route 0. A connection to the
+// control plane's own host and port is a pathConn of r.
 func (c *ControlPlane) dialRoute(ctx context.Context, r *route, address string) (net.Conn, string, error) {
+	var (
+		conn   net.Conn
+		dialed string
+		err    error
+	)
 	if r.uplink == nil {
-		conn, err := c.dialRoute0(ctx, address)
-		return conn, "", err
+		conn, err = c.dialRoute0(ctx, address)
+	} else {
+		conn, dialed, err = c.dialUplink(ctx, r.uplink, address)
 	}
-	return c.dialUplink(ctx, r.uplink, address)
+	if err != nil || address != c.cpAddress {
+		return conn, dialed, err
+	}
+	pc := &pathConn{Conn: conn, paths: &c.paths, key: r.key()}
+	pc.check.Store(true)
+	return pc, dialed, nil
+}
+
+// errPathChanged is the error of a write on a pathConn whose route is no
+// longer the active one.
+var errPathChanged = errors.New("api: the path to the control plane changed since the connection was made")
+
+// pathConn is a connection to the control plane on the route whose key it
+// holds. Once that route is no longer the active one, or route 0 was
+// replaced, the first write of the connection's next request closes the
+// connection and fails with nothing written.
+//
+// The guard keeps a connection on an earlier path from carrying a later
+// request. Closing the idle connections misses one that is busy when the
+// path changes: net/http hands it back to the pool when its response ends
+// and reuses it. A request on such a connection fails before it sends a
+// byte, and net/http retries a request that wrote nothing on a reused
+// connection on a new one, which the active route carries; every request
+// body of the client can be sent again. A new connection whose route went
+// stale before its first write fails its request, which is not retried.
+//
+// The guard checks the first write of a request only. A request whose body
+// is still being written when the path changes finishes on the route it
+// started on, because net/http does not send a request with a body again
+// once part of it was written. The connection speaks HTTP/1.1, which writes
+// the next request only after it read the answer to the last one, so a
+// write after a read that returned data starts a request. A response read before its request's body ended
+// moves the check to the body's next write, which leaves the connection's
+// next request unchecked.
+//
+// Read never fails for the guard, so a response in progress and an event
+// stream end as they would have. A connection handed to a WebSocket is kept
+// off the guard; see keep.
+type pathConn struct {
+	net.Conn
+	paths *paths
+	key   pathKey
+	kept  atomic.Bool
+	// check is set while the next write starts a request: when the
+	// connection is made, and whenever Read returns data.
+	check atomic.Bool
+}
+
+// Write writes b. The first write of a request fails, with nothing written,
+// once the connection's route is no longer the active one, unless the
+// connection was kept.
+func (pc *pathConn) Write(b []byte) (int, error) {
+	if pc.check.Swap(false) && !pc.kept.Load() && *pc.paths.activeKey.Load() != pc.key {
+		_ = pc.Close()
+		return 0, errPathChanged
+	}
+	return pc.Conn.Write(b)
+}
+
+// Read reads into b, and once it returned data marks the next write as the
+// start of a request.
+func (pc *pathConn) Read(b []byte) (int, error) {
+	n, err := pc.Conn.Read(b)
+	if n > 0 {
+		pc.check.Store(true)
+	}
+	return n, err
+}
+
+// keep exempts the connection from the guard: it carries a WebSocket, which
+// net/http never reuses and whose writes belong to a session that outlives
+// any path change.
+func (pc *pathConn) keep() {
+	pc.kept.Store(true)
 }
 
 // routeFailedLocked logs the failure of r, once until it works again.
@@ -683,11 +817,11 @@ func (c *ControlPlane) makeActive(r *route, dialed, reason string) {
 }
 
 // RunPathProbe returns the client to a better path. Every
-// pathReprobeInterval, and whenever SetUplinks ran, it tries each route
-// ranked above the active one, in order, with the dial requests use and
-// under the walk's lock, closes the connection, and makes the first that
-// works active. While the active route is the top one it dials nothing. It
-// never runs a discovery. It returns when ctx ends.
+// pathReprobeInterval, and whenever SetUplinks or SetProxy ran, it tries
+// each route ranked above the active one, in order, with the dial requests
+// use and under the walk's lock, closes the connection, and makes the first
+// that works active. While the active route is the top one it dials
+// nothing. It never runs a discovery. It returns when ctx ends.
 func (c *ControlPlane) RunPathProbe(ctx context.Context) {
 	ticker := time.NewTicker(pathReprobeInterval)
 	defer ticker.Stop()

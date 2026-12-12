@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -842,10 +843,21 @@ func (c *ControlPlane) OpenSessionConnection(ctx context.Context, nodeID, sessio
 	// a copy without it leaves ctx the single bound.
 	client := *c.httpClient
 	client.Timeout = 0
-	conn, resp, err := websocket.Dial(ctx, c.baseURL+path, &websocket.DialOptions{
+	// The upgraded connection carries the session from now on, so it is kept
+	// off the guard that fails a write once the path changed (see pathConn):
+	// a session is not cut by a later path change. net/http names the
+	// connection of each attempt, and the last one carried the upgrade.
+	var upgraded *pathConn
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		upgraded, _ = info.Conn.(*pathConn)
+	}}
+	conn, resp, err := websocket.Dial(httptrace.WithClientTrace(ctx, trace), c.baseURL+path, &websocket.DialOptions{
 		HTTPClient: &client,
 		HTTPHeader: header,
 	})
+	if err == nil && upgraded != nil {
+		upgraded.keep()
+	}
 	if err != nil {
 		// The dialer keeps the first 1024 bytes of a refused upgrade's body,
 		// enough for the problem document the code is read from.

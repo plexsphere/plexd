@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -38,6 +39,23 @@ func LoadRootCAs(caFile string, logger *slog.Logger) (*x509.CertPool, error) {
 	}
 	if !pool.AppendCertsFromPEM(pemData) {
 		return nil, fmt.Errorf("no certificate found in CA file %s", caFile)
+	}
+	return pool, nil
+}
+
+// rootCAsFromPEM returns the host's system roots plus the certificates in
+// pemData, a CA bundle held in memory. Blocks that are not certificates are
+// skipped, and a bundle without any certificate is an error. A host whose
+// system roots cannot be loaded trusts the bundle alone, and the logger
+// says so.
+func rootCAsFromPEM(pemData []byte, logger *slog.Logger) (*x509.CertPool, error) {
+	pool, err := systemCertPool()
+	if err != nil {
+		logger.Warn("system certificate pool unavailable, trusting only the CA bundle", "error", err)
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, errors.New("no certificate found in the CA bundle")
 	}
 	return pool, nil
 }

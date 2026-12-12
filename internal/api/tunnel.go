@@ -16,10 +16,11 @@ import (
 )
 
 // DialTunnel returns a byte stream to address, a host:port, on the node's
-// first-ranked path, route 0: through the proxy when one is set and direct
-// otherwise, never through another uplink Node, whatever path the client's
-// own requests take. An uplink Node forwards its tunnels with it, so a
-// tunnel never chains through a second uplink Node.
+// first-ranked path, route 0: through the proxy in force when one is set,
+// the configured one or the one SetProxy took, and direct otherwise, never
+// through another uplink Node, whatever path the client's own requests
+// take. An uplink Node forwards its tunnels with it, so a tunnel never
+// chains through a second uplink Node.
 //
 // Without a proxy it dials address with the client's dialer, so a tunnel to
 // the control plane's name falls back to its last address as the client's
@@ -31,26 +32,27 @@ import (
 // returned connection reads the bytes the proxy sent behind its answer
 // first, and carries no deadline.
 func (c *ControlPlane) DialTunnel(ctx context.Context, address string) (net.Conn, error) {
-	if c.proxy == nil {
-		return c.dialer.DialContext(ctx, "tcp", address)
+	z := c.zero.Load()
+	if z.proxy == nil {
+		return z.dialer.DialContext(ctx, "tcp", address)
 	}
-	proxy := c.proxy.url
+	proxy := z.proxy.url
 
 	if c.connectTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.connectTimeout)
 		defer cancel()
 	}
-	conn, err := c.proxy.dial(ctx, "tcp", proxyAddress(proxy))
+	conn, err := z.proxy.dial(ctx, "tcp", proxyAddress(proxy))
 	if err != nil {
 		return nil, fmt.Errorf("api: proxy %s: %w", proxy.Host, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	tunnel, err := connectThrough(ctx, conn, address, c.proxy.authorization)
+	tunnel, err := connectThrough(ctx, conn, address, z.proxy.authorization)
 	if err != nil {
-		return nil, c.proxy.connectError(address, err)
+		return nil, z.proxy.connectError(address, err)
 	}
 	_ = tunnel.SetDeadline(time.Time{})
 	return tunnel, nil
