@@ -17,7 +17,7 @@ Discovery's STUN network operations go through a `STUNClient` interface, enablin
 | Field             | Type            | Default                                                      | Description                         |
 |-------------------|-----------------|--------------------------------------------------------------|-------------------------------------|
 | `Enabled`         | `bool`          | `true`                                                       | Whether NAT traversal is active. `false` also turns the [path MTU probe](#path-mtu-probe) off |
-| `STUNServers`     | `[]string`      | `["stun.l.google.com:19302", "stun.cloudflare.com:3478"]`   | STUN server addresses (host:port)   |
+| `STUNServers`     | `[]string`      | `["stun.l.google.com:19302", "stun.cloudflare.com:3478"]`   | STUN server addresses (host:port), asked in order. A [server list](#server-list) set with `UseServerList` takes its place |
 | `RefreshInterval` | `time.Duration` | `60s`                                                        | Interval between STUN refreshes     |
 | `Timeout`         | `time.Duration` | `5s`                                                         | Per-server STUN request timeout     |
 | `LocalCandidates` | `*bool`         | `nil` (enabled)                                              | Publish local endpoint candidates (`local_candidates`); see [Local endpoint candidates](#local-endpoint-candidates) |
@@ -142,9 +142,22 @@ func NewDiscoverer(client STUNClient, cfg Config, advertisePort int, logger *slo
 
 | Method       | Signature                                                                                        | Description                                                  |
 |--------------|--------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
+| `UseServerList` | `(l *ServerList)`                                                                             | Read the STUN servers from `l` in place of `cfg.STUNServers`; call it before `Run` |
 | `Discover`   | `(ctx context.Context) (*DiscoveryResult, error)`                                                | Single STUN discovery + NAT classification                   |
 | `Run`        | `(ctx context.Context, reporter EndpointReporter, nodeID string) error`                          | Discovery + report loop (blocks until context cancelled)     |
 | `LastResult` | `() *DiscoveryResult`                                                                            | Most recent result (thread-safe, nil before first discovery) |
+
+### Server list {#server-list}
+
+```go
+func NewServerList(servers []string) *ServerList
+func (l *ServerList) Load() []string
+func (l *ServerList) Store(servers []string)
+```
+
+A `ServerList` holds the STUN servers that can change while plexd runs, behind an `atomic.Pointer`. `Load` and `Store` both copy, so neither side's slice changes under the other. `Discover` reads the list once at its start and uses that slice for the binding and the classification, so a `Store` during a discovery changes the next one, not this one. Without a list, `Discover` reads `cfg.STUNServers`.
+
+`plexd up` builds one list from `nat.stun_servers` and shares it among the discoverer, the [path MTU probe](#the-probe-in-plexd-up) and the agent settings applier, whose `SetSTUNServers` stores a `stun_servers` list the control plane delivers, or the local list again when none is delivered (see [Agent Settings](../core/agent-settings.md#how-each-value-applies)). A delivered list takes effect at the next discovery, within `RefreshInterval`, and at the probe's next round, within 10 minutes.
 
 ### DiscoveryResult
 
@@ -178,7 +191,7 @@ err := disc.Run(ctx, controlPlane, nodeID)
 
 ### Run Sequence
 
-1. Perform initial `Discover(ctx)` — returns error if all STUN servers fail
+1. Perform initial `Discover(ctx)`. When every STUN server fails, log Warn `initial STUN discovery failed` with `error` and `retry_in`, wait `RefreshInterval`, and try again, until one succeeds or the context ends. The servers may become reachable, or a delivered list may take their place.
 2. Report the endpoint via `report` — log warning on failure, continue
 3. Enter a deadline-driven loop; each cycle waits until the next report deadline:
    - Re-discover → on failure: log warning, keep previous endpoint, retry after `nextDelay`
@@ -407,7 +420,7 @@ A round sends 13 datagrams per server, 17,332 bytes of IPv4 packets: the 12 ladd
 
 ### The probe in plexd up
 
-`plexd up` sets the probe on the WireGuard manager only when `nat.enabled` is true, so `nat.enabled: false` turns the MTU probe off. `nat.enabled` is also the key `Validate` ties to a non-empty `stun_servers`: the list is checked only while it is on. It does not stop endpoint discovery's STUN queries to the same servers; those follow `peer_exchange.enabled`, which starts the discoverer. The probe runs over `nat.stun_servers` with `MTUProbeTimeout`; `nat.timeout` does not apply to it. The probe itself does not depend on `peer_exchange.enabled`. A `nat` block that sets only `enabled: false` is read as enabled (see [Config](#config)), so the probe still runs.
+`plexd up` sets the probe on the WireGuard manager only when `nat.enabled` is true, so `nat.enabled: false` turns the MTU probe off. `nat.enabled` is also the key `Validate` ties to a non-empty `stun_servers`: the list is checked only while it is on. It does not stop endpoint discovery's STUN queries to the same servers; those follow `peer_exchange.enabled`, which starts the discoverer. Each round runs over the servers the shared [server list](#server-list) holds at its start, `nat.stun_servers` or a delivered `stun_servers`, with `MTUProbeTimeout`; `nat.timeout` does not apply to it. The probe itself does not depend on `peer_exchange.enabled`. A `nat` block that sets only `enabled: false` is read as enabled (see [Config](#config)), so the probe still runs.
 
 ## STUN Protocol Details
 
@@ -475,7 +488,7 @@ The NAT discovery module registers no SSE handler. `plexd up` registers `peer_en
 
 | Scenario                      | Behavior                                           |
 |-------------------------------|----------------------------------------------------|
-| All STUN servers fail         | `Discover` returns error; `Run` fails on initial   |
+| All STUN servers fail         | `Discover` returns error; on the first discovery `Run` logs warn and retries every `RefreshInterval` |
 | STUN server fails (fallback)  | Try next server in list; log warn                  |
 | STUN server returns a non-routable address | Treated as a failed binding: log warn, try next server |
 | STUN refresh failure           | Log warn, keep previous endpoint, retry next cycle |
@@ -497,6 +510,7 @@ All log entries use `component=nat`.
 | `Warn`  | STUN binding failed                 | `server`, `error` (also covers a non-routable mapped address) |
 | `Warn`  | NAT classification incomplete       | (no second server responded)           |
 | `Warn`  | NAT translates ports                | `endpoint`, `nat_type`, `stun_port`, `mapped_port` (on the transition into `translated`, the first discovery included, not every cycle) |
+| `Warn`  | initial STUN discovery failed       | `error`, `retry_in` (the first discovery failed; retried after `RefreshInterval`) |
 | `Warn`  | STUN refresh failed                 | `error`                                |
 | `Warn` (`Debug` for `api.ErrCredentialRefused`) | Endpoint report failed | `error`                       |
 | `Warn`  | Control plane deadline shortens the report cadence | `delay`, `refresh_interval`, `min_report_interval`, `stale_after` |
