@@ -18,6 +18,7 @@ import (
 	"github.com/google/nftables"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // DefaultInterval is the time between two interval checks when
@@ -109,6 +110,11 @@ type Guard struct {
 	settle    time.Duration
 	// afterCheck, when set, is called after every check with its trigger.
 	afterCheck func(trigger string)
+
+	// pacer carries the interval SetInterval hands over to Run. Run keeps
+	// the interval in force in a variable of its own, so cfg is never
+	// written once the guard is built.
+	pacer pace.Setter
 
 	// mu guards the fields below it.
 	mu    sync.Mutex
@@ -288,12 +294,21 @@ func (g *Guard) Blocked() []api.ForwardingBlocked {
 	return slices.Clone(g.report)
 }
 
+// SetInterval sets the time between two interval checks to d. A d <= 0 is
+// ignored. Run takes the value at its next select and runs the next interval
+// check d after it; a value set before Run replaces Config.Interval from the
+// start. SetInterval is safe for concurrent use.
+func (g *Guard) SetInterval(d time.Duration) {
+	g.pacer.Set(d)
+}
+
 // Run checks the firewall until ctx ends or Close is called: once with
 // trigger start, which sweeps the accepts a killed run left, then with
 // trigger paths after every change of the set, nftables_change 1 s after
 // the first nftables change event of a burst, and interval every
-// Config.Interval. While the set is empty and no input port is set no check
-// runs, except the one right after that began.
+// Config.Interval, or the interval SetInterval set last. While the set is
+// empty and no input port is set no check runs, except the one right after
+// that began.
 //
 // It subscribes to nftables change events and keeps only table, chain and
 // rule events of families ip, ip6 and inet whose table is not plexd's own, so
@@ -315,6 +330,12 @@ func (g *Guard) Run(ctx context.Context) error {
 	g.mu.Unlock()
 	defer close(g.done)
 
+	interval := g.cfg.Interval
+	select {
+	case d := <-g.pacer.Changed():
+		interval = d
+	default:
+	}
 	g.runCheck(triggerStart)
 	events, stopWatch := g.watch()
 	defer func() {
@@ -322,7 +343,7 @@ func (g *Guard) Run(ctx context.Context) error {
 			stopWatch()
 		}
 	}()
-	ticker := time.NewTicker(g.cfg.Interval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var settle <-chan time.Time
 	for {
@@ -331,6 +352,9 @@ func (g *Guard) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-g.stop:
 			return nil
+		case d := <-g.pacer.Changed():
+			interval = d
+			ticker.Reset(interval)
 		case <-g.changed:
 			g.runCheck(triggerPaths)
 		case ev, ok := <-events:

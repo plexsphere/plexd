@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // UserAccessProviderReport is what the bridge says about one user access
@@ -90,7 +91,10 @@ const maxUserAccessConnectedDevices = 1024
 // requires. The reporter only reads the user access manager; nothing it learns
 // reaches the manager or the reconcile handler.
 type UserAccessStatusReporter struct {
+	// interval is the time between two ticks. Run replaces it with each
+	// value SetInterval hands over through pacer.
 	interval  time.Duration
+	pacer     pace.Setter
 	nodeID    string
 	client    UserAccessStatusClient
 	state     string                         // one of the api.UserAccessState* constants
@@ -144,12 +148,26 @@ func NewUserAccessStatusReporter(interval time.Duration, nodeID string, client U
 	}
 }
 
+// SetInterval sets the interval between two ticks to d. A d <= 0 is ignored.
+// Run takes the value at its next select and ticks d after it; a value set
+// before Run applies from the first tick. SetInterval is safe for concurrent
+// use.
+func (r *UserAccessStatusReporter) SetInterval(d time.Duration) {
+	r.pacer.Set(d)
+}
+
 // Run sends the report at once, on every change of the provider entries,
 // bounded by userAccessStatusChangeGap, and on every tick of the interval
 // until ctx is done, and returns nil without a last send. No answer ends the
 // loop: a control plane that does not serve the operation yet is asked again
-// every interval, so an upgrade is picked up without a restart.
+// every interval, so an upgrade is picked up without a restart. A new
+// interval from SetInterval restarts the ticker.
 func (r *UserAccessStatusReporter) Run(ctx context.Context) error {
+	select {
+	case d := <-r.pacer.Changed():
+		r.interval = d
+	default:
+	}
 	r.logger.Info("user access status: reporter started", "interval", r.interval, "state", r.state)
 
 	ticker := time.NewTicker(r.interval)
@@ -174,6 +192,9 @@ func (r *UserAccessStatusReporter) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-r.pacer.Changed():
+			r.interval = d
+			ticker.Reset(d)
 		case <-changed:
 			if gapEnd != nil {
 				// The armed timer sends the entries as they are when it fires.

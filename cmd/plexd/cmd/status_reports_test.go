@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -390,6 +392,105 @@ func TestStatusReportPublisher_DeletedReportIsRecreated(t *testing.T) {
 	}
 	if got := fake.stored[statusBridgeKey]; !bytes.Equal(got, published) {
 		t.Errorf("stored payload = %s, want the sampled status %s", got, published)
+	}
+}
+
+// sampleTimes makes p put the time of every sample it takes on the returned
+// channel, which holds up to 16 of them. samples reads the peer count once
+// per publishOnce.
+func sampleTimes(p *statusReportPublisher) <-chan time.Time {
+	sampled := make(chan time.Time, 16)
+	p.peerCount = func() int {
+		select {
+		case sampled <- time.Now():
+		default:
+		}
+		return 3
+	}
+	return sampled
+}
+
+// nextSample waits up to 5 s for the next sample on sampled.
+func nextSample(t *testing.T, sampled <-chan time.Time) time.Time {
+	t.Helper()
+	select {
+	case at := <-sampled:
+		return at
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sample within 5s")
+		return time.Time{}
+	}
+}
+
+// startPublisher runs p.run on its own goroutine and returns a stop that
+// cancels it and waits for run to return. The stop is also registered as a
+// cleanup.
+func startPublisher(t *testing.T, p *statusReportPublisher) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.run(ctx)
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Errorf("run did not return within 5s of the context being cancelled")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestStatusReportPublisher_SetIntervalBeforeRun covers an interval set on a
+// publisher built as a literal before run: the sample after the immediate one
+// comes at the new interval rather than at the hour the literal names.
+func TestStatusReportPublisher_SetIntervalBeforeRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	p := newTestPublisher(&fakeReportPublisher{}, nil)
+	sampled := sampleTimes(p)
+	p.SetInterval(interval)
+
+	start := time.Now()
+	startPublisher(t, p)
+	nextSample(t, sampled) // the immediate sample
+	first := nextSample(t, sampled)
+	second := nextSample(t, sampled)
+
+	if d := first.Sub(start); d < interval {
+		t.Errorf("first tick's sample %v after the start, want at least the new %v interval", d, interval)
+	}
+	if d := second.Sub(start); d < 2*interval {
+		t.Errorf("second tick's sample %v after the start, want at least two new %v intervals", d, interval)
+	}
+}
+
+// TestStatusReportPublisher_SetIntervalDuringRun covers a change while run
+// waits out an hour: the next sample comes one new interval after the
+// change, and the one after it one more interval later, from the same run.
+func TestStatusReportPublisher_SetIntervalDuringRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	p := newTestPublisher(&fakeReportPublisher{}, nil)
+	sampled := sampleTimes(p)
+
+	startPublisher(t, p)
+	nextSample(t, sampled) // the immediate sample
+	set := time.Now()
+	p.SetInterval(interval)
+	next := nextSample(t, sampled)
+	after := nextSample(t, sampled)
+
+	if d := next.Sub(set); d < interval {
+		t.Errorf("next sample %v after the change, want at least the new %v interval", d, interval)
+	}
+	if d := after.Sub(set); d < 2*interval {
+		t.Errorf("sample after it %v after the change, want at least two new %v intervals", d, interval)
 	}
 }
 

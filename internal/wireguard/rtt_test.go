@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/plexsphere/plexd/internal/policy"
@@ -1135,6 +1136,104 @@ func TestRTTProbe_RunRTTProbe(t *testing.T) {
 		if n := h.listen.callCount(); n != 1 {
 			t.Errorf("listen calls = %d, want one socket for every round", n)
 		}
+	})
+}
+
+// startRTTProbe runs h.mgr.RunRTTProbe with interval on its own goroutine and
+// returns a stop that cancels it and waits for it to return nil. The stop is
+// also registered as a cleanup, so a failed assertion does not leave the
+// goroutine behind, which a synctest bubble would report as a deadlock.
+func startRTTProbe(t *testing.T, h *rttHarness, interval time.Duration) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- h.mgr.RunRTTProbe(ctx, interval) }()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			if err := <-errc; err != nil {
+				t.Errorf("RunRTTProbe() = %v, want nil", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// wantRTTRoundAt checks, on synctest's fake clock, that the probe ran before
+// rounds until just before at past start, and one more just after it. Every
+// round of a harness without listen results calls rttListen once and fails
+// there, so the listen calls count the rounds.
+func wantRTTRoundAt(t *testing.T, h *rttHarness, start time.Time, at time.Duration, before int) {
+	t.Helper()
+	time.Sleep(time.Until(start.Add(at - time.Millisecond)))
+	synctest.Wait()
+	if n := h.listen.callCount(); n != before {
+		t.Errorf("rounds just before %v = %d, want %d", at, n, before)
+	}
+	time.Sleep(2 * time.Millisecond)
+	synctest.Wait()
+	if n := h.listen.callCount(); n != before+1 {
+		t.Errorf("rounds just after %v = %d, want %d", at, n, before+1)
+	}
+}
+
+// TestRTTProbe_SetRTTProbeInterval covers the interval SetRTTProbeInterval
+// hands over, on synctest's fake clock. One set before RunRTTProbe replaces
+// its argument in the started line and in the rounds. One set while it runs,
+// before the first round or between two rounds, runs the next round half the
+// new interval after the change and the rounds after it one new interval
+// apart, without a new RunRTTProbe.
+func TestRTTProbe_SetRTTProbeInterval(t *testing.T) {
+	t.Run("set before RunRTTProbe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newRTTHarness(t)
+			h.mgr.SetRTTProbeInterval(time.Minute)
+			start := time.Now()
+			startRTTProbe(t, h, time.Hour)
+
+			wantRTTRoundAt(t, h, start, 30*time.Second, 0)
+			wantRTTRoundAt(t, h, start, 90*time.Second, 1)
+			wantRTTRoundAt(t, h, start, 150*time.Second, 2)
+			if n := logCount(h.logs.String(), "wireguard: rtt probe started", "INFO", "interval=1m0s"); n != 1 {
+				t.Errorf("started lines with interval=1m0s = %d, want 1:\n%s", n, h.logs.String())
+			}
+		})
+	})
+
+	t.Run("set before the first round", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newRTTHarness(t)
+			start := time.Now()
+			startRTTProbe(t, h, time.Hour)
+
+			time.Sleep(10 * time.Second)
+			h.mgr.SetRTTProbeInterval(time.Minute)
+			wantRTTRoundAt(t, h, start, 40*time.Second, 0)
+			wantRTTRoundAt(t, h, start, 100*time.Second, 1)
+		})
+	})
+
+	t.Run("set between two rounds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newRTTHarness(t)
+			start := time.Now()
+			startRTTProbe(t, h, time.Minute)
+			wantRTTRoundAt(t, h, start, 30*time.Second, 0)
+			wantRTTRoundAt(t, h, start, 90*time.Second, 1)
+
+			// The ticker of the old interval would run the next round at
+			// 150s, and one merely reset to the new interval at 340s.
+			time.Sleep(time.Until(start.Add(100 * time.Second)))
+			h.mgr.SetRTTProbeInterval(4 * time.Minute)
+			wantRTTRoundAt(t, h, start, 220*time.Second, 2)
+			wantRTTRoundAt(t, h, start, 460*time.Second, 3)
+			if n := logCount(h.logs.String(), "wireguard: rtt probe started", "INFO"); n != 1 {
+				t.Errorf("started lines = %d, want 1: the change does not restart RunRTTProbe", n)
+			}
+		})
 	})
 }
 

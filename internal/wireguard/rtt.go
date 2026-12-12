@@ -315,12 +315,15 @@ func rttProbeAddr(meshIP netip.Addr) net.Addr {
 // tunnel until ctx is done, and then closes its socket, waits for the reader
 // and returns nil, with the socket handle (rttTable.socket) nil.
 // MeshPeerStats reports the values as MeshPeerStat.RTT. A
-// non-positive interval is replaced with DefaultRTTProbeInterval. The first
+// non-positive interval is replaced with DefaultRTTProbeInterval, and a value
+// SetRTTProbeInterval set before RunRTTProbe replaces interval. The first
 // round runs half an interval after the start and one round runs per interval
 // after that, so a round's answers are in before the handshake report that
-// follows when interval is the heartbeat interval. A round that outlasts the
-// interval delays the next one. It also returns nil, with the socket closed,
-// when the controller cannot read peer stats.
+// follows when interval is the heartbeat interval. A new interval from
+// SetRTTProbeInterval starts that phase again: the next round runs half the
+// new interval after the change, and one round per new interval after it. A
+// round that outlasts the interval delays the next one. It also returns nil,
+// with the socket closed, when the controller cannot read peer stats.
 //
 // A round, in order (see rttRound):
 //  1. Listens when it holds no socket, none yet or one whose reader ended (see
@@ -361,6 +364,11 @@ func (m *Manager) RunRTTProbe(ctx context.Context, interval time.Duration) error
 	if interval <= 0 {
 		interval = DefaultRTTProbeInterval
 	}
+	select {
+	case d := <-m.rttPace.Changed():
+		interval = d
+	default:
+	}
 	m.logger.Info("wireguard: rtt probe started",
 		"component", "wireguard",
 		"interval", interval,
@@ -370,29 +378,43 @@ func (m *Manager) RunRTTProbe(ctx context.Context, interval time.Duration) error
 	var s rttSocket
 	defer s.close()
 
+	// first runs the round half an interval after the start or a change of
+	// the interval, and starts ticker, which runs one round per interval
+	// after it. ticker is stopped until first fires.
 	first := time.NewTimer(interval / 2)
 	defer first.Stop()
-	select {
-	case <-ctx.Done():
-		return nil
-	case <-first.C:
-	}
-
 	ticker := time.NewTicker(interval)
+	ticker.Stop()
 	defer ticker.Stop()
 	for {
-		if !m.rttRound(ctx, &s) {
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-m.rttPace.Changed():
+			interval = d
+			ticker.Stop()
+			first.Reset(interval / 2)
+			continue
+		case <-first.C:
+			ticker.Reset(interval)
 		case <-ticker.C:
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
+		if !m.rttRound(ctx, &s) {
+			return nil
+		}
 	}
+}
+
+// SetRTTProbeInterval sets the interval between two rounds of the round-trip
+// probe to d. A d <= 0 is ignored. RunRTTProbe takes the value at its next
+// wait, runs the next round half of d after it and one round every d after
+// that, the phase it starts with. A value set before RunRTTProbe applies from
+// the start. SetRTTProbeInterval is safe for concurrent use.
+func (m *Manager) SetRTTProbeInterval(d time.Duration) {
+	m.rttPace.Set(d)
 }
 
 // rttRound runs one round of the round-trip probe on s, the steps

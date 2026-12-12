@@ -862,3 +862,139 @@ func TestHeartbeatService_ContextCancellationWhileParked(t *testing.T) {
 		t.Errorf("callback calls = %v, want [true]: still parked", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// SetInterval
+// ---------------------------------------------------------------------------
+
+// heartbeatTimes makes svc put the time of every heartbeat it sends on the
+// returned channel, which holds up to 16 of them. The request builder runs
+// right before each send.
+func heartbeatTimes(svc *HeartbeatService) <-chan time.Time {
+	sent := make(chan time.Time, 16)
+	svc.SetBuildRequest(func() api.HeartbeatRequest {
+		select {
+		case sent <- time.Now():
+		default:
+		}
+		return api.HeartbeatRequest{}
+	})
+	return sent
+}
+
+// nextHeartbeat waits up to 5 s for the next heartbeat on sent.
+func nextHeartbeat(t *testing.T, sent <-chan time.Time) time.Time {
+	t.Helper()
+	select {
+	case at := <-sent:
+		return at
+	case <-time.After(5 * time.Second):
+		t.Fatal("no heartbeat within 5s")
+		return time.Time{}
+	}
+}
+
+// startHeartbeat runs svc.Run on its own goroutine and returns a stop that
+// cancels it and waits for Run to return nil. The stop is also registered as
+// a cleanup, so a failed assertion does not leave the goroutine to goleak.
+func startHeartbeat(t *testing.T, svc *HeartbeatService) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Run() = %v, want nil", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Errorf("Run did not return within 5s of the context being cancelled")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestHeartbeatService_SetIntervalBeforeRun covers an interval set before
+// Run: the wait after the immediate heartbeat is the new interval, not the
+// hour the service was built with.
+func TestHeartbeatService_SetIntervalBeforeRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	svc := NewHeartbeatService(HeartbeatConfig{NodeID: "node-1", Interval: time.Hour}, &mockHeartbeatClient{}, testLogger())
+	sent := heartbeatTimes(svc)
+	svc.SetInterval(interval)
+
+	startHeartbeat(t, svc)
+	first := nextHeartbeat(t, sent)
+	second := nextHeartbeat(t, sent)
+
+	if gap := second.Sub(first); gap < interval {
+		t.Errorf("second heartbeat %v after the first, want at least the new %v interval", gap, interval)
+	}
+}
+
+// TestHeartbeatService_SetIntervalDuringRun covers a change while Run waits
+// out an hour: the next heartbeat comes one new interval after the change,
+// and the one after it one more interval later, from the same Run.
+func TestHeartbeatService_SetIntervalDuringRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	svc := NewHeartbeatService(HeartbeatConfig{NodeID: "node-1", Interval: time.Hour}, &mockHeartbeatClient{}, testLogger())
+	sent := heartbeatTimes(svc)
+
+	startHeartbeat(t, svc)
+	nextHeartbeat(t, sent) // the immediate heartbeat
+	set := time.Now()
+	svc.SetInterval(interval)
+	next := nextHeartbeat(t, sent)
+	after := nextHeartbeat(t, sent)
+
+	if d := next.Sub(set); d < interval {
+		t.Errorf("next heartbeat %v after the change, want at least the new %v interval", d, interval)
+	}
+	if gap := after.Sub(next); gap < interval {
+		t.Errorf("heartbeat %v after the one before, want at least the new %v interval", gap, interval)
+	}
+}
+
+// TestHeartbeatService_SetIntervalWhileParkedKeepsTheProbeDelay covers a
+// change of the interval while the service is parked: the probe still goes
+// out at the probe delay, though the new interval is an hour, and the hour
+// applies once that probe is accepted.
+func TestHeartbeatService_SetIntervalWhileParkedKeepsTheProbeDelay(t *testing.T) {
+	// Three refusals park the service with a probe delay of 200ms. Run's
+	// immediate heartbeat is a probe that is refused too, which doubles the
+	// delay to 400ms, and the probe after it is accepted.
+	errs := slices.Repeat([]error{refusal("nsk_invalid")}, CredentialRefusedThreshold+1)
+	svc, client, cb, _ := newRefusalTestService(100*time.Millisecond, append(errs, nil)...)
+	sent := heartbeatTimes(svc)
+	for range CredentialRefusedThreshold {
+		svc.sendHeartbeat(context.Background())
+		<-sent
+	}
+
+	stop := startHeartbeat(t, svc)
+	refused := nextHeartbeat(t, sent)
+	// Run takes the change in its select, after the refused probe.
+	svc.SetInterval(time.Hour)
+	accepted := nextHeartbeat(t, sent)
+	stop()
+
+	if gap := accepted.Sub(refused); gap < 400*time.Millisecond {
+		t.Errorf("accepted probe %v after the refused one, want the 400ms probe delay", gap)
+	}
+	if got := cb.get(); !slices.Equal(got, []bool{true, false}) {
+		t.Errorf("callback calls = %v, want [true false]", got)
+	}
+	if got := svc.nextDelay(); got != time.Hour {
+		t.Errorf("nextDelay() after the accepted probe = %v, want the new 1h interval", got)
+	}
+	if calls := client.getCalls(); calls != CredentialRefusedThreshold+2 {
+		t.Errorf("heartbeat calls = %d, want %d: none after the accepted probe", calls, CredentialRefusedThreshold+2)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // DefaultHeartbeatInterval is the default heartbeat interval.
@@ -68,6 +69,9 @@ type ReconcileTrigger interface {
 // every probe that fails, up to MaxCredentialProbeInterval. The first accepted
 // probe unparks it and the interval applies again.
 //
+// SetInterval changes the interval while Run runs. A parked service keeps
+// its probe delay, and the new interval applies once a probe is accepted.
+//
 // DECISION: any heartbeat 401 counts, whatever its problem code, and a 401 on
 // another route does not. The control plane answers nsk_invalid for a removed
 // Node and nsk_revoked for a revoked credential, and an older one sends no
@@ -95,6 +99,10 @@ type HeartbeatService struct {
 	onRotateKeys        func()
 	buildRequest        func() api.HeartbeatRequest
 	logger              *slog.Logger
+
+	// pacer carries the interval SetInterval hands over to Run, which
+	// stores it in cfg.Interval.
+	pacer pace.Setter
 
 	// refusals counts the heartbeats answered 401 since the last accepted one.
 	// parked is set once refusals reaches CredentialRefusedThreshold, and
@@ -143,10 +151,25 @@ func (s *HeartbeatService) SetBuildRequest(fn func() api.HeartbeatRequest) {
 	s.buildRequest = fn
 }
 
+// SetInterval sets the interval between two heartbeats to d. A d <= 0 is
+// ignored. Run takes the value at its next select and, unless the service is
+// parked, sends the next heartbeat d after it; a parked service keeps its
+// probe delay, and d applies once a probe is accepted. A value set before Run
+// applies from the first wait. SetInterval is safe for concurrent use.
+func (s *HeartbeatService) SetInterval(d time.Duration) {
+	s.pacer.Set(d)
+}
+
 // Run starts the heartbeat loop. It sends one heartbeat immediately and then
-// waits nextDelay after every send, until ctx is cancelled. Run always returns
-// nil.
+// waits nextDelay after every send, until ctx is cancelled. A new interval
+// from SetInterval restarts the wait of a service that is not parked. Run
+// always returns nil.
 func (s *HeartbeatService) Run(ctx context.Context) error {
+	select {
+	case d := <-s.pacer.Changed():
+		s.cfg.Interval = d
+	default:
+	}
 	s.sendHeartbeat(ctx)
 
 	timer := time.NewTimer(s.nextDelay())
@@ -156,6 +179,13 @@ func (s *HeartbeatService) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-s.pacer.Changed():
+			s.cfg.Interval = d
+			// A parked service waits out its probe delay; the accepted
+			// probe brings the new interval in through nextDelay.
+			if !s.parked {
+				timer.Reset(d)
+			}
 		case <-timer.C:
 			s.sendHeartbeat(ctx)
 			timer.Reset(s.nextDelay())
@@ -164,7 +194,7 @@ func (s *HeartbeatService) Run(ctx context.Context) error {
 }
 
 // nextDelay returns how long Run waits before the next heartbeat: the probe
-// delay while parked, the configured interval otherwise.
+// delay while parked, the interval otherwise.
 func (s *HeartbeatService) nextDelay() time.Duration {
 	if s.parked {
 		return s.probeDelay

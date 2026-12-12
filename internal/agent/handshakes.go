@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
@@ -73,7 +74,10 @@ const nilUUID = "00000000-0000-0000-0000-000000000000"
 // make each handshake look newer than it was; the next tick builds a fresh body
 // with a fresh observed_at and fresh ages instead.
 type HandshakeReporter struct {
+	// interval is the time between two reports. Run replaces it with each
+	// value SetInterval hands over through pacer.
 	interval time.Duration
+	pacer    pace.Setter
 	nodeID   string
 	client   HandshakeReportClient
 	source   MeshPeerStatsSource
@@ -108,11 +112,25 @@ func NewHandshakeReporter(interval time.Duration, nodeID string, client Handshak
 	}
 }
 
+// SetInterval sets the interval between two reports to d. A d <= 0 is
+// ignored. Run takes the value at its next select and sends the next report
+// d after it; a value set before Run applies from the first tick.
+// SetInterval is safe for concurrent use.
+func (r *HandshakeReporter) SetInterval(d time.Duration) {
+	r.pacer.Set(d)
+}
+
 // Run reports on every tick of the interval until ctx is cancelled. Unlike the
 // heartbeat it sends nothing at start: the WireGuard interface has only just
 // come up, so no handshake can have completed yet and the first report would
-// carry nothing. Run always returns nil.
+// carry nothing. A new interval from SetInterval restarts the ticker. Run
+// always returns nil.
 func (r *HandshakeReporter) Run(ctx context.Context) error {
+	select {
+	case d := <-r.pacer.Changed():
+		r.interval = d
+	default:
+	}
 	r.logger.InfoContext(ctx, "agent: handshake report: started", "interval", r.interval)
 
 	ticker := time.NewTicker(r.interval)
@@ -122,6 +140,9 @@ func (r *HandshakeReporter) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-r.pacer.Changed():
+			r.interval = d
+			ticker.Reset(d)
 		case <-ticker.C:
 			r.reportOnce(ctx)
 		}

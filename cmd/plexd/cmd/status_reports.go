@@ -9,6 +9,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/bridge"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // Per-key state report keys for the status blocks that used to ride the
@@ -63,7 +64,11 @@ type statusReportPublisher struct {
 	ifaceName  string
 	listenPort int
 
+	// interval is the time between two samples. run replaces it with each
+	// value SetInterval hands over through pacer, whose zero value is ready,
+	// so a publisher built as a literal takes SetInterval too.
 	interval time.Duration
+	pacer    pace.Setter
 	logger   *slog.Logger
 }
 
@@ -149,9 +154,22 @@ func (p *statusReportPublisher) publishOnce() {
 	}
 }
 
-// run samples once immediately, then on every tick of the configured interval,
-// until ctx is cancelled.
+// SetInterval sets the interval between two samples to d. A d <= 0 is
+// ignored. run takes the value at its next select and samples d after it; a
+// value set before run applies from the first tick. SetInterval is safe for
+// concurrent use.
+func (p *statusReportPublisher) SetInterval(d time.Duration) {
+	p.pacer.Set(d)
+}
+
+// run samples once immediately, then on every tick of the interval, until ctx
+// is cancelled. A new interval from SetInterval restarts the ticker.
 func (p *statusReportPublisher) run(ctx context.Context) {
+	select {
+	case d := <-p.pacer.Changed():
+		p.interval = d
+	default:
+	}
 	p.publishOnce()
 
 	ticker := time.NewTicker(p.interval)
@@ -161,6 +179,9 @@ func (p *statusReportPublisher) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case d := <-p.pacer.Changed():
+			p.interval = d
+			ticker.Reset(d)
 		case <-ticker.C:
 			p.publishOnce()
 		}

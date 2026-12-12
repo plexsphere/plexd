@@ -95,13 +95,15 @@ var areaForwardingFlag = newAreaForwardingFlag
 // (internal/hostfw): the set of paths the bridge managers and the area
 // transit hand it, the input port the uplink listener hands it, Run, which
 // checks the host firewall until the run ends, Blocked, the directions it
-// reports to the control plane in the heartbeat, and Close, which sweeps
-// every accept plexd inserted.
+// reports to the control plane in the heartbeat, SetInterval, which changes
+// the time between two interval checks while Run runs, and Close, which
+// sweeps every accept plexd inserted.
 type hostFirewallGuard interface {
 	hostfw.Paths
 	hostfw.InputPorts
 	Run(ctx context.Context) error
 	Blocked() []api.ForwardingBlocked
+	SetInterval(d time.Duration)
 	Close() error
 }
 

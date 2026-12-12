@@ -2258,9 +2258,9 @@ func useHostFirewallGuard(t *testing.T, guard hostFirewallGuard) {
 }
 
 // recordingHostFirewallGuard is a host firewall guard that touches no
-// firewall. It records the paths and input ports it is handed, whether Run
-// started and returned and how often Close was called, and Blocked answers
-// blocked.
+// firewall. It records the paths and input ports it is handed, the intervals
+// SetInterval is handed, whether Run started and returned and how often Close
+// was called, and Blocked answers blocked.
 // blocked is set before the guard is handed over and only read afterwards;
 // mu guards the rest, which the daemon's goroutines write while the test
 // reads it.
@@ -2271,6 +2271,7 @@ type recordingHostFirewallGuard struct {
 	added      []hostfw.Path
 	removed    []hostfw.Path
 	inputPorts []*hostfw.InputPort
+	intervals  []time.Duration
 	runs       int
 	returned   int
 	closes     int
@@ -2317,6 +2318,12 @@ func (g *recordingHostFirewallGuard) Run(ctx context.Context) error {
 	g.returned++
 	g.mu.Unlock()
 	return ctx.Err()
+}
+
+func (g *recordingHostFirewallGuard) SetInterval(d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.intervals = append(g.intervals, d)
 }
 
 func (g *recordingHostFirewallGuard) Blocked() []api.ForwardingBlocked {
