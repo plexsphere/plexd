@@ -108,6 +108,15 @@
 #     once that file is restored. plexd join is refused without a proxy, with
 #     a plain-HTTP base URL, without the proxy's credentials, password file or
 #     CA, and registers through the plain and the TLS proxy
+#   - Agent settings from the control plane: the unit's plexd, with the plain
+#     proxy as its local proxy and agent_settings.trial_timeout: 30s, logs at
+#     Debug and reports a 10 s reconcile interval once a pull delivers them,
+#     moves to a delivered TLS proxy whose password it fetches and stores
+#     sealed, takes it from its first request after a restart, rolls back a
+#     delivered proxy on a closed port after 30 s, returns to its local proxy
+#     for a block with only a revision, reports a pinned log_level, and with
+#     agent_settings.accept: false refuses every delivered key and removes
+#     the stored settings
 #   - Custom CA for the control plane: plexd join against the mock's TLS
 #     listener, refused without api.tls_ca_file, stopped before any request
 #     by a missing CA file and by the file beside the skip-verify option,
@@ -6917,8 +6926,8 @@ echo "=== Serving as an uplink Node PASSED ==="
 #   7. everything goes back, and the restarted unit takes its direct path;
 #      reset-failed clears its start counter for the next phase
 #
-# The px_* helpers below serve this phase, the discovery phase and the
-# proxy phase after it.
+# The px_* helpers below serve this phase, the discovery phase, the proxy
+# phase and the agent settings phase after it.
 echo "=== Testing reaching the control plane through uplink Nodes ==="
 
 # px_stats <tag> leaves the body of GET /test/proxy in PX_STATS. It refuses a
@@ -7702,16 +7711,18 @@ echo "=== Discovering uplink Nodes PASSED ==="
 #
 # Part one runs the unit's plexd through the TLS proxy, set in
 # /etc/plexd/environment, and then on its direct path again. Part two runs
-# plexd join through docker exec, as the custom CA phase after it does, and
-# its cases 8 and 9 join through the mock's uplink stand-in join. Part one
-# comes first: a join that registers replaces the public key the mock
-# compares key rotations against, which the unit must not see. The px_*
-# helpers are defined at the start of the phase that reaches the control
-# plane through uplink Nodes.
+# plexd join through docker exec, as the custom CA phase does, and its cases
+# 8 and 9 join through the mock's uplink stand-in join. Part one comes first:
+# a join that registers replaces the public key the mock compares key
+# rotations against. The agent settings phase after this one runs the unit
+# after these joins, which is harmless: no heartbeat response asks for a key
+# rotation once the heartbeat-triggered reconcile check set rotate_keys back
+# to false. The px_* helpers are defined at the start of the phase that
+# reaches the control plane through uplink Nodes.
 #
 # CA_PIN, the pin of the mock's CA, serves part one's unit and the pin cases
-# of the custom CA phase after this one. It is the base64 of the SHA-256 of
-# the CA's SubjectPublicKeyInfo, computed in the systemd container.
+# of the custom CA phase. It is the base64 of the SHA-256 of the CA's
+# SubjectPublicKeyInfo, computed in the systemd container.
 echo "=== Testing the control plane through an HTTP proxy ==="
 CA_PIN=$(docker exec "${SYSTEMD_CONTAINER}" bash -c 'set -o pipefail; openssl x509 -pubkey -noout -in /etc/plexd/mock-ca.pem | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64' 2>&1) \
     || fail "could not compute the pin of /etc/plexd/mock-ca.pem in ${SYSTEMD_CONTAINER}: ${CA_PIN}"
@@ -8106,6 +8117,573 @@ docker exec "${SYSTEMD_CONTAINER}" rm "${UC_JOIN_KEY_FILE}" || fail "[uplink] co
 CA_JOIN_BASE_URL=${CA_JOIN_DEFAULT_BASE_URL}
 echo "=== Control plane through an HTTP proxy PASSED ==="
 
+# --- Agent settings from the control plane ---
+# The pull's agent_settings block delivers settings that plexd applies over
+# its local configuration while it runs, and plexd reports key by key what it
+# did with them in PUT /v1/nodes/{id}/agent-settings-status, whose body the
+# mock captures as agent-settings-status. The unit runs with
+# PLEXD_API=https://mock-api:8444, with the plain proxy on 8445, the user e2e
+# and the password file of the proxy phase as its local proxy, and with
+# agent_settings.trial_timeout: 30s, the shortest trial the configuration
+# takes. The delivered proxy is the TLS proxy on 8446, with the mock's CA as
+# its ca_bundle and a password_id the mock serves proxy-secret for, so the
+# tunnel counts of GET /test/proxy tell the local path from the delivered
+# one. Each step serves a block with a revision of its own, which area_splice
+# puts into the live snapshot before it nudges plexd into a pull.
+#
+#   1. log_level debug and reconcile_interval_seconds 10: the running process
+#      logs at Debug and reports both applied from control_plane
+#   2. the TLS proxy beside them: plexd fetches its password once, applies
+#      the proxy on trial and confirms it with the next pull, reports it
+#      applied, reaches the control plane through the TLS proxy and no longer
+#      through the plain one, and stores the settings at mode 600 without
+#      the password
+#   3. a restart: the new process applies the stored proxy before its first
+#      request, so the plain proxy counts no tunnel up to its first
+#      heartbeat, and it fetches no password
+#   4. a proxy on a closed port of the mock: no pull succeeds on trial, 30 s
+#      later plexd rolls back to the TLS proxy and reports the proxy
+#      rolled_back, and the pulls after it start no trial
+#   5. a block with only a revision: plexd returns to its local proxy on
+#      trial and reports every key not_delivered
+#   6. agent_settings.pinned: [log_level] and a restart: log_level reads
+#      local and pinned while the block delivers debug, and the process logs
+#      no Debug line; agent_settings.accept: false and a restart: the report
+#      refuses every delivered key, plexd removes the stored settings and
+#      reaches the control plane through the plain proxy alone
+#   7. the block, the passwords, the configuration and the environment file
+#      as before the phase, and the restarted unit on its direct path without
+#      stored settings; reset-failed clears its start counter
+#
+# The phase starts the unit five times, each time through ud_restart, which
+# clears the start counter first. A journal check reads the lines since the
+# last start only, because the Debug lines make the whole journal long. A
+# report check waits until the mock's agent_settings_status_count has grown
+# past a count taken before and the last report it captured matches, as
+# ul_wait_status does for the uplink status. The phase runs the unit after
+# the joins of the proxy phase, which is harmless: no heartbeat response
+# asks for a key rotation once the heartbeat-triggered reconcile check set
+# rotate_keys back to false.
+echo "=== Testing agent settings from the control plane ==="
+AS_STORE=/var/lib/plexd/agent-settings.json
+AS_CONFIG_COPY=/etc/plexd/config.yaml.before-agent-settings
+AS_ENV_COPY=/etc/plexd/environment.before-agent-settings
+AS_PASSWORD_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ea"
+AS_CLOSED_PORT=8459
+AS_TRIAL='msg="agent settings path change on trial"'
+AS_CONFIRMED='msg="agent settings path change confirmed"'
+AS_ROLLED_BACK='msg="agent settings path change rolled back"'
+AS_REFUSED='msg="delivered agent settings refused: agent_settings.accept is false"'
+# slog's level field, with the spaces around it, so log_level=... never
+# matches.
+AS_DEBUG=" level=DEBUG "
+AS_DETAIL="no state pull succeeded within 30s"
+AS_AUTH_B64=$(printf '%s' "e2e:${PX_SECRET}" | base64 | tr -d '\n')
+AS_CATALOG='["log_level","heartbeat_interval","reconcile_interval","proxy","uplink_choice","discovery_enabled"]'
+AS_SECTION="agent_settings:
+  trial_timeout: 30s"
+AS_REV_LEVEL=$(printf '%064x' 1)
+AS_REV_PROXY=$(printf '%064x' 2)
+AS_REV_CLOSED=$(printf '%064x' 3)
+AS_REV_LOCAL=$(printf '%064x' 4)
+AS_REV_PIN=$(printf '%064x' 5)
+AS_LEVEL_MEMBERS='{"log_level":"debug","reconcile_interval_seconds":10}'
+AS_TLS_MEMBERS=$(jq -cn --argjson m "${AS_LEVEL_MEMBERS}" --arg url "https://e2e@${PX_TLS}" \
+    --arg ca "${MOCK_CA_PEM}" --arg id "${AS_PASSWORD_ID}" '$m + {proxy: {url: $url, ca_bundle: $ca, password_id: $id}}')
+AS_CLOSED_MEMBERS=$(jq -cn --argjson m "${AS_LEVEL_MEMBERS}" --arg url "https://e2e@${MOCKAPI_CONTAINER}:${AS_CLOSED_PORT}" \
+    --arg ca "${MOCK_CA_PEM}" --arg id "${AS_PASSWORD_ID}" '$m + {proxy: {url: $url, ca_bundle: $ca, password_id: $id}}')
+
+# as_block <revision> <members-json> prints the agent_settings block of the
+# members, a JSON object, under the revision.
+as_block() {
+    jq -cn --arg rev "$1" --argjson m "$2" '{revision: $rev} + $m'
+}
+
+# as_count <tag> leaves the mock's agent_settings_status_count in AS_COUNT.
+as_count() {
+    AS_COUNT=$(curl -sf "${ASSERT_URL}" 2>/dev/null | jq -er '.agent_settings_status_count' 2>/dev/null) \
+        || fail "[$1] could not read agent_settings_status_count from ${ASSERT_URL}"
+}
+
+# as_passwords <tag> leaves the mock's proxy_password_count in AS_PASSWORDS.
+as_passwords() {
+    AS_PASSWORDS=$(curl -sf "${ASSERT_URL}" 2>/dev/null | jq -er '.proxy_password_count' 2>/dev/null) \
+        || fail "[$1] could not read proxy_password_count from ${ASSERT_URL}"
+}
+
+# as_configure_passwords <tag> <passwords-json> makes the mock serve the
+# proxy passwords of the JSON array in place of those it served before.
+as_configure_passwords() {
+    local response status
+    response=$(curl -s -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -d "{\"passwords\":$2}" \
+        "http://localhost:18080/test/configure-proxy-passwords" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "204" ]; then
+        fail "[$1] POST /test/configure-proxy-passwords answered ${status} '${response}', want 204"
+    fi
+}
+
+# as_restart <tag> stops the unit, leaves the count of accepted agent
+# settings reports in AS_BASE 2 seconds later, and restarts the unit with
+# ud_restart, whose stop finds it stopped. Read with the unit stopped, the
+# count holds every report the old process sent, so none of them passes for
+# a report of the new one.
+as_restart() {
+    docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[$1] systemctl stop plexd failed"
+    sleep 2
+    as_count "$1"
+    AS_BASE=${AS_COUNT}
+    ud_restart "$1"
+}
+
+# as_wait_report <tag> <timeout-s> <baseline> <what> <jq-filter>
+# [<jq option>...] waits until the mock accepted more than baseline agent
+# settings reports and the last report it captured satisfies the filter,
+# which jq reads with the options and with entry("<key>"), the report's entry
+# of that key. <what> says it in words. It leaves the report in AS_REPORT.
+as_wait_report() {
+    local tag=$1 timeout=$2 base=$3 what=$4 filter=$5 start=${SECONDS}
+    local defs='def entry($k): first(.settings[] | select(.key == $k)); '
+    shift 5
+    while :; do
+        as_count "${tag}"
+        AS_REPORT=$(curl -sf "http://localhost:18080/test/last-request/agent-settings-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+        if [ "${AS_COUNT}" -gt "${base}" ] && [ -n "${AS_REPORT}" ] \
+            && jq -e "$@" "${defs}${filter}" >/dev/null 2>&1 <<< "${AS_REPORT}"; then
+            echo "  PASS: [${tag}] the last agent settings report ${what} $((SECONDS - start))s on: ${AS_REPORT}"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, the mock accepted ${AS_COUNT} agent settings report(s), want more than ${base}, and the last is '${AS_REPORT}', want one that ${what}"
+        fi
+        sleep 2
+    done
+}
+
+# as_lines <tag> <needle>... reads the journal since PX_SINCE with px_journal
+# and leaves in AS_LINES how many lines of plexd[PX_PID] carry every needle.
+as_lines() {
+    local tag=$1
+    shift
+    px_journal "${tag}"
+    AS_LINES=$(journal_count "${PX_JOURNAL}" "plexd[${PX_PID}]:" "$@")
+}
+
+# as_wait_journal <tag> <timeout-s> <baseline> <needle>... waits until more
+# than baseline lines of plexd[PX_PID] since PX_SINCE carry every needle.
+as_wait_journal() {
+    local tag=$1 timeout=$2 base=$3 start=${SECONDS}
+    shift 3
+    while :; do
+        as_lines "${tag}" "$@"
+        if [ "${AS_LINES}" -gt "${base}" ]; then
+            echo "  PASS: [${tag}] plexd[${PX_PID}] logged $* $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, ${AS_LINES} line(s) of plexd[${PX_PID}] since ${PX_SINCE} carry $*, want more than ${base}"
+        fi
+        sleep 2
+    done
+}
+
+# as_line_ms <tag> <needle>... leaves in AS_MS the time slog wrote into the
+# last line of plexd[PX_PID] in PX_JOURNAL that carries every needle, in
+# milliseconds since the epoch, as GNU date in the systemd container reads it.
+as_line_ms() {
+    local tag=$1 line found="" needle stamp
+    shift
+    while IFS= read -r line; do
+        for needle in "plexd[${PX_PID}]:" "$@"; do
+            case "${line}" in
+                *"${needle}"*) ;;
+                *) continue 2 ;;
+            esac
+        done
+        found=${line}
+    done <<< "${PX_JOURNAL}"
+    stamp=${found#* time=}
+    stamp=${stamp%% *}
+    if [ -z "${found}" ] || [ "${stamp}" = "${found}" ]; then
+        fail "[${tag}] no line of plexd[${PX_PID}] since ${PX_SINCE} carries $* and a time attribute"
+    fi
+    AS_MS=$(docker exec "${SYSTEMD_CONTAINER}" date -d "${stamp}" +%s%3N 2>&1) \
+        || fail "[${tag}] date could not read the time '${stamp}' of a line of plexd[${PX_PID}]: ${AS_MS}"
+    case "${AS_MS}" in
+        "" | *[!0-9]*) fail "[${tag}] date read the time '${stamp}' as '${AS_MS}', want milliseconds" ;;
+    esac
+}
+
+# as_store <tag> <timeout-s> <jq-filter> [<jq option>...] waits until the
+# stored agent settings are JSON for which the filter holds, which jq reads
+# with the options, and leaves the file's content in AS_STORED.
+as_store() {
+    local tag=$1 timeout=$2 filter=$3 start=${SECONDS}
+    shift 3
+    while :; do
+        AS_STORED=$(docker exec "${SYSTEMD_CONTAINER}" cat "${AS_STORE}" 2>/dev/null || true)
+        if [ -n "${AS_STORED}" ] && jq -e "$@" "${filter}" >/dev/null 2>&1 <<< "${AS_STORED}"; then
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, ${AS_STORE} holds '${AS_STORED:0:400}', want JSON for which ${filter} holds"
+        fi
+        sleep 2
+    done
+}
+
+# as_store_absent <tag> fails unless the stored agent settings are absent.
+as_store_absent() {
+    local present
+    present=$(docker exec "${SYSTEMD_CONTAINER}" sh -c 'if [ -e "$1" ]; then echo yes; else echo no; fi' sh "${AS_STORE}" 2>&1) \
+        || fail "[$1] could not look for ${AS_STORE}: ${present}"
+    if [ "${present}" != "no" ]; then
+        fail "[$1] ${AS_STORE} exists, want no stored agent settings"
+    fi
+    echo "  PASS: [$1] ${AS_STORE} does not exist"
+}
+
+# as_no_secret <tag> <what> <text> fails when the text holds the proxy's
+# password in clear or the base64 of e2e:<password>, the value of its
+# Proxy-Authorization header.
+as_no_secret() {
+    if [[ "$3" == *"${PX_SECRET}"* ]] || [[ "$3" == *"${AS_AUTH_B64}"* ]]; then
+        fail "[$1] $2 holds the proxy's password, in clear or in its Proxy-Authorization value"
+    fi
+    echo "  PASS: [$1] $2 holds neither the proxy's password nor its Proxy-Authorization value"
+}
+
+# as_config <tag> <section> writes the copy of the configuration taken before
+# the phase, with the agent_settings section appended, in place of
+# /etc/plexd/config.yaml.
+as_config() {
+    docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat "$1" > "$2" && cat >> "$2"' sh "${AS_CONFIG_COPY}" "${UC_CONFIG_FILE}" <<< "$2" \
+        || fail "[$1] could not write ${UC_CONFIG_FILE}"
+}
+
+# Prepare: the block the mock serves before the phase, which step 7 serves
+# again, copies of the configuration and the environment file, the password
+# file the proxy phase removed, the environment lines and the section.
+AS_BEFORE=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null | jq -c '.agent_settings' 2>/dev/null || true)
+if [ "${AS_BEFORE}" != "null" ]; then
+    fail "[prepare] the live node state snapshot carries agent_settings '${AS_BEFORE}', want null, the fixture's"
+fi
+as_store_absent prepare
+AS_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${AS_CONFIG}"
+while IFS= read -r AS_LINE; do
+    case "${AS_LINE}" in
+        agent_settings:*) fail "${UC_CONFIG_FILE} already has the line '${AS_LINE}', so the agent_settings section cannot be appended" ;;
+    esac
+done <<< "${AS_CONFIG}"
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_CONFIG_FILE}" "${AS_CONFIG_COPY}" || fail "[prepare] could not copy ${UC_CONFIG_FILE}"
+AS_ENV=$(docker exec "${SYSTEMD_CONTAINER}" sh -c 'if [ -e "$1" ]; then cat "$1"; fi' sh "${PX_ENV}" 2>&1) \
+    || fail "[prepare] could not read ${PX_ENV}: ${AS_ENV}"
+if docker exec "${SYSTEMD_CONTAINER}" test -e "${PX_ENV}"; then
+    docker exec "${SYSTEMD_CONTAINER}" cp -p "${PX_ENV}" "${AS_ENV_COPY}" || fail "[prepare] could not copy ${PX_ENV}"
+    AS_ENV_EXISTED=1
+else
+    AS_ENV_EXISTED=0
+fi
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'umask 077 && cat > "$1"' sh "${PX_PASSWORD_FILE}" <<< "${PX_SECRET}" \
+    || fail "[prepare] could not write ${PX_PASSWORD_FILE}"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> "$1"' sh "${PX_ENV}" <<ASENVEOF || fail "[prepare] could not append to ${PX_ENV}"
+PLEXD_API=${PX_BASE_URL}
+PLEXD_API_TLS_CA_FILE=/etc/plexd/mock-ca.pem
+PLEXD_API_PROXY=http://e2e@${PX_PLAIN}
+PLEXD_API_PROXY_PASSWORD_FILE=${PX_PASSWORD_FILE}
+ASENVEOF
+as_config prepare "${AS_SECTION}"
+echo "  ${UC_CONFIG_FILE} and ${PX_ENV} copied, the plain proxy appended to ${PX_ENV} and trial_timeout: 30s to ${UC_CONFIG_FILE}"
+
+# The start: the local proxy carries the requests, and the report names no
+# revision and no delivered key.
+as_restart start
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_counters start 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt "${PX_STATES_BEFORE}" ]'
+echo "  PASS: [start] heartbeat_count and state_count grew within $((SECONDS - PX_START))s of the restart"
+px_check_path start '{"kind":"proxy"}'
+as_wait_report start 90 "${AS_BASE}" "names no revision and reads every key not_delivered, the proxy from the local configuration" \
+    '.revision == null and .accepts == true and [.settings[].key] == $catalog and all(.settings[]; .state == "not_delivered")
+     and entry("log_level") == {key: "log_level", source: "default", state: "not_delivered", value: "info"}
+     and entry("proxy") == {key: "proxy", source: "local", state: "not_delivered"}' \
+    --argjson catalog "${AS_CATALOG}"
+px_stats start
+px_check_stats start "new tunnels of the plain proxy and none of the TLS one" \
+    '.plain.tunnels > $before.plain.tunnels and .tls.tunnels == $before.tls.tunnels'
+px_journal start
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="starting plexd"' "agent_settings_accepted=true"; then
+    fail "[start] the journal since ${PX_SINCE} lacks 'starting plexd' with agent_settings_accepted=true"
+fi
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${PX_INFO}" "proxy=http://e2e:xxxxx@${PX_PLAIN}"; then
+    fail "[start] the journal since ${PX_SINCE} lacks ${PX_INFO} with proxy=http://e2e:xxxxx@${PX_PLAIN}"
+fi
+echo "  PASS: [start] plexd[${PX_PID}] logged agent_settings_accepted=true and the plain proxy"
+as_store_absent start
+
+# 1. log_level debug and a 10 s reconcile interval. The process logs no
+# Debug line at its local level, and Debug lines once the block applies.
+as_lines level "${AS_DEBUG}"
+if [ "${AS_LINES}" -ne 0 ]; then
+    fail "[level] plexd[${PX_PID}] logged ${AS_LINES} Debug line(s) at its local level, before a block delivered debug"
+fi
+echo "  PASS: [level] plexd[${PX_PID}] logged no Debug line at its local level"
+as_count level
+AS_BASE=${AS_COUNT}
+area_splice level '.agent_settings = $v' "$(as_block "${AS_REV_LEVEL}" "${AS_LEVEL_MEMBERS}")"
+as_wait_report level 90 "${AS_BASE}" "reads log_level debug and reconcile_interval 10s applied from control_plane" \
+    '.revision == $rev and .accepts == true
+     and entry("log_level") == {key: "log_level", source: "control_plane", state: "applied", value: "debug"}
+     and entry("reconcile_interval") == {key: "reconcile_interval", source: "control_plane", state: "applied", value: "10s"}' \
+    --arg rev "${AS_REV_LEVEL}"
+as_wait_journal level 60 0 "${AS_DEBUG}"
+echo "  PASS: [level] plexd[${PX_PID}] is still the unit's MainPID"
+
+# 2. The TLS proxy beside them, with the password the mock serves for its
+# id. The TLS proxy counts new tunnels from the delivery on. The plain proxy
+# may still count one until the trial starts, so its count is compared from
+# the confirmation on.
+as_configure_passwords tls-proxy "[{\"password_id\":\"${AS_PASSWORD_ID}\",\"password\":\"${PX_SECRET}\"}]"
+as_passwords tls-proxy
+AS_PASSWORDS_BEFORE=${AS_PASSWORDS}
+as_count tls-proxy
+AS_BASE=${AS_COUNT}
+as_lines tls-proxy "${AS_TRIAL}"
+AS_TRIAL_BASE=${AS_LINES}
+as_lines tls-proxy "${AS_CONFIRMED}"
+AS_CONFIRMED_BASE=${AS_LINES}
+px_stats tls-proxy
+AS_STATS_DELIVERY=${PX_STATS}
+area_splice tls-proxy '.agent_settings = $v' "$(as_block "${AS_REV_PROXY}" "${AS_TLS_MEMBERS}")"
+as_wait_journal tls-proxy 90 "${AS_TRIAL_BASE}" "${AS_TRIAL}" "keys=" "proxy" "timeout=30s"
+as_wait_journal tls-proxy 60 "${AS_CONFIRMED_BASE}" "${AS_CONFIRMED}"
+as_wait_report tls-proxy 60 "${AS_BASE}" "reads the proxy applied from control_plane beside log_level and reconcile_interval" \
+    '.revision == $rev and .accepts == true
+     and entry("log_level") == {key: "log_level", source: "control_plane", state: "applied", value: "debug"}
+     and entry("reconcile_interval") == {key: "reconcile_interval", source: "control_plane", state: "applied", value: "10s"}
+     and entry("proxy") == {key: "proxy", source: "control_plane", state: "applied"}' \
+    --arg rev "${AS_REV_PROXY}"
+as_passwords tls-proxy
+if [ "${AS_PASSWORDS}" -ne $((AS_PASSWORDS_BEFORE + 1)) ]; then
+    fail "[tls-proxy] proxy_password_count went from ${AS_PASSWORDS_BEFORE} to ${AS_PASSWORDS}, want $((AS_PASSWORDS_BEFORE + 1)): one fetch of the password plexd does not hold"
+fi
+echo "  PASS: [tls-proxy] proxy_password_count grew by 1"
+px_stats tls-proxy
+PX_STATS_BEFORE=${AS_STATS_DELIVERY}
+px_check_stats tls-proxy "new tunnels of the TLS proxy since the delivery, with no refused credentials" \
+    '.tls.tunnels > $before.tls.tunnels and .tls.refused_auth == $before.tls.refused_auth'
+PX_STATS_BEFORE=${PX_STATS}
+px_counters tls-proxy
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_counters tls-proxy 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+px_check_path tls-proxy '{"kind":"proxy"}'
+px_stats tls-proxy
+px_check_stats tls-proxy "no new tunnel of the plain proxy through a heartbeat and two pulls after the confirmation" \
+    '.plain.tunnels == $before.plain.tunnels'
+as_store tls-proxy 30 '.revision == $rev' --arg rev "${AS_REV_PROXY}"
+case "${AS_STORED}" in
+    *"${AS_PASSWORD_ID}"*) ;;
+    *) fail "[tls-proxy] ${AS_STORE} does not name the password id ${AS_PASSWORD_ID}: ${AS_STORED:0:400}" ;;
+esac
+AS_MODE=$(docker exec "${SYSTEMD_CONTAINER}" stat -c %a "${AS_STORE}" 2>&1) || fail "[tls-proxy] stat ${AS_STORE} failed: ${AS_MODE}"
+if [ "${AS_MODE}" != "600" ]; then
+    fail "[tls-proxy] ${AS_STORE} has mode ${AS_MODE}, want 600"
+fi
+echo "  PASS: [tls-proxy] ${AS_STORE} has mode 600 and names the revision and the password id"
+as_no_secret tls-proxy "${AS_STORE}" "${AS_STORED}"
+px_journal tls-proxy
+as_no_secret tls-proxy "the journal since the start" "${PX_JOURNAL}"
+echo "  PASS: [tls-proxy] plexd[${PX_PID}] is still the unit's MainPID"
+
+# 3. A restart. The new process applies the stored proxy, with the password
+# of the stored envelope, before its first request.
+as_passwords restart
+AS_PASSWORDS_BEFORE=${AS_PASSWORDS}
+as_restart restart
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_counters restart 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ]'
+px_stats restart
+px_check_stats restart "no new tunnel of the plain proxy up to the first heartbeat after the restart, and new tunnels of the TLS one" \
+    '.plain.tunnels == $before.plain.tunnels and .tls.tunnels > $before.tls.tunnels'
+px_journal restart
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" "${PX_INFO}" "proxy=https://e2e:xxxxx@${PX_TLS}"; then
+    fail "[restart] the journal since ${PX_SINCE} lacks ${PX_INFO} with proxy=https://e2e:xxxxx@${PX_TLS}"
+fi
+echo "  PASS: [restart] plexd[${PX_PID}] logged that it reaches the control plane through the TLS proxy"
+as_wait_report restart 60 "${AS_BASE}" "reads the stored settings applied under the stored revision" \
+    '.revision == $rev and entry("log_level").state == "applied"
+     and entry("proxy") == {key: "proxy", source: "control_plane", state: "applied"}' \
+    --arg rev "${AS_REV_PROXY}"
+as_wait_journal restart 60 0 "${AS_DEBUG}"
+uc_wait_counters restart 90 '[ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+as_passwords restart
+if [ "${AS_PASSWORDS}" -ne "${AS_PASSWORDS_BEFORE}" ]; then
+    fail "[restart] proxy_password_count went from ${AS_PASSWORDS_BEFORE} to ${AS_PASSWORDS} through two pulls after the restart, want it unchanged"
+fi
+echo "  PASS: [restart] proxy_password_count stayed at ${AS_PASSWORDS_BEFORE} through two pulls"
+
+# 4. A proxy on a closed port of the mock. No pull succeeds through it, so
+# plexd rolls back to the TLS proxy once the trial's 30 s passed, and the
+# pulls after the rollback, which deliver the same proxy, start no trial.
+# The TLS proxy's count is read once the trial began, when route 0 leads to
+# the closed port.
+AS_RC=0
+AS_OUT=$(docker exec "${SYSTEMD_CONTAINER}" curl -sS -o /dev/null --max-time 5 "http://${MOCKAPI_CONTAINER}:${AS_CLOSED_PORT}/" 2>&1) || AS_RC=$?
+if [ "${AS_RC}" -ne 7 ]; then
+    fail "[rollback] curl to ${MOCKAPI_CONTAINER}:${AS_CLOSED_PORT} exited ${AS_RC} (${AS_OUT}), want 7 for a port nothing listens on"
+fi
+echo "  PASS: [rollback] nothing listens on ${MOCKAPI_CONTAINER}:${AS_CLOSED_PORT}"
+as_count rollback
+AS_BASE=${AS_COUNT}
+as_lines rollback "${AS_TRIAL}"
+AS_TRIAL_BASE=${AS_LINES}
+as_lines rollback "${AS_ROLLED_BACK}"
+AS_ROLLED_BACK_BASE=${AS_LINES}
+area_splice rollback '.agent_settings = $v' "$(as_block "${AS_REV_CLOSED}" "${AS_CLOSED_MEMBERS}")"
+as_wait_journal rollback 90 "${AS_TRIAL_BASE}" "${AS_TRIAL}" "keys=" "proxy" "timeout=30s"
+as_line_ms rollback "${AS_TRIAL}"
+AS_TRIAL_MS=${AS_MS}
+px_stats rollback
+PX_STATS_BEFORE=${PX_STATS}
+as_wait_journal rollback 90 "${AS_ROLLED_BACK_BASE}" "${AS_ROLLED_BACK}" "keys=" "proxy" "timeout=30s"
+as_line_ms rollback "${AS_ROLLED_BACK}"
+if [ $((AS_MS - AS_TRIAL_MS)) -lt 29000 ]; then
+    fail "[rollback] plexd[${PX_PID}] rolled back $((AS_MS - AS_TRIAL_MS)) ms after the trial began, want 30 s, the trial_timeout"
+fi
+echo "  PASS: [rollback] plexd[${PX_PID}] rolled back $((AS_MS - AS_TRIAL_MS)) ms after the trial began"
+as_wait_report rollback 60 "${AS_BASE}" "reads the proxy rolled_back from control_plane" \
+    '.revision == $rev and entry("log_level").state == "applied"
+     and entry("proxy") == {key: "proxy", source: "control_plane", state: "rolled_back", detail: $detail}' \
+    --arg rev "${AS_REV_CLOSED}" --arg detail "${AS_DETAIL}"
+ud_wait_stats rollback 60 "new tunnels of the TLS proxy and none of the plain one since the trial began" \
+    '.tls.tunnels > $before.tls.tunnels and .plain.tunnels == $before.plain.tunnels'
+px_counters rollback
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_counters rollback 90 '[ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+as_lines rollback "${AS_TRIAL}"
+if [ "${AS_LINES}" -ne $((AS_TRIAL_BASE + 1)) ]; then
+    fail "[rollback] plexd[${PX_PID}] logged ${AS_LINES} trial line(s) since ${PX_SINCE}, want $((AS_TRIAL_BASE + 1)): a pull that delivers the rolled-back proxy again starts no trial"
+fi
+echo "  PASS: [rollback] two pulls after the rollback started no trial"
+
+# 5. A block with only a revision. plexd returns to its local proxy on
+# trial, and reports every key not_delivered once a pull confirmed it.
+as_count local
+AS_BASE=${AS_COUNT}
+as_lines local "${AS_TRIAL}"
+AS_TRIAL_BASE=${AS_LINES}
+as_lines local "${AS_CONFIRMED}"
+AS_CONFIRMED_BASE=${AS_LINES}
+px_stats local
+PX_STATS_BEFORE=${PX_STATS}
+area_splice local '.agent_settings = $v' "$(as_block "${AS_REV_LOCAL}" '{}')"
+as_wait_journal local 90 "${AS_TRIAL_BASE}" "${AS_TRIAL}" "keys=" "proxy" "timeout=30s"
+as_wait_journal local 60 "${AS_CONFIRMED_BASE}" "${AS_CONFIRMED}"
+as_wait_report local 60 "${AS_BASE}" "reads every key not_delivered, the proxy from the local configuration" \
+    '.revision == $rev and .accepts == true and all(.settings[]; .state == "not_delivered")
+     and entry("log_level") == {key: "log_level", source: "default", state: "not_delivered", value: "info"}
+     and entry("proxy") == {key: "proxy", source: "local", state: "not_delivered"}' \
+    --arg rev "${AS_REV_LOCAL}"
+ud_wait_stats local 60 "new tunnels of the plain proxy" '.plain.tunnels > $before.plain.tunnels'
+px_journal local
+as_no_secret local "the journal since the restart of step 3" "${PX_JOURNAL}"
+
+# 6. agent_settings.pinned: [log_level]. The running process, which pins
+# nothing, applies the block that delivers debug and the TLS proxy. After a
+# restart log_level reads local and pinned, and the new process logs no
+# Debug line through two pulls.
+as_config pin "${AS_SECTION}
+  pinned: [log_level]"
+as_count pin
+AS_BASE=${AS_COUNT}
+area_splice pin '.agent_settings = $v' "$(as_block "${AS_REV_PIN}" "${AS_TLS_MEMBERS}")"
+as_wait_report pin 90 "${AS_BASE}" "reads log_level and the proxy applied before the restart" \
+    '.revision == $rev and entry("log_level").state == "applied" and entry("proxy").state == "applied"' \
+    --arg rev "${AS_REV_PIN}"
+as_restart pin
+PX_STATES_BEFORE=${PX_STATES}
+as_wait_report pin 90 "${AS_BASE}" "reads log_level local and pinned while the block delivers debug" \
+    '.revision == $rev and .accepts == true
+     and entry("log_level") == {key: "log_level", source: "local", state: "pinned", value: "info"}
+     and entry("reconcile_interval") == {key: "reconcile_interval", source: "control_plane", state: "applied", value: "10s"}
+     and entry("proxy") == {key: "proxy", source: "control_plane", state: "applied"}' \
+    --arg rev "${AS_REV_PIN}"
+uc_wait_counters pin 90 '[ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+as_lines pin "${AS_DEBUG}"
+if [ "${AS_LINES}" -ne 0 ]; then
+    fail "[pin] plexd[${PX_PID}] logged ${AS_LINES} Debug line(s) with log_level pinned"
+fi
+echo "  PASS: [pin] plexd[${PX_PID}] logged no Debug line through two pulls"
+
+# agent_settings.accept: false and a restart. The new process removes the
+# stored settings, applies nothing the block delivers, refuses each key the
+# block delivers, and reaches the control plane through the plain proxy
+# alone.
+as_config refuse "${AS_SECTION}
+  accept: false"
+as_restart refuse
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+PX_STATES_BEFORE=${PX_STATES}
+as_wait_journal refuse 60 0 "${AS_REFUSED}"
+if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="starting plexd"' "agent_settings_accepted=false"; then
+    fail "[refuse] the journal since ${PX_SINCE} lacks 'starting plexd' with agent_settings_accepted=false"
+fi
+echo "  PASS: [refuse] plexd[${PX_PID}] logged agent_settings_accepted=false"
+as_wait_report refuse 90 "${AS_BASE}" "accepts nothing and refuses log_level, reconcile_interval and the proxy" \
+    '.revision == $rev and .accepts == false
+     and [.settings[] | select(.state == "refused") | .key] == ["log_level", "reconcile_interval", "proxy"]
+     and [.settings[] | select(.state == "not_delivered") | .key] == ["heartbeat_interval", "uplink_choice", "discovery_enabled"]
+     and all(.settings[]; .source != "control_plane")
+     and entry("proxy") == {key: "proxy", source: "local", state: "refused"}' \
+    --arg rev "${AS_REV_PIN}"
+uc_wait_counters refuse 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+px_stats refuse
+px_check_stats refuse "new tunnels of the plain proxy and none of the TLS one" \
+    '.plain.tunnels > $before.plain.tunnels and .tls.tunnels == $before.tls.tunnels'
+as_store_absent refuse
+
+# 7. Back to the start. The block and the passwords go back before the last
+# restart, because a process that accepts would apply the block again.
+area_splice back '.agent_settings = $v' "${AS_BEFORE}"
+as_configure_passwords back '[]'
+if [ "${AS_ENV_EXISTED}" -eq 1 ]; then
+    docker exec "${SYSTEMD_CONTAINER}" mv "${AS_ENV_COPY}" "${PX_ENV}" || fail "[back] could not restore ${PX_ENV}"
+else
+    docker exec "${SYSTEMD_CONTAINER}" rm "${PX_ENV}" || fail "[back] could not remove ${PX_ENV}"
+fi
+docker exec "${SYSTEMD_CONTAINER}" mv "${AS_CONFIG_COPY}" "${UC_CONFIG_FILE}" || fail "[back] could not restore ${UC_CONFIG_FILE}"
+docker exec "${SYSTEMD_CONTAINER}" rm "${PX_PASSWORD_FILE}" || fail "[back] could not remove ${PX_PASSWORD_FILE}"
+AS_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat "${UC_CONFIG_FILE}" 2>&1) || fail "could not read ${UC_CONFIG_FILE}: ${AS_CONFIG_NOW}"
+AS_ENV_NOW=$(docker exec "${SYSTEMD_CONTAINER}" sh -c 'if [ -e "$1" ]; then cat "$1"; fi' sh "${PX_ENV}" 2>&1) \
+    || fail "[back] could not read ${PX_ENV}: ${AS_ENV_NOW}"
+if [ "${AS_CONFIG_NOW}" != "${AS_CONFIG}" ] || [ "${AS_ENV_NOW}" != "${AS_ENV}" ]; then
+    fail "[back] ${UC_CONFIG_FILE} reads '${AS_CONFIG_NOW}' and ${PX_ENV} '${AS_ENV_NOW}', want what they read before the phase: '${AS_CONFIG}' and '${AS_ENV}'"
+fi
+echo "  PASS: [back] ${UC_CONFIG_FILE} and ${PX_ENV} read as before the phase, ${PX_PASSWORD_FILE} is removed"
+as_restart back
+PX_STATES_BEFORE=${PX_STATES}
+uc_wait_path back 90 '{"kind":"direct"}'
+as_wait_report back 90 "${AS_BASE}" "names no revision and reads every key not_delivered, with no proxy" \
+    '.revision == null and .accepts == true and [.settings[].key] == $catalog and all(.settings[]; .state == "not_delivered")
+     and entry("proxy") == {key: "proxy", source: "default", state: "not_delivered"}' \
+    --argjson catalog "${AS_CATALOG}"
+uc_wait_counters back 90 '[ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
+as_store_absent back
+AS_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+rs_main_pid
+if [ "${AS_ACTIVE}" != "active" ] || [ "${RS_PID}" != "${PX_PID}" ]; then
+    fail "[back] systemctl is-active plexd prints '${AS_ACTIVE}' and MainPID went from ${PX_PID} to ${RS_PID}, want active and the same process"
+fi
+echo "  PASS: [back] systemctl is-active plexd prints active"
+# The phase starts the unit five times; reset-failed clears the counter of
+# its starts, as at the end of the discovery phase (systemd.unit(5),
+# StartLimitIntervalSec=).
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
+echo "=== Agent settings from the control plane PASSED ==="
+
 # --- Custom CA for the control plane ---
 # plexd join runs ten times as root through docker exec, nine of them
 # against the mock's TLS listener on 8444, whose leaf the CA in
@@ -8123,7 +8701,9 @@ echo "=== Control plane through an HTTP proxy PASSED ==="
 # request. Like the joins of the proxy phase, which defines
 # ca_join, a successful registration replaces the public key the mock compares
 # key rotations against, so both phases' joins come after every phase that
-# runs the unit.
+# runs the unit but the agent settings phase between them. That phase is
+# unaffected: no heartbeat response asks for a key rotation once the
+# heartbeat-triggered reconcile check set rotate_keys back to false.
 echo "=== Testing a custom CA for the control plane ==="
 # 1. Without tls_ca_file the system roots alone decide, and they do not hold
 # the mock's CA.
