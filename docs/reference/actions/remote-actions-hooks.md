@@ -627,7 +627,7 @@ A reconnect that fails because its context ended returns the same JSON and exit 
 
 ### config.dump
 
-Returns the current effective configuration with sensitive values redacted. Returns the config string in stdout. No parameters required.
+Returns the local configuration, merged from the file, the flags, the environment variables and the defaults, with sensitive values redacted. It does not show the [agent settings](../core/agent-settings.md#precedence) the control plane delivers, so a delivered value in force can differ from the one it prints. Returns the config string in stdout. No parameters required.
 
 ### logs.snapshot
 

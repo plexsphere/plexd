@@ -55,8 +55,10 @@ the tunnel, as on a direct connection. See
 
 ## Set the proxy
 
-There are three places to set the proxy. The flag takes precedence over the
-variable, and the variable over the file.
+There are three places on the host to set the proxy. The flag takes precedence
+over the variable, and the variable over the file. A proxy the control plane
+delivers takes precedence over all three in the running service (see
+[A proxy from the control plane](#a-proxy-from-the-control-plane)).
 
 ### In the configuration file
 
@@ -167,8 +169,8 @@ certificate either.
 ## Restart and verify
 
 plexd reads the settings and both files when it starts, so restart the service
-after a change. Note the time first, because the journal also holds the lines of
-earlier starts:
+after a change. A proxy the control plane delivers needs no restart. Note the
+time first, because the journal also holds the lines of earlier starts:
 
 ```bash
 since=$(date '+%Y-%m-%d %H:%M:%S')
@@ -186,6 +188,9 @@ replaced:
 ```
 level=INFO msg="control plane reached through an HTTP proxy" proxy=https://node:xxxxx@proxy.example.com:3129 proxy_ca_file=/etc/plexd/proxy-ca.pem
 ```
+
+The running service logs the first line again whenever its proxy changes, for
+example when a proxy from the control plane takes the place of this one.
 
 A line that starts with `HTTPS_PROXY is set but the control plane client does
 not read it` means that plexd has no proxy setting. Both lines are logged at
@@ -220,6 +225,83 @@ proxy works. Three things do:
 `streaming` from the start, and stays that way for the first 5 minutes in which
 the event stream cannot connect.
 
+## A proxy from the control plane
+
+An operator can set a proxy for a node on the control plane, on its Domain, its
+Project or the node itself. The control plane delivers it in the
+`agent_settings` block of the node's state pull, and `plexd up` uses it in place
+of the proxy of the file, the variable and the flag, without a restart. This
+moves a node at a remote site to another proxy without a login on the host.
+
+The delivered proxy is an `http` or `https` URL that may name a user, with an
+optional CA bundle for an `https` proxy. The control plane never puts the
+password into the pull. It names the password by an id, and plexd fetches it
+sealed under the node's secret key, keeps the opened password in memory, and
+stores only the sealed envelope in `agent-settings.json` in the data directory,
+with mode 0600. The password never appears in the configuration file, in the
+environment or in a log line. The CA bundle verifies the proxy only, never the
+control plane, as `proxy_ca_file` does.
+
+A wrong proxy can cut a node off, so plexd runs a delivered proxy on trial:
+
+1. It switches to the new proxy and logs `agent settings path change on trial`.
+   Then it asks for a state pull at once, and again every 10 seconds while the
+   trial runs.
+2. The first pull that succeeds confirms the change, and plexd logs
+   `agent settings path change confirmed`.
+3. When no pull succeeds within `agent_settings.trial_timeout`, 2 minutes by
+   default, plexd returns to the proxy or the direct connection that worked
+   before, logs Warn `agent settings path change rolled back`, and reports the
+   key as `rolled_back` to the control plane. When a pull succeeds within one
+   more `trial_timeout`, the rollback is final: plexd does not try that proxy
+   again while the control plane keeps delivering it.
+4. When no pull succeeds within that second `trial_timeout` either, the
+   rollback proved nothing: the control plane is out of reach on both paths.
+   plexd logs `agent settings rollback proved nothing, the delivered value is
+   tried again` and tries the delivered proxy at the next pull.
+
+Any pull that succeeds confirms the change, on whatever path it came. A node
+that also reaches the control plane through an uplink Node can therefore keep a
+proxy that does not work, and the heartbeat's `control_plane_path` then names
+the uplink Node.
+
+When the control plane stops delivering a proxy, plexd returns to the proxy of
+the file, the variable or the flag, or to the direct connection, on trial as
+well.
+
+A switch to a delivered proxy logs lines like these, the last one at the next
+pull:
+
+```
+level=INFO msg="control plane reached through an HTTP proxy" proxy=https://ops:xxxxx@proxy.example.com:3128
+level=INFO msg="agent settings path change on trial" component=agentsettings keys=[proxy] timeout=2m0s
+level=INFO msg="delivered agent setting applied" component=agentsettings key=proxy
+level=INFO msg="agent settings path change confirmed" component=agentsettings keys=[proxy]
+```
+
+A delivered proxy that plexd cannot use, such as a SOCKS URL, a URL with a
+password, or any proxy on a node with `tls_insecure_skip_verify`, logs Warn
+`delivered agent setting invalid` with the reason as `detail`. A password plexd
+cannot fetch logs Warn `delivered agent setting not applied`. In both cases the
+node keeps the proxy it uses. See
+[Agent settings are not applied](../guide/troubleshooting.md#agent-settings-are-not-applied).
+
+To keep this host on its own proxy whatever the control plane delivers, pin the
+key in the configuration file:
+
+```yaml
+agent_settings:
+  pinned: [proxy]
+```
+
+`PLEXD_AGENT_SETTINGS_PINNED=proxy` in the environment file does the same. To
+refuse every setting the control plane delivers, set `accept: false` in the
+same section, or `PLEXD_AGENT_SETTINGS_ACCEPT=false`. Restart the service after
+either change. plexd then reports the key as `pinned`, or every delivered key as
+`refused`, and the operator sees that on the control plane. See
+[Agent Settings](../reference/core/agent-settings.md) for the other keys and the
+report.
+
 ## What does not use this proxy
 
 These settings apply only to plexd's connections to its control plane and to
@@ -231,7 +313,9 @@ the upload URLs the control plane hands out. These connections do not use them:
   [Network Requirements](../guide/security.md#network-requirements).
 
 With a proxy set, plexd never connects to the control plane directly, not even
-when the proxy is down. No setting exempts a host from the proxy. A node that
+when the proxy is down. A proxy the control plane delivers takes the place of
+the local one, and a rollback or a pull without a delivered proxy returns to the
+local one. No setting exempts a host from the proxy. A node that
 also knows [uplink Nodes](../reference/networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes),
 from `api.uplinks` or from the pull, moves to them when the proxy fails, and
 returns to the proxy within about a minute after it works again: the proxy is
@@ -245,5 +329,7 @@ the node's first path, and the uplink Nodes rank after it.
   the three variables
 - [Control Plane Client](../reference/core/control-plane-client.md#http-proxy):
   how the client uses the proxy, and its error types
+- [Agent Settings](../reference/core/agent-settings.md): the proxy the control
+  plane delivers, its trial and rollback, and the pin
 - [Security](../guide/security.md#threat-model): what a proxy on the path can see
   and do

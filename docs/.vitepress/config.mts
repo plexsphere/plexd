@@ -54,6 +54,7 @@ export default defineConfig({
         items: [
           { text: 'CLI', link: '/reference/core/cli' },
           { text: 'Configuration', link: '/reference/core/configuration' },
+          { text: 'Agent Settings', link: '/reference/core/agent-settings' },
           { text: 'Environment Variables', link: '/reference/core/environment-variables' },
           { text: 'Key Storage', link: '/reference/core/key-storage' },
           { text: 'API Endpoints', link: '/reference/core/api-endpoints' },
