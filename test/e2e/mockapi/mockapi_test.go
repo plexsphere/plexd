@@ -15431,14 +15431,15 @@ const (
 )
 
 // agentSettingsStartReport is the report plexd sends at its first start: no
-// revision, and six not_delivered entries with the values in force.
+// revision, and seven not_delivered entries with the values in force.
 const agentSettingsStartReport = `{"accepts":true,"settings":[` +
 	`{"key":"log_level","source":"default","state":"not_delivered","value":"info"},` +
 	`{"key":"heartbeat_interval","source":"default","state":"not_delivered","value":"30s"},` +
 	`{"key":"reconcile_interval","source":"local","state":"not_delivered","value":"1m0s"},` +
 	`{"key":"proxy","source":"default","state":"not_delivered"},` +
 	`{"key":"uplink_choice","source":"default","state":"not_delivered"},` +
-	`{"key":"discovery_enabled","source":"default","state":"not_delivered","value":"false"}]}`
+	`{"key":"discovery_enabled","source":"default","state":"not_delivered","value":"false"},` +
+	`{"key":"stun_servers","source":"default","state":"not_delivered","value":"stun.l.google.com:19302,stun.cloudflare.com:3478"}]}`
 
 // settingsReport is an agent settings report body that answers
 // testSettingsRevision with accepts and the given entries.
@@ -15521,6 +15522,7 @@ func TestAgentSettingsStatus_Accepts(t *testing.T) {
 			{Key: "proxy", Source: "local", State: "not_delivered"},
 			{Key: "uplink_choice", Source: "default", State: "not_delivered"},
 			{Key: "discovery_enabled", Source: "local", State: "not_delivered", Value: settingValue("true")},
+			{Key: "stun_servers", Source: "local", State: "not_delivered", Value: settingValue("stun.l.google.com:19302,[2001:db8::1]:3478")},
 		}}},
 		{"applied", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
 			{Key: "log_level", Source: "control_plane", State: "applied", Value: settingValue("debug")},
@@ -15529,6 +15531,7 @@ func TestAgentSettingsStatus_Accepts(t *testing.T) {
 			{Key: "proxy", Source: "control_plane", State: "applied"},
 			{Key: "uplink_choice", Source: "control_plane", State: "applied", Value: settingValue(testUplinkChoice)},
 			{Key: "discovery_enabled", Source: "control_plane", State: "applied", Value: settingValue("false")},
+			{Key: "stun_servers", Source: "control_plane", State: "applied", Value: settingValue("stun.site.example:3478,192.0.2.1:3478")},
 		}}},
 		{"pinned", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
 			{Key: "log_level", Source: "local", State: "pinned", Value: settingValue("warn")},
@@ -15607,13 +15610,14 @@ func TestAgentSettingsStatus_Accepts(t *testing.T) {
 // with the contract's codes; a refused report counts nowhere. A refusal of
 // the rules names the member and the rule, never the value.
 func TestAgentSettingsStatus_Refusals(t *testing.T) {
-	sixKeys := []string{
+	sevenKeys := []string{
 		settingEntry("log_level", "default", "not_delivered", ""),
 		settingEntry("heartbeat_interval", "default", "not_delivered", ""),
 		settingEntry("reconcile_interval", "default", "not_delivered", ""),
 		settingEntry("proxy", "default", "not_delivered", ""),
 		settingEntry("uplink_choice", "default", "not_delivered", ""),
 		settingEntry("discovery_enabled", "default", "not_delivered", ""),
+		settingEntry("stun_servers", "default", "not_delivered", ""),
 	}
 	overCap := `{"accepts":true,"settings":[]}`
 	overCap += strings.Repeat(" ", 16<<10+1-len(overCap))
@@ -15647,12 +15651,12 @@ func TestAgentSettingsStatus_Refusals(t *testing.T) {
 		{"accepts null", agentSettingsStatusPath, `{"accepts":null,"settings":[]}`, http.StatusBadRequest, malformed, "accepts is missing"},
 		{"settings missing", agentSettingsStatusPath, `{"accepts":true}`, http.StatusBadRequest, malformed, "settings is missing"},
 		{"settings null", agentSettingsStatusPath, `{"accepts":true,"settings":null}`, http.StatusBadRequest, malformed, "settings is missing"},
-		{"a seventh entry", agentSettingsStatusPath, settingsReport(true, append(slices.Clone(sixKeys), sixKeys[0])...),
-			http.StatusBadRequest, malformed, "settings holds more than 6 entries"},
-		{"a key outside the six", agentSettingsStatusPath, settingsReport(true, sixKeys[0], settingEntry("api_base_url", "local", "not_delivered", "")),
-			http.StatusBadRequest, malformed, "settings[1].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled"},
+		{"an eighth entry", agentSettingsStatusPath, settingsReport(true, append(slices.Clone(sevenKeys), sevenKeys[0])...),
+			http.StatusBadRequest, malformed, "settings holds more than 7 entries"},
+		{"a key outside the seven", agentSettingsStatusPath, settingsReport(true, sevenKeys[0], settingEntry("api_base_url", "local", "not_delivered", "")),
+			http.StatusBadRequest, malformed, "settings[1].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice, discovery_enabled and stun_servers"},
 		{"a missing key", agentSettingsStatusPath, settingsReport(true, `{"source":"local","state":"not_delivered"}`),
-			http.StatusBadRequest, malformed, "settings[0].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled"},
+			http.StatusBadRequest, malformed, "settings[0].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice, discovery_enabled and stun_servers"},
 		{"a source outside its values", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "host", "not_delivered", "")),
 			http.StatusBadRequest, malformed, "settings[0].source is not one of default, local and control_plane"},
 		{"a state outside its values", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "unknown", "")),
@@ -15662,7 +15666,7 @@ func TestAgentSettingsStatus_Refusals(t *testing.T) {
 			http.StatusBadRequest, invalid, "revision must be 64 lowercase hex characters"},
 		{"an uppercase revision", agentSettingsStatusPath, `{"revision":"` + strings.ToUpper(testSettingsRevision) + `","accepts":true,"settings":[]}`,
 			http.StatusBadRequest, invalid, "revision must be 64 lowercase hex characters"},
-		{"a key listed twice", agentSettingsStatusPath, settingsReport(true, sixKeys[3], sixKeys[3]),
+		{"a key listed twice", agentSettingsStatusPath, settingsReport(true, sevenKeys[3], sevenKeys[3]),
 			http.StatusBadRequest, invalid, "settings[1].key must not be listed twice"},
 		{"applied from a local source", agentSettingsStatusPath, settingsReport(true, settingEntry("log_level", "local", "applied", `"value":"debug"`)),
 			http.StatusBadRequest, invalid, "settings[0].source must be control_plane for applied"},
@@ -15700,6 +15704,10 @@ func TestAgentSettingsStatus_Refusals(t *testing.T) {
 			http.StatusBadRequest, invalid, "settings[0].value must be Node ids joined by commas"},
 		{"an uplink choice with an empty part", agentSettingsStatusPath, settingsReport(true, settingEntry("uplink_choice", "control_plane", "applied", `"value":"`+testUplinkNodeID+`,"`)),
 			http.StatusBadRequest, invalid, "settings[0].value must be Node ids joined by commas"},
+		{"an uppercase STUN server", agentSettingsStatusPath, settingsReport(true, sevenKeys[0], settingEntry("stun_servers", "control_plane", "applied", `"value":"STUN.example:1"`)),
+			http.StatusBadRequest, invalid, "settings[1].value must be host:port entries joined by commas"},
+		{"a STUN server on port 0", agentSettingsStatusPath, settingsReport(true, settingEntry("stun_servers", "local", "not_delivered", `"value":"stun.example:3478,a:0"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be host:port entries joined by commas"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
