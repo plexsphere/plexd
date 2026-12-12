@@ -261,8 +261,10 @@ func (c *ControlPlane) dialRoute0(ctx context.Context, address string) (net.Conn
 // done, and closes conn on a failure.
 //
 // With pins, a handshake with the control plane's own host and port also
-// needs a pinned key in a chain the handshake verified; see checkPins. Every
-// route runs its handshake here, so the pins hold on each of them.
+// needs a pinned key in a chain the handshake verified; see checkPins. So
+// does a handshake with any host under a dial context withPinEveryHost
+// marked. Every route runs its handshake here, so the pins hold on each of
+// them.
 func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -272,7 +274,7 @@ func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address str
 	cfg := c.transport.TLSClientConfig.Clone()
 	cfg.ServerName = host
 	cfg.NextProtos = nil
-	if len(c.pins) > 0 && address == c.cpAddress {
+	if len(c.pins) > 0 && (address == c.cpAddress || pinsEveryHost(ctx)) {
 		cfg.VerifyConnection = c.checkPins
 	}
 	tlsConn := tls.Client(conn, cfg)
@@ -282,6 +284,21 @@ func (c *ControlPlane) handshake(ctx context.Context, conn net.Conn, address str
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	return tlsConn, nil
+}
+
+// pinEveryHostKey marks a dial context whose TLS handshake needs a pinned
+// key whatever host it reaches.
+type pinEveryHostKey struct{}
+
+// withPinEveryHost returns a context under which handshake applies the
+// control plane's key pins to every host, not only the control plane's.
+func withPinEveryHost(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pinEveryHostKey{}, struct{}{})
+}
+
+// pinsEveryHost reports whether ctx was marked by withPinEveryHost.
+func pinsEveryHost(ctx context.Context) bool {
+	return ctx.Value(pinEveryHostKey{}) != nil
 }
 
 // checkPins accepts a TLS session when the SHA-256 of the
