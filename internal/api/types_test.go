@@ -791,17 +791,18 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 		},
 		StateFreshness: json.RawMessage(`{"max_age_seconds":86400}`),
 		AgentSettings:  json.RawMessage(`{"revision":"` + strings.Repeat("3f1c", 16) + `","log_level":"warn"}`),
+		PlexdRelease:   json.RawMessage(`{"version":"v0.46.0","download_url":"https://cp.example.com/downloads/plexd","checksums":[]}`),
 	}
 	data, got := roundTrip(t, orig)
 	requireEqual(t, orig, got)
 
-	// Exactly the nineteen contract keys must appear.
+	// Exactly the twenty contract keys must appear.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 19 {
-		t.Errorf("expected exactly 19 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 20 {
+		t.Errorf("expected exactly 20 JSON keys, got %d: %v", len(raw), raw)
 	}
 	if got := string(raw["mesh_ip"]); got != `"10.42.0.9"` {
 		t.Errorf("mesh_ip = %s, want \"10.42.0.9\"", got)
@@ -818,10 +819,13 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 	if got, want := string(raw["agent_settings"]), string(orig.AgentSettings); got != want {
 		t.Errorf("agent_settings = %s, want the block byte for byte", got)
 	}
+	if got, want := string(raw["plexd_release"]), string(orig.PlexdRelease); got != want {
+		t.Errorf("plexd_release = %s, want the block byte for byte", got)
+	}
 	if got, want := string(raw["area"]), `{"id":"area-1","border":true,"routes":[{"area_id":"area-2","prefixes":["10.42.8.0/22","10.61.0.0/16"],"via":["n-002","n-003"]}]}`; got != want {
 		t.Errorf("area = %s, want %s", got, want)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings", "plexd_release"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("expected JSON key %q", key)
 		}
@@ -864,8 +868,8 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 		t.Error("policy:{} should decode to a non-nil pointer, distinct from null")
 	}
 
-	// Marshalling nil blocks emits literal null with all nineteen keys
-	// PRESENT, area, uplink and agent_settings among them.
+	// Marshalling nil blocks emits literal null with all twenty keys
+	// PRESENT, area, uplink, agent_settings and plexd_release among them.
 	out, err := json.Marshal(NodeStateSnapshot{})
 	if err != nil {
 		t.Fatalf("marshal zero value: %v", err)
@@ -874,10 +878,10 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 19 {
-		t.Errorf("expected exactly 19 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 20 {
+		t.Errorf("expected exactly 20 JSON keys, got %d: %v", len(raw), raw)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings", "plexd_release"} {
 		v, ok := raw[key]
 		if !ok {
 			t.Errorf("key %q absent, want present with null value", key)
@@ -1373,6 +1377,66 @@ func TestNodeStateSnapshot_AgentSettingsBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNodeStateSnapshot_PlexdReleaseBlock pins the shapes the plexd_release
+// member arrives in: an absent key decodes to nil, null to the raw null, and
+// a block to the raw object byte for byte. A block of another JSON type
+// decodes without error too: the member is carried raw, so it never fails
+// the pull that carries the peers and the policy. The contract's example
+// decodes into NodeStatePlexdRelease.
+func TestNodeStateSnapshot_PlexdReleaseBlock(t *testing.T) {
+	const others = `"peers":[{"node_id":"n-1","mesh_ip":"10.42.0.2","public_key":"pk"}],"reachability":null,` +
+		`"policy":{"revision_id":"rev-1","fingerprint":"fp","rules":[]},"bridge":null,"state":null,"reports":null,"executions":[],"sessions":[]`
+	digest := strings.Repeat("0a", 32)
+	block := `{"version":"v0.46.0","download_url":"https://api.plexsphere.example.com/downloads/plexd","checksums":[` +
+		`{"platform":"linux-amd64","sha256":"` + digest + `"},{"platform":"linux-arm64","sha256":"` + digest + `"},` +
+		`{"platform":"linux-mipsle","sha256":"` + digest + `"}]}`
+
+	tests := []struct {
+		name    string
+		src     string
+		want    string
+		wantNil bool
+	}{
+		{name: "key absent", src: `{` + others + `}`, wantNil: true},
+		{name: "null", src: `{` + others + `,"plexd_release":null}`, want: "null"},
+		{name: "populated", src: `{` + others + `,"plexd_release":` + block + `}`, want: block},
+		{name: "an array", src: `{` + others + `,"plexd_release":[1,2]}`, want: `[1,2]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var snap NodeStateSnapshot
+			if err := json.Unmarshal([]byte(tt.src), &snap); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if tt.wantNil {
+				if snap.PlexdRelease != nil {
+					t.Errorf("plexd_release = %q, want nil", snap.PlexdRelease)
+				}
+			} else if got := string(snap.PlexdRelease); got != tt.want {
+				t.Errorf("plexd_release = %q, want %q", got, tt.want)
+			}
+			if len(snap.Peers) != 1 || snap.Policy == nil {
+				t.Errorf("peers = %+v, policy = %+v, want the pull's other blocks", snap.Peers, snap.Policy)
+			}
+		})
+	}
+
+	var release NodeStatePlexdRelease
+	if err := json.Unmarshal([]byte(block), &release); err != nil {
+		t.Fatalf("decode the contract's example: %v", err)
+	}
+	want := NodeStatePlexdRelease{
+		Version:     "v0.46.0",
+		DownloadURL: "https://api.plexsphere.example.com/downloads/plexd",
+		Checksums: []PlexdPlatformChecksum{
+			{Platform: "linux-amd64", SHA256: digest},
+			{Platform: "linux-arm64", SHA256: digest},
+			{Platform: "linux-mipsle", SHA256: digest},
+		},
+	}
+	requireEqual(t, want, release)
 }
 
 // sixDNSRecords returns one record of each type the contract names, as the

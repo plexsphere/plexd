@@ -246,7 +246,7 @@ type HeartbeatResponse struct {
 // GET /v1/nodes/{node_id}/state. Every block key is always present on the wire:
 // a null value means "block not populated", never "field absent". The differ
 // therefore distinguishes a nil pointer from a populated block, so none of the
-// nineteen fields carry omitempty.
+// twenty fields carry omitempty.
 type NodeStateSnapshot struct {
 	// MeshIP is the mesh address the node must use, read from the Node row on
 	// every pull. A control plane that predates the member leaves the key out,
@@ -341,6 +341,36 @@ type NodeStateSnapshot struct {
 	// predating the block never wrote, means the control plane did not say
 	// this time, and the node keeps the settings it holds.
 	AgentSettings json.RawMessage `json:"agent_settings"`
+	// PlexdRelease is the pull's plexd_release block, a
+	// NodeStatePlexdRelease: the plexd release the control plane pins and
+	// the mirror that serves it. It is carried raw, as AgentSettings is, so
+	// the release holder (internal/upgrade) decodes it on its own and a
+	// malformed block never fails the pull that carries the peers and the
+	// policy. A nil value, the wire's null or a key a control plane
+	// predating the block never wrote, means no release is pinned: the
+	// contract keeps nothing from an earlier pull. The block is neither
+	// diffed nor stored.
+	PlexdRelease json.RawMessage `json:"plexd_release"`
+}
+
+// NodeStatePlexdRelease is the plexd_release block of the state pull, as the
+// "plexd release" section of plexsphere's agent contract
+// (docs/reference/api/plexd-agent-contract.md) describes it: the plexd
+// release the control plane pins, such as v0.46.0, the absolute base URL of
+// the mirror that serves it, without a trailing "/", and the SHA-256 of each
+// platform's binary. A platform's binary is at DownloadURL + "/" + platform.
+type NodeStatePlexdRelease struct {
+	Version     string                  `json:"version"`
+	DownloadURL string                  `json:"download_url"`
+	Checksums   []PlexdPlatformChecksum `json:"checksums"`
+}
+
+// PlexdPlatformChecksum is one entry of NodeStatePlexdRelease.Checksums: a
+// platform such as linux-amd64 and the SHA-256 of its binary, 64 lowercase
+// hex digits.
+type PlexdPlatformChecksum struct {
+	Platform string `json:"platform"`
+	SHA256   string `json:"sha256"`
 }
 
 // NodeStateUplink is the uplink block of the state pull, as the "Uplink

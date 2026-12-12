@@ -6235,7 +6235,7 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // serves it to every relaying bridge. The uplink block is served as
 // {"serve":null,"uplinks":[]} when the fixture holds none, and its uplinks
 // as [] when the configured block holds none, as the control plane sends the
-// block to every node. The nineteen envelope members carry no omitempty, so
+// block to every node. The twenty envelope members carry no omitempty, so
 // all keys are emitted (null for unpopulated blocks). The hooks
 // block is left as configured: a fixture without one serves null, which keeps
 // every hook a rollout installed. The dns block is left as configured too: a
@@ -6246,12 +6246,13 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // without a maximum age sends. So is the area block: the default fixture has
 // none and serves null, the state of a node the Areas do not shape. So is
 // the agent_settings block: the default fixture has none and serves null,
-// which keeps the settings the node holds.
+// which keeps the settings the node holds. So is the plexd_release block:
+// the default fixture has none and serves null, which pins no release.
 //
 // The result is a SHALLOW copy: the policy, state, reports, dns, and area
 // pointers and the peers, executions, sessions, secrets, and shared_subnets
 // backing arrays alias the live fixture, and so do the failure_detection,
-// state_freshness and agent_settings bytes. The bridge pointer aliases it
+// state_freshness, agent_settings and plexd_release bytes. The bridge pointer aliases it
 // too unless relay_peers had to be filled in, which is done on a copy of
 // the bridge and relay blocks; the other children of the bridge block alias
 // the fixture either way.
