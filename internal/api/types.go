@@ -246,7 +246,7 @@ type HeartbeatResponse struct {
 // GET /v1/nodes/{node_id}/state. Every block key is always present on the wire:
 // a null value means "block not populated", never "field absent". The differ
 // therefore distinguishes a nil pointer from a populated block, so none of the
-// eighteen fields carry omitempty.
+// nineteen fields carry omitempty.
 type NodeStateSnapshot struct {
 	// MeshIP is the mesh address the node must use, read from the Node row on
 	// every pull. A control plane that predates the member leaves the key out,
@@ -332,6 +332,15 @@ type NodeStateSnapshot struct {
 	// the node keeps the role it holds. The member is typed, as Area is, so
 	// a value of another JSON type fails the pull's decode.
 	Uplink *NodeStateUplink `json:"uplink"`
+	// AgentSettings is the pull's agent_settings block, the values of the
+	// six agent setting keys the control plane delivers to the node. It is
+	// carried raw, as StateFreshness is, so the agent settings manager
+	// decodes each member on its own: a member plexd cannot decode makes
+	// that one key invalid and never fails the pull that carries the peers
+	// and the policy. A nil value, the wire's null or a key a control plane
+	// predating the block never wrote, means the control plane did not say
+	// this time, and the node keeps the settings it holds.
+	AgentSettings json.RawMessage `json:"agent_settings"`
 }
 
 // NodeStateUplink is the uplink block of the state pull, as the "Uplink
@@ -1680,6 +1689,51 @@ type UplinkStatusResponse struct {
 }
 
 // ---------------------------------------------------------------------------
+// Agent Settings Status  PUT /v1/nodes/{node_id}/agent-settings-status
+// ---------------------------------------------------------------------------
+
+// AgentSettingsStatusRequest is the body of PUT
+// /v1/nodes/{node_id}/agent-settings-status: what the node did with the
+// agent_settings block of its pull, key by key. The control plane decodes
+// the body with unknown members refused, so the struct carries the
+// contract's members and nothing else.
+type AgentSettingsStatusRequest struct {
+	// Revision is the revision of the block the report answers, nil while
+	// the node processed no block.
+	Revision *string `json:"revision,omitempty"`
+	// Accepts is false when the host refuses every delivered setting.
+	Accepts bool `json:"accepts"`
+	// Settings holds 0 to 6 entries, each key at most once.
+	// ReportAgentSettingsStatus sends a nil Settings as an empty array.
+	Settings []AgentSettingReportEntry `json:"settings"`
+}
+
+// AgentSettingReportEntry is one key of an AgentSettingsStatusRequest.
+type AgentSettingReportEntry struct {
+	// Key is the setting key, such as log_level or proxy.
+	Key string `json:"key"`
+	// Source is where the value in force comes from: default, local or
+	// control_plane.
+	Source string `json:"source"`
+	// State is what the node did with the key's delivered value, such as
+	// not_delivered, applied, pinned or rolled_back.
+	State string `json:"state"`
+	// Value is the value in force, at most 1024 bytes, nil to leave it out.
+	// The proxy key never carries one.
+	Value *string `json:"value,omitempty"`
+	// Detail says why for the states invalid, failed and rolled_back, at
+	// most 256 bytes without a control character.
+	Detail string `json:"detail,omitempty"`
+}
+
+// AgentSettingsStatusResponse is the 200 body of PUT
+// /v1/nodes/{node_id}/agent-settings-status.
+type AgentSettingsStatusResponse struct {
+	// AcceptedAt is the time the control plane accepted the report.
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// ---------------------------------------------------------------------------
 // Uplink Access Key  GET /v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}
 // ---------------------------------------------------------------------------
 
@@ -1699,6 +1753,17 @@ type UplinkAccessKeyEnvelope struct {
 	Data []byte
 	Name string
 }
+
+// ---------------------------------------------------------------------------
+// Proxy Password  GET /v1/nodes/{node_id}/proxy-passwords/{password_id}
+// ---------------------------------------------------------------------------
+
+// The bounds of a proxy password envelope: a 12-byte nonce, a password of 1
+// to 256 bytes and a 16-byte GCM tag.
+const (
+	MinProxyPasswordEnvelopeSize = 12 + 1 + 16
+	MaxProxyPasswordEnvelopeSize = 12 + 256 + 16
+)
 
 // ---------------------------------------------------------------------------
 // Ingress Status  PUT /v1/nodes/{node_id}/ingress-status

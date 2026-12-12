@@ -259,6 +259,29 @@ func (c *ControlPlane) ReportUplinkStatus(ctx context.Context, nodeID string, re
 	return &resp, nil
 }
 
+// ReportAgentSettingsStatus reports what the node did with the agent_settings
+// block of its pull, key by key, and returns the control plane's receipt.
+//
+// A nil Settings is sent as an empty array: the contract's report always
+// carries the member. The substitution is made on a copy, so the caller's
+// request is left as passed. Otherwise it validates nothing and sends the
+// request as passed, as ReportUplinkStatus does: the control plane refuses
+// any other shape with 400 malformed_agent_settings_status or
+// invalid_agent_settings_status.
+// PUT /v1/nodes/{node_id}/agent-settings-status
+func (c *ControlPlane) ReportAgentSettingsStatus(ctx context.Context, nodeID string, req AgentSettingsStatusRequest) (*AgentSettingsStatusResponse, error) {
+	body := req
+	if body.Settings == nil {
+		body.Settings = []AgentSettingReportEntry{}
+	}
+	var resp AgentSettingsStatusResponse
+	path := fmt.Sprintf("/v1/nodes/%s/agent-settings-status", url.PathEscape(nodeID))
+	if err := c.doRequest(ctx, http.MethodPut, path, body, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // ReportIngressStatus reports whether the bridge's local configuration serves
 // public ingress, and the state of each ingress rule, and returns the control
 // plane's receipt.
@@ -578,6 +601,39 @@ func (c *ControlPlane) FetchUplinkAccessKey(ctx context.Context, nodeID, uplinkN
 		return nil, fmt.Errorf("%w: response missing X-Plexsphere-Uplink-Access-Key-Name", ErrUplinkAccessKeyEnvelope)
 	}
 	return &UplinkAccessKeyEnvelope{Data: data, Name: name}, nil
+}
+
+// FetchProxyPassword retrieves the password passwordID of the node's
+// delivered proxy as the raw envelope the control plane seals under the
+// node's NSK: <12-byte nonce> || <password + 16-byte GCM tag>. The body must
+// hold MinProxyPasswordEnvelopeSize to MaxProxyPasswordEnvelopeSize bytes;
+// otherwise the error wraps ErrProxyPasswordEnvelope. A non-2xx answer
+// returns the *APIError the problem body describes.
+//
+// The body is key material, so no error this returns quotes it.
+// GET /v1/nodes/{node_id}/proxy-passwords/{password_id}
+func (c *ControlPlane) FetchProxyPassword(ctx context.Context, nodeID, passwordID string) ([]byte, error) {
+	path := fmt.Sprintf("/v1/nodes/%s/proxy-passwords/%s", url.PathEscape(nodeID), url.PathEscape(passwordID))
+
+	resp, err := c.doRequestRaw(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	reader, err := decodedBody(resp, MaxProxyPasswordEnvelopeSize+1)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, MaxProxyPasswordEnvelopeSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("api: read proxy password envelope: %w", err)
+	}
+	if len(data) < MinProxyPasswordEnvelopeSize || len(data) > MaxProxyPasswordEnvelopeSize {
+		return nil, fmt.Errorf("%w: body is not %d to %d bytes", ErrProxyPasswordEnvelope,
+			MinProxyPasswordEnvelopeSize, MaxProxyPasswordEnvelopeSize)
+	}
+	return data, nil
 }
 
 // ExecutionCallback posts a single execution lifecycle callback and returns the
