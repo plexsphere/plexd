@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/plexsphere/plexd/internal/proxytest"
+	"github.com/plexsphere/plexd/internal/tlstest"
 )
 
 // A control plane that accepts TCP and never speaks TLS holds the
@@ -733,6 +737,363 @@ func TestPaths_EventStreamKeepsItsPath(t *testing.T) {
 	}
 	if r.direct.dials.Load() == dials {
 		t.Error("the request after the return did not dial the direct route")
+	}
+}
+
+// heldResponse is a control plane route, GET /v1/held, whose answer waits
+// until the test releases it, so the request's connection is busy while the
+// test changes the path.
+type heldResponse struct {
+	entered, release chan struct{}
+}
+
+// newHeldResponse returns a heldResponse and a handler that serves it beside
+// okJSONHandler for every other path.
+func newHeldResponse() (*heldResponse, http.Handler) {
+	h := &heldResponse{entered: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	mux := http.NewServeMux()
+	mux.Handle("/", okJSONHandler())
+	mux.HandleFunc("GET /v1/held", func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(h.entered) })
+		select {
+		case <-h.release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	})
+	return h, mux
+}
+
+// start sends GET /v1/held through c and returns once the control plane
+// holds it. The returned channel yields the request's error after the test
+// released it and the body was read to its end, which hands the connection
+// back to the idle pool before the read returns.
+func (h *heldResponse) start(t *testing.T, c *ControlPlane, baseURL string) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		resp, err := c.httpClient.Get(baseURL + "/v1/held")
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		done <- err
+	}()
+	select {
+	case <-h.entered:
+	case err := <-done:
+		t.Fatalf("the held request ended before the control plane held it: %v", err)
+	}
+	return done
+}
+
+// getTracingReuse sends GET /v1/health through c, reads the answer to its
+// end and returns, for each connection net/http took for it, whether that
+// connection was reused.
+func getTracingReuse(t *testing.T, c *ControlPlane, baseURL string) []bool {
+	t.Helper()
+	var reused []bool
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = append(reused, info.Reused) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, baseURL+"/v1/health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET after the path changed: %v", err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read the answer: %v", err)
+	}
+	return reused
+}
+
+// A connection busy while SetProxy replaced route 0 returns to the idle
+// pool when its answer ends, once a request started after the change, as
+// the pull a trial triggers does: net/http closes a connection that turns
+// idle after CloseIdleConnections only until its next request. The request
+// that takes the busy connection fails before writing a byte, and net/http
+// sends it again on a new connection through the new proxy, so a request
+// after the change never travels the old path.
+func TestPaths_ConnectionBusyAtSetProxyIsNotReused(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	held, handler := newHeldResponse()
+	cp := ca.Server(t, handler)
+	c := newProxyClient(t, Config{BaseURL: cp.URL, TLSCAFile: ca.File()}, discardLogger())
+	trustOnly(t, c, ca)
+	p := startProxy(t, proxytest.Options{})
+
+	done := held.start(t, c, cp.URL)
+	if err := c.SetProxy(&ProxyOverride{URL: "http://" + p.Addr().String()}); err != nil {
+		t.Fatalf("SetProxy: %v", err)
+	}
+	if err := getHealth(c); err != nil {
+		t.Fatalf("GetJSON after SetProxy: %v", err)
+	}
+	close(held.release)
+	if err := <-done; err != nil {
+		t.Fatalf("the held request: %v", err)
+	}
+
+	if got, want := getTracingReuse(t, c, cp.URL), []bool{true, false}; !slices.Equal(got, want) {
+		t.Errorf("connections taken (reused) = %v, want %v: the busy one, then a new one", got, want)
+	}
+	if got := p.Stats().Tunnels; got != 2 {
+		t.Errorf("proxy tunnels = %d, want 2: the two requests after SetProxy", got)
+	}
+}
+
+// The same holds when the active route moves from one uplink Node to
+// another: the connection through A that was busy at the move does not
+// carry the next request, B does.
+func TestPaths_ConnectionBusyAtARouteChangeIsNotReused(t *testing.T) {
+	held, handler := newHeldResponse()
+	r := newUplinkRigServing(t, Config{}, handler)
+	a := r.startStandin(t, proxytest.Options{})
+	b := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	routeA, routeB := a.route(t, uplinkA), b.route(t, uplinkB)
+	routeB.Priority = 200
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	runProbe(t, r.c, time.Hour)
+
+	done := held.start(t, r.c, r.cp.URL)
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Fatalf("Path() with the held request = %+v, want %+v", got, want)
+	}
+	routeB.Priority = 0
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	waitFor(t, 5*time.Second, "B to become the active route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkB}))
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after the move: %v", err)
+	}
+	close(held.release)
+	if err := <-done; err != nil {
+		t.Fatalf("the held request: %v", err)
+	}
+
+	tunnelsA, tunnelsB := a.proxy.Stats().Tunnels, b.proxy.Stats().Tunnels
+	if got, want := getTracingReuse(t, r.c, r.cp.URL), []bool{true, false}; !slices.Equal(got, want) {
+		t.Errorf("connections taken (reused) = %v, want %v: the busy one, then a new one", got, want)
+	}
+	if got := b.proxy.Stats().Tunnels - tunnelsB; got != 1 {
+		t.Errorf("B carried %d new tunnels, want 1", got)
+	}
+	if got := a.proxy.Stats().Tunnels - tunnelsA; got != 0 {
+		t.Errorf("A carried %d new tunnels, want none", got)
+	}
+}
+
+// A session connection opened before a path change keeps carrying its
+// bytes after it: the guard leaves a WebSocket alone.
+func TestPaths_SessionConnectionOutlivesAPathChange(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	mux := http.NewServeMux()
+	mux.Handle("/", okJSONHandler())
+	mux.HandleFunc("GET /v1/nodes/n1/sessions/s1/connections/c1", func(w http.ResponseWriter, r *http.Request) {
+		if ws := acceptSessionConn(t, w, r); ws != nil {
+			conn := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+			_, _ = io.Copy(conn, conn)
+		}
+	})
+	cp := ca.Server(t, mux)
+	c := newProxyClient(t, Config{BaseURL: cp.URL, TLSCAFile: ca.File()}, discardLogger())
+	trustOnly(t, c, ca)
+	p := startProxy(t, proxytest.Options{})
+
+	conn := openTestSessionConn(t, c)
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	echo := func(when, msg string) {
+		t.Helper()
+		if _, err := conn.Write([]byte(msg)); err != nil {
+			t.Fatalf("write to the session connection %s: %v", when, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != msg {
+			t.Fatalf("session connection %s returned %q (%v), want %q", when, got, err, msg)
+		}
+	}
+	echo("before the change", "ping")
+
+	if err := c.SetProxy(&ProxyOverride{URL: "http://" + p.Addr().String()}); err != nil {
+		t.Fatalf("SetProxy: %v", err)
+	}
+	echo("after the change", "pong")
+	if err := getHealth(c); err != nil {
+		t.Fatalf("GetJSON after the change: %v", err)
+	}
+	if got := p.Stats().Tunnels; got != 1 {
+		t.Errorf("proxy tunnels = %d, want 1: the request after the change", got)
+	}
+}
+
+// pausedUploadHalf is the size of each half of a pausedUpload's body.
+const pausedUploadHalf = 1 << 20
+
+// pausedUpload is a control plane route, POST /v1/upload, that reads the
+// request body to its end, and a request body for it whose second half
+// waits until the test resumes it, so the body is in flight while the test
+// changes the path.
+type pausedUpload struct {
+	paused, resume chan struct{}
+	resumeOnce     sync.Once
+	// received yields the number of body bytes the control plane read.
+	received chan int64
+}
+
+// newPausedUpload returns a pausedUpload and a handler that serves it beside
+// okJSONHandler for every other path.
+func newPausedUpload() (*pausedUpload, http.Handler) {
+	u := &pausedUpload{paused: make(chan struct{}), resume: make(chan struct{}), received: make(chan int64, 1)}
+	mux := http.NewServeMux()
+	mux.Handle("/", okJSONHandler())
+	mux.HandleFunc("POST /v1/upload", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		u.received <- n
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	})
+	return u, mux
+}
+
+// Read is the pause between the halves of the body: it tells the test that
+// the first half was written and returns io.EOF once the test resumed.
+func (u *pausedUpload) Read([]byte) (int, error) {
+	close(u.paused)
+	<-u.resume
+	return 0, io.EOF
+}
+
+// resumeBody lets the second half of the body follow the first.
+func (u *pausedUpload) resumeBody() {
+	u.resumeOnce.Do(func() { close(u.resume) })
+}
+
+// start sends POST /v1/upload through c and returns once the first half of
+// its body was written to the connection. The returned channel yields the
+// request's error after the test resumed the body and the answer was read
+// to its end, which hands the connection back to the idle pool before the
+// read returns.
+func (u *pausedUpload) start(t *testing.T, c *ControlPlane, baseURL string) <-chan error {
+	t.Helper()
+	t.Cleanup(u.resumeBody)
+	half := strings.Repeat("x", pausedUploadHalf)
+	body := io.MultiReader(strings.NewReader(half), u, strings.NewReader(half))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/v1/upload", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 2 * pausedUploadHalf
+	done := make(chan error, 1)
+	go func() {
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		done <- err
+	}()
+	select {
+	case <-u.paused:
+	case err := <-done:
+		t.Fatalf("the upload ended before the first half of its body was written: %v", err)
+	}
+	return done
+}
+
+// finish resumes the body and fails the test unless the upload succeeded
+// with the whole body read by the control plane.
+func (u *pausedUpload) finish(t *testing.T, done <-chan error) {
+	t.Helper()
+	u.resumeBody()
+	if err := <-done; err != nil {
+		t.Fatalf("the upload whose body was in flight at the path change: %v", err)
+	}
+	if got := <-u.received; got != 2*pausedUploadHalf {
+		t.Errorf("the control plane read %d bytes of the upload, want %d", got, 2*pausedUploadHalf)
+	}
+}
+
+// A request whose body is still being written when SetProxy replaces
+// route 0 finishes on the direct route it started on: the guard checks the
+// first write of a request only, and net/http would not send the request
+// again once part of its body was written. Its connection then carries no
+// later request: the next one fails on it with nothing written and goes
+// through the new proxy.
+func TestPaths_BodyInFlightAtSetProxyFinishesOnItsRoute(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	upload, handler := newPausedUpload()
+	cp := ca.Server(t, handler)
+	c := newProxyClient(t, Config{BaseURL: cp.URL, TLSCAFile: ca.File()}, discardLogger())
+	trustOnly(t, c, ca)
+	p := startProxy(t, proxytest.Options{})
+
+	done := upload.start(t, c, cp.URL)
+	if err := c.SetProxy(&ProxyOverride{URL: "http://" + p.Addr().String()}); err != nil {
+		t.Fatalf("SetProxy: %v", err)
+	}
+	if err := getHealth(c); err != nil {
+		t.Fatalf("GetJSON after SetProxy: %v", err)
+	}
+	upload.finish(t, done)
+	if got := p.Stats().Tunnels; got != 1 {
+		t.Fatalf("proxy tunnels after the upload = %d, want 1: the request after SetProxy", got)
+	}
+
+	if got, want := getTracingReuse(t, c, cp.URL), []bool{true, false}; !slices.Equal(got, want) {
+		t.Errorf("connections taken (reused) = %v, want %v: the upload's, then a new one", got, want)
+	}
+	if got := p.Stats().Tunnels; got != 2 {
+		t.Errorf("proxy tunnels = %d, want 2: the two requests after SetProxy", got)
+	}
+}
+
+// The same holds when the probe moves the active route from one uplink
+// Node to another: the body in flight through A finishes through A, and B
+// carries the request after it.
+func TestPaths_BodyInFlightAtARouteChangeFinishesOnItsRoute(t *testing.T) {
+	upload, handler := newPausedUpload()
+	r := newUplinkRigServing(t, Config{}, handler)
+	a := r.startStandin(t, proxytest.Options{})
+	b := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	routeA, routeB := a.route(t, uplinkA), b.route(t, uplinkB)
+	routeB.Priority = 200
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	runProbe(t, r.c, time.Hour)
+
+	done := upload.start(t, r.c, r.cp.URL)
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Fatalf("Path() with the upload in flight = %+v, want %+v", got, want)
+	}
+	routeB.Priority = 0
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	waitFor(t, 5*time.Second, "B to become the active route", pathIs(r.c, ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkB}))
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after the move: %v", err)
+	}
+	tunnelsA := a.proxy.Stats().Tunnels
+	upload.finish(t, done)
+
+	tunnelsB := b.proxy.Stats().Tunnels
+	if got, want := getTracingReuse(t, r.c, r.cp.URL), []bool{true, false}; !slices.Equal(got, want) {
+		t.Errorf("connections taken (reused) = %v, want %v: the upload's, then a new one", got, want)
+	}
+	if got := b.proxy.Stats().Tunnels - tunnelsB; got != 1 {
+		t.Errorf("B carried %d new tunnels, want 1", got)
+	}
+	if got := a.proxy.Stats().Tunnels - tunnelsA; got != 0 {
+		t.Errorf("A carried %d new tunnels after the upload, want none", got)
 	}
 }
 

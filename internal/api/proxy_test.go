@@ -80,8 +80,8 @@ func trustOnly(t *testing.T, c *ControlPlane, ca *tlstest.CA) {
 
 // dialOnly makes c fail every dial of an address other than addr.
 func dialOnly(c *ControlPlane, addr string) {
-	dial := c.dialer.dial
-	c.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+	dial := c.configured.dialer.dial
+	c.configured.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		if address != addr {
 			return nil, fmt.Errorf("test dial: %s is not the proxy", address)
 		}
@@ -595,7 +595,7 @@ func TestProxy_LogsTheProxyWithoutItsPassword(t *testing.T) {
 	}
 
 	p := startProxy(t, proxytest.Options{Username: "u", Password: "another"})
-	c.dialer.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	c.configured.dialer.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, p.Addr().String())
 	}
 	var proxyErr *ProxyConnectError
@@ -681,7 +681,7 @@ func TestProxy_DialFallbackKeepsTheProxyReachable(t *testing.T) {
 
 			var resolves atomic.Bool
 			resolves.Store(true)
-			c.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			c.configured.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 				switch {
 				case address == named && resolves.Load(), address == addr:
 					return (&net.Dialer{}).DialContext(ctx, network, addr)
@@ -729,7 +729,7 @@ func TestProxy_TLSProxyServerNameIsASCII(t *testing.T) {
 		ProxyCAFile: ca.File(),
 	}, discardLogger())
 	var dialed atomic.Value
-	c.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+	c.configured.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialed.Store(address)
 		return (&net.Dialer{}).DialContext(ctx, network, p.Addr().String())
 	}

@@ -25,6 +25,42 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// The bounds of a delivered proxy, as the agent contract sets them.
+const (
+	// maxProxyURLSize is the longest URL CheckProxy accepts, in bytes.
+	maxProxyURLSize = 512
+	// maxProxyCABundleSize is the largest CA bundle CheckProxy accepts, in
+	// bytes.
+	maxProxyCABundleSize = 6144
+)
+
+// checkProxyURL applies the rules of a proxy URL to raw, for a client of
+// baseURL, and returns the parsed URL. Every message starts with prefix,
+// and none repeats raw, which can hold a password; the error of url.Parse
+// repeats its input, so it is dropped, not wrapped.
+func checkProxyURL(raw, baseURL, prefix string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New(prefix + " is not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("%s: scheme %q is not supported, want http or https", prefix, u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New(prefix + " has no host")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New(prefix + " must not carry a path, query or fragment")
+	}
+	// For a plain-HTTP target net/http sends the request itself to the proxy
+	// instead of a CONNECT, which would show the proxy every request and the
+	// bearer token.
+	if base, err := url.Parse(baseURL); err != nil || base.Scheme != "https" {
+		return nil, errors.New(prefix + " needs an https base_url")
+	}
+	return u, nil
+}
+
 // validateProxy checks the proxy settings. It opens no file, and no message
 // repeats the proxy URL, which can hold a password.
 func (c *Config) validateProxy() error {
@@ -37,24 +73,9 @@ func (c *Config) validateProxy() error {
 		}
 		return nil
 	}
-	u, err := parseProxyURL(c.ProxyURL)
+	u, err := checkProxyURL(c.ProxyURL, c.BaseURL, "api: config: proxy_url")
 	if err != nil {
 		return err
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("api: config: proxy_url: scheme %q is not supported, want http or https", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return errors.New("api: config: proxy_url has no host")
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("api: config: proxy_url must not carry a path, query or fragment")
-	}
-	// For a plain-HTTP target net/http sends the request itself to the proxy
-	// instead of a CONNECT, which would show the proxy every request and the
-	// bearer token.
-	if base, err := url.Parse(c.BaseURL); err != nil || base.Scheme != "https" {
-		return errors.New("api: config: proxy_url needs an https base_url")
 	}
 	if c.ProxyCAFile != "" && u.Scheme != "https" {
 		return errors.New("api: config: proxy_ca_file needs an https proxy_url")
@@ -75,6 +96,26 @@ type proxyRoute struct {
 	url           *url.URL
 	dial          dialFunc
 	authorization string
+	// attrs name the proxy, its URL redacted, in the line that says the
+	// control plane is reached through it.
+	attrs []any
+}
+
+// newProxyRoute returns the route through the proxy at u, whose user
+// information is final: dial makes the first hop, roots verify an https
+// proxy, nil for the system roots, and bound limits each dial's steps after
+// its TCP connect. Its CONNECTs carry u's credentials as Basic
+// Proxy-Authorization when u names a user.
+func newProxyRoute(u *url.URL, dial dialFunc, roots *x509.CertPool, bound time.Duration) *proxyRoute {
+	route := &proxyRoute{url: u, dial: boundedDial(dial, bound), attrs: []any{"proxy", u.Redacted()}}
+	if u.User != nil {
+		password, _ := u.User.Password()
+		route.authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password))
+	}
+	if u.Scheme == "https" {
+		route.dial = proxyTLSDial(dial, roots, bound)
+	}
+	return route
 }
 
 // connectError turns an error of connectThrough on the way to target into
@@ -106,29 +147,133 @@ func useProxy(dial dialFunc, cfg Config, logger *slog.Logger) (*proxyRoute, erro
 		}
 		proxy.User = url.UserPassword(proxy.User.Username(), password)
 	}
-	route := &proxyRoute{url: proxy, dial: boundedDial(dial, cfg.RequestTimeout)}
-	if proxy.User != nil {
-		password, _ := proxy.User.Password()
-		route.authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+password))
-	}
+	var roots *x509.CertPool
 	if proxy.Scheme == "https" {
 		// The proxy is verified against proxy_ca_file and the system
 		// roots, never against the control plane's settings: the control
 		// plane's CA does not vouch for the proxy, and skipped verification
 		// does not cover it.
-		roots, err := LoadRootCAs(cfg.ProxyCAFile, logger)
-		if err != nil {
+		if roots, err = LoadRootCAs(cfg.ProxyCAFile, logger); err != nil {
 			return nil, fmt.Errorf("api: config: proxy_ca_file: %w", err)
 		}
-		route.dial = proxyTLSDial(dial, roots, cfg.RequestTimeout)
 	}
-
-	attrs := []any{"proxy", proxy.Redacted()}
+	route := newProxyRoute(proxy, dial, roots, cfg.RequestTimeout)
 	if cfg.ProxyCAFile != "" {
-		attrs = append(attrs, "proxy_ca_file", cfg.ProxyCAFile)
+		route.attrs = append(route.attrs, "proxy_ca_file", cfg.ProxyCAFile)
 	}
-	logger.Info("control plane reached through an HTTP proxy", attrs...)
+	logger.Info(proxyLine, route.attrs...)
 	return route, nil
+}
+
+// The lines that say how route 0 reaches the control plane.
+const (
+	proxyLine  = "control plane reached through an HTTP proxy"
+	directLine = "control plane reached directly"
+)
+
+// CheckProxy reports why SetProxy would refuse p, and nil when it would
+// take it. p.URL holds at most 512 bytes and follows the rules of
+// api.proxy_url: an http or https URL with a host and without a path, a
+// query or a fragment, on a client with an https base URL. It may name a
+// user and never a password, and a Password needs that user. A CA bundle
+// holds at most 6144 bytes and at least one certificate, and needs an https
+// URL. A client that skips the verification of the control plane's
+// certificate takes no proxy, which would hold the TLS session.
+//
+// Every message is short and neutral, and none repeats the URL or the
+// password, so the caller can report it to the control plane as it is.
+func (c *ControlPlane) CheckProxy(p ProxyOverride) error {
+	if len(p.URL) > maxProxyURLSize {
+		return fmt.Errorf("proxy url is longer than %d bytes", maxProxyURLSize)
+	}
+	u, err := checkProxyURL(p.URL, c.baseURL, "proxy url")
+	if err != nil {
+		return err
+	}
+	if c.paths.skipVerify {
+		return errors.New("tls_insecure_skip_verify is set")
+	}
+	if _, set := u.User.Password(); set {
+		return errors.New("proxy url carries a password")
+	}
+	if p.Password != "" && u.User.Username() == "" {
+		return errors.New("proxy password needs a user name in the proxy url")
+	}
+	if len(p.CABundle) > maxProxyCABundleSize {
+		return fmt.Errorf("proxy ca bundle is larger than %d bytes", maxProxyCABundleSize)
+	}
+	if len(p.CABundle) > 0 {
+		if u.Scheme != "https" {
+			return errors.New("proxy ca bundle needs an https proxy url")
+		}
+		if !x509.NewCertPool().AppendCertsFromPEM(p.CABundle) {
+			return errors.New("proxy ca bundle holds no certificate")
+		}
+	}
+	return nil
+}
+
+// SetProxy makes p route 0's HTTP proxy in place of the one the local
+// configuration names, or of the direct connection, and nil returns route 0
+// to what NewControlPlane built from the configuration, the password of
+// proxy_password_file included. A p that CheckProxy refuses returns its
+// error and changes nothing.
+//
+// The route through p is built as the configured one is: CONNECTs carry
+// Basic Proxy-Authorization of the URL's user and p.Password, an https proxy
+// is verified against the system roots and p.CABundle, never against the
+// control plane's settings, and the bundle never verifies the control plane.
+// Its dialer falls back to the proxy's last address as the configured one
+// does.
+//
+// Route 0 stays the active route when it was, and an uplink route that is
+// active stays so. The idle connections are closed, a connection on the
+// replaced route 0 is not used for another request (see pathConn), and
+// RunPathProbe is woken, so it tries a route 0 ranked above the active
+// route. It logs which proxy route 0 now takes, or that it is direct. It is
+// safe for concurrent use.
+func (c *ControlPlane) SetProxy(p *ProxyOverride) error {
+	z := c.configured
+	if p != nil {
+		if err := c.CheckProxy(*p); err != nil {
+			return err
+		}
+		var err error
+		if z, err = c.deliveredRoute(*p); err != nil {
+			return err
+		}
+	}
+	c.replaceRoute0(z)
+	if z.proxy != nil {
+		c.logger.Info(proxyLine, z.proxy.attrs...)
+	} else {
+		c.logger.Info(directLine)
+	}
+	return nil
+}
+
+// deliveredRoute builds route 0 through p, which CheckProxy accepted, with a
+// dialer of its own.
+func (c *ControlPlane) deliveredRoute(p ProxyOverride) (*zeroRoute, error) {
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return nil, errors.New("proxy url is not a valid URL")
+	}
+	if p.Password != "" {
+		u.User = url.UserPassword(u.User.Username(), p.Password)
+	}
+	var roots *x509.CertPool
+	if len(p.CABundle) > 0 {
+		if roots, err = rootCAsFromPEM(p.CABundle, c.logger); err != nil {
+			return nil, err
+		}
+	}
+	dialer := newFallbackDialer((&net.Dialer{Timeout: c.connectTimeout}).DialContext, "proxy", c.logger)
+	return &zeroRoute{
+		kind:   ControlPlanePathProxy,
+		proxy:  newProxyRoute(u, dialer.DialContext, roots, c.requestTimeout),
+		dialer: dialer,
+	}, nil
 }
 
 // boundedDial returns a dial that connects with dial and, for a positive

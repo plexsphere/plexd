@@ -44,16 +44,17 @@ type ControlPlane struct {
 	// handshake itself under transport.TLSClientConfig.
 	transport *http.Transport
 
-	// dialer makes the TCP connections of route 0, to the HTTP proxy when
-	// one is configured and to the control plane otherwise, and falls back
-	// to the last address of that name when it stops resolving.
-	dialer *fallbackDialer
+	// configured is route 0 as NewControlPlane built it from the
+	// configuration, and zero the route 0 in force: configured, or the one
+	// SetProxy built for a delivered proxy. dialRoute0 and DialTunnel load
+	// zero once per call.
+	configured *zeroRoute
+	zero       atomic.Pointer[zeroRoute]
 
-	// proxy is the HTTP proxy of route 0, nil without one, and
-	// connectTimeout bounds a tunnel's CONNECT exchange with it; see
-	// DialTunnel. connectTimeout also bounds the TCP connect to an uplink
-	// listener, and requestTimeout each dial's steps after its TCP connect.
-	proxy          *proxyRoute
+	// connectTimeout bounds a tunnel's CONNECT exchange with the proxy of
+	// route 0; see DialTunnel. It also bounds the TCP connect to the proxy,
+	// the control plane and an uplink listener, and requestTimeout each
+	// dial's steps after its TCP connect.
 	connectTimeout time.Duration
 	requestTimeout time.Duration
 
@@ -152,13 +153,13 @@ func NewControlPlane(cfg Config, version string, logger *slog.Logger) (*ControlP
 		version:        version,
 		logger:         logger,
 		transport:      transport,
-		dialer:         dialer,
-		proxy:          proxy,
+		configured:     &zeroRoute{kind: kind, proxy: proxy, dialer: dialer},
 		connectTimeout: cfg.ConnectTimeout,
 		requestTimeout: cfg.RequestTimeout,
 		pins:           pins,
 		authToken:      "",
 	}
+	c.zero.Store(c.configured)
 	c.paths.skipVerify = cfg.TLSInsecureSkipVerify
 	c.initPaths(kind, local)
 	// An http base URL allows neither a proxy nor uplinks, and net/http
@@ -207,11 +208,24 @@ func localUplinkRoutes(entries []UplinkConfig) ([]UplinkRoute, error) {
 
 // Path returns the path the client reaches the control plane on: the
 // active route's. Before the first dial that is route 0,
-// ControlPlanePathProxy for a client built with a ProxyURL and
-// ControlPlanePathDirect otherwise; an uplink route names its uplink Node.
+// ControlPlanePathProxy for a client built with a ProxyURL or given a proxy
+// by SetProxy, and ControlPlanePathDirect otherwise; an uplink route names
+// its uplink Node.
 // It never names the proxy or an address. It is safe for concurrent use.
 func (c *ControlPlane) Path() ControlPlanePath {
 	return *c.pathValue.Load()
+}
+
+// zeroRoute is how route 0 reaches the control plane. kind is
+// ControlPlanePathDirect or ControlPlanePathProxy, proxy is the HTTP proxy,
+// nil without one, and dialer makes the TCP connections, to the proxy when
+// one is set and to the control plane otherwise, and falls back to the last
+// address of that name when it stops resolving. A zeroRoute is never
+// changed once built: SetProxy replaces it whole.
+type zeroRoute struct {
+	kind   string
+	proxy  *proxyRoute
+	dialer *fallbackDialer
 }
 
 // dialRoute0 dials address on route 0, through the proxy when one is set
@@ -221,20 +235,21 @@ func (c *ControlPlane) Path() ControlPlanePath {
 // net/http gave them. connect_timeout bounds the TCP connect, and
 // request_timeout the steps after it.
 func (c *ControlPlane) dialRoute0(ctx context.Context, address string) (net.Conn, error) {
-	if c.proxy == nil {
-		conn, err := boundedDial(c.dialer.DialContext, c.requestTimeout)(ctx, "tcp", address)
+	z := c.zero.Load()
+	if z.proxy == nil {
+		conn, err := boundedDial(z.dialer.DialContext, c.requestTimeout)(ctx, "tcp", address)
 		if err != nil {
 			return nil, err
 		}
 		return c.handshake(ctx, conn, address)
 	}
-	conn, err := c.proxy.dial(ctx, "tcp", proxyAddress(c.proxy.url))
+	conn, err := z.proxy.dial(ctx, "tcp", proxyAddress(z.proxy.url))
 	if err != nil {
 		return nil, &net.OpError{Op: "proxyconnect", Net: "tcp", Err: err}
 	}
-	tunnel, err := connectThrough(ctx, conn, address, c.proxy.authorization)
+	tunnel, err := connectThrough(ctx, conn, address, z.proxy.authorization)
 	if err != nil {
-		return nil, c.proxy.connectError(address, err)
+		return nil, z.proxy.connectError(address, err)
 	}
 	return c.handshake(ctx, tunnel, address)
 }

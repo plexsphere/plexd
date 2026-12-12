@@ -461,7 +461,7 @@ func TestNewControlPlane_DialsTheLastAddressWhenTheNameStopsResolving(t *testing
 		dialed   []string
 	)
 	netDialer := &net.Dialer{Timeout: 10 * time.Second}
-	c.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+	c.configured.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialedMu.Lock()
 		dialed = append(dialed, address)
 		dialedMu.Unlock()

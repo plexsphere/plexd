@@ -187,8 +187,8 @@ func gateDirect(t *testing.T, c *ControlPlane) *directGate {
 	t.Helper()
 	closed := closedAddr(t)
 	g := &directGate{}
-	dial := c.dialer.dial
-	c.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+	dial := c.configured.dialer.dial
+	c.configured.dialer.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		g.dials.Add(1)
 		if g.down.Load() {
 			address = closed

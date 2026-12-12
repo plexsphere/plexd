@@ -1765,6 +1765,19 @@ const (
 	MaxProxyPasswordEnvelopeSize = 12 + 256 + 16
 )
 
+// ProxyOverride is an HTTP proxy for route 0 that takes the place of the
+// local configuration's, as the proxy member of the agent_settings block
+// delivers one; see ControlPlane.SetProxy. URL is an http or https URL that
+// may name a user and never a password. CABundle holds PEM certificates
+// trusted for an https proxy beside the system roots, and nil trusts the
+// system roots alone. Password is presented with the URL's user, and empty
+// presents none. Password is a secret and is never logged.
+type ProxyOverride struct {
+	URL      string
+	CABundle []byte
+	Password string
+}
+
 // ---------------------------------------------------------------------------
 // Ingress Status  PUT /v1/nodes/{node_id}/ingress-status
 // ---------------------------------------------------------------------------
