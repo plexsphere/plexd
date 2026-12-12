@@ -3073,6 +3073,7 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
 		{http.MethodPut, agentSettingsStatusPath, agentSettingsStartReport},
 		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
+		{http.MethodGet, "/downloads/plexd/linux-amd64", ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
 	}
 
@@ -5799,6 +5800,67 @@ func TestReleases_UnknownTagOrAsset_Returns404(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("wrong method status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// plexd download mirror (GET /downloads/plexd/{asset})
+// ---------------------------------------------------------------------------
+
+// The mirror serves fixture.bin for each of its three platforms and the
+// fixture's bundle for each <platform>.sigstore.json, without a bearer, and
+// counts each asset it served.
+func TestPlexdDownload_ServesTheFixtures(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	binary, err := os.ReadFile("testdata/fixture.bin")
+	if err != nil {
+		t.Fatalf("read fixture.bin: %v", err)
+	}
+	bundle, err := os.ReadFile("testdata/fixture.sigstore.json")
+	if err != nil {
+		t.Fatalf("read fixture.sigstore.json: %v", err)
+	}
+
+	served := int64(0)
+	for _, platform := range []string{"linux-amd64", "linux-arm64", "linux-mipsle"} {
+		for asset, want := range map[string][]byte{platform: binary, platform + ".sigstore.json": bundle} {
+			resp, err := http.Get(ts.URL + "/downloads/plexd/" + asset)
+			if err != nil {
+				t.Fatalf("GET %s: %v", asset, err)
+			}
+			got, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, want) {
+				t.Errorf("GET %s = %d, %d bytes, %v, want 200 and the fixture's %d bytes", asset, resp.StatusCode, len(got), err, len(want))
+			}
+			served++
+		}
+	}
+	if a := srv.Assertions(); a.PlexdDownloadCount != served || a.UnauthorizedCount != 0 {
+		t.Errorf("plexd_download_count = %d, unauthorized_count = %d, want %d and 0", a.PlexdDownloadCount, a.UnauthorizedCount, served)
+	}
+}
+
+// An asset the mirror does not serve is a 404 problem with code
+// plexd_download_not_found that counts nowhere, and another method is a
+// 405.
+func TestPlexdDownload_Refusals(t *testing.T) {
+	_, ts := newTestServer(t)
+	for _, asset := range []string{"darwin-arm64", "linux-amd64.exe", "darwin-arm64.sigstore.json"} {
+		status, code, _ := answerProblem(t, http.MethodGet, ts.URL+"/downloads/plexd/"+asset, "")
+		if status != http.StatusNotFound || code != "plexd_download_not_found" {
+			t.Errorf("GET %s = %d %s, want 404 plexd_download_not_found", asset, status, code)
+		}
+	}
+	resp := doRequest(t, http.MethodPost, ts.URL+"/downloads/plexd/linux-amd64", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
+	}
+	if a := getAssertions(t, ts.URL); a.PlexdDownloadCount != 0 {
+		t.Errorf("plexd_download_count = %d after refusals, want 0", a.PlexdDownloadCount)
 	}
 }
 

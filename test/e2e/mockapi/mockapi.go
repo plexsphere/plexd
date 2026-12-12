@@ -114,6 +114,9 @@ type AssertionCounters struct {
 	// send no nonce, so only the node's pulls move the second.
 	SignedPullCount int64 `json:"signed_pull_count"`
 	NoncedPullCount int64 `json:"nonced_pull_count"`
+	// PlexdDownloadCount counts the assets GET /downloads/plexd/{asset}
+	// served; a 404 counts nowhere.
+	PlexdDownloadCount int64 `json:"plexd_download_count"`
 }
 
 // DefaultKeepAliveInterval is the default interval between SSE keep-alive comments.
@@ -181,6 +184,7 @@ type Server struct {
 	agentSettingsStatusCount       atomic.Int64
 	proxyPasswordCount             atomic.Int64
 	hookFetchCount                 atomic.Int64
+	plexdDownloadCount             atomic.Int64
 	injectEventCount               atomic.Int64
 	eventsRequestCount             atomic.Int64
 	localMetricsCount              atomic.Int64
@@ -464,6 +468,7 @@ func (s *Server) Assertions() AssertionCounters {
 		UnauthorizedCount:              s.unauthorizedCount.Load(),
 		SignedPullCount:                s.signedPullCount.Load(),
 		NoncedPullCount:                s.noncedPullCount.Load(),
+		PlexdDownloadCount:             s.plexdDownloadCount.Load(),
 	}
 }
 
@@ -876,6 +881,10 @@ func (s *Server) registerRoutes() {
 	// not the control plane).
 	s.mux.HandleFunc("GET /releases/{tag}/{asset}", s.handleReleases)
 
+	// The control plane's plexd download mirror (outside /v1 and without a
+	// bearer, as the control plane serves it).
+	s.mux.HandleFunc("GET /downloads/plexd/{asset}", s.handlePlexdDownload)
+
 	// Test control endpoints.
 	s.mux.HandleFunc("PUT /test/state", s.handleSetState)
 	s.mux.HandleFunc("POST /test/configure-state", s.handleSetState)
@@ -935,6 +944,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/proxy-passwords/{password_id}", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
+	s.mux.HandleFunc("/downloads/plexd/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/test/state", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-state", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-heartbeat", methodNotAllowed)
@@ -4035,6 +4045,30 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request) {
 		writeReleaseFixture(w, "testdata/fixture.bin", "application/octet-stream")
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// mirrorPlatforms are the platforms the control plane's plexd download
+// mirror serves.
+var mirrorPlatforms = []string{"linux-amd64", "linux-arm64", "linux-mipsle"}
+
+// handlePlexdDownload handles GET /downloads/plexd/{asset}, playing the
+// control plane's plexd download mirror that the state pull's plexd_release
+// block names: fixture.bin for each platform the mirror serves, and the
+// fixture's Sigstore bundle for <platform>.sigstore.json. Anything else is a
+// 404 problem with code plexd_download_not_found. Each asset served counts
+// on plexd_download_count.
+func (s *Server) handlePlexdDownload(w http.ResponseWriter, r *http.Request) {
+	asset := r.PathValue("asset")
+	switch {
+	case slices.Contains(mirrorPlatforms, asset):
+		s.plexdDownloadCount.Add(1)
+		writeReleaseFixture(w, "testdata/fixture.bin", "application/octet-stream")
+	case slices.Contains(mirrorPlatforms, strings.TrimSuffix(asset, ".sigstore.json")):
+		s.plexdDownloadCount.Add(1)
+		writeReleaseFixture(w, "testdata/fixture.sigstore.json", "application/json")
+	default:
+		writeProblem(w, r, http.StatusNotFound, "plexd_download_not_found", "the mirror serves no such asset")
 	}
 }
 
