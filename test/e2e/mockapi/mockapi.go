@@ -2944,7 +2944,7 @@ func checkUplinkKeyConfig(k uplinkKeyConfig) error {
 // PutNodeAgentSettingsStatus and tenancy.NewAgentSettingsReport hold them.
 const (
 	maxAgentSettingsStatusBody       = 16 << 10
-	maxAgentSettingsReportEntries    = 6
+	maxAgentSettingsReportEntries    = 7
 	maxAgentSettingReportValueBytes  = 1024
 	maxAgentSettingReportDetailBytes = 256
 )
@@ -2956,7 +2956,7 @@ var agentSettingsRevisionRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // The values an agent settings report entry may name, as the control
 // plane's wire schema lists them. agentSettingKeys is in catalog order.
 var (
-	agentSettingKeys    = []string{"log_level", "heartbeat_interval", "reconcile_interval", "proxy", "uplink_choice", "discovery_enabled"}
+	agentSettingKeys    = []string{"log_level", "heartbeat_interval", "reconcile_interval", "proxy", "uplink_choice", "discovery_enabled", "stun_servers"}
 	agentSettingSources = []string{"default", "local", "control_plane"}
 	agentSettingStates  = []string{"not_delivered", "applied", "pending_restart", "pinned", "refused", "invalid", "failed", "rolled_back"}
 )
@@ -3054,7 +3054,7 @@ func decodeAgentSettingsStatus(data []byte) (agentSettingsStatusBody, error) {
 // checkAgentSettingsStatusShape applies the rules the wire schema states
 // for each member on its own, the control plane's
 // malformed_agent_settings_status, and returns the detail of the first
-// violation: accepts or settings missing or null, more than six entries,
+// violation: accepts or settings missing or null, more than seven entries,
 // and a key, source or state outside its values.
 func checkAgentSettingsStatusShape(req agentSettingsStatusBody) string {
 	if req.Accepts == nil {
@@ -3069,7 +3069,7 @@ func checkAgentSettingsStatusShape(req agentSettingsStatusBody) string {
 	for i, e := range *req.Settings {
 		switch {
 		case !slices.Contains(agentSettingKeys, e.Key):
-			return fmt.Sprintf("settings[%d].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled", i)
+			return fmt.Sprintf("settings[%d].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice, discovery_enabled and stun_servers", i)
 		case !slices.Contains(agentSettingSources, e.Source):
 			return fmt.Sprintf("settings[%d].source is not one of default, local and control_plane", i)
 		case !slices.Contains(agentSettingStates, e.State):
@@ -3142,10 +3142,12 @@ func checkAgentSettingsStatusEntry(e agentSettingsStatusEntry, accepts bool, bef
 
 // agentSettingReportValueRule returns the rule value breaks for key, or ""
 // when it parses: a log level is a level's name, an interval a Go duration
-// of whole, positive seconds, discovery_enabled true or false, and
-// uplink_choice Node ids joined by commas. The control plane parses a Node
-// id with uuid.Parse; the mock takes the canonical form of either case,
-// the form plexd sends.
+// of whole, positive seconds, discovery_enabled true or false,
+// uplink_choice Node ids joined by commas, and stun_servers host:port
+// entries joined by commas, each in the control plane's canonical form
+// (see canonicalSTUNServer). The control plane parses a Node id with
+// uuid.Parse; the mock takes the canonical form of either case, the form
+// plexd sends.
 func agentSettingReportValueRule(key, value string) string {
 	switch key {
 	case "log_level":
@@ -3167,8 +3169,58 @@ func agentSettingReportValueRule(key, value string) string {
 				return "must be Node ids joined by commas"
 			}
 		}
+	case "stun_servers":
+		for part := range strings.SplitSeq(value, ",") {
+			if !canonicalSTUNServer(part) {
+				return "must be host:port entries joined by commas"
+			}
+		}
 	}
 	return ""
+}
+
+// stunServerLabelRe is one label of a STUN server's host name, the
+// control plane's DNS label pattern.
+var stunServerLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// canonicalSTUNServer reports whether s is a STUN server the control
+// plane's ParseAgentStunServer returns unchanged (plexsphere
+// internal/identity/tenancy/agent_settings.go at f87b3355): host:port with
+// a port of digits from 1 to 65535 without a leading zero, and a host that
+// is either an IP address that is not unspecified, loopback, multicast or
+// link-local, carries no zone and is written in its canonical text form,
+// an IPv6 address in brackets, or a lowercase DNS name of at most 253
+// bytes whose last label is not all digits. The mock writes the rule
+// itself rather than importing plexd's, so it checks plexd.
+func canonicalSTUNServer(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || port == "" || port[0] == '0' || strings.Trim(port, "0123456789") != "" {
+		return false
+	}
+	if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+		return false
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		u := addr.Unmap()
+		if addr.Zone() != "" || u.IsUnspecified() || u.IsLoopback() || u.IsMulticast() || u.IsLinkLocalUnicast() {
+			return false
+		}
+		host = addr.String()
+	} else {
+		labels := strings.Split(host, ".")
+		for _, label := range labels {
+			if !stunServerLabelRe.MatchString(label) {
+				return false
+			}
+		}
+		if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+			return false
+		}
+	}
+	return net.JoinHostPort(host, port) == s
 }
 
 // proxyPasswordAADPrefix is the contract's additional data tag of a proxy
