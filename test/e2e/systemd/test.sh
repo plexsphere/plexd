@@ -8131,8 +8131,11 @@ echo "=== Control plane through an HTTP proxy PASSED ==="
 # one. Each step serves a block with a revision of its own, which area_splice
 # puts into the live snapshot before it nudges plexd into a pull.
 #
-#   1. log_level debug and reconcile_interval_seconds 10: the running process
-#      logs at Debug and reports both applied from control_plane
+#   1. log_level debug, reconcile_interval_seconds 10 and the STUN server
+#      plexd-e2e-mockapi:3478, which every later block carries too: the
+#      running process logs at Debug, reports all three applied from
+#      control_plane, and asks the mock for its binding, where nothing
+#      answers on 3478
 #   2. the TLS proxy beside them: plexd fetches its password once, applies
 #      the proxy on trial and confirms it with the next pull, reports it
 #      applied, reaches the control plane through the TLS proxy and no longer
@@ -8140,12 +8143,14 @@ echo "=== Control plane through an HTTP proxy PASSED ==="
 #      the password
 #   3. a restart: the new process applies the stored proxy before its first
 #      request, so the plain proxy counts no tunnel up to its first
-#      heartbeat, and it fetches no password
+#      heartbeat, and it fetches no password; it asks the stored STUN server
+#      and none of the built-in ones
 #   4. a proxy on a closed port of the mock: no pull succeeds on trial, 30 s
 #      later plexd rolls back to the TLS proxy and reports the proxy
 #      rolled_back, and the pulls after it start no trial
 #   5. a block with only a revision: plexd returns to its local proxy on
-#      trial and reports every key not_delivered
+#      trial and reports every key not_delivered, the STUN servers the
+#      built-in ones
 #   6. agent_settings.pinned: [log_level] and a restart: log_level reads
 #      local and pinned while the block delivers debug, and the process logs
 #      no Debug line; agent_settings.accept: false and a restart: the report
@@ -8179,7 +8184,7 @@ AS_REFUSED='msg="delivered agent settings refused: agent_settings.accept is fals
 AS_DEBUG=" level=DEBUG "
 AS_DETAIL="no state pull succeeded within 30s"
 AS_AUTH_B64=$(printf '%s' "e2e:${PX_SECRET}" | base64 | tr -d '\n')
-AS_CATALOG='["log_level","heartbeat_interval","reconcile_interval","proxy","uplink_choice","discovery_enabled"]'
+AS_CATALOG='["log_level","heartbeat_interval","reconcile_interval","proxy","uplink_choice","discovery_enabled","stun_servers"]'
 AS_SECTION="agent_settings:
   trial_timeout: 30s"
 AS_REV_LEVEL=$(printf '%064x' 1)
@@ -8187,7 +8192,11 @@ AS_REV_PROXY=$(printf '%064x' 2)
 AS_REV_CLOSED=$(printf '%064x' 3)
 AS_REV_LOCAL=$(printf '%064x' 4)
 AS_REV_PIN=$(printf '%064x' 5)
-AS_LEVEL_MEMBERS='{"log_level":"debug","reconcile_interval_seconds":10}'
+AS_LEVEL_MEMBERS='{"log_level":"debug","reconcile_interval_seconds":10,"stun_servers":["plexd-e2e-mockapi:3478"]}'
+# A failed binding with the delivered server, which the mock does not answer.
+AS_STUN_FAILED='msg="STUN binding failed"'
+AS_STUN_DELIVERED="server=${MOCKAPI_CONTAINER}:3478"
+AS_STUN_BUILTIN="stun.l.google.com:19302,stun.cloudflare.com:3478"
 AS_TLS_MEMBERS=$(jq -cn --argjson m "${AS_LEVEL_MEMBERS}" --arg url "https://e2e@${PX_TLS}" \
     --arg ca "${MOCK_CA_PEM}" --arg id "${AS_PASSWORD_ID}" '$m + {proxy: {url: $url, ca_bundle: $ca, password_id: $id}}')
 AS_CLOSED_MEMBERS=$(jq -cn --argjson m "${AS_LEVEL_MEMBERS}" --arg url "https://e2e@${MOCKAPI_CONTAINER}:${AS_CLOSED_PORT}" \
@@ -8431,13 +8440,17 @@ fi
 echo "  PASS: [level] plexd[${PX_PID}] logged no Debug line at its local level"
 as_count level
 AS_BASE=${AS_COUNT}
+as_lines level "${AS_STUN_FAILED}" "${AS_STUN_DELIVERED}"
+AS_STUN_BASE=${AS_LINES}
 area_splice level '.agent_settings = $v' "$(as_block "${AS_REV_LEVEL}" "${AS_LEVEL_MEMBERS}")"
-as_wait_report level 90 "${AS_BASE}" "reads log_level debug and reconcile_interval 10s applied from control_plane" \
+as_wait_report level 90 "${AS_BASE}" "reads log_level debug, reconcile_interval 10s and the STUN server applied from control_plane" \
     '.revision == $rev and .accepts == true
      and entry("log_level") == {key: "log_level", source: "control_plane", state: "applied", value: "debug"}
-     and entry("reconcile_interval") == {key: "reconcile_interval", source: "control_plane", state: "applied", value: "10s"}' \
-    --arg rev "${AS_REV_LEVEL}"
+     and entry("reconcile_interval") == {key: "reconcile_interval", source: "control_plane", state: "applied", value: "10s"}
+     and entry("stun_servers") == {key: "stun_servers", source: "control_plane", state: "applied", value: $stun}' \
+    --arg rev "${AS_REV_LEVEL}" --arg stun "${MOCKAPI_CONTAINER}:3478"
 as_wait_journal level 60 0 "${AS_DEBUG}"
+as_wait_journal level 90 "${AS_STUN_BASE}" "${AS_STUN_FAILED}" "${AS_STUN_DELIVERED}"
 echo "  PASS: [level] plexd[${PX_PID}] is still the unit's MainPID"
 
 # 2. The TLS proxy beside them, with the password the mock serves for its
@@ -8518,6 +8531,12 @@ as_wait_report restart 60 "${AS_BASE}" "reads the stored settings applied under 
      and entry("proxy") == {key: "proxy", source: "control_plane", state: "applied"}' \
     --arg rev "${AS_REV_PROXY}"
 as_wait_journal restart 60 0 "${AS_DEBUG}"
+as_wait_journal restart 90 0 "${AS_STUN_FAILED}" "${AS_STUN_DELIVERED}"
+as_lines restart "server=stun.l.google.com:19302"
+if [ "${AS_LINES}" -ne 0 ]; then
+    fail "[restart] plexd[${PX_PID}] logged ${AS_LINES} line(s) with server=stun.l.google.com:19302 since ${PX_SINCE}, want none: the stored STUN servers replace the built-in ones from the start"
+fi
+echo "  PASS: [restart] plexd[${PX_PID}] logged no line with server=stun.l.google.com:19302"
 uc_wait_counters restart 90 '[ "${PX_STATES}" -gt $((PX_STATES_BEFORE + 1)) ]'
 as_passwords restart
 if [ "${AS_PASSWORDS}" -ne "${AS_PASSWORDS_BEFORE}" ]; then
@@ -8582,11 +8601,12 @@ PX_STATS_BEFORE=${PX_STATS}
 area_splice local '.agent_settings = $v' "$(as_block "${AS_REV_LOCAL}" '{}')"
 as_wait_journal local 90 "${AS_TRIAL_BASE}" "${AS_TRIAL}" "keys=" "proxy" "timeout=30s"
 as_wait_journal local 60 "${AS_CONFIRMED_BASE}" "${AS_CONFIRMED}"
-as_wait_report local 60 "${AS_BASE}" "reads every key not_delivered, the proxy from the local configuration" \
+as_wait_report local 60 "${AS_BASE}" "reads every key not_delivered, the proxy from the local configuration and the built-in STUN servers" \
     '.revision == $rev and .accepts == true and all(.settings[]; .state == "not_delivered")
      and entry("log_level") == {key: "log_level", source: "default", state: "not_delivered", value: "info"}
-     and entry("proxy") == {key: "proxy", source: "local", state: "not_delivered"}' \
-    --arg rev "${AS_REV_LOCAL}"
+     and entry("proxy") == {key: "proxy", source: "local", state: "not_delivered"}
+     and entry("stun_servers") == {key: "stun_servers", source: "default", state: "not_delivered", value: $stun}' \
+    --arg rev "${AS_REV_LOCAL}" --arg stun "${AS_STUN_BUILTIN}"
 ud_wait_stats local 60 "new tunnels of the plain proxy" '.plain.tunnels > $before.plain.tunnels'
 px_journal local
 as_no_secret local "the journal since the restart of step 3" "${PX_JOURNAL}"
@@ -8632,9 +8652,9 @@ if ! journal_has "${PX_JOURNAL}" "plexd[${PX_PID}]:" 'msg="starting plexd"' "age
     fail "[refuse] the journal since ${PX_SINCE} lacks 'starting plexd' with agent_settings_accepted=false"
 fi
 echo "  PASS: [refuse] plexd[${PX_PID}] logged agent_settings_accepted=false"
-as_wait_report refuse 90 "${AS_BASE}" "accepts nothing and refuses log_level, reconcile_interval and the proxy" \
+as_wait_report refuse 90 "${AS_BASE}" "accepts nothing and refuses log_level, reconcile_interval, the proxy and the STUN servers" \
     '.revision == $rev and .accepts == false
-     and [.settings[] | select(.state == "refused") | .key] == ["log_level", "reconcile_interval", "proxy"]
+     and [.settings[] | select(.state == "refused") | .key] == ["log_level", "reconcile_interval", "proxy", "stun_servers"]
      and [.settings[] | select(.state == "not_delivered") | .key] == ["heartbeat_interval", "uplink_choice", "discovery_enabled"]
      and all(.settings[]; .source != "control_plane")
      and entry("proxy") == {key: "proxy", source: "local", state: "refused"}' \
