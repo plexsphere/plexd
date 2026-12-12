@@ -27,7 +27,7 @@ Changes to `docs/`, `README.md`, `.planwerk/`, or other non-runtime files do **n
 
 ## Jobs
 
-All three jobs run in parallel on `ubuntu-latest` with `timeout-minutes: 30`. No `needs:` dependencies exist between them.
+All three jobs run in parallel on `ubuntu-latest`. `docker-e2e` and `kubernetes-e2e` have `timeout-minutes: 30`, and `systemd-e2e` has `timeout-minutes: 45`, because its agent settings phase waits for a 30-second trial, five starts of the unit and pulls paced by 30-second heartbeats. No `needs:` dependencies exist between them.
 
 ### docker-e2e
 
