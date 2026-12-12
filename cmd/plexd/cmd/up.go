@@ -29,6 +29,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/actions"
 	"github.com/plexsphere/plexd/internal/agent"
+	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/auditfwd"
 	"github.com/plexsphere/plexd/internal/bridge"
@@ -201,11 +202,17 @@ func runAgent(ctx context.Context) error {
 	// rollouts_enabled is reported for the same reason: it decides whether
 	// scripts the control plane delivers are installed here, it defaults to
 	// on, and it is reached from the file and PLEXD_ACTIONS_ROLLOUTS_ENABLED.
+	// agent_settings_accepted and agent_settings_pinned are reported for the
+	// same reason: they decide which settings the control plane may change
+	// on this node, and they are reached from the file and the
+	// PLEXD_AGENT_SETTINGS_* variables.
 	logger.Info("starting plexd",
 		"version", buildVersion,
 		"mode", cfg.Mode,
 		"actions_enabled", cfg.Actions.IsEnabled(),
 		"rollouts_enabled", cfg.Actions.IsRolloutsEnabled(),
+		"agent_settings_accepted", cfg.AgentSettings.Accepts(),
+		"agent_settings_pinned", cfg.AgentSettings.Pinned,
 	)
 
 	// 2a. Build the policy enforcer and pre-flight its firewall backend before
@@ -366,6 +373,47 @@ func runAgent(ctx context.Context) error {
 		uplinkRoutes.Restore(entries, keys)
 	case !errors.Is(err, statestore.ErrNoState):
 		logger.Warn("stored uplink Nodes not read", "component", "statestore", "error", err)
+	}
+
+	// 4c. Restore the settings the control plane delivered, kept in
+	// agent-settings.json, right after the uplink Nodes and before any
+	// request that follows the registration, so a run that resumes its
+	// identity sends its first request on the restored proxy, uplink
+	// choice and discovery switch, at the restored log level. The
+	// reconciler and the loops on the heartbeat interval are built later:
+	// the reconciler takes the restored reconcile interval, and the fan-out
+	// hands the restored heartbeat interval to each loop as it registers.
+	// The manager applies each pull's agent_settings block from the
+	// reconciler's cycle observer, after the state store, and its Run and
+	// the reporter's Run start beside the path probe (step 17j).
+	localSettings := localAgentSettings(cfg)
+	heartbeatFanout := newIntervalFanout()
+	settingsApplier := &agentSettingsApplier{
+		levelVar: levelVar,
+		fanout:   heartbeatFanout,
+		client:   client,
+		cfg:      cfg,
+		logger:   logger,
+	}
+	var settingsReporter *agentsettings.Reporter
+	agentSettings := newAgentSettingsManager(agentsettings.Options{
+		DataDir:          cfg.DataDir,
+		NodeID:           identity.NodeID,
+		NSK:              nsk,
+		Config:           cfg.AgentSettings,
+		Local:            localSettings,
+		Applier:          settingsApplier,
+		Passwords:        client,
+		TriggerReconcile: settingsApplier.triggerReconcile,
+		Notify:           func() { settingsReporter.Notify() },
+		Logger:           logger,
+	})
+	// The reporter exists before Restore, which notifies it. A Notify
+	// before its Run waits for it.
+	settingsReporter = agentsettings.NewReporter(identity.NodeID, client, agentSettings, logger.With("component", "agentsettings"))
+	agentSettings.Restore()
+	if d := agentSettings.HeartbeatInterval(); d != localSettings.HeartbeatInterval {
+		heartbeatFanout.set(d)
 	}
 
 	// 5. Create Ed25519 verifier from the control plane's signing public key.
@@ -705,8 +753,11 @@ func runAgent(ctx context.Context) error {
 	// reports the directions it may not or cannot open in the heartbeat
 	// (step 8). It checks nothing before Run (step 17). Only Linux builds
 	// one; elsewhere guard is nil and the heartbeat never carries the
-	// member.
+	// member. Its interval check follows the heartbeat interval in force.
 	guard := buildHostFirewallGuard(cfg, logger)
+	if guard != nil {
+		heartbeatFanout.add("host firewall guard", guard.SetInterval)
+	}
 	if !cfg.Policy.OpenHostFirewallEnabled() {
 		logger.Info("host firewall opening disabled by policy.open_host_firewall")
 	}
@@ -956,8 +1007,13 @@ func runAgent(ctx context.Context) error {
 	// Register signing_key_rotated SSE handler to update verifier keys.
 	sseMgr.RegisterHandler(api.EventSigningKeyRotated, signingKeyRotatedHandler(verifier, logger))
 
-	// 7. Create reconciler.
-	reconciler := reconcile.NewReconciler(client, cfg.Reconcile, logger)
+	// 7. Create reconciler. It starts at the reconcile interval in force,
+	// a restored delivered one included, and the agent settings set a
+	// delivered one through it from then on.
+	reconcileCfg := cfg.Reconcile
+	reconcileCfg.Interval = agentSettings.ReconcileInterval()
+	reconciler := reconcile.NewReconciler(client, reconcileCfg, logger)
+	settingsApplier.setReconciler(reconciler)
 
 	// Wire the reconciler as the SSE reconcile trigger so the client covers
 	// replay gaps with one full pull per successful connect, and honor the
@@ -1066,6 +1122,7 @@ func runAgent(ctx context.Context) error {
 		return fmt.Errorf("plexd up: %w", err)
 	}
 	heartbeat := agent.NewHeartbeatService(hbCfg, client, logger)
+	heartbeatFanout.add("heartbeat", heartbeat.SetInterval)
 	heartbeat.SetReconcileTrigger(reconciler)
 	heartbeat.SetOnRotateKeys(func() {
 		logger.Info("heartbeat signaled key rotation, starting key rotation")
@@ -1229,7 +1286,7 @@ func runAgent(ctx context.Context) error {
 		}, actions.HealthCheck(&agentHealthProvider{startTime: startTime, wgMgr: wgMgr, meshServer: meshServer}))
 	executor.RegisterBuiltin("mesh.reconnect", "Tear down and re-establish all mesh tunnels", nil,
 		actions.MeshReconnect(&agentMeshReconnector{reconciler: reconciler}))
-	executor.RegisterBuiltin("config.dump", "Return current effective configuration (secrets redacted)", nil,
+	executor.RegisterBuiltin("config.dump", "Return the local configuration (secrets redacted)", nil,
 		actions.ConfigDump(&agentConfigProvider{cfg: cfg}))
 	logRingBuffer := logfwd.NewRingBuffer(logfwd.DefaultRingBufferCapacity)
 	executor.RegisterBuiltin("logs.snapshot", "Capture recent logs and return as compressed archive",
@@ -1641,7 +1698,16 @@ func runAgent(ctx context.Context) error {
 	if edgePSKs != nil {
 		sealedEdgePSKs = edgePSKs.Sealed
 	}
-	reconciler.SetCycleObserver(stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, reconciler.MaxAgeSeconds))
+	// The agent settings manager observes the same cycle after the store:
+	// every pull that succeeded confirms a path change on trial, and the
+	// pull's agent_settings block applies from there. The store's observer
+	// runs inside a recover of its own, so a panic in it cannot keep the
+	// manager from counting the pull and roll back a path that works.
+	storeObserver := stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, reconciler.MaxAgeSeconds)
+	reconciler.SetCycleObserver(func(ctx context.Context, desired *api.NodeStateSnapshot) {
+		observeContained(ctx, logger, storeObserver, desired)
+		agentSettings.Observe(ctx, desired)
+	})
 
 	// Register the peer snapshot reconcile handler for node API queries.
 	reconciler.RegisterHandler(func(_ context.Context, desired *api.NodeStateSnapshot, _ reconcile.StateDiff) error {
@@ -1798,6 +1864,7 @@ func runAgent(ctx context.Context) error {
 		interval:      statusInterval,
 		logger:        logger.With("component", "status-reports"),
 	}
+	heartbeatFanout.add("status reports", statusReports.SetInterval)
 
 	// 16. Start SSE manager.
 	wg.Add(1)
@@ -1830,6 +1897,7 @@ func runAgent(ctx context.Context) error {
 	// read, and a reporter that fails every tick would only log.
 	if wgReady {
 		handshakeReporter := agent.NewHandshakeReporter(hbCfg.Interval, identity.NodeID, client, wgMgr, logger)
+		heartbeatFanout.add("handshake reporter", handshakeReporter.SetInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1894,6 +1962,7 @@ func runAgent(ctx context.Context) error {
 	// outside bridge mode starts none of them.
 	if bridgeMgr != nil {
 		relayStatusReporter := bridge.NewRelayStatusReporter(statusInterval, identity.NodeID, client, bridgeMgr.RelayStatusTracker(), logger)
+		heartbeatFanout.add("relay status reporter", relayStatusReporter.SetInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1908,6 +1977,7 @@ func runAgent(ctx context.Context) error {
 			ingressRules = ingressMgr
 		}
 		ingressStatusReporter := bridge.NewIngressStatusReporter(statusInterval, identity.NodeID, client, cfg.Bridge.IngressOptedOut(), ingressRules, logger)
+		heartbeatFanout.add("ingress status reporter", ingressStatusReporter.SetInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1921,6 +1991,7 @@ func runAgent(ctx context.Context) error {
 			userAccessProviders = userAccessMgr
 		}
 		userAccessStatusReporter := bridge.NewUserAccessStatusReporter(statusInterval, identity.NodeID, client, cfg.Bridge.UserAccessOptedOut(), userAccessProviders, logger)
+		heartbeatFanout.add("user access status reporter", userAccessStatusReporter.SetInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1934,6 +2005,7 @@ func runAgent(ctx context.Context) error {
 			siteToSiteTunnels = s2sMgr
 		}
 		siteToSiteStatusReporter := bridge.NewSiteToSiteStatusReporter(statusInterval, identity.NodeID, client, cfg.Bridge.SiteToSiteOptedOut(), siteToSiteTunnels, logger)
+		heartbeatFanout.add("site-to-site status reporter", siteToSiteStatusReporter.SetInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1950,6 +2022,7 @@ func runAgent(ctx context.Context) error {
 	// shutdown, and a control plane without the route ends it until plexd
 	// restarts.
 	policyStatusReporter := policy.NewStatusReporter(statusInterval, identity.NodeID, client, enforcer, logger)
+	heartbeatFanout.add("policy status reporter", policyStatusReporter.SetInterval)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1964,6 +2037,7 @@ func runAgent(ctx context.Context) error {
 	// report it feeds does. Without the interface there is no mesh address to
 	// bind and no peer to probe.
 	if wgReady {
+		heartbeatFanout.add("round-trip probe", wgMgr.SetRTTProbeInterval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1991,6 +2065,7 @@ func runAgent(ctx context.Context) error {
 	// uplink.enabled sends only while a pull assigns it the role. At
 	// shutdown it sends stopped once a report was accepted.
 	uplinkStatusReporter := uplink.NewStatusReporter(statusInterval, identity.NodeID, client, uplinkStatus, uplinkSrv, uplinkLogger)
+	heartbeatFanout.add("uplink status reporter", uplinkStatusReporter.SetInterval)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -2006,6 +2081,23 @@ func runAgent(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		client.RunPathProbe(ctx)
+	}()
+
+	// 17j. Start the agent settings manager's timers and the reporter. The
+	// manager rolls back a path change no pull confirmed within
+	// agent_settings.trial_timeout, and asks for a pull while a trial or
+	// the window after a rollback runs. The reporter sends the agent
+	// settings report from a goroutine of its own, so a slow control plane
+	// never delays a pull, and retries a failed send. Both end with ctx.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = agentSettings.Run(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = settingsReporter.Run(ctx)
 	}()
 
 	// 18. Start reconciler. The state stored by the last successful pull is
