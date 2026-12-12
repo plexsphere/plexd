@@ -760,6 +760,9 @@ agent_settings:
 			{name: "log_level", yaml: "log_level: debug\n", want: ExplicitKeys{LogLevel: true}},
 			{name: "heartbeat.interval", yaml: "heartbeat:\n  interval: 1500ms\n", want: ExplicitKeys{HeartbeatInterval: true}},
 			{name: "reconcile.interval", yaml: "reconcile:\n  interval: 30s\n", want: ExplicitKeys{ReconcileInterval: true}},
+			{name: "nat.stun_servers", yaml: "nat:\n  stun_servers: [\"stun.site.example:3478\"]\n", want: ExplicitKeys{STUNServers: true}},
+			{name: "nat.stun_servers empty", yaml: "nat:\n  stun_servers: []\n", want: ExplicitKeys{STUNServers: true}},
+			{name: "nat without stun_servers", yaml: "nat:\n  refresh_interval: 30s\n", want: ExplicitKeys{}},
 			{
 				name: "all three",
 				yaml: "log_level: info\nheartbeat:\n  interval: 30s\nreconcile:\n  interval: 60s\n",
