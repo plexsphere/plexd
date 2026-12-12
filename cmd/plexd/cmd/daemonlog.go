@@ -164,7 +164,7 @@ func useDaemonLogFile() *reopeningLogFile {
 	if w == nil {
 		return nil
 	}
-	newLogHandler = func(lvl slog.Level) slog.Handler {
+	newLogHandler = func(lvl slog.Leveler) slog.Handler {
 		return slog.NewTextHandler(w, &slog.HandlerOptions{Level: lvl})
 	}
 	daemonLog = w

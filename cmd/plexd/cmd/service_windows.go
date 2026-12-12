@@ -57,7 +57,7 @@ func runAsService(run func(context.Context) error) (bool, error) {
 	}
 	defer func() { _ = elog.Close() }()
 
-	newLogHandler = func(lvl slog.Level) slog.Handler {
+	newLogHandler = func(lvl slog.Leveler) slog.Handler {
 		return newEventLogHandler(elog, lvl)
 	}
 
@@ -125,17 +125,19 @@ func (s *agentService) Execute(_ []string, r <-chan svc.ChangeRequest, changes c
 
 // eventLogHandler writes slog records to the Windows Event Log. It formats
 // through a text handler so an event reads like the daemon's console output,
-// minus the timestamp: the Event Log stamps every event itself.
+// minus the timestamp: the Event Log stamps every event itself. It reads its
+// level from level for every record, so a level set while plexd runs applies
+// to the handler and to every handler derived from it.
 type eventLogHandler struct {
 	rep   eventReporter
-	level slog.Level
+	level slog.Leveler
 
 	mu    *sync.Mutex
 	buf   *bytes.Buffer
 	inner slog.Handler
 }
 
-func newEventLogHandler(rep eventReporter, level slog.Level) *eventLogHandler {
+func newEventLogHandler(rep eventReporter, level slog.Leveler) *eventLogHandler {
 	var (
 		mu  sync.Mutex
 		buf bytes.Buffer
@@ -153,7 +155,7 @@ func newEventLogHandler(rep eventReporter, level slog.Level) *eventLogHandler {
 }
 
 func (h *eventLogHandler) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= h.level
+	return level >= h.level.Level()
 }
 
 func (h *eventLogHandler) Handle(ctx context.Context, rec slog.Record) error {

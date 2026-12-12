@@ -32,7 +32,9 @@ func TestWarnIfConfigAbsent_SurvivesLogLevelError(t *testing.T) {
 
 	// The command logger at this level drops warn-level records, which is why
 	// the helper must not route through it.
-	setupLogger("error").Warn("dropped by the level filter")
+	var level slog.LevelVar
+	level.Set(slog.LevelError)
+	setupLogger(&level).Warn("dropped by the level filter")
 	warnIfConfigAbsent(false, "/etc/plexd/config.yaml", "/var/lib/plexd")
 	warnIfConfigAbsent(true, "/etc/plexd/found.yaml", "/srv/plexd")
 
@@ -47,7 +49,7 @@ func TestWarnIfConfigAbsent_SurvivesLogLevelError(t *testing.T) {
 
 	output := string(captured)
 	if strings.Contains(output, "dropped by the level filter") {
-		t.Fatalf("setupLogger(\"error\") should drop warn records, got: %s", output)
+		t.Fatalf("setupLogger at level error should drop warn records, got: %s", output)
 	}
 	for _, want := range []string{"config file not found", "/etc/plexd/config.yaml", "/var/lib/plexd"} {
 		if !strings.Contains(output, want) {
@@ -83,6 +85,33 @@ func TestRootCommand_RegistrationFlags(t *testing.T) {
 		if !strings.Contains(output, flag) {
 			t.Errorf("help output should contain %q, got: %s", flag, output)
 		}
+	}
+}
+
+// TestRootCommand_LogLevelHelp pins that --log-level has no default of its
+// own. cobra would print one, and a default would outrank PLEXD_LOG_LEVEL and
+// the file's log_level, which is how the file's level was lost before. The
+// help names info as the level that applies when nothing sets one.
+func TestRootCommand_LogLevelHelp(t *testing.T) {
+	output := executeHelp(t, "--help")
+
+	var line string
+	for _, l := range strings.Split(output, "\n") {
+		if strings.Contains(l, "--log-level") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("help output has no --log-level line, got: %s", output)
+	}
+	if !strings.HasSuffix(line, "log level: debug, info, warn, error (default info)") {
+		t.Errorf("--log-level help = %q, want it to end in the levels and (default info)", line)
+	}
+	if strings.Contains(output, `(default "info")`) {
+		t.Errorf("help output prints a default of info for a flag, want none, got: %s", output)
+	}
+	if flag := rootCmd.PersistentFlags().Lookup("log-level"); flag.DefValue != "" {
+		t.Errorf("--log-level default = %q, want none", flag.DefValue)
 	}
 }
 

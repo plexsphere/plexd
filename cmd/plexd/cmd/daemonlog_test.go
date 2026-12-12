@@ -451,7 +451,7 @@ func TestUseDaemonLogFile_SwapsHandlerWhenStderrIsTheLogFile(t *testing.T) {
 	os.Stderr = f
 
 	installDaemonLogFile(t)
-	setupLogger("info").Info("hello")
+	setupLogger(new(slog.LevelVar)).Info("hello")
 
 	if got := readLogFile(t, path); !strings.Contains(got, "hello") {
 		t.Errorf("%s = %q, want it to hold the line the daemon logger wrote", path, got)
@@ -477,5 +477,47 @@ func TestUseDaemonLogFile_HandlerHonoursLevel(t *testing.T) {
 	installDaemonLogFile(t)
 	if newLogHandler(slog.LevelWarn).Enabled(t.Context(), slog.LevelInfo) {
 		t.Error("the swapped handler logs below its level")
+	}
+}
+
+// TestDaemonLogHandler_FollowsTheLevelVar pins that the swapped handler reads
+// its level from the level variable for every record rather than once, so a
+// level set while the daemon runs reaches the daemon log file.
+func TestDaemonLogHandler_FollowsTheLevelVar(t *testing.T) {
+	restoreDaemonLogGlobals(t)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, packaging.DaemonLogFile)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	packaging.DefaultLogDir = dir
+	os.Stderr = f
+
+	installDaemonLogFile(t)
+	var level slog.LevelVar
+	handler := newLogHandler(&level)
+	logger := slog.New(handler)
+
+	if handler.Enabled(t.Context(), slog.LevelDebug) {
+		t.Error("the swapped handler is enabled for Debug at Info, want it disabled")
+	}
+	logger.Debug("dropped at info")
+
+	level.Set(slog.LevelDebug)
+	if !handler.Enabled(t.Context(), slog.LevelDebug) {
+		t.Error("the swapped handler is not enabled for Debug after the level variable moved to Debug")
+	}
+	logger.Debug("kept at debug")
+
+	got := readLogFile(t, path)
+	if strings.Contains(got, "dropped at info") {
+		t.Errorf("%s = %q, want no Debug line written while the level was Info", path, got)
+	}
+	if !strings.Contains(got, "kept at debug") {
+		t.Errorf("%s = %q, want the Debug line written after the level moved", path, got)
 	}
 }
