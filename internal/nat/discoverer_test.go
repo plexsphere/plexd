@@ -927,30 +927,105 @@ func TestRun_StopsOnContextCancellation(t *testing.T) {
 	}
 }
 
-func TestRun_ReturnsErrorOnInitialDiscoveryFailure(t *testing.T) {
-	client := &mockSTUNClient{
-		defaultErr: errors.New("all servers unreachable"),
-	}
+// TestRun_RetriesAFailedInitialDiscovery covers a first discovery whose
+// servers all fail: Run logs Warn "initial STUN discovery failed" with the
+// error and the retry interval, keeps going, and reports the endpoint of a
+// later discovery that succeeds.
+func TestRun_RetriesAFailedInitialDiscovery(t *testing.T) {
+	client := &sequenceMockSTUN{results: []mockBindResult{
+		{Err: errors.New("unreachable")},
+		{Addr: MappedAddress{IP: net.IPv4(203, 0, 113, 7), Port: 23456}},
+	}}
 	reporter := &mockReporter{response: &api.EndpointResponse{}}
+	logs := &syncBuffer{}
+	cfg := Config{
+		Enabled:           true,
+		STUNServers:       []string{"stun1:3478"},
+		RefreshInterval:   50 * time.Millisecond,
+		Timeout:           5 * time.Second,
+		MinReportInterval: DefaultMinReportInterval,
+	}
+	d := NewDiscoverer(client, cfg, 51820, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx, reporter, "node-1") }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		reporter.mu.Lock()
+		n := len(reporter.calls)
+		var endpoint string
+		if n > 0 {
+			endpoint = reporter.calls[0].Report.Endpoint
+		}
+		reporter.mu.Unlock()
+		if n > 0 {
+			if endpoint != "203.0.113.7:51820" {
+				t.Errorf("reported endpoint = %q, want 203.0.113.7:51820", endpoint)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no endpoint reported within 5s after a failed first discovery; log:\n%s", logs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("Run() = %v, want context.Canceled", err)
+	}
+
+	lines := logLines(logs, "initial STUN discovery failed")
+	if len(lines) != 1 {
+		t.Fatalf("'initial STUN discovery failed' lines = %q, want one", lines)
+	}
+	for _, want := range []string{"level=WARN", "nat: discover: all STUN servers failed", "retry_in=50ms"} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("the line %q lacks %q", lines[0], want)
+		}
+	}
+}
+
+// TestRun_ContextEndsDuringTheRetryWait covers a ctx that ends while Run
+// waits to try a failed first discovery again: Run returns
+// context.Canceled and reports nothing.
+func TestRun_ContextEndsDuringTheRetryWait(t *testing.T) {
+	client := &mockSTUNClient{defaultErr: errors.New("unreachable")}
+	reporter := &mockReporter{response: &api.EndpointResponse{}}
+	logs := &syncBuffer{}
 	cfg := Config{
 		Enabled:         true,
 		STUNServers:     []string{"stun1:3478", "stun2:3478"},
-		RefreshInterval: 50 * time.Millisecond,
+		RefreshInterval: time.Hour,
 		Timeout:         5 * time.Second,
 	}
-	d := NewDiscoverer(client, cfg, 51820, discardLogger())
+	d := NewDiscoverer(client, cfg, 51820, slog.New(slog.NewTextHandler(logs, nil)))
 
-	err := d.Run(context.Background(), reporter, "node-1")
-	if err == nil {
-		t.Fatal("expected error from initial discovery failure, got nil")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx, reporter, "node-1") }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(logLines(logs, "initial STUN discovery failed")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no 'initial STUN discovery failed' line within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-
-	// Verify reporter was never called.
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of the cancel during its retry wait")
+	}
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if len(reporter.calls) != 0 {
-		t.Errorf("expected 0 report calls, got %d", len(reporter.calls))
+		t.Errorf("report calls = %d, want 0", len(reporter.calls))
 	}
 }
 
