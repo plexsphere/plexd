@@ -1863,7 +1863,15 @@ the answer before it applies anything (see [Signed pull](#signed-pull)).
     "proxy": {
       "url": "https://ops@proxy.example.com:3128",
       "password_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b7"
-    }
+    },
+    "stun_servers": ["stun.site.example:3478"]
+  },
+  "plexd_release": {
+    "version": "v0.46.0",
+    "download_url": "https://plexsphere.example.com/downloads/plexd",
+    "checksums": [
+      {"platform": "linux-amd64", "sha256": "9f2c0e6a3b1d4f5e6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f"}
+    ]
   }
 }
 ```
@@ -2556,6 +2564,10 @@ and `applied`, and a limit that changes what plexd applies at Info as
 `agent_settings` carries the values of the seven agent settings the control plane delivers to the node, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. `revision` is required, 64 lowercase hex characters, and a member stands beside it for each key some level of the Domain sets: `log_level` (`debug`, `info`, `warn` or `error`), `heartbeat_interval_seconds` (10 to 3600), `reconcile_interval_seconds` (10 to 1200), `proxy` (`url`, `ca_bundle` and `password_id`; the password is fetched with [`GET .../proxy-passwords/{password_id}`](#get-proxy-password)), `uplink_choice` (1 to 16 node ids, which narrow and order the entries of `uplink.uplinks`), `discovery_enabled` and `stun_servers` (1 to 8 distinct `host:port` STUN servers, which replace `nat.stun_servers`). A block of `revision` alone drops every value delivered before, and `null` keeps what the node holds. plexd applies each member over its local configuration unless the host pins the key or refuses every delivered setting, and reports what it did with [`PUT .../agent-settings-status`](#put-agent-settings-status).
 
 plexd carries the block raw in `NodeStateSnapshot.AgentSettings`, as it carries `state_freshness`, and the agent settings manager decodes it at the end of every cycle whose fetch succeeded, in the cycle observer after the state store. A member plexd cannot use makes that one key `invalid` and never fails the pull that carries the peers and the policy. A block that is not a JSON object, or whose `revision` is not 64 lowercase hex characters, is ignored whole: plexd keeps what it holds and logs Warn `agent settings block ignored` once until a block decodes. A member outside the seven keys is ignored, and a `null` member counts as absent. plexd decodes every block it receives, also one under the revision it processed last. A change of `proxy`, `uplink_choice` or `discovery_enabled` is applied on trial and rolled back when no state pull succeeds within `agent_settings.trial_timeout`. A control plane that predates the block never sends the key, which plexd reads as `null`. See [Agent Settings](agent-settings.md).
+
+`plexd_release` names the plexd release the control plane pins for the node and the mirror that serves it, as the "plexd release" section of plexsphere's [agent contract at `f87b3355`](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#plexd-release) describes it: `version`, the `download_url` of the mirror without a trailing `/`, and per `platform` the `sha256` of its binary. A platform's binary is at `<download_url>/<platform>` and its Sigstore bundle at that URL plus `.sigstore.json`; the mirror needs no bearer token. The block stands for this pull alone: `null`, or a pull from a control plane that predates the block, pins no release, and plexd stores nothing of it.
+
+plexd carries the block raw in `NodeStateSnapshot.PlexdRelease`, and the release holder's dispatch handler decodes it on every successful pull, right before the Execution dispatcher, so a `service.upgrade` Execution reads the block of the pull that carried it. A block that is not a JSON object or breaks a rule pins no release and logs Warn `plexd release block ignored` with `reason`, once until a block decodes, and never fails the pull. A version the block pins for the node's platform upgrades from the mirror without a dispatched `checksum`, over the node's path to the control plane (see [From the control plane's mirror](../actions/remote-actions-hooks.md#upgrade-from-the-mirror)).
 
 #### Signed pull
 

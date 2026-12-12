@@ -214,7 +214,7 @@ control plane on. It never carries an address. `ControlPlane.Path()` returns it
 
 The desired-state envelope. Every block key is **always present on the wire**: a
 `null` value means "block not populated", never "field absent", so the differ
-distinguishes a nil pointer from a populated block. None of the nineteen fields
+distinguishes a nil pointer from a populated block. None of the twenty fields
 carry `omitempty`.
 
 | Field          | Type                   | JSON Tag         | Description                                              |
@@ -238,8 +238,9 @@ carry `omitempty`.
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
 | `Uplink` | `*NodeStateUplink` | `"uplink"` | The node's uplink role and its Area's serving uplink Nodes. A `nil` value (the wire's `null`, or a pull from a control plane that predates the role and omits it) keeps the role the node holds. Typed, as `Area` is, so a value of another JSON type fails the pull's decode (see `NodeStateUplink` below) |
 | `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the seven agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
+| `PlexdRelease` | `json.RawMessage` | `"plexd_release"` | The plexd release the control plane pins for the node and the mirror that serves it, a `NodeStatePlexdRelease`, carried raw like `AgentSettings` and decoded by the release holder (`internal/upgrade`), so a malformed block never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) pins no release: the contract keeps nothing from an earlier pull. Neither diffed nor stored (see `NodeStatePlexdRelease` below) |
 
-Ten members are consumed on the dispatch seam rather than by the differ.
+Eleven members are consumed on the dispatch seam rather than by the differ.
 `mesh_ip` is not desired state the differ converges on: the mesh address
 dispatch handler applies it to the mesh interface and its holders on every
 successful pull, and persists it into `identity.json` (see
@@ -263,6 +264,9 @@ pull (see `NodeStateDNS` below).
 the time to the manager (see `NodeStateFailureDetection` below).
 `uplink` is never diffed either: the uplink `DispatchHandler` applies the role
 on every successful pull (see `NodeStateUplink` below).
+`plexd_release` is never diffed either: the release holder's dispatch handler
+holds the block of every successful pull for the `service.upgrade` Executions
+that pull carries (see `NodeStatePlexdRelease` below).
 `peers` goes to both: the differ drives the WireGuard reconcile handler
 from it, and the edge PSK store reads it on the dispatch seam.
 `policy` goes to both as well: the differ reports a new fingerprint as policy
@@ -904,6 +908,29 @@ See [Agent Settings](agent-settings.md#applying).
 | `uplink_choice` | `uplink_choice` | 1 to 16 distinct lowercase UUIDs | `not 1 to 16 distinct node ids` |
 | `discovery_enabled` | `discovery_enabled` | `true` or `false`; `true` only on a client whose `DiscoveryPossible()` holds | `not a boolean`; `discovery needs an https base_url and certificate verification` |
 | `stun_servers` | `stun_servers` | 1 to 8 distinct STUN servers in the canonical `host:port` form the control plane's `ParseAgentStunServer` returns unchanged, each at most 261 bytes, at most 1024 bytes joined by commas (see [The rule of each member](agent-settings.md#member-rules)) | `not 1 to 8 distinct host:port servers` |
+
+**NodeStatePlexdRelease**
+
+The interior of the `plexd_release` block, as the "plexd release" section of
+plexsphere's [agent contract at `f87b3355`](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#plexd-release)
+describes it: the plexd release the control plane pins and the mirror that
+serves it. A platform's binary is at `DownloadURL + "/" + platform`, and its
+Sigstore bundle at that URL plus `.sigstore.json`. `upgrade.DecodeRelease`
+checks the block before plexd uses it (see
+[service.upgrade](../actions/remote-actions-hooks.md#service-upgrade)).
+
+| Field         | Type                      | JSON Tag         | Description |
+|---------------|---------------------------|------------------|-------------|
+| `Version`     | `string`                  | `"version"`      | The pinned release, such as `v0.46.0`; not empty. A dispatched version matches it with or without a leading `v` |
+| `DownloadURL` | `string`                  | `"download_url"` | The mirror's base URL: absolute, `http` or `https`, with a host, without user info and without a trailing `/` |
+| `Checksums`   | `[]PlexdPlatformChecksum` | `"checksums"`    | The SHA-256 of each platform's binary, each platform listed once |
+
+**PlexdPlatformChecksum**
+
+| Field      | Type     | JSON Tag     | Description |
+|------------|----------|--------------|-------------|
+| `Platform` | `string` | `"platform"` | A platform such as `linux-amd64`; not empty |
+| `SHA256`   | `string` | `"sha256"`   | The SHA-256 of the platform's binary, 64 lowercase hex digits |
 
 **NodeStateSharedSubnet**
 

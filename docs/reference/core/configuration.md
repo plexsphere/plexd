@@ -463,7 +463,7 @@ Release download and Sigstore bundle verification for the `service.upgrade` acti
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `release_base_url` | string | `https://github.com/plexsphere/plexd/releases/download` | Base URL of the release download channel. Assets are fetched from `{release_base_url}/{tag}/{asset}`. Air-gapped setups point this at a mirror. |
+| `release_base_url` | string | `https://github.com/plexsphere/plexd/releases/download` | Base URL of the release download channel. Assets are fetched from `{release_base_url}/{tag}/{asset}`. Air-gapped setups point this at a mirror. A version the state pull's `plexd_release` pins comes from the control plane's mirror instead, over the node's path to the control plane (see [From the control plane's mirror](../actions/remote-actions-hooks.md#upgrade-from-the-mirror)). |
 | `signing_identity_regexp` | string | `^https://github\.com/plexsphere/plexd/\.github/workflows/release\.yml@refs/tags/v.+$` | Regexp the signing certificate's SAN must match. Compiled at validation; a malformed pattern fails with `upgrade: config: compile signing_identity_regexp: ...`. |
 | `signing_issuer` | string | `https://token.actions.githubusercontent.com` | Exact OIDC issuer the signing certificate must carry. |
 | `trusted_root_path` | string | — (empty) | Path to a Sigstore trusted root JSON file. Empty uses the embedded Sigstore public-good trusted root. |
