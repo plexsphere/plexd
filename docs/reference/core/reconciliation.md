@@ -10,7 +10,7 @@ The `internal/reconcile` package implements the core convergence loop that keeps
 
 The pull is one-way: plexd does not report drift corrections back to the control plane, except for the policy block, whose outcome (the ruleset plexd applied, the one it rejected and why, and what its default deny dropped) it sends as its [policy status report](../networking/network-policy.md#policy-status-report). `POST /v1/nodes/{node_id}/drift` no longer exists. Applied-correction visibility for the other blocks will return as node-authored state reports (issue #23).
 
-The envelope carries the node's own mesh address as `mesh_ip`, and sixteen always-present blocks: `peers`, `reachability`, `policy`, `bridge`, `state`, `reports`, `executions`, `sessions`, `secrets`, `signing_key`, `hooks`, `dns`, `failure_detection`, `shared_subnets`, `area`, and `state_freshness`. A `null` block means "not populated" rather than "field absent", so the differ compares by presence: a `null` block and a populated block are distinct states, and switching between them drives convergence. `shared_subnets` is the exception: the control plane never sends it `null`, and the differ reads a `null`, an absent key and `[]` alike as no shared subnet.
+The envelope carries the node's own mesh address as `mesh_ip`, and eighteen always-present blocks: `peers`, `reachability`, `policy`, `bridge`, `state`, `reports`, `executions`, `sessions`, `secrets`, `signing_key`, `hooks`, `dns`, `failure_detection`, `shared_subnets`, `area`, `state_freshness`, `uplink`, and `agent_settings`. A `null` block means "not populated" rather than "field absent", so the differ compares by presence: a `null` block and a populated block are distinct states, and switching between them drives convergence. `shared_subnets` is the exception: the control plane never sends it `null`, and the differ reads a `null`, an absent key and `[]` alike as no shared subnet.
 
 `area` is diffed and stored like `peers`, and its `null` is a state: the Areas do not shape the node, so a pull with `"area": null`, or without the key, as a control plane that predates Areas sends it, makes the reconcile handlers release every Area route and stop the node's forwarding between peers. The WireGuard reconcile handler programs the routes, and `bridge.AreaForwardingReconcileHandler` makes a Linux border Node forward (see [Area routes](../networking/wireguard.md#area-routes)).
 
@@ -26,13 +26,15 @@ The envelope carries the node's own mesh address as `mesh_ip`, and sixteen alway
 
 `state_freshness` is read by the reconciler itself, not by a handler: right after every successful fetch, before the dispatch handlers run, it takes the maximum age the block sets for the desired state (see [State freshness](#state-freshness)). It is neither stored in the snapshot nor diffed. A `null` block, or a key a control plane that predates the member never sends, keeps the limit the reconciler holds.
 
+`agent_settings` is read by neither the differ nor a dispatch handler: the [agent settings manager](agent-settings.md) reads it in the cycle observer, after the state store, at the end of every cycle whose fetch succeeded (see [Withdraw Handler and Cycle Observer](#withdraw-handler-and-cycle-observer)). It is neither stored in the snapshot nor diffed; the manager keeps the delivered values in a file of its own, `agent-settings.json` (see [Stored settings](agent-settings.md#stored-settings)). A `null` block, or a key a control plane that predates the member never sends, keeps the settings the manager holds. A delivered `reconcile_interval_seconds` reaches the reconciler through `SetInterval`.
+
 ## Config
 
 `Config` holds reconciliation parameters passed to the `Reconciler` constructor. No file I/O occurs in this package.
 
 | Field      | Type            | Default | Description                        |
 |------------|-----------------|---------|------------------------------------|
-| `Interval` | `time.Duration` | `60s`   | Time between reconciliation cycles |
+| `Interval` | `time.Duration` | `60s`   | Time between reconciliation cycles, until `SetInterval` changes it |
 
 ```go
 cfg := reconcile.Config{
@@ -120,7 +122,8 @@ func NewReconciler(client StateFetcher, cfg Config, logger *slog.Logger) *Reconc
 | `SetCycleObserver` | `(fn DispatchHandler)`                                      | Sets the function invoked once at the end of every cycle whose fetch succeeded, with panic recovery (call before `Run`); see [Reconciliation Cycle](#reconciliation-cycle) |
 | `SetMaxAgeSeconds` | `(v int64)`                                                 | Sets the maximum age of the desired state in seconds, counted from the last successful pull; a value below 1 clears it. For the reconcile goroutine, or before `Run`; see [State freshness](#state-freshness) |
 | `MaxAgeSeconds`    | `() int64`                                                  | The maximum age as the control plane set it, before the floor and the cap; 0 for none. The state store records this value |
-| `MaxAge`           | `() time.Duration`                                          | The maximum age the reconciler applies: at most ten years, at least three `Interval`s; 0 for none |
+| `SetInterval`      | `(d time.Duration)`                                         | Sets the time between two cycles; a `d` of 0 or less is ignored. For the reconcile goroutine, a handler or the cycle observer, or before `Run`, like the reconciler's other state. `Run` resets its ticker after the cycle that called it, or after the next cycle when it is called between two, so the cycle after that comes `d` later. `MaxAge` reads the new interval from the call on |
+| `MaxAge`           | `() time.Duration`                                          | The maximum age the reconciler applies: at most ten years, at least three of the intervals in force; 0 for none |
 | `Restore`          | `(ctx context.Context, stored *api.NodeStateSnapshot, age time.Duration) bool` | Applies a stored desired state before the first pull and returns whether a reconcile handler failed (call once, before `Run`, from the goroutine that then calls `Run`); see [Stored state](#stored-state) |
 | `TriggerReconcile` | `()`                                                        | Requests immediate cycle; rapid calls are coalesced |
 | `Run`              | `(ctx context.Context, nodeID string) error`                | Blocking loop; returns `ctx.Err()` on cancellation |
@@ -134,7 +137,12 @@ client, _ := api.NewControlPlane(apiCfg, "1.0.0", logger)
 // Register arms the client with the NSK bearer envelope.
 identity, _ := registration.NewRegistrar(client, regCfg, logger).Register(ctx)
 
-r := reconcile.NewReconciler(client, reconcile.Config{}, logger)
+// The agent settings manager restores the delivered settings before the
+// reconciler exists, so the reconciler starts on the interval in force.
+settings := agentsettings.New(agentsettings.Options{ /* data dir, node id, NSK, applier, ... */ })
+settings.Restore()
+
+r := reconcile.NewReconciler(client, reconcile.Config{Interval: settings.ReconcileInterval()}, logger)
 
 // Register handlers before Run
 r.RegisterHandler(func(ctx context.Context, desired *api.NodeStateSnapshot, diff reconcile.StateDiff) error {
@@ -149,9 +157,14 @@ r.RegisterWithdrawHandler(func(ctx context.Context) error {
     return enforcer.Withdraw("plexd0")
 })
 
-// Store every successful pull at the end of its cycle
+// Store every successful pull at the end of its cycle, then hand it to the
+// agent settings manager
 store := statestore.New(dataDir, identity.NodeID, logger)
-r.SetCycleObserver(store.Observer(edgePSKs.Sealed, r.MaxAgeSeconds))
+storePull := store.Observer(edgePSKs.Sealed, uplinkRoutes.Stored, r.MaxAgeSeconds)
+r.SetCycleObserver(func(ctx context.Context, desired *api.NodeStateSnapshot) {
+    storePull(ctx, desired) // plexd up runs it under a recover of its own
+    settings.Observe(ctx, desired)
+})
 
 // Run blocks until context cancelled. A stored state is applied first, on
 // the goroutine that then runs Run (plexd up checks its node and its age
@@ -185,7 +198,7 @@ cancel()
 
 Each cycle follows this sequence:
 
-![One reconciliation cycle. A tick or a trigger starts FetchState. On an error the cycle logs at warn or debug level, skips the cycle, retries a pending withdrawal and waits for the next tick. On success it invokes the dispatch handlers and then ComputeDiff. If the diff is empty and no reapply is pending, it calls the cycle observer, through which the state store writes the pull, and waits for the next tick. Otherwise it invokes the handlers sequentially; a handler error is logged and the next handler runs. If any handler failed, the cycle calls the cycle observer; if none failed, it updates the snapshot and then calls the cycle observer. After the cycle observer it waits for the next tick.](../../diagrams/core-reconciliation-cycle.svg)
+![One reconciliation cycle. A tick or a trigger starts FetchState. On an error the cycle logs at warn or debug level, skips the cycle, retries a pending withdrawal and waits for the next tick. On success it invokes the dispatch handlers and then ComputeDiff. If the diff is empty and no reapply is pending, it calls the cycle observer, through which the state store writes the pull and the agent settings manager reads its block, and waits for the next tick. Otherwise it invokes the handlers sequentially; a handler error is logged and the next handler runs. If any handler failed, the cycle calls the cycle observer; if none failed, it updates the snapshot and then calls the cycle observer. After the cycle observer it waits for the next tick.](../../diagrams/core-reconciliation-cycle.svg)
 
 1. **FetchState** — `GET /v1/nodes/{node_id}/state` via `StateFetcher`, returning the `NodeStateSnapshot` envelope. On an error the cycle logs it, retries a pending [withdrawal](#withdrawal) and ends. A pull whose signature `api.ControlPlane.FetchState` refused is such an error, one that wraps `api.ErrPullRefused` (see [Signed Pull](control-plane-client.md#signed-pull)): no dispatch handler, no reconcile handler and no cycle observer sees it, so nothing of it is applied or stored, and it does not count as a successful pull for the [maximum age](#state-freshness)
 2. **Take the pull** — the time of the pull becomes the reconciler's last successful pull, which the [maximum age](#state-freshness) counts from. A pending withdrawal is dropped, and a reapply (step 4) takes its place. The pull's `state_freshness` block is taken
@@ -194,9 +207,11 @@ Each cycle follows this sequence:
 5. **Skip if empty** — with an empty diff and no reapply pending, no reconcile handlers are invoked
 6. **Invoke handlers** — each handler called with panic recovery, in registration order
 7. **Update snapshot** — only if every handler succeeded, which also ends a reapply; a single handler failure holds the snapshot back so the same diff re-fires next cycle until it converges
-8. **Call the cycle observer** — at the end of every cycle whose fetch succeeded: after an empty diff, after a snapshot update, and after a handler failed. A panic is recovered and logged as `cycle observer panicked` at error. `plexd up` sets the [state store](#stored-state)'s observer here, so a pulled state that kills the process while the handlers apply it is never stored
+8. **Call the cycle observer** — at the end of every cycle whose fetch succeeded: after an empty diff, after a snapshot update, and after a handler failed. A panic is recovered and logged as `cycle observer panicked` at error. `plexd up` sets the [state store](#stored-state)'s observer here, so a pulled state that kills the process while the handlers apply it is never stored, followed by the agent settings manager's `Observe`, which applies the pull's `agent_settings` block and confirms a path change on trial (see [Trial and rollback](agent-settings.md#trial-and-rollback))
 
 After every cycle `Run` arms a timer for the moment the last successful pull grows older than the maximum age, when a limit applies (see [Withdrawal](#withdrawal)).
+
+The ticker runs on the interval in force: `Config.Interval`, or the value `SetInterval` set last. After a cycle on the ticker, `Run` compares the interval in force with the ticker's and resets the ticker when they differ, so the next cycle comes one new interval after that cycle. A triggered cycle resets the ticker to the interval in force, as it always did. The first cycle runs before the ticker exists, so the ticker starts on the interval in force after it. `plexd up` builds the reconciler with the interval the [agent settings](agent-settings.md#wiring) put in force at start, and the manager calls `SetInterval` from the cycle observer when a pull changes the reconcile interval in force, by a new `reconcile_interval_seconds` or by one it no longer carries, so the cycle after that pull's cycle already runs on the new interval.
 
 ### Error Handling
 
@@ -218,7 +233,7 @@ All log entries use structured keys with `component=reconcile`:
 |------------------|--------------------------------------|
 | `component`      | Always `"reconcile"`                 |
 | `node_id`        | Node identifier                      |
-| `interval`       | Configured reconciliation interval   |
+| `interval`       | The reconciliation interval in force when `Run` starts, the one the agent settings restored included |
 | `drift`          | Compact `diff.Summary()`, e.g. `"peers+1-0~2 policy bridge state reports shared_subnets area"` (or `"none"`) |
 | `duration`       | Cycle execution time                 |
 | `handler_failed` | Whether any handler returned error   |
@@ -323,7 +338,7 @@ The file is one JSON document, `statestore.File`, written with [`fsutil.WriteFil
 
 Adding `area` kept `version` at `1`, and so did adding `uplinks` and `uplink_access_keys`. An earlier release that reads a file this release wrote ignores the two uplink members and drops them at its next write. A file an earlier release wrote has no `area` member and restores without Area routes; the node takes them from its first pull. An earlier release that reads a file this release wrote ignores the member, as it ignores any unknown member, and restores the smaller peer set of the node's Area. Its first heartbeat declares no Area feature, so the control plane serves it the whole Domain again with its next pull.
 
-Not stored: `mesh_ip` and `signing_key`, which the identity files hold; the uplink role, `uplink.serve`, so a restarted node serves no role until its first pull; `state` and `reports`, which the node API cache persists under `<data_dir>/state/`; `reachability`; `executions`, `sessions` and `hooks`, whose replay would run actions twice or reopen listeners nobody can report (rolled-out hooks keep their own record, `hook_rollouts.json`); every Secret value; and `dns`. A stored catch-all resolver would send the host's DNS through records the control plane could not correct, so after a restart without the control plane the tunnels are up and the mesh names do not resolve until the first pull. A bridge part that needs a Secret value, such as the certificate of a `terminate` ingress rule, the auth key of a vendor provider or the key of a site-to-site tunnel, fetches it from the control plane when the restore applies the bridge block: the stored inventory says which version to fetch. With the control plane reachable the part comes up at the restore, as it would on a pull; without it the part stays down with its reason until a pull brings it up.
+Not stored: `mesh_ip` and `signing_key`, which the identity files hold; the uplink role, `uplink.serve`, so a restarted node serves no role until its first pull; `state` and `reports`, which the node API cache persists under `<data_dir>/state/`; `agent_settings`, which the agent settings manager keeps in `agent-settings.json` of its own (see [Stored settings](agent-settings.md#stored-settings)); `reachability`; `executions`, `sessions` and `hooks`, whose replay would run actions twice or reopen listeners nobody can report (rolled-out hooks keep their own record, `hook_rollouts.json`); every Secret value; and `dns`. A stored catch-all resolver would send the host's DNS through records the control plane could not correct, so after a restart without the control plane the tunnels are up and the mesh names do not resolve until the first pull. A bridge part that needs a Secret value, such as the certificate of a `terminate` ingress rule, the auth key of a vendor provider or the key of a site-to-site tunnel, fetches it from the control plane when the restore applies the bridge block: the stored inventory says which version to fetch. With the control plane reachable the part comes up at the restore, as it would on a pull; without it the part stays down with its reason until a pull brings it up.
 
 The restore marker `<data_dir>/desired-state.restoring`, an empty file of mode `0600`, exists only while a restore runs.
 
@@ -333,7 +348,7 @@ The cost is one atomic write, with an fsync of the file and a sync of the direct
 
 ### Writing the file
 
-`Store.Observer(sealed, uplinks, maxAgeSeconds)` returns the reconciler's cycle observer, which `plexd up` sets with `SetCycleObserver`, passing `EdgePSKs.Sealed` as `sealed` (nil when edge PSKs are off, which stores no envelope), `uplink.Routes.Stored` as `uplinks` (nil stores no uplink member) and `Reconciler.MaxAgeSeconds`. It runs at the end of every cycle whose fetch succeeded, after the handlers, also when a handler failed (see [Reconciliation Cycle](#reconciliation-cycle)), so a pulled state that kills the process while the handlers apply it is never stored. It builds a `File` from the pull and writes it when its content, compared without `saved_at`, differs from what is on disk, and on every pull while a maximum age applies. A pull with no peers and `policy: null` is stored as it is. A failed write never fails the cycle, and the next pull tries again.
+`Store.Observer(sealed, uplinks, maxAgeSeconds)` returns the reconciler's cycle observer, which `plexd up` sets with `SetCycleObserver`, ahead of the agent settings manager's `Observe` (see [Withdraw Handler and Cycle Observer](#withdraw-handler-and-cycle-observer)), passing `EdgePSKs.Sealed` as `sealed` (nil when edge PSKs are off, which stores no envelope), `uplink.Routes.Stored` as `uplinks` (nil stores no uplink member) and `Reconciler.MaxAgeSeconds`. It runs at the end of every cycle whose fetch succeeded, after the handlers, also when a handler failed (see [Reconciliation Cycle](#reconciliation-cycle)), so a pulled state that kills the process while the handlers apply it is never stored. It builds a `File` from the pull and writes it when its content, compared without `saved_at`, differs from what is on disk, and on every pull while a maximum age applies. A pull with no peers and `policy: null` is stored as it is. A failed write never fails the cycle, and the next pull tries again.
 
 | Level | Message | Attributes | When |
 |---|---|---|---|
@@ -404,7 +419,7 @@ The control plane can bound how long a node acts on desired state it cannot corr
 - A block `json.Unmarshal` refuses, such as a string or a fraction, keeps the limit held and logs `state freshness block malformed`, once until a block decodes again.
 - A number below 1 keeps the limit held and logs `state freshness limit out of range`, once per run of the same value.
 
-The limit the reconciler applies, `MaxAge`, is `max(min(v, 315360000 s), 3 × reconcile.interval)`. A value above ten years reads as ten years, so no limit overflows a `time.Duration`. A value below three reconcile intervals (180 s at the default 60 s) is raised to three intervals, because under that floor a healthy node would withdraw its state between two pulls. `MaxAgeSeconds` keeps the value as the control plane set it, which the state store records.
+The limit the reconciler applies, `MaxAge`, is `max(min(v, 315360000 s), 3 × interval)`, with the reconcile interval in force: `reconcile.interval`, or a delivered `reconcile_interval_seconds` from the `SetInterval` call on. A value above ten years reads as ten years, so no limit overflows a `time.Duration`. A value below three reconcile intervals (180 s at the default 60 s) is raised to three intervals, because under that floor a healthy node would withdraw its state between two pulls. The floor follows a change of the interval without a line of its own, and the timer armed after the next cycle uses it. `MaxAgeSeconds` keeps the value as the control plane set it, which the state store records.
 
 | Level | Message | Attributes | When |
 |---|---|---|---|
@@ -498,4 +513,4 @@ See [Remote Actions and Hooks](/reference/actions/remote-actions-hooks) for the 
 
 ### Withdraw Handler and Cycle Observer
 
-`plexd up` registers one withdraw handler, right after `policy.DispatchHandler`: it calls `Enforcer.Withdraw` on the policy interface (see [Withdrawal](#withdrawal)). It then sets the state store's `Observer` as the cycle observer, with `EdgePSKs.Sealed` when edge PSKs are on and `Reconciler.MaxAgeSeconds` (see [Writing the file](#writing-the-file)). Step 18 calls `restoreStoredState` before `Run` (see [The restore at start](#the-restore-at-start)).
+`plexd up` registers one withdraw handler, right after `policy.DispatchHandler`: it calls `Enforcer.Withdraw` on the policy interface (see [Withdrawal](#withdrawal)). It then sets the cycle observer: the state store's `Observer`, with `EdgePSKs.Sealed` when edge PSKs are on, `uplink.Routes.Stored` and `Reconciler.MaxAgeSeconds` (see [Writing the file](#writing-the-file)), followed by the agent settings manager's `Observe` (see [Agent Settings](agent-settings.md#wiring)). The state store's call runs under a recover of its own, so a panic there is logged and the manager still sees the pull: a pull the manager does not see cannot confirm a path change on trial, which it would then roll back. The manager is built at step 4b, after the uplink restore, and the reconciler at step 7 with `Interval` from the manager's `ReconcileInterval()`, so a stored interval applies from the first cycle. Step 18 calls `restoreStoredState` before `Run` (see [The restore at start](#the-restore-at-start)).

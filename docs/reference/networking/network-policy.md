@@ -579,9 +579,10 @@ type StatusClient interface {
 
 func NewStatusReporter(interval time.Duration, nodeID string, client StatusClient, enforcer *Enforcer, logger *slog.Logger) *StatusReporter
 func (r *StatusReporter) Run(ctx context.Context) error
+func (r *StatusReporter) SetInterval(d time.Duration)
 ```
 
-`*api.ControlPlane` satisfies `StatusClient`. A non-positive interval becomes 30 s, the default heartbeat interval. `plexd up` starts the reporter on every node, after the relay status reporter, at `heartbeat.interval`. No configuration key turns it on or off: a node with `policy.enabled: false` reports `disabled`. Its log lines carry `component=policy`, and `Run` logs `policy status: reporter started` at Info with `interval` when it starts.
+`*api.ControlPlane` satisfies `StatusClient`. A non-positive interval becomes 30 s, the default heartbeat interval. `plexd up` starts the reporter on every node, after the relay status reporter, at `heartbeat.interval`. `SetInterval` changes the interval while `Run` runs and ignores a value of 0 or less: `Run` takes it at its next select and restarts the interval, and a value set before `Run` applies from the first tick. `plexd up` re-paces the reporter that way with a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](../core/heartbeat-service.md#loops-on-the-heartbeat-interval)). No configuration key turns it on or off: a node with `policy.enabled: false` reports `disabled`. Its log lines carry `component=policy`, and `Run` logs `policy status: reporter started` at Info with `interval` when it starts.
 
 ### What a report carries
 

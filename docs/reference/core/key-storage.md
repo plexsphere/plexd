@@ -129,6 +129,7 @@ All key files are written with mode `0600` (owner read/write only). The `data_di
 | `data_dir/signing_public_key` | `0600` | Raw Ed25519 public key string |
 | `data_dir/desired-state.json` | `0600` | The desired state of the last successful pull: the peers, the policy, the bridge block, the names and versions of the secret inventory, the shared subnets, the failure-detection time, the maximum age, and each edge PSK's envelope sealed under the NSK (JSON; see [Stored state](reconciliation.md#stored-state)) |
 | `data_dir/desired-state.restoring` | `0600` | Empty; exists only while plexd applies `desired-state.json` at start |
+| `data_dir/agent-settings.json` | `0600` | The settings the control plane delivered in the `agent_settings` block: the revision of the last block processed, the keys it delivered, the delivered log level and intervals in force, the confirmed proxy (URL, CA bundle and password id), uplink choice and discovery switch, a path change on trial and the last rolled-back one, the details of invalid, failed and rolled-back keys, and each proxy password only as the envelope the control plane served, sealed under the NSK. Written atomically on every change of its content (JSON; see [Stored settings](agent-settings.md#stored-settings)) |
 
 The plexd process should run as a dedicated `plexd` user. No other user or group needs read access to these files.
 
@@ -192,6 +193,7 @@ The event updates the verifier in memory only. A later pull that carries a diffe
 - **Bootstrap token**: deleted immediately after successful registration.
 - **Local identity**: `plexd deregister` is a local-only cleanup (no control-plane call) that removes just `identity.json` from `data_dir`. `plexd deregister --purge` additionally removes the rest of `data_dir` — the remaining identity and key files and cached state — and the registration token file.
 - **Stored state**: `plexd deregister --purge` removes `desired-state.json`, and with it the sealed edge PSK envelopes, along with the rest of `data_dir`. Without `--purge` the file stays, and a node that registers afresh refuses it, because its `node_id` names the old identity (`stored state belongs to another node, not restored`); the new node's first successful pull overwrites it.
+- **Delivered agent settings**: `plexd deregister --purge` removes `agent-settings.json`, and with it the sealed proxy password envelopes, along with the rest of `data_dir`; this needs no code of its own. Without `--purge` the file stays, and a node that registers afresh does not restore it under its new id, because its `node_id` names the old identity: plexd logs Warn `stored agent settings not restored` with an `error` that names the node the file belongs to, applies nothing of it, and replaces it at its next write. A start with `agent_settings.accept: false` removes the file.
 
 ## Security Considerations
 
@@ -201,6 +203,7 @@ The event updates the verifier in memory only. A later pull that carries a diffe
 - **Bootstrap token removed after registration**: plexd removes its own copy of the token after registration, limiting the window for stealing it from the disk; the token's BootstrapToken policy on the control plane decides how often and how long the token can be redeemed.
 - **Transition period for signing keys**: during a rotation announced by a `signing_key_rotated` event that names the previous key and a deadline, both old and new signing keys are accepted, preventing event verification failures during rollover. After the transition expires, only the new key is trusted. A key installed from the state pull has no transition period: it replaces the current key, because a node trusts exactly one Domain key.
 - **PSK as post-quantum layer**: even if the Curve25519 key exchange is compromised (e.g., by a future quantum computer), the per-peer PSK provides an additional symmetric encryption layer that protects captured traffic.
+- **Proxy passwords at rest only sealed**: the password of a delivered proxy reaches the disk only as the envelope the control plane served, sealed under the NSK, in `agent-settings.json`. The opened password lives in memory, and no log line, report or error carries it. The file holds the proxy's URL and CA bundle in clear; the URL never carries a password, because plexd refuses a delivered URL that does. Like `desired-state.json`, the file is neither signed nor encrypted further.
 - **PSKs at rest only sealed**: the edge PSKs reach the disk only as the envelopes the control plane served, sealed under the NSK, in `desired-state.json`. plexd neither signs nor encrypts the file further: it sits beside `private_key` and `node_secret_key` under the same `0700` directory, and whoever can write it holds the node's identity already.
 - **The NSK lives as long as the Node**: removing the Node on the control plane deletes its NSK, and every call authenticated with it answers `401 nsk_invalid`. plexd never rotates the NSK; a host gets another one only by enrolling again.
 - **TLS on all control plane communication**: key material is exchanged over TLS-protected channels, mitigating interception during registration and key rotation.
@@ -213,6 +216,7 @@ The event updates the verifier in memory only. A later pull that carries a diffe
 | Registration flow | `internal/registration/registrar.go` |
 | Atomic file writes | `internal/fsutil/atomic.go` |
 | Stored state and sealed edge PSK envelopes | `internal/statestore/store.go`, `internal/wireguard/psk.go` |
+| Delivered agent settings and sealed proxy passwords | `internal/agentsettings/store.go`, `internal/agentsettings/password.go` |
 | Signing key rotation and state pull handlers | `cmd/plexd/cmd/up.go` |
 | Signing key install and rotation | `internal/api/verifier.go` |
 | Signing key persistence | `internal/registration/signing_key.go` |

@@ -23,6 +23,7 @@ func New(cfg Config, logger *slog.Logger) *Guard
 func (g *Guard) Add(paths ...Path)
 func (g *Guard) Remove(paths ...Path)
 func (g *Guard) Blocked() []api.ForwardingBlocked
+func (g *Guard) SetInterval(d time.Duration)
 func (g *Guard) Run(ctx context.Context) error
 func (g *Guard) Close() error
 ```
@@ -31,10 +32,12 @@ func (g *Guard) Close() error
 |---|---|---|
 | `PolicyEnabled` | `policy.enabled` | With false the guard opens nothing and reports with reason `policy_disabled` |
 | `Open` | `policy.open_host_firewall` | With false the guard opens nothing and reports with reason `opening_disabled` |
-| `Interval` | `heartbeat.interval` | The time between two interval checks; 0 reads as `DefaultInterval`, 30 s |
+| `Interval` | `heartbeat.interval` | The time between two interval checks, until `SetInterval` changes it; 0 reads as `DefaultInterval`, 30 s |
 | `InNetns` | nil | Runs every netlink and legacy call; nil calls them directly. The real-kernel tests point it at a network namespace, as `nettest.Netns.Do` does |
 
-`New` returns a guard with an empty set. Its log lines carry `component=hostfw`. `Add`, `Remove` and `Blocked` are safe for concurrent use and never wait on the firewall: `Run` checks the firewall on its own goroutine.
+`New` returns a guard with an empty set. Its log lines carry `component=hostfw`. `Add`, `Remove`, `Blocked` and `SetInterval` are safe for concurrent use and never wait on the firewall: `Run` checks the firewall on its own goroutine.
+
+`SetInterval(d)` sets the time between two interval checks and ignores a `d` of 0 or less. `Run` takes the value at its next select and runs the next interval check `d` after it; a value set before `Run` replaces `Config.Interval` from the start. `Run` keeps the interval in force in a variable of its own, so the guard's `Config` is never written once it is built. `plexd up` re-paces the guard that way with a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](../core/heartbeat-service.md#loops-on-the-heartbeat-interval)).
 
 ## Paths
 
@@ -222,7 +225,7 @@ Input blocks never enter `Blocked()`, because the heartbeat's `forwarding_blocke
 | `start` | Once when `Run` starts. It sweeps the accepts of a killed run that no path wants |
 | `paths` | After every `Add` or `Remove` that changed the set |
 | `nftables_change` | 1 s after the first relevant nftables change event of a burst; later events within that second fold into the same check. Also at once when the event channel closes |
-| `interval` | Every `Config.Interval`, which `plexd up` sets to `heartbeat.interval`, 30 s by default. It also catches changes of the legacy table, which raise no nftables event |
+| `interval` | Every `Config.Interval`, which `plexd up` sets to `heartbeat.interval`, 30 s by default, or the interval `SetInterval` set last. It also catches changes of the legacy table, which raise no nftables event |
 
 While the set is empty and no input port is set, no check runs, except the start check and the one right after the set became empty, which deletes the accepts no path wants any more.
 
@@ -296,7 +299,7 @@ A control plane that predates [plexsphere/plexsphere#1228](https://github.com/pl
 
 ## Wiring in plexd up
 
-`newHostFirewallGuard` builds the guard on Linux (`up_linux.go`) with `PolicyEnabled` from `policy.enabled`, `Open` from `policy.open_host_firewall` and `Interval` from `heartbeat.interval`, and returns nil on macOS and Windows. `plexd up` holds it as an interface, `hostfw.Paths` and `hostfw.InputPorts` with `Run`, `Blocked` and `Close`, behind an indirection variable the tests replace, and hands it to the [uplink server](./uplink-node.md#host-firewall) as its `InputPorts`. It builds the guard right before the bridge block, in every mode, and hands it to the bridge manager with `SetForwardPaths` before `Setup`, and to the user access and site-to-site managers as `ForwardPaths`. Every check that declares `area_forwarding`, at start and with each heartbeat, adds `{area_transit, "", <mesh interface>, <mesh interface>}`, the interface `wireguard.interface_name` names; the set ignores a path it holds already, and a withdrawal removes nothing. `Run` starts as a goroutine of its own beside the heartbeat (see [Startup Sequence](../../concepts.md#startup-sequence-plexd-up)).
+`newHostFirewallGuard` builds the guard on Linux (`up_linux.go`) with `PolicyEnabled` from `policy.enabled`, `Open` from `policy.open_host_firewall` and `Interval` from `heartbeat.interval`, and returns nil on macOS and Windows. `plexd up` holds it as an interface, `hostfw.Paths` and `hostfw.InputPorts` with `Run`, `Blocked`, `SetInterval` and `Close`, behind an indirection variable the tests replace, and hands it to the [uplink server](./uplink-node.md#host-firewall) as its `InputPorts`. It builds the guard right before the bridge block, in every mode, and hands it to the bridge manager with `SetForwardPaths` before `Setup`, and to the user access and site-to-site managers as `ForwardPaths`. Every check that declares `area_forwarding`, at start and with each heartbeat, adds `{area_transit, "", <mesh interface>, <mesh interface>}`, the interface `wireguard.interface_name` names; the set ignores a path it holds already, and a withdrawal removes nothing. `Run` starts as a goroutine of its own beside the heartbeat (see [Startup Sequence](../../concepts.md#startup-sequence-plexd-up)).
 
 ## Shutdown
 

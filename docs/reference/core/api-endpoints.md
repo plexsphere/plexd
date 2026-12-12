@@ -36,6 +36,8 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 24 | `PUT` | `/v1/nodes/{node_id}/site-to-site-status` | Site-to-site status report, with the state of each site-to-site tunnel (bridges) |
 | 25 | `PUT` | `/v1/nodes/{node_id}/uplink-status` | Uplink status report (nodes the pull assigns the uplink role) |
 | 26 | `GET` | `/v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}` | Uplink access key (NSK-encrypted octet-stream) |
+| 27 | `PUT` | `/v1/nodes/{node_id}/agent-settings-status` | Agent settings report, with the state of each setting key |
+| 28 | `GET` | `/v1/nodes/{node_id}/proxy-passwords/{password_id}` | Password of a delivered proxy (NSK-encrypted octet-stream) |
 
 ## Registration & Identity
 
@@ -147,7 +149,7 @@ Long-lived SSE connection. Supports `Last-Event-ID` header for replay after reco
 
 ### POST /v1/nodes/{node_id}/heartbeat
 
-Sent at `heartbeat.interval` (default 30s).
+Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_seconds` the [agent settings](agent-settings.md#the-six-settings) deliver in its place.
 
 **Request body:**
 
@@ -195,7 +197,7 @@ Sent at `heartbeat.interval` (default 30s).
 
   The entries are sorted by `path`, `id`, `in` and `out`, at most 1,027 (`api.MaxForwardingBlocked`). No plexd release through v0.43.0 sends the member, and a control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 - `platform`: the platform the node runs on. `plexd up` reads it once per run and sends it on every heartbeat. `os` and `arch` are the `GOOS` and `GOARCH` of the running binary. `kernel` is the kernel release: what `uname -r` prints on Linux, Darwin's release on macOS (`25.1.0`), and `major.minor.build` from `RtlGetVersion` on Windows (`10.0.26100`). `distribution` is the operating system's name: the `PRETTY_NAME` of `/etc/os-release` on Linux, `macOS` and `kern.osproductversion` on macOS (`macOS 26.1`), and `ProductName` and `DisplayVersion` from the registry on Windows (`Windows Server 2025 Datacenter 24H2`). A containerized plexd reads its own image's `/etc/os-release`, so a Kubernetes or Docker node reports `Distroless` beside the host's kernel release. plexd holds both values to the control plane's rules before it sends them: it leaves off a kernel release that is not 1 to 64 bytes of UTF-8 without a rune below U+0020 or U+007F, and never cuts one; it leaves off a distribution that is not UTF-8 without such a rune, and cuts a longer one at the last whole UTF-8 character within 128 bytes. An empty, missing or refused value leaves its key off, and the heartbeat still goes out (see [Request Payload](heartbeat-service.md#request-payload)). No plexd release through v0.44.0 sends it, and a control plane that predates [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
-- `control_plane_path`: the path the node reaches the control plane on, which `plexd up` reads from the client for every heartbeat. It is the path of the route the client uses when the heartbeat is sent: `direct`, `proxy` when that route is the HTTP proxy (`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`), or `uplink` with the uplink Node's `uplink_node_id` when plexd reaches the control plane through an uplink Node (see [Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane)). The member never names the proxy or an address: no URL, host or credentials reach the heartbeat, and `uplink_node_id` is never the node's own id. No plexd release through v0.44.0 sends it, and a control plane that predates [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `control_plane_path`: the path the node reaches the control plane on, which `plexd up` reads from the client for every heartbeat. It is the path of the route the client uses when the heartbeat is sent: `direct`, `proxy` when that route is the HTTP proxy (`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`, or the `proxy` the [agent settings](agent-settings.md#applying) deliver in their place), or `uplink` with the uplink Node's `uplink_node_id` when plexd reaches the control plane through an uplink Node (see [Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane)). The member never names the proxy or an address: no URL, host or credentials reach the heartbeat, and `uplink_node_id` is never the node's own id. No plexd release through v0.44.0 sends it, and a control plane that predates [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 
 **Response** (`200 OK`):
 
@@ -1608,11 +1610,75 @@ The three ids are lowercase. A plaintext that is not 32 to 256 bytes of 0x21 to 
 
 `IsUplinkAccessKeyNotServed` is true for a `404` whose code is not `uplink_access_key_not_found`, and for `501 uplink_access_key_not_provisioned`. See [Access Keys](../networking/uplink-node.md#access-keys).
 
+## Agent Settings Status
+
+### PUT /v1/nodes/{node_id}/agent-settings-status {#put-agent-settings-status}
+
+Reports what the node did with the `agent_settings` block of its pull, key by key, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/c38275f0bfa8f204f98acc7d1c4a009224d127ba/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. See [The report](agent-settings.md#the-report) for when plexd sends it.
+
+**Request body** (`AgentSettingsStatusRequest`, at most 16 KiB):
+
+```json
+{
+  "revision": "3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c",
+  "accepts": true,
+  "settings": [
+    {"key": "log_level", "source": "control_plane", "state": "applied", "value": "debug"},
+    {"key": "heartbeat_interval", "source": "default", "state": "not_delivered", "value": "30s"},
+    {"key": "reconcile_interval", "source": "local", "state": "pinned", "value": "1m0s"},
+    {"key": "proxy", "source": "local", "state": "rolled_back", "detail": "no state pull succeeded within 2m0s"},
+    {"key": "uplink_choice", "source": "default", "state": "not_delivered"},
+    {"key": "discovery_enabled", "source": "default", "state": "invalid", "value": "true", "detail": "not a boolean"}
+  ]
+}
+```
+
+- `revision`: the `revision` of the last block plexd processed, 64 lowercase hex characters. Absent while plexd processed no block.
+- `accepts`: `false` when the host refuses every delivered setting with `agent_settings.accept: false`.
+- `settings`: 0 to 6 entries, each key at most once. plexd always sends six, one per key in the order `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`. Each entry names its `key`, the `source` of the value in force (`default`, `local` or `control_plane`), its `state` and, except for `proxy`, the `value` in force, at most 1024 bytes: a log level by name, an interval as a Go duration of whole seconds such as `30s`, `true` or `false`, or node ids joined by commas. An entry in state `invalid`, `failed` or `rolled_back` carries a `detail`, at most 256 bytes without a control character.
+
+The states are `not_delivered`, `applied`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. The contract also defines `pending_restart`, and plexd never reports it: every key applies while plexd runs. The control plane holds a report to these rules: `applied` needs the source `control_plane` and `accepts: true`, `pinned` needs the source `local`, `refused` needs `accepts: false`, a `detail` belongs only to the three states above, `proxy` carries no value, and every other value parses for its key.
+
+The control plane refuses a request without an NSK-authenticated node with `401`, a path id other than the caller with `403 node_id_mismatch`, a body over 16 KiB with `413 agent_settings_status_body_too_large`, a body that does not decode into the report, an empty body, an unknown member, a key, source or state outside its values, more than 6 entries or data after the report with `400 malformed_agent_settings_status`, and a report that breaks a rule above with `400 invalid_agent_settings_status`, whose `detail` names the member, such as `settings[0].source`, and never the value. A node removed while the report ran answers `404 agent_settings_status_node_gone`. `ReportAgentSettingsStatus` validates nothing, because the agent settings manager builds only reports within these rules.
+
+**Response** (`200 OK`, `AgentSettingsStatusResponse`):
+
+```json
+{ "accepted_at": "2026-12-12T10:15:30.123Z" }
+```
+
+`IsAgentSettingsStatusNotServed` is true for a `404` whose code is not `agent_settings_status_node_gone`, and for `501 agent_settings_status_not_provisioned`: a control plane that does not serve the operation.
+
+## Proxy Passwords
+
+### GET /v1/nodes/{node_id}/proxy-passwords/{password_id} {#get-proxy-password}
+
+Returns the password `{password_id}` of the proxy the node's `agent_settings` block delivers, sealed under the calling node's NSK. plexd fetches it when a delivered `proxy` names a `password_id` it does not hold, once per pull under a budget of 20 s. The request has no body.
+
+**Response** (`200 OK`) is `Content-Type: application/octet-stream`: the AES-256-GCM envelope `<12-byte nonce> || <password ciphertext> || <16-byte GCM tag>`, 29 to 284 bytes (`MinProxyPasswordEnvelopeSize` and `MaxProxyPasswordEnvelopeSize`), for a password of 1 to 256 bytes. `Cache-Control` is `no-store`. `FetchProxyPassword` returns an error wrapping `ErrProxyPasswordEnvelope` for a body outside those bounds, and no error quotes the body.
+
+plexd opens the envelope under its NSK with this additional authenticated data:
+
+```text
+plexsphere/tenancy/agent-proxy-password/v1|<node_id>|<password_id>
+```
+
+Both ids are lowercase. The additional data keeps the envelope apart from an uplink access key, a Secret and an edge PSK sealed under the same NSK, so none of them opens in the place of another. A plaintext that is not 1 to 256 bytes is refused as an envelope that does not open. plexd presents the password with the user name of the proxy's `url` as `Proxy-Authorization: Basic`, and keeps the envelope, still sealed under its NSK, in `agent-settings.json` while the confirmed proxy, the proxy on trial or the last rolled-back proxy names its id (see [Stored settings](agent-settings.md#stored-settings)).
+
+| Status | Code | Meaning |
+|---|---|---|
+| `403` | `node_id_mismatch` | The path id is not the caller |
+| `404` | `proxy_password_not_found` | The id is not the password of the proxy now effective for the caller: another node's password, a password since replaced or removed, or any id while no proxy with a password applies. plexd reports `proxy` as `failed` with `proxy password not found` |
+| `503` | `proxy_password_unavailable` | The control plane cannot seal the password now. plexd reports `proxy` as `failed` with `proxy password fetch failed` and fetches again at the next pull |
+
+The control plane leaves an `agent_settings.proxy_password.fetch` audit row for every fetch. `IsProxyPasswordNotServed` is true for a `404` whose code is not `proxy_password_not_found`, and for `501 proxy_password_not_provisioned`; plexd then reports `proxy` as `failed` with `control plane does not serve proxy passwords`. See [Applying a delivered setting](agent-settings.md#applying).
+
 ## Reconciliation & State
 
 ### GET /v1/nodes/{node_id}/state
 
-Called at `reconcile.interval` (default 60s) and on SSE reconnection. Returns the
+Called at `reconcile.interval` (default 60s), or at the `reconcile_interval_seconds` the
+[agent settings](agent-settings.md#the-six-settings) deliver in its place, and on SSE reconnection. Returns the
 `NodeStateSnapshot` envelope. Every block key is always present; a `null` value
 means "block not populated" — the differ compares by presence, not by field
 absence. plexd sends a nonce with every pull and checks the signature header of
@@ -1788,6 +1854,15 @@ the answer before it applies anything (see [Signed pull](#signed-pull)).
       "destinations": [{"host": "releases.example.com", "port": 443}]
     },
     "uplinks": []
+  },
+  "agent_settings": {
+    "revision": "3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c",
+    "log_level": "warn",
+    "reconcile_interval_seconds": 30,
+    "proxy": {
+      "url": "https://ops@proxy.example.com:3128",
+      "password_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b7"
+    }
   }
 }
 ```
@@ -2465,7 +2540,8 @@ that carries the peers and the policy:
   `state freshness limit out of range` with `max_age_seconds`, once per run of
   the same value.
 
-plexd applies `max(limit, 3 × reconcile.interval)` and reads a value above
+plexd applies `max(limit, 3 × reconcile interval)`, the reconcile interval in
+force, `reconcile.interval` or a delivered `reconcile_interval_seconds`, and reads a value above
 315,360,000 (ten years) as ten years. Under the floor, 180 s at the default
 interval, a healthy node would withdraw its state between two pulls. A value
 the floor raises is logged at Warn as
@@ -2475,6 +2551,10 @@ and `applied`, and a limit that changes what plexd applies at Info as
 [State freshness](reconciliation.md#state-freshness).
 
 `uplink` carries the node's uplink role and its Area's serving uplink Nodes, as the "Uplink Nodes" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. `serve` is the role the node is assigned, `null` for none: the TCP `listen_port` of its listener, the `allowed_sources` that may connect (1 to 32 prefixes), the `access_keys` a client presents (at most 8, by `id` and `name`; the secret is fetched with [`GET .../access-keys/{key_id}`](#get-uplink-access-key)), and the `destinations` the listener connects to beside the control plane's own address. `uplinks` lists the Area's serving uplink Nodes, each with its `node_id`, `addresses`, `port`, `priority`, `fingerprint` and `access_key`. plexd ranks them after its direct connection or proxy and reaches the control plane through them when that fails, fetches each access key with [`GET .../access-keys/{key_id}`](#get-uplink-access-key) under the uplink Node's id, and stores the list with the keys' sealed envelopes in the [stored state](reconciliation.md#stored-state), so a restart without a direct route still finds a way out. A list it refuses, such as one with more than 16 entries, changes nothing and logs Warn `uplink: uplink Nodes not applied`. A control plane that predates the role never sends the key, and an absent key or `null` changes nothing: the node keeps the role it holds. A value of another JSON type fails the pull's decode. plexd serves the role only with `uplink.enabled: true`, applies the block on every successful pull with a dispatch handler, compares no drift, and does not store `serve` with the stored state. See [Uplink Node](../networking/uplink-node.md).
+
+`agent_settings` carries the values of the six agent settings the control plane delivers to the node, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/c38275f0bfa8f204f98acc7d1c4a009224d127ba/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. `revision` is required, 64 lowercase hex characters, and a member stands beside it for each key some level of the Domain sets: `log_level` (`debug`, `info`, `warn` or `error`), `heartbeat_interval_seconds` (10 to 3600), `reconcile_interval_seconds` (10 to 1200), `proxy` (`url`, `ca_bundle` and `password_id`; the password is fetched with [`GET .../proxy-passwords/{password_id}`](#get-proxy-password)), `uplink_choice` (1 to 16 node ids, which narrow and order the entries of `uplink.uplinks`) and `discovery_enabled`. A block of `revision` alone drops every value delivered before, and `null` keeps what the node holds. plexd applies each member over its local configuration unless the host pins the key or refuses every delivered setting, and reports what it did with [`PUT .../agent-settings-status`](#put-agent-settings-status).
+
+plexd carries the block raw in `NodeStateSnapshot.AgentSettings`, as it carries `state_freshness`, and the agent settings manager decodes it at the end of every cycle whose fetch succeeded, in the cycle observer after the state store. A member plexd cannot use makes that one key `invalid` and never fails the pull that carries the peers and the policy. A block that is not a JSON object, or whose `revision` is not 64 lowercase hex characters, is ignored whole: plexd keeps what it holds and logs Warn `agent settings block ignored` once until a block decodes. A member outside the six keys is ignored, and a `null` member counts as absent. plexd decodes every block it receives, also one under the revision it processed last. A change of `proxy`, `uplink_choice` or `discovery_enabled` is applied on trial and rolled back when no state pull succeeds within `agent_settings.trial_timeout`. A control plane that predates the block never sends the key, which plexd reads as `null`. See [Agent Settings](agent-settings.md).
 
 #### Signed pull
 

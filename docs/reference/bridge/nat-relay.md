@@ -464,9 +464,10 @@ type RelayStatusClient interface {
 
 func NewRelayStatusReporter(interval time.Duration, nodeID string, client RelayStatusClient, status *RelayStatusTracker, logger *slog.Logger) *RelayStatusReporter
 func (r *RelayStatusReporter) Run(ctx context.Context) error // always returns nil
+func (r *RelayStatusReporter) SetInterval(d time.Duration)
 ```
 
-`*api.ControlPlane` satisfies `RelayStatusClient`. A non-positive `interval` becomes 30 s, the default `heartbeat.interval`. `Run` logs `relay status: reporter started` and then sends one report:
+`*api.ControlPlane` satisfies `RelayStatusClient`. A non-positive `interval` becomes 30 s, the default `heartbeat.interval`. `SetInterval` changes the interval while `Run` runs and ignores a value of 0 or less: `Run` takes it at its next select and restarts the interval, and a value set before `Run` applies from the first tick. `plexd up` re-paces the reporter that way with a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](../core/heartbeat-service.md#loops-on-the-heartbeat-interval)). `Run` logs `relay status: reporter started` and then sends one report:
 
 1. when the tracker signals a change, after which the interval restarts, so an unchanged state goes out once per interval and never twice in quick succession after a change;
 2. on every tick of the interval, an unchanged state included;

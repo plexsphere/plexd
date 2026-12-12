@@ -214,7 +214,7 @@ control plane on. It never carries an address. `ControlPlane.Path()` returns it
 
 The desired-state envelope. Every block key is **always present on the wire**: a
 `null` value means "block not populated", never "field absent", so the differ
-distinguishes a nil pointer from a populated block. None of the eighteen fields
+distinguishes a nil pointer from a populated block. None of the nineteen fields
 carry `omitempty`.
 
 | Field          | Type                   | JSON Tag         | Description                                              |
@@ -237,6 +237,7 @@ carry `omitempty`.
 | `Area` | `*NodeStateArea` | `"area"` | The node's Area and its routes to the other Areas, sent only to a node whose latest heartbeat declared `area_routes`. A `nil` value (the wire's `null`, or a pull from a control plane that predates Areas and omits it) means the Areas do not shape the node: it holds no Area route and forwards nothing between peers. Unlike `Hooks` and `SigningKey`, `null` is a state here, not "keep what you hold". Typed, as `Peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds (see `NodeStateArea` below) |
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
 | `Uplink` | `*NodeStateUplink` | `"uplink"` | The node's uplink role and its Area's serving uplink Nodes. A `nil` value (the wire's `null`, or a pull from a control plane that predates the role and omits it) keeps the role the node holds. Typed, as `Area` is, so a value of another JSON type fails the pull's decode (see `NodeStateUplink` below) |
+| `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the six agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
 
 Ten members are consumed on the dispatch seam rather than by the differ.
 `mesh_ip` is not desired state the differ converges on: the mesh address
@@ -271,6 +272,10 @@ every successful pull (see
 `state_freshness` goes to neither: the reconciler takes it itself right after
 every successful pull, before the dispatch handlers run (see
 `NodeStateFreshness` below).
+`agent_settings` goes to neither as well: the cycle observer hands it to the
+agent settings manager at the end of every cycle whose fetch succeeded, after
+the state store wrote the pull (see `NodeStateAgentSettings` below and
+[Wiring in plexd up](agent-settings.md#wiring)).
 `shared_subnets` goes to the differ alone: it reports a changed list as
 `shared_subnets` drift, and the WireGuard reconcile handler takes the block
 from the desired snapshot (see `NodeStateSharedSubnet` below).
@@ -875,6 +880,29 @@ at least three `reconcile.interval`s. See
 | Field           | Type     | JSON Tag            | Description                                         |
 |-----------------|----------|---------------------|-----------------------------------------------------|
 | `MaxAgeSeconds` | `*int64` | `"max_age_seconds"` | The maximum age in whole seconds, 1 or more. A pointer, so that a block without the member or with `null`, which removes the limit, stays distinguishable from 0, which is out of range. `int64` rather than `int`, so a value out of range decodes on a 32-bit build too |
+
+**NodeStateAgentSettings**
+
+The interior of the `agent_settings` block, by its name in the agent
+contract. plexd has no Go type for it: `AgentSettings` carries it raw, and the
+agent settings manager (`internal/agentsettings`) decodes each member on its
+own at the end of every cycle whose fetch succeeded. A block that is not a JSON
+object, or whose `revision` does not match `^[0-9a-f]{64}$`, is ignored whole
+and logs `agent settings block ignored` at Warn, once until a block decodes. A
+member outside the six keys is ignored, and a member that is `null` counts as
+absent. A member that breaks its rule makes its key `invalid` with the detail
+below and changes nothing; a value of another JSON type gives the same detail.
+See [Agent Settings](agent-settings.md#applying).
+
+| Member | Key | Value plexd uses | Detail of an `invalid` value |
+|---|---|---|---|
+| `revision` | none | 64 lowercase hex characters; required | The block is ignored whole |
+| `log_level` | `log_level` | `debug`, `info`, `warn` or `error` | `not a log level` |
+| `heartbeat_interval_seconds` | `heartbeat_interval` | A JSON integer from 10 to 3600; a fraction or an exponent is refused | `not 10 to 3600 whole seconds` |
+| `reconcile_interval_seconds` | `reconcile_interval` | A JSON integer from 10 to 1200 | `not 10 to 1200 whole seconds` |
+| `proxy` | `proxy` | An object with the string `url` and the optional strings `ca_bundle` and `password_id`, a `null` one counting as absent; other members are ignored. The URL and the bundle then pass `CheckProxy` | `not a proxy object`; `password_id is not a lowercase UUID`; or the message of `CheckProxy` (see [A proxy set while the client runs](control-plane-client.md#setproxy)) |
+| `uplink_choice` | `uplink_choice` | 1 to 16 distinct lowercase UUIDs | `not 1 to 16 distinct node ids` |
+| `discovery_enabled` | `discovery_enabled` | `true` or `false`; `true` only on a client whose `DiscoveryPossible()` holds | `not a boolean`; `discovery needs an https base_url and certificate verification` |
 
 **NodeStateSharedSubnet**
 
@@ -1779,11 +1807,92 @@ additional authenticated data.
 | `MinUplinkAccessKeyEnvelopeSize` | `60`  | 12-byte nonce, 32-byte secret, 16-byte GCM tag  |
 | `MaxUplinkAccessKeyEnvelopeSize` | `284` | 12-byte nonce, 256-byte secret, 16-byte GCM tag |
 
+## Agent Settings Status
+
+### `PUT /v1/nodes/{node_id}/agent-settings-status`
+
+What the node did with the `agent_settings` block of its pull, key by key. See
+[Control Plane API Endpoints](api-endpoints.md#put-agent-settings-status) for
+the wire example and the error taxonomy, and
+[The report](agent-settings.md#the-report) for when plexd sends it.
+
+**AgentSettingsStatusRequest**
+
+The control plane decodes the body with unknown members refused, so the struct
+carries the contract's members and nothing else.
+
+| Field      | Type                        | JSON Tag                 | Description                                    |
+|------------|-----------------------------|--------------------------|------------------------------------------------|
+| `Revision` | `*string`                   | `"revision,omitempty"`   | The revision of the block the report answers, 64 lowercase hex characters; `nil` while the node processed no block |
+| `Accepts`  | `bool`                      | `"accepts"`              | `false` when the host refuses every delivered setting (`agent_settings.accept: false`) |
+| `Settings` | `[]AgentSettingReportEntry` | `"settings"`             | 0 to 6 entries, each key at most once. `ReportAgentSettingsStatus` sends a `nil` `Settings` as `[]`, on a copy |
+
+**AgentSettingReportEntry**
+
+| Field    | Type      | JSON Tag              | Description                                    |
+|----------|-----------|-----------------------|------------------------------------------------|
+| `Key`    | `string`  | `"key"`               | The setting key: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` or `discovery_enabled` |
+| `Source` | `string`  | `"source"`            | Where the value in force comes from: `default`, `local` or `control_plane` |
+| `State`  | `string`  | `"state"`             | What the node did with the key's delivered value: `not_delivered`, `applied`, `pinned`, `refused`, `invalid`, `failed` or `rolled_back`. The contract's `pending_restart` is never sent, because every key applies while plexd runs |
+| `Value`  | `*string` | `"value,omitempty"`   | The value in force, at most 1024 bytes: a level's name, an interval as a Go duration of whole seconds, `true` or `false`, or node ids joined by commas. `nil` leaves it out; `proxy` never carries one |
+| `Detail` | `string`  | `"detail,omitempty"`  | Why, for `invalid`, `failed` and `rolled_back` only: at most 256 bytes without a control character |
+
+The api types carry the source and the state as plain strings.
+`internal/agentsettings` names them: `Source` with `SourceDefault`,
+`SourceLocal` and `SourceControlPlane`, and `State` with `StateNotDelivered`,
+`StateApplied`, `StatePinned`, `StateRefused`, `StateInvalid`, `StateFailed`
+and `StateRolledBack`. `ReportAgentSettingsStatus` checks none of the
+contract's rules and sends the request as passed; the manager builds only
+reports within them.
+
+**AgentSettingsStatusResponse** (`200 OK`)
+
+| Field        | Type        | JSON Tag        | Description                                    |
+|--------------|-------------|-----------------|------------------------------------------------|
+| `AcceptedAt` | `time.Time` | `"accepted_at"` | The time the control plane accepted the report |
+
+## Proxy Password
+
+### `GET /v1/nodes/{node_id}/proxy-passwords/{password_id}`
+
+`FetchProxyPassword` returns the body as a `[]byte`, without a type of its own:
+the password of a delivered proxy, sealed under the calling node's NSK with
+AES-256-GCM, `<12-byte nonce> || <password + 16-byte GCM tag>`. It is key
+material and is never logged. See
+[Control Plane API Endpoints](api-endpoints.md#get-proxy-password) for the
+additional authenticated data. A `200` whose body is outside the bounds below
+returns an error that wraps `ErrProxyPasswordEnvelope`
+(`api: fetch proxy password: malformed envelope`), and no error quotes the
+body.
+
+**Constants**
+
+| Constant                       | Value | Description                                      |
+|--------------------------------|-------|--------------------------------------------------|
+| `MinProxyPasswordEnvelopeSize` | `29`  | 12-byte nonce, 1-byte password, 16-byte GCM tag   |
+| `MaxProxyPasswordEnvelopeSize` | `284` | 12-byte nonce, 256-byte password, 16-byte GCM tag |
+
 ## Uplink Paths
 
-These types carry the uplink Nodes a node reaches the control plane through.
-They are not on the wire; see
+These types carry the routes a node reaches the control plane on: a proxy that
+replaces the configured one on route 0, and the uplink Nodes. They are not on
+the wire; see
 [Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane).
+
+**ProxyOverride**
+
+An HTTP proxy for route 0 that takes the place of the local configuration's,
+as the `proxy` member of the `agent_settings` block delivers one. The agent
+settings manager builds it from the member and the opened password, checks it
+with `(*ControlPlane).CheckProxy` and applies it with
+`(*ControlPlane).SetProxy`. See
+[A proxy set while the client runs](control-plane-client.md#setproxy).
+
+| Field      | Type     | Description                                         |
+|------------|----------|-----------------------------------------------------|
+| `URL`      | `string` | An `http` or `https` URL of at most 512 bytes with a host and without a path, a query or a fragment. It may name a user and never a password |
+| `CABundle` | `[]byte` | At most 6144 bytes of PEM certificates the client trusts for an `https` proxy beside the system roots, never for the control plane; `nil` trusts the system roots alone |
+| `Password` | `string` | Presented with the URL's user as `Proxy-Authorization: Basic`; empty presents none. A secret, never logged |
 
 **UplinkConfig**
 
@@ -1835,9 +1944,10 @@ Finds uplink Nodes on the site's network for the control plane at
 `controlPlane`, the `host:port` the client dials, in the order they are to be
 tried. The client calls it when a discovery is due, with a context that ends
 after `discoveryTimeout` (5 s), and ignores a returned route without
-`Discovered`. `(*ControlPlane).SetDiscoverer(d Discoverer)` sets it, `nil`
-removes it. `*dnssd.Discoverer` implements it with DNS-SD and mDNS. See
-[Discovery](control-plane-client.md#discovery).
+`Discovered`. `(*ControlPlane).SetDiscoverer(d Discoverer)` sets it. `nil`
+removes it and drops the routes its runs found, and the client ranks its
+routes again without them. `*dnssd.Discoverer` implements it with DNS-SD and
+mDNS. See [Discovery](control-plane-client.md#discovery).
 
 **DiscoveryConfig**
 
@@ -1849,8 +1959,15 @@ The `api.discovery` block (`Config.Discovery`), with YAML tags. See
 | `Enabled` | `*bool` | `enabled` | `false` turns the discovery of uplink Nodes off; `nil` means on. An explicit `true` is refused beside `TLSInsecureSkipVerify` and with a `BaseURL` that is not `https` |
 
 `(DiscoveryConfig).IsEnabled() bool` reports whether `Enabled` is `nil` or
-`true`. `(*Config).DiscoveryActive() bool` reports whether the client
-discovers: `IsEnabled()`, an `https` `BaseURL` and no `TLSInsecureSkipVerify`.
+`true`. `(*Config).DiscoveryPossible() bool` reports whether the client can
+discover at all, whether or not discovery is enabled: an `https` `BaseURL` and
+no `TLSInsecureSkipVerify`. `(*Config).DiscoveryActive() bool` reports whether
+the client discovers: `IsEnabled()` and `DiscoveryPossible()`. `plexd up`
+hands `DiscoveryPossible()` to the agent settings manager as
+`Local.DiscoveryPossible`, which refuses a delivered `discovery_enabled: true`
+on a client that cannot discover, and
+`buildUplinkDiscoverer` builds a discoverer only when its `enabled` argument is
+set and `DiscoveryPossible()` holds.
 
 **UplinkError**
 

@@ -21,7 +21,7 @@
 <text x="525" y="842" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Update snapshot</text>
 <rect x="340" y="923" width="810" height="80" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
 <text x="745" y="959.8" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Call the cycle observer</text>
-<text x="745" y="980.95" font-size="17" fill="#55606E" text-anchor="middle">the state store writes the pull</text>
+<text x="745" y="980.95" font-size="17" fill="#55606E" text-anchor="middle">the state store writes the pull, the agent settings manager reads its block</text>
 <rect x="40" y="1063" width="1110" height="56" rx="6" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
 <text x="595" y="1098" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Wait for next tick</text>
 <polyline points="525,167 525,218" fill="none" stroke="#3A4452" stroke-width="2.5"/>
