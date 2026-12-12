@@ -37,6 +37,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/actions"
 	"github.com/plexsphere/plexd/internal/agent"
+	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/auditfwd"
 	"github.com/plexsphere/plexd/internal/bridge"
@@ -124,6 +125,52 @@ func TestDumpConfig_RedactsProxyPassword(t *testing.T) {
 	dump = (&agentConfigProvider{cfg: &agent.AgentConfig{}}).DumpConfig()
 	if want := "proxy_url: \"\"\n"; !strings.Contains(dump, want) {
 		t.Errorf("dump without a proxy lacks %q:\n%s", want, dump)
+	}
+}
+
+// TestDumpConfig_AgentSettings pins that config.dump prints the local
+// configuration while a delivered setting applies: the agent_settings
+// section, and the local log_level while the level variable of the process
+// logger holds a delivered debug. The record of which keys the local
+// configuration set is not part of the dump.
+func TestDumpConfig_AgentSettings(t *testing.T) {
+	accept := false
+	cfg := &agent.AgentConfig{
+		LogLevel: "warn",
+		AgentSettings: agentsettings.Config{
+			Accept:       &accept,
+			Pinned:       []string{agentsettings.KeyProxy, agentsettings.KeyLogLevel},
+			TrialTimeout: 90 * time.Second,
+		},
+		Explicit: agent.ExplicitKeys{LogLevel: true},
+	}
+	// runAgent builds the applier over the configuration config.dump
+	// prints, so a SetLogLevel that wrote it would show in the dump.
+	applier := newTestApplier(t)
+	applier.cfg = cfg
+	applier.levelVar.Set(parseLogLevel(cfg.LogLevel))
+	applier.SetLogLevel("debug")
+	if got := applier.levelVar.Level(); got != slog.LevelDebug {
+		t.Fatalf("level after the delivered debug = %v, want %v", got, slog.LevelDebug)
+	}
+
+	dump := (&agentConfigProvider{cfg: cfg}).DumpConfig()
+	for _, want := range []string{
+		"log_level: warn\n",
+		"agent_settings:\n",
+		"    accept: false\n",
+		"    pinned:\n        - proxy\n        - log_level\n",
+		"    trial_timeout: 1m30s\n",
+	} {
+		if !strings.Contains(dump, want) {
+			t.Errorf("dump lacks %q:\n%s", want, dump)
+		}
+	}
+	if strings.Contains(dump, "log_level: debug") {
+		t.Errorf("dump holds the delivered log level, want the local one:\n%s", dump)
+	}
+	if strings.Contains(strings.ToLower(dump), "explicit") {
+		t.Errorf("dump holds the record of explicit keys:\n%s", dump)
 	}
 }
 
@@ -2503,6 +2550,13 @@ func (g *recordingHostFirewallGuard) SetInterval(d time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.intervals = append(g.intervals, d)
+}
+
+// recordedIntervals returns the intervals SetInterval was handed, in order.
+func (g *recordingHostFirewallGuard) recordedIntervals() []time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.intervals)
 }
 
 func (g *recordingHostFirewallGuard) Blocked() []api.ForwardingBlocked {
@@ -5471,6 +5525,65 @@ func TestRunUp_StartupRecordCarriesRolloutsEnabled(t *testing.T) {
 			}
 			if got := rec.attrsOf(slog.LevelInfo, startingMsg)["rollouts_enabled"]; got != tc.want {
 				t.Errorf("rollouts_enabled = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The startup record is where an operator confirms whether this node takes
+// the settings the control plane delivers, and which keys it keeps its own
+// value for, whichever layer set them.
+func TestRunUp_StartupRecordCarriesAgentSettings(t *testing.T) {
+	const startingMsg = "starting plexd"
+	for _, tc := range []struct {
+		name         string
+		yaml         string
+		accept       string
+		pinned       string
+		wantAccepted string
+		wantPinned   string
+	}{
+		{name: "unset", wantAccepted: "true", wantPinned: "[]"},
+		{
+			name:         "file refuses and pins",
+			yaml:         "agent_settings:\n  accept: false\n  pinned: [proxy, log_level]\n",
+			wantAccepted: "false",
+			wantPinned:   "[proxy log_level]",
+		},
+		{
+			name:         "environment refuses and pins over the file",
+			yaml:         "agent_settings:\n  accept: true\n  pinned: [proxy]\n",
+			accept:       "false",
+			pinned:       " uplink_choice , discovery_enabled ",
+			wantAccepted: "false",
+			wantPinned:   "[uplink_choice discovery_enabled]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KUBERNETES_SERVICE_HOST", "")
+			t.Setenv("PLEXD_HOOKS_DIR", t.TempDir())
+
+			cp, apiBase := newCapabilityCapture(t)
+			writeUpConfig(t, apiBase, upDaemonYAML(t)+tc.yaml)
+			// writeUpConfig clears both variables; a later Setenv wins.
+			t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", tc.accept)
+			t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", tc.pinned)
+			rec := useRecordingDaemonLog(t)
+			shutdown := startRunUp(t)
+			defer shutdown()
+
+			// The record goes out before registration, so the boot manifest
+			// shows it written.
+			cp.firstBody(t)
+			if n := rec.count(slog.LevelInfo, startingMsg); n != 1 {
+				t.Fatalf("records %q = %d, want 1", startingMsg, n)
+			}
+			attrs := rec.attrsOf(slog.LevelInfo, startingMsg)
+			if got := attrs["agent_settings_accepted"]; got != tc.wantAccepted {
+				t.Errorf("agent_settings_accepted = %q, want %q", got, tc.wantAccepted)
+			}
+			if got := attrs["agent_settings_pinned"]; got != tc.wantPinned {
+				t.Errorf("agent_settings_pinned = %q, want %q", got, tc.wantPinned)
 			}
 		})
 	}
