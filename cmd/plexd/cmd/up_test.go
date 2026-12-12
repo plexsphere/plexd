@@ -1221,6 +1221,119 @@ func TestApplyEnvOverrides_RolloutsEnabled(t *testing.T) {
 	})
 }
 
+// TestApplyEnvOverrides_AgentSettings covers the host owner's say over
+// delivered settings from the environment. PLEXD_AGENT_SETTINGS_ACCEPT is
+// parsed like PLEXD_ACTIONS_ENABLED: a spelling ParseBool reads as false
+// refuses, and a value it does not read leaves the file's setting alone with
+// a warning. PLEXD_AGENT_SETTINGS_PINNED replaces the file's pin list as
+// PLEXD_API_PINNED_KEYS replaces pinned_keys, and keeps an empty entry for
+// Validate to refuse by its index.
+//
+// The unparseable case swaps the process-global default logger, which
+// applyEnvOverrides logs through; t.Setenv already forbids t.Parallel.
+func TestApplyEnvOverrides_AgentSettings(t *testing.T) {
+	no := false
+	accept := []struct {
+		name  string
+		value string
+		file  *bool
+		want  bool
+	}{
+		{name: "False refuses", value: "False", want: false},
+		{name: "0 refuses", value: "0", want: false},
+		{name: "true over a refusing file", value: "true", file: &no, want: true},
+		{name: "empty value is inert", value: "", file: &no, want: false},
+		{name: "unset file and no value accepts", value: "", want: true},
+	}
+	for _, tt := range accept {
+		t.Run("accept "+tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", tt.value)
+			t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", "")
+
+			cfg := agent.AgentConfig{}
+			cfg.AgentSettings.Accept = tt.file
+			applyEnvOverrides(&cfg)
+
+			if got := cfg.AgentSettings.Accepts(); got != tt.want {
+				t.Errorf("AgentSettings.Accepts() with PLEXD_AGENT_SETTINGS_ACCEPT=%q = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+
+	t.Run("accept unparseable leaves the file's value and warns", func(t *testing.T) {
+		t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", "maybe")
+		t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", "")
+
+		logs := newRecordingHandler()
+		prev := slog.Default()
+		slog.SetDefault(slog.New(logs))
+		defer slog.SetDefault(prev)
+
+		cfg := agent.AgentConfig{}
+		cfg.AgentSettings.Accept = &no
+		applyEnvOverrides(&cfg)
+
+		if cfg.AgentSettings.Accept != &no {
+			t.Error("AgentSettings.Accept was replaced, want the file's value: an unparseable value must not change it")
+		}
+		if cfg.AgentSettings.Accepts() {
+			t.Error("AgentSettings.Accepts() = true, want the file's false")
+		}
+		const msg = "invalid PLEXD_AGENT_SETTINGS_ACCEPT, leaving agent_settings.accept unchanged"
+		if n := logs.count(slog.LevelWarn, msg); n != 1 {
+			t.Fatalf("warnings %q = %d, want 1", msg, n)
+		}
+		if got := logs.attrsOf(slog.LevelWarn, msg)["value"]; got != "maybe" {
+			t.Errorf("warning value = %q, want %q", got, "maybe")
+		}
+	})
+
+	file := []string{"uplink_choice"}
+	pinned := []struct {
+		name  string
+		unset bool
+		value string
+		want  []string
+	}{
+		{name: "two entries replace the file's list", value: " proxy , log_level ", want: []string{"proxy", "log_level"}},
+		{name: "unset", unset: true, want: file},
+		{name: "empty", value: "", want: file},
+		{name: "blank", value: "  ", want: file},
+		{name: "a trailing comma", value: "proxy,", want: []string{"proxy", ""}},
+	}
+	for _, tt := range pinned {
+		t.Run("pinned "+tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", "")
+			t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", tt.value)
+			if tt.unset {
+				os.Unsetenv("PLEXD_AGENT_SETTINGS_PINNED")
+			}
+
+			cfg := agent.AgentConfig{}
+			cfg.AgentSettings.Pinned = slices.Clone(file)
+			applyEnvOverrides(&cfg)
+
+			if !slices.Equal(cfg.AgentSettings.Pinned, tt.want) {
+				t.Errorf("AgentSettings.Pinned = %q, want %q", cfg.AgentSettings.Pinned, tt.want)
+			}
+		})
+	}
+
+	t.Run("pinned validation names the empty entry", func(t *testing.T) {
+		t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", "")
+		t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", "proxy,")
+
+		cfg := agent.AgentConfig{}
+		applyEnvOverrides(&cfg)
+		cfg.AgentSettings.ApplyDefaults()
+
+		const want = `agentsettings: config: pinned[1]: "" is not a setting key`
+		if err := cfg.AgentSettings.Validate(); err == nil || err.Error() != want {
+			t.Errorf("Validate() = %v, want %q", err, want)
+		}
+	})
+}
+
 // TestApplyEnvOverrides_IntegrityWatchEnabled covers PLEXD_HOOKS_ENABLED, the
 // switch for the integrity verifier's hooks-directory watcher. It keeps its
 // comparison: "true" and "1" enable, any other non-empty value disables, and
@@ -1693,10 +1806,10 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 
 	// The blocks this helper pins in the file are also reachable from the
 	// environment, so an ambient PLEXD_POLICY_ENABLED, PLEXD_HEALTH_*,
-	// PLEXD_API_TLS_CA_FILE or PLEXD_API_PROXY* would override what the config
-	// says and quietly change what the test exercises; the API ones would stop
-	// every runUp test at validation or client creation, before the step it is
-	// about. A caller that wants one of
+	// PLEXD_API_TLS_CA_FILE, PLEXD_API_PROXY* or PLEXD_AGENT_SETTINGS_*
+	// would override what the config says and quietly change what the test
+	// exercises; the API ones would stop every runUp test at validation or
+	// client creation, before the step it is about. A caller that wants one of
 	// them sets it after this call: t.Setenv cleanup is LIFO, so the later
 	// value wins and both are still restored.
 	t.Setenv("PLEXD_POLICY_ENABLED", "")
@@ -1706,6 +1819,8 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 	t.Setenv("PLEXD_API_PROXY", "")
 	t.Setenv("PLEXD_API_PROXY_CA_FILE", "")
 	t.Setenv("PLEXD_API_PROXY_PASSWORD_FILE", "")
+	t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", "")
+	t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", "")
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
