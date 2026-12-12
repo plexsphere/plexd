@@ -37,7 +37,7 @@ import (
 func TestMain(m *testing.M) {
 	meshDNSRegistrar = func(*slog.Logger) meshdns.Registrar { return nil }
 	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return nil }
-	newUplinkDiscoverer = func(*agent.AgentConfig, *slog.Logger) api.Discoverer { return nil }
+	newUplinkDiscoverer = func(*agent.AgentConfig, bool, *slog.Logger) api.Discoverer { return nil }
 	newUplinkAnnouncer = func(*agent.AgentConfig, string, *slog.Logger) uplink.Announcer { return nil }
 	os.Exit(m.Run())
 }
@@ -69,7 +69,7 @@ func TestMain_KeepsTestsOffTheLocalLink(t *testing.T) {
 	cfg := &agent.AgentConfig{}
 	cfg.API.BaseURL = "https://cp.example"
 	cfg.Uplink.Enabled = true
-	if d := newUplinkDiscoverer(cfg, slog.Default()); d != nil {
+	if d := newUplinkDiscoverer(cfg, true, slog.Default()); d != nil {
 		t.Errorf("newUplinkDiscoverer() = %T, want nil: a test without a fake discoverer must not query the host's resolvers or its links", d)
 	}
 	if a := newUplinkAnnouncer(cfg, "plexd0", slog.Default()); a != nil {

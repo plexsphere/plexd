@@ -248,7 +248,7 @@ func useUplinkDiscoverer(t *testing.T, d api.Discoverer) {
 	t.Helper()
 	old := newUplinkDiscoverer
 	t.Cleanup(func() { newUplinkDiscoverer = old })
-	newUplinkDiscoverer = func(*agent.AgentConfig, *slog.Logger) api.Discoverer { return d }
+	newUplinkDiscoverer = func(*agent.AgentConfig, bool, *slog.Logger) api.Discoverer { return d }
 }
 
 // closedLoopbackAddr returns a loopback host:port that refuses every dial

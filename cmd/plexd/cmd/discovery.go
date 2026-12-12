@@ -24,14 +24,15 @@ var newUplinkAnnouncer = buildUplinkAnnouncer
 
 // buildUplinkDiscoverer returns the discoverer that looks for uplink Nodes
 // in the site's DNS and over mDNS when every ranked route to the control
-// plane has failed, or an untyped nil when cfg.API.DiscoveryActive()
-// reports false: discovery is disabled, the base URL is not https, or the
-// certificate verification is off. The discoverer never asks on
-// wireguard.interface_name. On macOS the mesh utun has another name, but
-// it is point-to-point and so left out anyway. Building the discoverer
-// opens nothing.
-func buildUplinkDiscoverer(cfg *agent.AgentConfig, logger *slog.Logger) api.Discoverer {
-	if !cfg.API.DiscoveryActive() {
+// plane has failed, or an untyped nil unless enabled is set and
+// cfg.API.DiscoveryPossible() holds: the base URL is https and the
+// certificate verification is on. enabled is api.discovery.enabled, or
+// the discovery_enabled value the control plane delivered in its place.
+// The discoverer never asks on wireguard.interface_name. On macOS the
+// mesh utun has another name, but it is point-to-point and so left out
+// anyway. Building the discoverer opens nothing.
+func buildUplinkDiscoverer(cfg *agent.AgentConfig, enabled bool, logger *slog.Logger) api.Discoverer {
+	if !enabled || !cfg.API.DiscoveryPossible() {
 		return nil
 	}
 	return dnssd.NewDiscoverer(dnssd.DiscovererConfig{

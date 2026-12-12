@@ -254,7 +254,7 @@ func runAgent(ctx context.Context) error {
 	// The discoverer is set before registration, so a first registration
 	// whose every route fails looks for uplink Nodes on the site's network
 	// too.
-	client.SetDiscoverer(newUplinkDiscoverer(cfg, logger))
+	client.SetDiscoverer(newUplinkDiscoverer(cfg, cfg.API.Discovery.IsEnabled(), logger))
 
 	// 4. Register (or load existing identity).
 	registrar := newRegistrar(client, cfg.Registration, logger)
