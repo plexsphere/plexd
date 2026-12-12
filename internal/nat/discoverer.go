@@ -51,6 +51,9 @@ type Discoverer struct {
 	// endpoint. It is not used as a STUN source port.
 	advertisePort int
 	logger        *slog.Logger
+	// servers is the list Discover takes the STUN servers from, nil for
+	// cfg.STUNServers. UseServerList sets it before Run.
+	servers *ServerList
 
 	mu         sync.RWMutex
 	lastResult *DiscoveryResult
@@ -69,6 +72,22 @@ func NewDiscoverer(client STUNClient, cfg Config, advertisePort int, logger *slo
 		advertisePort: advertisePort,
 		logger:        logger,
 	}
+}
+
+// UseServerList makes Discover take its STUN servers from l, which another
+// goroutine may change while discovery runs. Each Discover reads l once, at
+// its start. It must be called before Run; without it Discover uses
+// cfg.STUNServers.
+func (d *Discoverer) UseServerList(l *ServerList) {
+	d.servers = l
+}
+
+// stunServers returns the STUN servers of one Discover.
+func (d *Discoverer) stunServers() []string {
+	if d.servers != nil {
+		return d.servers.Load()
+	}
+	return d.cfg.STUNServers
 }
 
 // bind performs a STUN binding against server from localPort and rejects a
@@ -94,7 +113,10 @@ func (d *Discoverer) advertisedEndpoint(addr MappedAddress) string {
 }
 
 // Discover performs STUN binding requests to discover the public endpoint and classify NAT type.
+// It reads the STUN servers once, so a list that changes while it runs
+// takes effect at the next Discover.
 func (d *Discoverer) Discover(ctx context.Context) (*DiscoveryResult, error) {
+	servers := d.stunServers()
 	var firstAddr MappedAddress
 	var firstServer string
 	firstFound := false
@@ -107,7 +129,7 @@ func (d *Discoverer) Discover(ctx context.Context) (*DiscoveryResult, error) {
 
 	// Try each STUN server in order to get a first successful binding.
 	remainingStart := 0
-	for i, server := range d.cfg.STUNServers {
+	for i, server := range servers {
 		addr, usedPort, err := d.bind(ctx, server, stunPort)
 		if err != nil {
 			d.logger.Warn("STUN binding failed", "component", "nat", "server", server, "error", err)
@@ -137,7 +159,7 @@ func (d *Discoverer) Discover(ctx context.Context) (*DiscoveryResult, error) {
 
 	// Try remaining servers to get a second binding for NAT classification.
 	natType := NATUnknown
-	for _, server := range d.cfg.STUNServers[remainingStart:] {
+	for _, server := range servers[remainingStart:] {
 		secondAddr, _, err := d.bind(ctx, server, stunPort)
 		if err != nil {
 			d.logger.Warn("STUN binding failed", "component", "nat", "server", server, "error", err)

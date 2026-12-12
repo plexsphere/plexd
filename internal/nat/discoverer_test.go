@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -355,6 +356,79 @@ func TestDiscover_WarnsOnTransitionIntoTranslated(t *testing.T) {
 				t.Errorf("Warn line %q, want it to contain %q", line, want)
 			}
 		}
+	}
+}
+
+// boundServers returns the servers of the Bind calls client recorded, in
+// order.
+func boundServers(client *mockSTUNClient) []string {
+	var out []string
+	for _, c := range client.allCalls() {
+		out = append(out, c.ServerAddr)
+	}
+	return out
+}
+
+// TestDiscover_UsesServerList covers a discoverer given a ServerList: it
+// binds the list's servers in order, not the configured ones, and a Store
+// between two calls makes the second bind only the new servers.
+func TestDiscover_UsesServerList(t *testing.T) {
+	client := &mockSTUNClient{defaultErr: errors.New("unreachable")}
+	d := newTestDiscoverer(client, []string{"configured:3478"}, 51820)
+	l := NewServerList([]string{"stun1:3478", "stun2:3478"})
+	d.UseServerList(l)
+
+	if _, err := d.Discover(context.Background()); err == nil {
+		t.Fatal("Discover() = nil error, want every server failed")
+	}
+	if got := boundServers(client); !slices.Equal(got, []string{"stun1:3478", "stun2:3478"}) {
+		t.Errorf("first Discover bound %q, want the list's servers in order", got)
+	}
+
+	l.Store([]string{"stun3:3478"})
+	if _, err := d.Discover(context.Background()); err == nil {
+		t.Fatal("Discover() = nil error, want every server failed")
+	}
+	if got := boundServers(client)[2:]; !slices.Equal(got, []string{"stun3:3478"}) {
+		t.Errorf("second Discover bound %q, want only the stored server", got)
+	}
+}
+
+// storingSTUNClient is a mockSTUNClient that stores next into list on the
+// first Bind, as a delivered list would while a Discover runs.
+type storingSTUNClient struct {
+	*mockSTUNClient
+	list *ServerList
+	next []string
+	once sync.Once
+}
+
+func (c *storingSTUNClient) Bind(ctx context.Context, serverAddr string, localPort int) (MappedAddress, int, error) {
+	c.once.Do(func() { c.list.Store(c.next) })
+	return c.mockSTUNClient.Bind(ctx, serverAddr, localPort)
+}
+
+// TestDiscover_StoreDuringDiscoverKeepsItsServers covers a Store while a
+// Discover runs: that call binds the servers it read at its start, and the
+// next call the stored ones.
+func TestDiscover_StoreDuringDiscoverKeepsItsServers(t *testing.T) {
+	mock := &mockSTUNClient{defaultErr: errors.New("unreachable")}
+	l := NewServerList([]string{"stun1:3478", "stun2:3478"})
+	client := &storingSTUNClient{mockSTUNClient: mock, list: l, next: []string{"stun3:3478"}}
+	d := NewDiscoverer(client, Config{Enabled: true, STUNServers: []string{"configured:3478"}, RefreshInterval: time.Minute, Timeout: time.Second}, 51820, discardLogger())
+	d.UseServerList(l)
+
+	if _, err := d.Discover(context.Background()); err == nil {
+		t.Fatal("Discover() = nil error, want every server failed")
+	}
+	if got := boundServers(mock); !slices.Equal(got, []string{"stun1:3478", "stun2:3478"}) {
+		t.Errorf("the Discover during which the list changed bound %q, want the servers it started with", got)
+	}
+	if _, err := d.Discover(context.Background()); err == nil {
+		t.Fatal("Discover() = nil error, want every server failed")
+	}
+	if got := boundServers(mock)[2:]; !slices.Equal(got, []string{"stun3:3478"}) {
+		t.Errorf("the next Discover bound %q, want the stored server", got)
 	}
 }
 
