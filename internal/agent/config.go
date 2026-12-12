@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/plexsphere/plexd/internal/actions"
+	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/auditfwd"
 	"github.com/plexsphere/plexd/internal/bridge"
@@ -79,6 +80,30 @@ type AgentConfig struct {
 	Bridge       bridge.Config       `yaml:"bridge"`
 	Uplink       uplink.Config       `yaml:"uplink"`
 	Heartbeat    HeartbeatConfig     `yaml:"heartbeat"`
+
+	// AgentSettings is the host's say over the settings the control plane
+	// delivers: consent, the keys it keeps its own value for, and the trial
+	// window of a path change.
+	AgentSettings agentsettings.Config `yaml:"agent_settings"`
+
+	// Explicit records which keys the local configuration set, as opposed to
+	// a default filling them in. ParseConfig fills it from the file, and the
+	// flag and environment merge adds log_level. It is not part of the YAML
+	// surface, so DumpConfig does not print it.
+	Explicit ExplicitKeys `yaml:"-"`
+}
+
+// ExplicitKeys records which of the keys a delivered setting overrides the
+// local configuration set. A delivered setting reports the source local for
+// such a key and default for the others.
+type ExplicitKeys struct {
+	// LogLevel is set when the file, --log-level or PLEXD_LOG_LEVEL names a
+	// level.
+	LogLevel bool
+	// HeartbeatInterval is set when the file sets heartbeat.interval.
+	HeartbeatInterval bool
+	// ReconcileInterval is set when the file sets reconcile.interval.
+	ReconcileInterval bool
 }
 
 // ApplyDefaults sets default values for zero-valued fields.
@@ -111,6 +136,7 @@ func (c *AgentConfig) ApplyDefaults() {
 	c.PeerExchange.ApplyDefaults()
 	c.Bridge.ApplyDefaults()
 	c.Heartbeat.ApplyDefaults()
+	c.AgentSettings.ApplyDefaults()
 	// Propagate the top-level data dir into the subsystem configs. All four
 	// fields are excluded from the YAML surface (yaml:"-"), so this is their
 	// only source. The integrity verifier watches the same host key file the
@@ -185,6 +211,9 @@ func (c *AgentConfig) Validate() error {
 	if err := c.Uplink.Validate(); err != nil {
 		return err
 	}
+	if err := c.AgentSettings.Validate(); err != nil {
+		return err
+	}
 	// Heartbeat is deliberately not validated here: its NodeID only exists
 	// after registration, so plexd up validates the constructed config instead.
 	return nil
@@ -227,6 +256,13 @@ func ParseConfig(path string) (*AgentConfig, bool, error) {
 	var cfg AgentConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, false, fmt.Errorf("agent: config: parse %s: %w", path, err)
+	}
+	// Defaulting fills these keys in, so whether the file set them is read
+	// before it.
+	cfg.Explicit = ExplicitKeys{
+		LogLevel:          cfg.LogLevel != "",
+		HeartbeatInterval: cfg.Heartbeat.Interval != 0,
+		ReconcileInterval: cfg.Reconcile.Interval != 0,
 	}
 	cfg.ApplyDefaults()
 	return &cfg, true, nil

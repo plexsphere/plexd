@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plexsphere/plexd/internal/health"
 	"github.com/plexsphere/plexd/internal/meshdns"
@@ -682,6 +684,163 @@ uplink:
 	}
 	if err := cfg.Validate(); err == nil || err.Error() != `uplink: config: access_keys[0]: name "a:b" holds a ':'` {
 		t.Errorf("Validate() = %v, want the uplink section's error", err)
+	}
+}
+
+// TestParseConfig_AgentSettings covers the agent_settings section through the
+// whole load: a file without it accepts delivered settings, pins nothing and
+// trials a path change for 2m, the section parses as written, and Explicit
+// records which of log_level, heartbeat.interval and reconcile.interval the
+// file set before defaulting fills them in. A missing file sets none of them.
+func TestParseConfig_AgentSettings(t *testing.T) {
+	const base = "api:\n  base_url: https://example.com\n"
+
+	t.Run("without the section", func(t *testing.T) {
+		cfg, _, err := ParseConfig(writeTemp(t, base))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if !cfg.AgentSettings.Accepts() {
+			t.Error("AgentSettings.Accepts() = false, want true without the section")
+		}
+		if len(cfg.AgentSettings.Pinned) != 0 {
+			t.Errorf("AgentSettings.Pinned = %q, want none", cfg.AgentSettings.Pinned)
+		}
+		if cfg.AgentSettings.TrialTimeout != 2*time.Minute {
+			t.Errorf("AgentSettings.TrialTimeout = %s, want 2m", cfg.AgentSettings.TrialTimeout)
+		}
+		if cfg.Explicit != (ExplicitKeys{}) {
+			t.Errorf("Explicit = %+v, want no key set by a file that sets none", cfg.Explicit)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() = %v, want nil", err)
+		}
+	})
+
+	t.Run("the section as written", func(t *testing.T) {
+		cfg, _, err := ParseConfig(writeTemp(t, base+`
+agent_settings:
+  accept: false
+  pinned: [log_level, proxy]
+  trial_timeout: 45s
+`))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if cfg.AgentSettings.Accepts() {
+			t.Error("AgentSettings.Accepts() = true, want false as written")
+		}
+		if want := []string{"log_level", "proxy"}; !slices.Equal(cfg.AgentSettings.Pinned, want) {
+			t.Errorf("AgentSettings.Pinned = %q, want %q", cfg.AgentSettings.Pinned, want)
+		}
+		if cfg.AgentSettings.TrialTimeout != 45*time.Second {
+			t.Errorf("AgentSettings.TrialTimeout = %s, want 45s", cfg.AgentSettings.TrialTimeout)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() = %v, want nil", err)
+		}
+	})
+
+	t.Run("a trial_timeout in minutes", func(t *testing.T) {
+		cfg, _, err := ParseConfig(writeTemp(t, base+"agent_settings:\n  trial_timeout: 2m\n"))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if cfg.AgentSettings.TrialTimeout != 2*time.Minute {
+			t.Errorf("AgentSettings.TrialTimeout = %s, want 2m", cfg.AgentSettings.TrialTimeout)
+		}
+	})
+
+	t.Run("Explicit from the file", func(t *testing.T) {
+		tests := []struct {
+			name string
+			yaml string
+			want ExplicitKeys
+		}{
+			{name: "log_level", yaml: "log_level: debug\n", want: ExplicitKeys{LogLevel: true}},
+			{name: "heartbeat.interval", yaml: "heartbeat:\n  interval: 1500ms\n", want: ExplicitKeys{HeartbeatInterval: true}},
+			{name: "reconcile.interval", yaml: "reconcile:\n  interval: 30s\n", want: ExplicitKeys{ReconcileInterval: true}},
+			{
+				name: "all three",
+				yaml: "log_level: info\nheartbeat:\n  interval: 30s\nreconcile:\n  interval: 60s\n",
+				want: ExplicitKeys{LogLevel: true, HeartbeatInterval: true, ReconcileInterval: true},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg, _, err := ParseConfig(writeTemp(t, base+tt.yaml))
+				if err != nil {
+					t.Fatalf("ParseConfig: %v", err)
+				}
+				if cfg.Explicit != tt.want {
+					t.Errorf("Explicit = %+v, want %+v", cfg.Explicit, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("an absent file", func(t *testing.T) {
+		cfg, found, err := ParseConfig(filepath.Join(t.TempDir(), "config.yaml"))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if found {
+			t.Fatal("found = true, want false for an absent file")
+		}
+		if cfg.Explicit != (ExplicitKeys{}) {
+			t.Errorf("Explicit = %+v, want no key set without a file", cfg.Explicit)
+		}
+		if !cfg.AgentSettings.Accepts() {
+			t.Error("AgentSettings.Accepts() = false, want true without a file")
+		}
+		if cfg.AgentSettings.TrialTimeout != 2*time.Minute {
+			t.Errorf("AgentSettings.TrialTimeout = %s, want 2m", cfg.AgentSettings.TrialTimeout)
+		}
+	})
+}
+
+// TestAgentConfig_Validate_AgentSettings pins that the agent validates its
+// agent_settings section, so a pin the host cannot mean and a trial window
+// outside its bounds fail the load with an error that names the key.
+func TestAgentConfig_Validate_AgentSettings(t *testing.T) {
+	const base = "api:\n  base_url: https://example.com\n"
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "a pin outside the six keys",
+			yaml:    "agent_settings:\n  pinned: [api_base_url]\n",
+			wantErr: `agentsettings: config: pinned[0]: "api_base_url" is not a setting key`,
+		},
+		{
+			name:    "a pin listed twice",
+			yaml:    "agent_settings:\n  pinned: [proxy, proxy]\n",
+			wantErr: `agentsettings: config: pinned[1]: "proxy" is listed twice`,
+		},
+		{
+			name:    "trial_timeout 29s",
+			yaml:    "agent_settings:\n  trial_timeout: 29s\n",
+			wantErr: "agentsettings: config: trial_timeout: 29s is outside 30s to 1h",
+		},
+		{
+			name:    "trial_timeout 61m",
+			yaml:    "agent_settings:\n  trial_timeout: 61m\n",
+			wantErr: "agentsettings: config: trial_timeout: 1h1m0s is outside 30s to 1h",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _, err := ParseConfig(writeTemp(t, base+tt.yaml))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			err = cfg.Validate()
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("Validate() = %v, want %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 
