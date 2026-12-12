@@ -19,11 +19,14 @@ Because validation runs on the merged result, a required value may come from any
 
 **Precedence order** (highest to lowest):
 
-1. CLI flags (`--api`, `--api-proxy`, `--mode`, `--log-level`)
-2. `applyEnvOverrides()` — `PLEXD_*` environment variables (see [Environment Variables](environment-variables.md))
-3. Global env vars via `envOrDefault()` (`PLEXD_CONFIG`, `PLEXD_LOG_LEVEL`, `PLEXD_API`, `PLEXD_MODE`)
-4. Values in the YAML config file
-5. `ApplyDefaults()` for zero-valued fields
+1. Agent settings the control plane delivers in the state pull's `agent_settings` block, for the six keys `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` and `discovery_enabled`, unless [`agent_settings.pinned`](#agent-settings) names the key or `agent_settings.accept` is `false` (see [Agent Settings](agent-settings.md#precedence))
+2. CLI flags (`--api`, `--api-proxy`, `--mode`, `--log-level`)
+3. `applyEnvOverrides()` — `PLEXD_*` environment variables (see [Environment Variables](environment-variables.md))
+4. Global env vars via `envOrDefault()` (`PLEXD_CONFIG`, `PLEXD_API`, `PLEXD_MODE`), and `PLEXD_LOG_LEVEL`, which `loadMergedConfig()` reads for `plexd up` after `--log-level` and before the file's `log_level`
+5. Values in the YAML config file
+6. `ApplyDefaults()` for zero-valued fields
+
+The delivered layer applies while `plexd up` runs, from the first state pull on, or from the start when [stored agent settings](agent-settings.md#stored-settings) are restored. It changes none of the local layers 2 to 6, and none of the four steps that assemble the configuration, so the merged configuration, and what `config.dump` prints, stay the local ones.
 
 ## Running without a config file
 
@@ -32,6 +35,8 @@ plexd can run entirely from flags and environment variables. For a fresh registr
 Fields that have no flag or environment override remain reachable only through the file, which stays the primary configuration surface for host installs.
 
 One default is inverted on this path: `actions.enabled` comes up `false` without a config file, where a file that omits the `actions` block leaves it `true`. `actions.enabled` is the only switch that stops the control plane from executing actions and hooks on the node, so a file that has gone missing — a deleted ConfigMap, a mistyped `--config`, a broken mount — must not silently enable it. A deliberately file-less deployment that wants action execution sets `PLEXD_ACTIONS_ENABLED=true`. The `false` default also refuses local runs through `plexd actions run`, so a file-less node that should run built-ins locally sets `PLEXD_ACTIONS_ENABLED=true` too.
+
+`agent_settings.accept` is not inverted: it is `true` with and without a file, because a delivered setting carries no code and no trust anchor. A file-less host that refuses delivered settings sets `PLEXD_AGENT_SETTINGS_ACCEPT=false` (see [agent_settings](#agent-settings)).
 
 > For the full list of overrides, see [Environment Variables](environment-variables.md).
 
@@ -66,7 +71,7 @@ The sections below show the Linux value in their Default column.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `mode` | string | `node` | Operating mode: `node` or `bridge`. Bridge mode enables bridge-specific subsystems when `bridge.enabled: true`. |
-| `log_level` | string | `info` | Log level: `debug`, `info`, `warn`, `error` |
+| `log_level` | string | `info` | Log level: `debug`, `info`, `warn`, `error`. `PLEXD_LOG_LEVEL` overrides it, and `--log-level` overrides both; the file's key applies when neither is set. Earlier releases ignored the file's key in `plexd up`, because the flag's default of `info` outranked it, so a host whose file sets `log_level: debug` logs at Debug after the upgrade. A delivered `log_level` replaces the local level while `plexd up` runs (see [Agent Settings](agent-settings.md#how-each-value-applies)). |
 | `data_dir` | string | `/var/lib/plexd` (Linux) | Directory for persistent agent data. Propagated to `registration.data_dir` and `node_api.data_dir` at runtime. Per platform; see [Platform defaults](#platform-defaults). |
 
 ---
@@ -81,11 +86,11 @@ Control plane HTTP client configuration.
 | `tls_insecure_skip_verify` | bool | `false` | Disable TLS certificate verification. **WARNING:** Only for development/testing. For a control plane behind a private CA, set `tls_ca_file` instead. Refused beside `proxy_url`, `uplinks`, `pinned_keys` or an explicit `discovery.enabled: true`, and while it is set plexd uses no uplink Node the state pull lists and discovers none. See [Control plane key pins](#control-plane-key-pins). |
 | `tls_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for the control plane, in addition to the system roots. Only its certificates are used; other blocks are skipped. A relative path resolves against the working directory. `PLEXD_API_TLS_CA_FILE` overrides it. Mutually exclusive with `tls_insecure_skip_verify`. See [CA bundle](#ca-bundle). |
 | `pinned_keys` | list | `[]` | At most 8 pins of the control plane's keys: the SHA-256 of a certificate's SubjectPublicKeyInfo in padded standard base64, 44 characters. With any set, plexd accepts the control plane's TLS session only when a certificate of a chain it verified carries a pinned key. It needs an `https` `base_url` and is mutually exclusive with `tls_insecure_skip_verify`. `PLEXD_API_PINNED_KEYS` replaces the list. See [Control plane key pins](#control-plane-key-pins). |
-| `proxy_url` | string | — | HTTP proxy that plexd reaches the control plane through, as a CONNECT tunnel, before any uplink Node: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. See [HTTP proxy](#http-proxy). |
+| `proxy_url` | string | — | HTTP proxy that plexd reaches the control plane through, as a CONNECT tunnel, before any uplink Node: an `http` or `https` URL, with the proxy's credentials as its userinfo. It needs an `https` `base_url`. `PLEXD_API_PROXY` overrides it, and `--api-proxy` overrides both. Empty means a direct connection, whatever `HTTPS_PROXY` says. A delivered `proxy` takes the place of the local proxy while `plexd up` runs. See [HTTP proxy](#http-proxy). |
 | `proxy_ca_file` | string | — | Path to a PEM file whose certificates plexd trusts for an `https` proxy, in addition to the system roots, and not for the control plane. `PLEXD_API_PROXY_CA_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `proxy_password_file` | string | — | Path to a file whose content, without trailing line ends, replaces the password in `proxy_url`. The URL must name a user. `PLEXD_API_PROXY_PASSWORD_FILE` overrides it. See [HTTP proxy](#http-proxy). |
 | `uplinks` | list | `[]` | At most 16 uplink Nodes plexd may reach the control plane through when the direct connection or the proxy fails, ranked with the ones the state pull lists. Each names a `node_id`, `addresses`, a `port`, a `priority`, the `fingerprint` of the listener's key and an optional `access_key`. It needs an `https` `base_url`. See [Uplink Nodes](#uplink-nodes). |
-| `discovery` | object | enabled | The discovery of uplink Nodes with DNS-SD in the site's DNS and with mDNS on the node's links, the service type `_plexd-uplink._tcp`, when every ranked path to the control plane has failed. `discovery.enabled: false` turns it off; unset, it is on. It does nothing with an `http` `base_url` or with `tls_insecure_skip_verify`, and an explicit `enabled: true` is refused in both cases. See [Uplink discovery](#uplink-discovery). |
+| `discovery` | object | enabled | The discovery of uplink Nodes with DNS-SD in the site's DNS and with mDNS on the node's links, the service type `_plexd-uplink._tcp`, when every ranked path to the control plane has failed. `discovery.enabled: false` turns it off; unset, it is on. It does nothing with an `http` `base_url` or with `tls_insecure_skip_verify`, and an explicit `enabled: true` is refused in both cases. A delivered `discovery_enabled` overrides `enabled` while `plexd up` runs. See [Uplink discovery](#uplink-discovery). |
 | `connect_timeout` | duration | `10s` | Maximum time to wait for a TCP connection: to the control plane, to the proxy when `proxy_url` is set, and to each address of an uplink Node |
 | `request_timeout` | duration | `30s` | Maximum time for a complete HTTP request/response cycle. On the SSE event stream it bounds only the setup: the wait for the response headers, and the problem body of a non-2xx answer. It does not cut an open stream. |
 | `sse_idle_timeout` | duration | `90s` | Maximum idle time on the SSE stream before reconnecting. It is the only bound on an open stream: any byte resets it, the control plane's keep-alive comments included. Must not be negative. |
@@ -188,7 +193,7 @@ api:
 - **The proxy is an `http` or `https` URL.** Without a port, `http` uses 80 and `https` uses 443. With `http`, plexd sends the CONNECT and the proxy's credentials unencrypted. SOCKS is not supported.
 - **The credentials are sent as Basic authentication.** They are the URL's userinfo, where reserved characters have to be percent-encoded. A user name without a password is sent with an empty one. The content of `proxy_password_file` replaces the URL's password and is used as it is, without trailing line ends and without percent-decoding. No other scheme, such as Digest, NTLM or Negotiate, is supported.
 - **The proxy and the control plane are trusted separately.** The certificate of an `https` proxy is always verified, against the system roots plus `proxy_ca_file`. `tls_ca_file` and `pinned_keys` govern the control plane's certificate only, and a certificate in `proxy_ca_file` never vouches for the control plane. When one private CA signed both certificates, both keys can name the same file. `tls_insecure_skip_verify` cannot be used with a proxy (see [Control plane key pins](#control-plane-key-pins)).
-- **plexd reads both files at startup and not again while it runs.** A changed file takes effect at the next restart. Under the shipped systemd unit, the places that are unreadable for a [CA bundle](#ca-bundle) are unreadable for these files too.
+- **plexd reads both files at startup and not again while it runs.** A changed file takes effect at the next restart. Under the shipped systemd unit, the places that are unreadable for a [CA bundle](#ca-bundle) are unreadable for these files too. A proxy the control plane delivers needs no restart and no file: its CA bundle comes in the state pull and its password in a sealed fetch.
 - **A failing proxy is a transient error.** plexd retries a proxy that cannot be reached, and one that refuses the CONNECT with any status, under the same backoff as any network error. Registration stops retrying after `registration.max_retry_duration`. A refused CONNECT reads `api: proxy <proxy> refused CONNECT to <host:port>: <status>`, for example with `407 Proxy Authentication Required`. An unreachable proxy and a TLS handshake that the proxy fails read `proxyconnect tcp: …`. A proxy that accepts the connection and does not answer usually ends in a request timeout, which does not name the proxy. See [Agent fails to register](../../guide/troubleshooting.md#agent-fails-to-register).
 
 `connect_timeout` bounds the TCP connection to the proxy, and `request_timeout` every step after it: the TLS handshake with an `https` proxy, the CONNECT, and the control plane's TLS handshake. A request, and the setup of the event stream, waits no longer than `request_timeout` in all, the tunnel included.
@@ -217,11 +222,13 @@ plexd join: create client: api: config: proxy_password_file: /etc/plexd/proxy-pa
 plexd join: create client: api: config: proxy_ca_file: no certificate found in CA file /etc/plexd/proxy-ca.pem
 ```
 
-At startup plexd logs `control plane reached through an HTTP proxy` at Info, with the URL as `proxy` and, when it is set, `proxy_ca_file`. The URL's password reads `xxxxx`, also when it comes from the password file. The line says which proxy plexd uses, not that the proxy answers.
+At startup plexd logs `control plane reached through an HTTP proxy` at Info, with the URL as `proxy` and, when it is set, `proxy_ca_file`. The URL's password reads `xxxxx`, also when it comes from the password file. The line says which proxy plexd uses, not that the proxy answers. `plexd up` logs it again whenever route 0 changes its proxy while it runs, and logs `control plane reached directly` when route 0 returns to a direct connection.
 
 The `config.dump` action prints `proxy_url` with its password as `xxxxx`. Its rule for sensitive keys looks at the whole line, so it prints `proxy_url` as `[REDACTED]` when the URL contains `secret`, `token`, `key` or `password`, for example in a host name, and it prints every non-empty `proxy_password_file` that way.
 
-`--api-proxy` overrides `PLEXD_API_PROXY`, which overrides `api.proxy_url`. `PLEXD_API_PROXY_CA_FILE` and `PLEXD_API_PROXY_PASSWORD_FILE` override their keys, which have no flag. An empty flag or variable overrides nothing. All of them apply to `plexd up` and `plexd join`. `plexd install` has no option for the proxy, and it writes `config.yaml` with mode 0644, which every local user can read. Keep the password out of that file.
+`--api-proxy` overrides `PLEXD_API_PROXY`, which overrides `api.proxy_url`. `PLEXD_API_PROXY_CA_FILE` and `PLEXD_API_PROXY_PASSWORD_FILE` override their keys, which have no flag. An empty flag or variable overrides nothing. All of them apply to `plexd up` and `plexd join`.
+
+In `plexd up`, a `proxy` the control plane delivers in the `agent_settings` block overrides all of them, unless [`agent_settings`](#agent-settings) pins `proxy` or refuses delivered settings. plexd puts it in force without a restart and runs it on trial: when no state pull succeeds through the new path within `agent_settings.trial_timeout`, it returns to the proxy, or the direct connection, that worked before. A block that stops delivering a proxy returns route 0 to these keys, also on trial. See [Agent Settings](agent-settings.md#trial-and-rollback). `plexd join` takes no delivered setting. `plexd install` has no option for the proxy, and it writes `config.yaml` with mode 0644, which every local user can read. Keep the password out of that file.
 
 A plexd release from before these keys ignores them and connects directly. After a rollback, a node whose only way out is the proxy no longer reaches the control plane.
 
@@ -229,7 +236,7 @@ Source: `internal/api/config.go`, `internal/api/proxy.go`, `internal/api/rootcas
 
 ### Uplink Nodes
 
-`api.uplinks` lists uplink Nodes plexd may reach the control plane through: nodes of the same Area that serve the [uplink role](../networking/uplink-node.md), a TLS CONNECT listener in front of the control plane. plexd ranks them after the direct connection, or the proxy when `proxy_url` is set, together with the uplink Nodes the state pull lists, moves to the first that works when its path fails, and returns to a better path within about a minute after it comes back. The local entries matter when the pull's list is not known yet: at the first registration of a node at a site without egress, or with a stored list that no longer works. [Reaching the Control Plane Through Uplink Nodes](../networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes) describes the ranking and the failover.
+`api.uplinks` lists uplink Nodes plexd may reach the control plane through: nodes of the same Area that serve the [uplink role](../networking/uplink-node.md), a TLS CONNECT listener in front of the control plane. plexd ranks them after the direct connection, or the proxy when `proxy_url` is set, together with the uplink Nodes the state pull lists, moves to the first that works when its path fails, and returns to a better path within about a minute after it comes back. The local entries matter when the pull's list is not known yet: at the first registration of a node at a site without egress, or with a stored list that no longer works. A delivered `uplink_choice` narrows and orders the pull's uplink Nodes in `plexd up` and leaves these entries ranked after the chosen ones (see [Agent Settings](agent-settings.md#how-each-value-applies)). [Reaching the Control Plane Through Uplink Nodes](../networking/uplink-node.md#reaching-the-control-plane-through-uplink-nodes) describes the ranking and the failover.
 
 ```yaml
 api:
@@ -297,7 +304,7 @@ api:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Discover uplink Nodes when every ranked path has failed. `false` turns discovery off; unset counts as `true`. |
+| `enabled` | bool | `true` | Discover uplink Nodes when every ranked path has failed. `false` turns discovery off; unset counts as `true`. A delivered `discovery_enabled` overrides it while `plexd up` runs. |
 
 Discovery runs only while `enabled` is not `false`, `base_url` is `https` and `tls_insecure_skip_verify` is not set. Without verification a discovered uplink Node would hold the control plane's TLS session, and an `http` control plane would be spoken to in the clear through it. Left unset, `enabled` stays inert in those two cases. An explicit `enabled: true` is refused there, so the configuration does not promise what plexd will not do. Validation checks it after `uplinks`:
 
@@ -310,7 +317,7 @@ A discovered uplink Node carries no trust. plexd dials it as any uplink Node: it
 
 Discovery reads `/etc/resolv.conf`, or on Windows the adapters' DNS servers and the registry's search list, and asks the host's resolvers. On the links it needs UDP 5353 inbound and outbound, which plexd's [host firewall guard](../networking/host-firewall.md) does not open. A node that serves the uplink role answers the mDNS queries for its listener unless [`uplink.announce`](#uplink) is `false`.
 
-The key has no flag and no environment variable. A plexd release from before it ignores the key and never discovers.
+The key has no flag and no environment variable. In `plexd up`, a `discovery_enabled` the control plane delivers takes its place, unless [`agent_settings`](#agent-settings) pins the key or refuses delivered settings. A delivered `true` is `invalid` in the two cases above, and a change of the switch runs on trial (see [Agent Settings](agent-settings.md#trial-and-rollback)). A plexd release from before it ignores the key and never discovers.
 
 Source: `internal/api/config.go`, `internal/api/paths.go`, `internal/dnssd/`
 
@@ -345,7 +352,7 @@ Periodic heartbeat reporting to the control plane.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. On a node the pull assigns the uplink role, it is also the interval of the [uplink status report](../networking/uplink-node.md#the-status-report) (`PUT /v1/nodes/{node_id}/uplink-status`), which plexd sends on every tick and when the state changes. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. |
+| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. On a node the pull assigns the uplink role, it is also the interval of the [uplink status report](../networking/uplink-node.md#the-status-report) (`PUT /v1/nodes/{node_id}/uplink-status`), which plexd sends on every tick and when the state changes. On a bridge it is also the interval of the [user access](../bridge/user-access-integration.md) and [site-to-site](../bridge/site-to-site-vpn.md) status reports. It is also the interval at which the status report publisher sends the `status.*` state reports when their payload changed, and at which the [round-trip probe](../networking/wireguard.md#round-trip-probe) probes each peer. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. A delivered `heartbeat_interval` replaces it while `plexd up` runs and re-paces the heartbeat and all ten loops without a restart (see [Agent Settings](agent-settings.md#how-each-value-applies)). |
 
 > `node_id` is set at runtime from the registration identity. It does not appear in the YAML.
 
@@ -359,7 +366,7 @@ State reconciliation loop.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `60s` | Time between reconciliation cycles. Minimum: `1s`. Three intervals are also the floor of the maximum age the control plane can set for the desired state with the state pull's `state_freshness` block: a smaller limit is raised to three intervals, 180 s at the default, so a healthy node never withdraws its state between two pulls. See [State freshness](reconciliation.md#state-freshness). |
+| `interval` | duration | `60s` | Time between reconciliation cycles. Minimum: `1s`. Three intervals are also the floor of the maximum age the control plane can set for the desired state with the state pull's `state_freshness` block: a smaller limit is raised to three intervals, 180 s at the default, so a healthy node never withdraws its state between two pulls. See [State freshness](reconciliation.md#state-freshness). A delivered `reconcile_interval` of 10 to 1200 seconds replaces it while `plexd up` runs: the cycle after the one that applied it comes one new interval later, and the floor becomes three of the new intervals (see [Agent Settings](agent-settings.md#how-each-value-applies)). |
 
 Source: `internal/reconcile/config.go`
 
@@ -879,6 +886,29 @@ Source: `internal/uplink/config.go`
 
 ---
 
+## agent_settings
+
+The host's say over the settings the control plane delivers in the state pull's `agent_settings` block: the log level, the heartbeat and reconcile intervals, the proxy, the uplink choice and the discovery switch. A delivered value overrides the flag, the variable, the file and the default of its key while `plexd up` runs, unless this section pins the key or refuses delivered settings. See [Agent Settings](agent-settings.md).
+
+```yaml
+agent_settings:
+  accept: true
+  pinned: [proxy]
+  trial_timeout: 5m
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `accept` | bool | `true` | Consent to delivered settings. `false` refuses every delivered setting: plexd applies none, reports `accepts: false` and each delivered key as `refused`, and removes its stored agent settings at start. An omitted key reads as `true`, also without a config file. `PLEXD_AGENT_SETTINGS_ACCEPT` overrides it. |
+| `pinned` | list | `[]` | The keys the host keeps its own value for: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` or `discovery_enabled`, each at most once. plexd reports a pinned key the block delivers as `pinned`. `PLEXD_AGENT_SETTINGS_PINNED` replaces the list. |
+| `trial_timeout` | duration | `2m` | How long a delivered change of `proxy`, `uplink_choice` or `discovery_enabled` has to prove itself with a successful state pull before plexd rolls it back, from `30s` to `1h`. It has no flag and no variable. |
+
+A change of the section takes effect at the next start. Validation refuses a `pinned` entry outside the six keys with `agentsettings: config: pinned[<i>]: "<key>" is not a setting key`, an entry listed twice with `agentsettings: config: pinned[<i>]: "<key>" is listed twice`, and a `trial_timeout` outside its bounds with `agentsettings: config: trial_timeout: <duration> is outside 30s to 1h`. `plexd up` logs the effective `accept` and `pinned` as `agent_settings_accepted` and `agent_settings_pinned` in its startup line `starting plexd`.
+
+Source: `internal/agentsettings/config.go`
+
+---
+
 ## Complete Annotated Example
 
 ```yaml
@@ -1054,6 +1084,11 @@ dns:
 #       secret_file: /etc/plexd/uplink-site-local.key
 #   announce: true            # answer mDNS queries for the listener (default: true)
 
+# agent_settings:            # the host's say over settings the control plane delivers
+#   accept: true              # false refuses every delivered setting (default: true)
+#   pinned: []                # keys the host keeps its own value for, e.g. [proxy, log_level]
+#   trial_timeout: 2m         # 30s to 1h; a delivered path change is rolled back without a pull in time
+
 # bridge:                    # uncomment for bridge mode
 #   enabled: true
 #   access_interface: eth1
@@ -1072,5 +1107,6 @@ dns:
 ## See Also
 
 - [Environment Variables Reference](environment-variables.md) — All `PLEXD_*` environment variable overrides
+- [Agent Settings](agent-settings.md): the settings the control plane delivers, and how the host pins or refuses them
 - [CLI Reference](cli.md) — Command-line interface and global flags
 - [Architecture and Concepts](../../concepts.md) — Subsystem map and startup lifecycle

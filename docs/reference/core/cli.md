@@ -13,7 +13,7 @@ The `plexd` binary is a single static executable providing node agent lifecycle 
 | Flag          | Default                     | Description                                |
 |---------------|-----------------------------|--------------------------------------------|
 | `--config`    | `/etc/plexd/config.yaml` (Linux) | Path to the configuration file ([per platform](configuration.md#platform-defaults)) |
-| `--log-level` | `info`                      | Log level: `debug`, `info`, `warn`, `error`|
+| `--log-level` | none                        | Log level: `debug`, `info`, `warn`, `error`; `--help` reads `(default info)` |
 | `--api`       | —                           | Control plane API URL (overrides config)   |
 | `--api-proxy` | —                           | HTTP proxy URL for the control plane (env `PLEXD_API_PROXY`; overrides config) |
 | `--mode`      | —                           | Operating mode: `node` or `bridge`         |
@@ -21,6 +21,10 @@ The `plexd` binary is a single static executable providing node agent lifecycle 
 | `--resource-handle` | —                     | Platform resource handle for registration (env `PLEXD_RESOURCE_HANDLE`; overrides config) |
 | `--requested-resource-id` | —               | Resource ID override when substrate naming differs (env `PLEXD_REQUESTED_RESOURCE_ID`; overrides config) |
 | `--version`   | —                           | Print version, commit hash, and build date |
+
+`--log-level` has no default of its own, so `plexd --help` shows none and says `(default info)`. `plexd up` takes the level from the flag, then `PLEXD_LOG_LEVEL`, then the file's `log_level`, and `info` when none names one. A level the control plane delivers replaces it while `plexd up` runs (see [Agent Settings](agent-settings.md)). The other commands do not read it.
+
+`plexd up` also reads `PLEXD_AGENT_SETTINGS_ACCEPT` and `PLEXD_AGENT_SETTINGS_PINNED`, which take the place of the file's `agent_settings.accept` and `agent_settings.pinned`: a host can refuse every delivered setting, or keep its own value of the keys it lists (see [Environment Variables](environment-variables.md) and [Local configuration](agent-settings.md#local-configuration)).
 
 `--api-proxy` applies to `plexd up` and `plexd join`. Every local user can read a command's flags in the process list, so use the flag only for a URL without a password. Keep the password out of the URL, in the file that `api.proxy_password_file` names. You can also set a URL with a password in `PLEXD_API_PROXY`; a file that sets this variable, such as `/etc/plexd/environment`, must then be readable by root only. See [HTTP proxy](configuration.md#http-proxy).
 
@@ -45,13 +49,14 @@ plexd up [--config /path/to/config.yaml] [--log-level debug]
 **Initialization:**
 
 1. Parse config, apply CLI flag overrides, apply `PLEXD_*` env overrides
-2. Set up structured logger
+2. Set up structured logger on a level variable, which a delivered `log_level` sets while plexd runs
 2a. Build the policy enforcer and pre-flight the firewall backend — fatal on failure
 2b. Load the `tls_ca_file` of every local endpoint that sets a `url`, fatal on failure (see [CA bundle](configuration.md#ca-bundle))
 3. Create control plane client
 4. Register (or load existing identity) — fatal on failure
 4a. Start the health listener before the registration call (unless `health.enabled` is `false`)
 4b. Restore the uplink Nodes the last pull stored, so a node whose only path is an uplink Node reaches the control plane before its first pull
+4c. Build the agent settings manager and its reporter and call `Restore`, which puts the [stored agent settings](agent-settings.md#stored-settings) in force before the first request on the restored path
 5. Create Ed25519 verifier from the control plane's signing public key
 5a. Initialize WireGuard — create interface, configure address, bring up
 5a-1. Build the edge PSK store (unless `wireguard.edge_psk` turns it off)
@@ -62,17 +67,17 @@ plexd up [--config /path/to/config.yaml] [--log-level debug]
 5d. Initialize tunnel mesh server with JWT verifier
 5e. Initialize bridge subsystem (bridge mode only — ACME, ingress, user access, site-to-site)
 6. Create SSE manager with handlers for signing keys, WireGuard peers, tunnel, policy, and bridge events
-7. Create reconciler with handlers for WireGuard, policy, and bridge reconciliation
+7. Create reconciler with handlers for WireGuard, policy, and bridge reconciliation, at the reconcile interval the agent settings manager holds: the local `reconcile.interval`, or a stored delivered one
 8. Create heartbeat service with subsystem status enrichment and key-rotation callbacks; its credential-refused callback is set in step 12, once the node API server exists
 9. Create integrity store + verifier
 10. Create action executor, register 11 built-in actions, register the action dispatcher on the reconciler, list the `PlexdHook` resources in a pod's namespace, build the capability reporter. In a pod, also build the PlexdHook runner that runs a dispatched `PlexdHook` as a Job, and hand it to the executor; a pod with an empty ServiceAccount namespace, without `MY_NODE_NAME`, or whose Job client cannot be built logs a `plexd hook runs disabled` warning and runs no PlexdHook
 11. Create hook watcher, then run its first scan of `hooks_dir` and wait for it, for at most 10 seconds
-12. Create node API server, wire reconcile handler; register the policy's withdraw handler and set the state store's cycle observer on the reconciler
+12. Create node API server, wire reconcile handler; register the policy's withdraw handler and set the cycle observer on the reconciler: the state store's observer, in its own recover, followed by the agent settings manager's `Observe`
 13. Create metrics collectors + manager
 14. Create log sources + forwarder
 15. Create audit sources + forwarder
 
-**Goroutines:** Health Listener, SSE, Heartbeat, Handshake Reporter, Endpoint Selection, Mesh MTU Re-probe, Policy Status Reporter, Reconciler, Key Rotation Recovery, Node API, Status Report Publisher, Hook Watcher, Rollout Hook Watcher, Rollout Installer, Capability Reporter, PlexdHook Inventory, Integrity Verifier, Metrics, Log Forwarder, Connection Log Summary, Audit Forwarder, Peer Exchange, Endpoint Candidate Publisher, Mesh Server, Mesh DNS Resolver, Uplink Status Reporter, Control Plane Path Probe, and in bridge mode the relay, ingress, user access and site-to-site status reporters. The capability reporter sends the boot manifest when it starts and retries it until one is accepted, then reports each hook or `PlexdHook` change. The PlexdHook inventory returns at once outside a cluster. The Reconciler goroutine (step 18) first applies the state the last successful pull stored in `<data_dir>/desired-state.json`, before its first pull, so a node that restarts while the control plane is unreachable comes back with its peers and its policy (see [Stored state](reconciliation.md#stored-state)). A bridge's NAT relay starts and stops from the reconciler when the state pull enables or disables it, not as a startup goroutine, and so does the [uplink listener](../networking/uplink-node.md) when a pull assigns or withdraws the uplink role.
+**Goroutines:** Health Listener, SSE, Heartbeat, Handshake Reporter, Endpoint Selection, Mesh MTU Re-probe, Policy Status Reporter, Reconciler, Key Rotation Recovery, Node API, Status Report Publisher, Hook Watcher, Rollout Hook Watcher, Rollout Installer, Capability Reporter, PlexdHook Inventory, Integrity Verifier, Metrics, Log Forwarder, Connection Log Summary, Audit Forwarder, Peer Exchange, Endpoint Candidate Publisher, Mesh Server, Mesh DNS Resolver, Uplink Status Reporter, Control Plane Path Probe, Agent Settings Manager, Agent Settings Reporter, and in bridge mode the relay, ingress, user access and site-to-site status reporters. The capability reporter sends the boot manifest when it starts and retries it until one is accepted, then reports each hook or `PlexdHook` change. The agent settings manager (`manager.Run`) keeps the time of a delivered path change on trial and rolls it back, and the agent settings reporter (`reporter.Run`) sends `PUT /v1/nodes/{node_id}/agent-settings-status`; both start beside the control plane path probe (see [Agent Settings](agent-settings.md#wiring)). Every loop on `heartbeat.interval` registers with a fan-out, through which a delivered `heartbeat_interval` re-paces it. The PlexdHook inventory returns at once outside a cluster. The Reconciler goroutine (step 18) first applies the state the last successful pull stored in `<data_dir>/desired-state.json`, before its first pull, so a node that restarts while the control plane is unreachable comes back with its peers and its policy (see [Stored state](reconciliation.md#stored-state)). A bridge's NAT relay starts and stops from the reconciler when the state pull enables or disables it, not as a startup goroutine, and so does the [uplink listener](../networking/uplink-node.md) when a pull assigns or withdraws the uplink role.
 
 **Shutdown:** On SIGTERM/SIGINT — cancel context, revert the mesh DNS registration (when the resolver runs), `sseMgr.Shutdown()`, then `executor.Shutdown()`, mesh server shutdown, bridge teardowns (bridge mode), the uplink listener's stop, the host firewall guard's close (Linux), policy enforcer teardown, WireGuard teardown, wait for the goroutines for at most 30s. `plexd up` exits with 0 whether or not the wait timed out.
 
@@ -394,7 +399,7 @@ plexd actions run diagnostics.collect --param include_network=false
 | `system.info` | Report OS, kernel, hardware, and runtime info | — |
 | `health.check` | Run all health checks and report status | `include_peers` |
 | `mesh.reconnect` | Tear down and re-establish all mesh tunnels | — |
-| `config.dump` | Return current effective configuration (secrets redacted) | — |
+| `config.dump` | Return the local configuration (secrets redacted), without the [delivered agent settings](agent-settings.md#precedence) in force | — |
 | `logs.snapshot` | Capture recent logs from ring buffer | `lines`, `since` |
 
 ### `plexd hooks`
