@@ -25,7 +25,7 @@ The binary prints `MOCKAPI_ADDR=<address>` to stdout on startup, which allows te
 
 ## Authentication
 
-Every route under `/v1/` is served behind a bearer-envelope gate, with two exemptions: `POST /v1/register` (`security: []` in the spec — a node has no credential before it registers) and `GET /v1/health` (the readiness probe the compose healthcheck dials). The `/test/`, `/releases/` and `/exec-output/` surfaces are fixture scaffolding and a presigned upload; none of them carries a bearer.
+Every route under `/v1/` is served behind a bearer-envelope gate, with two exemptions: `POST /v1/register` (`security: []` in the spec — a node has no credential before it registers) and `GET /v1/health` (the readiness probe the compose healthcheck dials). The `/test/`, `/releases/`, `/downloads/plexd/` and `/exec-output/` surfaces are fixture scaffolding, a download mirror and a presigned upload; none of them carries a bearer.
 
 An authenticated route admits exactly one credential, the NSK bearer envelope the agent assembles after registration:
 
@@ -1120,15 +1120,15 @@ plexsphere/tenancy/uplink-access-key/v1|0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3|<up
 
 ### `PUT /v1/nodes/{id}/agent-settings-status`
 
-Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `tenancy.NewAgentSettingsReport` of the control plane, read at plexsphere `c38275f0`) in the control plane's order. `handleAgentSettingsStatus` captures the body under `agent-settings-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/agent-settings-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct with the members of `api.AgentSettingsStatusRequest` whose `accepts` and `settings` are pointers, as the control plane's decode target has them, so a required member that is missing or sent as `null` reads as missing. A `revision`, `value` or `detail` sent as `null` reads as left out, and so does an empty `detail`. plexd sends a report at every start, so every node of every suite reaches this route.
+Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `tenancy.NewAgentSettingsReport` of the control plane, read at plexsphere `f87b3355`) in the control plane's order. `handleAgentSettingsStatus` captures the body under `agent-settings-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/agent-settings-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct with the members of `api.AgentSettingsStatusRequest` whose `accepts` and `settings` are pointers, as the control plane's decode target has them, so a required member that is missing or sent as `null` reads as missing. A `revision`, `value` or `detail` sent as `null` reads as left out, and so does an empty `detail`. plexd sends a report at every start, so every node of every suite reaches this route.
 
 **Validation order.** The handler returns at the first failure:
 
 1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
 2. **Body size** → `413` `agent_settings_status_body_too_large` if the body exceeds 16 KiB (16,384 bytes), read through `http.MaxBytesReader`.
 3. **Body decode** → `400` `malformed_agent_settings_status` for an empty body, a body that is not one JSON object, an unknown member, in an entry too, data after the report, or a member of the wrong JSON type. The `detail` is one fixed sentence that names the members a report may carry.
-4. **Members on their own** → `400` `malformed_agent_settings_status` for a missing or `null` `accepts` (`detail` `accepts is missing`) or `settings` (`settings is missing`), more than 6 entries (`settings holds more than 6 entries`), and an entry whose `key`, `source` or `state` is missing or outside its values (`settings[<i>].key is not one of ...`, and the same for `source` and `state`). The keys are `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` and `discovery_enabled`; the sources `default`, `local` and `control_plane`; the states `not_delivered`, `applied`, `pending_restart`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. A seventh entry is refused here, before a repeated key could be judged in step 5.
-5. **Rules of the report** → `400` `invalid_agent_settings_status`, checked in this order: a `revision` that is not 64 lowercase hex characters; then, entry by entry, a key listed twice, `applied` from a source other than `control_plane`, `pinned` from a source other than `local`, `refused` while `accepts` is `true`, `applied` while `accepts` is `false`, a `detail` on a state other than `invalid`, `failed` and `rolled_back`, a `detail` longer than 256 bytes or holding a character below U+0020 or U+007F, any `value` on `proxy`, a `value` longer than 1024 bytes, and a `value` that does not parse for its key. A log level parses by name (`debug`, `info`, `warn` or `error`), an interval as a Go duration of whole, positive seconds such as `30s` or `1m0s`, `discovery_enabled` as `true` or `false`, and `uplink_choice` as canonical UUIDs of either letter case joined by commas. The `detail` is the member and the rule, such as `settings[0].source must be control_plane for applied`, and never the value.
+4. **Members on their own** → `400` `malformed_agent_settings_status` for a missing or `null` `accepts` (`detail` `accepts is missing`) or `settings` (`settings is missing`), more than 7 entries (`settings holds more than 7 entries`), and an entry whose `key`, `source` or `state` is missing or outside its values (`settings[<i>].key is not one of ...`, and the same for `source` and `state`). The keys are `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` and `stun_servers`; the sources `default`, `local` and `control_plane`; the states `not_delivered`, `applied`, `pending_restart`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. An eighth entry is refused here, before a repeated key could be judged in step 5.
+5. **Rules of the report** → `400` `invalid_agent_settings_status`, checked in this order: a `revision` that is not 64 lowercase hex characters; then, entry by entry, a key listed twice, `applied` from a source other than `control_plane`, `pinned` from a source other than `local`, `refused` while `accepts` is `true`, `applied` while `accepts` is `false`, a `detail` on a state other than `invalid`, `failed` and `rolled_back`, a `detail` longer than 256 bytes or holding a character below U+0020 or U+007F, any `value` on `proxy`, a `value` longer than 1024 bytes, and a `value` that does not parse for its key. A log level parses by name (`debug`, `info`, `warn` or `error`), an interval as a Go duration of whole, positive seconds such as `30s` or `1m0s`, `discovery_enabled` as `true` or `false`, `uplink_choice` as canonical UUIDs of either letter case joined by commas, and `stun_servers` as STUN servers joined by commas, each one the control plane's `ParseAgentStunServer` returns unchanged (`must be host:port entries joined by commas`). The mock writes that rule itself, a lowercase name or a canonical IP address with a port from 1 to 65535 and no leading zero, rather than importing plexd's, so it checks plexd rather than itself. The `detail` is the member and the rule, such as `settings[0].source must be control_plane for applied`, and never the value.
 
 **Request body:**
 
@@ -1285,6 +1285,7 @@ address.
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
 | `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 21 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
 | `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phase 25 configures blocks of its own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
+| `plexd_release` | `null`, what a control plane that pins no release, or predates the block, sends: no version is pinned, and `service.upgrade` needs a `checksum` and downloads from `/releases`. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured; the Docker suite's phase 19 pins `v9.9.7` at [`/downloads/plexd`](#get-downloads-plexd-asset) for its fourth and fifth dispatch and then sets `null` again |
 
 The `dns` block names the node at its current mesh address, the one
 `POST /v1/register` assigns it and `mesh_ip` carries, and each peer at the mesh
@@ -1552,7 +1553,8 @@ answers `applied`.
   "area": null,
   "state_freshness": null,
   "uplink": {"serve": null, "uplinks": []},
-  "agent_settings": null
+  "agent_settings": null,
+  "plexd_release": null
 }
 ```
 
@@ -1965,6 +1967,20 @@ Asset matching is arch-agnostic (CI runs amd64, Docker Desktop arm64): `{asset}`
 
 **Fixtures:** `test/e2e/mockapi/testdata/fixture.bin` and `fixture.sigstore.json`, byte-identical copies of `internal/upgrade/testdata/`. Regenerate both sets together via `make upgrade-fixture` (keyless `cosign sign-blob`); the pinned signing identity in `test/e2e/docker/plexd-e2e.yaml` changes with the fixtures.
 
+### `GET /downloads/plexd/{asset}` {#get-downloads-plexd-asset}
+
+Plays the control plane's plexd download mirror, which the state pull's `plexd_release` block names. Like `/releases` it lives outside `/v1` and needs no bearer, as the control plane serves it.
+
+| `{asset}` | Answer |
+|---|---|
+| `linux-amd64`, `linux-arm64`, `linux-mipsle` | `200`, the fixture blob, `application/octet-stream` |
+| `<platform>.sigstore.json` for those three | `200`, the fixture's valid Sigstore bundle, `application/json` |
+| anything else, such as `darwin-arm64` or `linux-amd64.exe` | `404` `application/problem+json`, code `plexd_download_not_found` |
+
+Any other method gets `405`. The served assets are the same fixtures as `/releases/v9.9.9`, so a pinned release whose `checksums` carry the fixture blob's SHA-256 verifies.
+
+**Counter:** Increments `plexd_download_count` for each asset served; a `404` counts nowhere.
+
 ### `GET /test/assertions`
 
 Test-only endpoint returning a snapshot of all call counters. Not part of the `/v1/` API namespace.
@@ -2015,7 +2031,8 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "local_audit_count": 0,
   "unauthorized_count": 0,
   "signed_pull_count": 0,
-  "nonced_pull_count": 0
+  "nonced_pull_count": 0,
+  "plexd_download_count": 0
 }
 ```
 
@@ -2877,6 +2894,7 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `unauthorized_count` | any authenticated route refused by the bearer-envelope gate |
 | `signed_pull_count` | `GET /v1/nodes/{id}/state` (answers with a `Plexsphere-Pull-Signature` header only: every mode of `POST /test/configure-pull-signature` but `omit`) |
 | `nonced_pull_count` | `GET /v1/nodes/{id}/state` (calls with a valid `Plexsphere-Pull-Nonce` only, which a suite's own reads never send) |
+| `plexd_download_count` | `GET /downloads/plexd/{asset}` (served assets only) |
 
 Query current values via `GET /test/assertions`.
 
