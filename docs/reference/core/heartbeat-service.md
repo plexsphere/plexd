@@ -12,7 +12,7 @@ The `internal/agent` package implements the `HeartbeatService`, which sends peri
 
 | Field      | Type            | Default | Description                    |
 |------------|-----------------|---------|--------------------------------|
-| `Interval` | `time.Duration` | `30s`   | Heartbeat send interval        |
+| `Interval` | `time.Duration` | `30s`   | Heartbeat send interval, until `SetInterval` changes it |
 | `NodeID`   | `string`        | —       | Node identifier (required)     |
 
 ## Heartbeat Loop
@@ -22,7 +22,7 @@ The `internal/agent` package implements the `HeartbeatService`, which sends peri
 ![The heartbeat loop between the HeartbeatService and the control plane. The service sends an initial heartbeat, then loops every 30 seconds, which is configurable, or after the probe delay while it is parked. In each pass it builds a HeartbeatRequest and posts it to /v1/nodes/{id}/heartbeat. On 200 OK the control plane answers with a HeartbeatResponse: if the service is parked, it unparks by calling onCredentialRefused(false); if reconcile is true, it calls TriggerReconcile(); if rotate_keys is true, it calls onRotateKeys(). On 401 Unauthorized the service gets ErrUnauthorized, counts the refusal and parks on the third by calling onCredentialRefused(true). On any other error it logs the error and continues.](../../diagrams/core-heartbeat-loop.svg)
 
 1. Send one heartbeat immediately on start
-2. After every send, wait for the configured interval (default 30s), or for the probe delay while the service is parked (see [Credential Park](#credential-park))
+2. After every send, wait for the interval (`heartbeat.interval`, default 30s, or the value `SetInterval` set last), or for the probe delay while the service is parked (see [Credential Park](#credential-park)). A `SetInterval` while the service waits, and is not parked, restarts the wait: the next heartbeat goes out one new interval after the change
 3. When the wait ends, build and send a `HeartbeatRequest`
 4. Process the `HeartbeatResponse` directive flags
 5. Continue until context is cancelled
@@ -208,7 +208,8 @@ moved to since the last one. `ControlPlane.Path()` returns the path of the
 active route (see
 [Paths to the Control Plane](control-plane-client.md#paths-to-the-control-plane)):
 `{"kind":"direct"}`, `{"kind":"proxy"}` when that route is the HTTP proxy
-(`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`), or
+(`api.proxy_url`, `--api-proxy` or `PLEXD_API_PROXY`, or the `proxy` the
+[agent settings](agent-settings.md#applying) deliver in their place), or
 `{"kind":"uplink","uplink_node_id":"<id>"}` when it is an uplink Node. It never
 names the proxy or an address, so no URL, host or credentials reach the
 heartbeat, and the client never ranks a route through the node itself.
@@ -268,13 +269,13 @@ The data plane stays up while parked: the WireGuard interface, the peers, the fi
 
 ### Probe Schedule
 
-While parked, the heartbeat is a probe of the credential. The first probe goes out twice `heartbeat.interval` after parking. Every probe that fails, refused or otherwise, doubles the delay. No delay exceeds `MaxCredentialProbeInterval` (1h), the first one included.
+While parked, the heartbeat is a probe of the credential. The first probe goes out twice the interval in force after parking. Every probe that fails, refused or otherwise, doubles the delay. No delay exceeds `MaxCredentialProbeInterval` (1h), the first one included. A `SetInterval` while parked leaves the probe delay alone: the service keeps its schedule, and the new interval applies once a probe is accepted.
 
 At the default 30s interval the agent parks on the third refused heartbeat, about 60s after the first. It then probes 1, 3, 7, 15, 31 and 63 minutes after parking, and hourly after that.
 
 ### Resume and Recovery
 
-A probe answered `200` unparks the service: it calls `onCredentialRefused(false)`, logs one Info line and returns to `heartbeat.interval`. The `reconcile` and `rotate_keys` flags of that response are handled as on any accepted heartbeat. Every other loop resumes on its next cycle without a restart, the SSE stream included: while parked it retries behind the gate, which refuses each connect before any request, and it reconnects at its next attempt after the resume, within 75s while it backs off, or within 60s once it is in the polling fallback (see [Failure Classification](control-plane-client.md#failure-classification)).
+A probe answered `200` unparks the service: it calls `onCredentialRefused(false)`, logs one Info line and returns to the interval in force. The `reconcile` and `rotate_keys` flags of that response are handled as on any accepted heartbeat. Every other loop resumes on its next cycle without a restart, the SSE stream included: while parked it retries behind the gate, which refuses each connect before any request, and it reconnects at its next attempt after the resume, within 75s while it backs off, or within 60s once it is in the polling fallback (see [Failure Classification](control-plane-client.md#failure-classification)).
 
 A control-plane fault that refuses every NSK parks the agent the same way, and the next accepted probe clears it with no operator action. The credential of a removed Node is not accepted again. To enrol the machine again, run `plexd deregister`, provide a fresh bootstrap token, and restart plexd (see [Troubleshooting](../../guide/troubleshooting.md#node-removed-from-the-control-plane)).
 
@@ -327,6 +328,7 @@ Every heartbeat line carries `component=heartbeat`.
 | `SetOnCredentialRefused` | `func(refused bool)` | Called with `true` when the service parks and with `false` when a probe is accepted again |
 | `SetOnRotateKeys`     | `func()`       | Called on `rotate_keys=true`               |
 | `SetBuildRequest`     | `func() HeartbeatRequest` | Custom request builder          |
+| `SetInterval`         | `time.Duration` | Changes the interval while `Run` runs; a value of 0 or less is ignored. `Run` takes it at its next select, and a value set before `Run` applies from the first wait. A parked service keeps its probe delay (see [Probe Schedule](#probe-schedule)). Safe for concurrent use; see [Loops on the Heartbeat Interval](#loops-on-the-heartbeat-interval) |
 
 ## Handshake Reporter
 
@@ -336,15 +338,16 @@ Every heartbeat line carries `component=heartbeat`.
 func NewHandshakeReporter(interval time.Duration, nodeID string, client HandshakeReportClient, source MeshPeerStatsSource, logger *slog.Logger) *HandshakeReporter
 
 func (r *HandshakeReporter) Run(ctx context.Context) error
+func (r *HandshakeReporter) SetInterval(d time.Duration)
 ```
 
-A non-positive `interval` becomes `DefaultHeartbeatInterval` (30s). Every log line carries `component=handshake-report`. `Run` returns nil once its context is done.
+A non-positive `interval` becomes `DefaultHeartbeatInterval` (30s). `SetInterval` changes the interval while `Run` runs and ignores a value of 0 or less; `Run` takes it at its next select, restarts its ticker and sends the next report one new interval after the change, and a value set before `Run` applies from the first tick. Every log line carries `component=handshake-report`. `Run` returns nil once its context is done.
 
 ### Cadence
 
-The reporter is a loop of its own that ticks at `heartbeat.interval`. It does not ride on the heartbeat request, because a slow report would then delay the liveness signal. It sends nothing when `Run` starts, since no handshake can exist yet, and then reports on every tick. A tick with no handshake sends `"peers": []`: the contract asks for one report per heartbeat interval, and an empty report is valid and records nothing.
+The reporter is a loop of its own that ticks at the heartbeat interval, `heartbeat.interval` or a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](#loops-on-the-heartbeat-interval)). It does not ride on the heartbeat request, because a slow report would then delay the liveness signal. It sends nothing when `Run` starts, since no handshake can exist yet, and then reports on every tick. A tick with no handshake sends `"peers": []`: the contract asks for one report per heartbeat interval, and an empty report is valid and records nothing.
 
-`plexd up` starts the reporter only when the WireGuard interface came up. Otherwise it logs `wireguard unavailable, skipping peer reconcile handler, handshake reports, tunnel metrics, endpoint selection and endpoint candidates` and sends no report. The report has no configuration key of its own: it follows `heartbeat.interval`.
+`plexd up` starts the reporter only when the WireGuard interface came up. Otherwise it logs `wireguard unavailable, skipping peer reconcile handler, handshake reports, tunnel metrics, endpoint selection and endpoint candidates` and sends no report. The report has no configuration key of its own: it follows the heartbeat interval.
 
 A failed report is never retried within its tick. The next tick reads the device again and builds a fresh body with a fresh `observed_at` and fresh ages, because the control plane anchors each age on its own receive time and a replayed age would make the handshake look newer than it was. There is no final report on shutdown either.
 
@@ -433,13 +436,43 @@ The handshake reporter starts after the heartbeat goroutine (step `17a`), only w
 
 ```
 HandshakeReporter
-├── interval: heartbeat.interval (the heartbeat config with defaults applied)
+├── interval: heartbeat.interval (the heartbeat config with defaults applied), re-paced through the interval fan-out
 ├── nodeID: registration identity
 ├── client: ControlPlane (sends ReportHandshakes RPCs)
 └── source: wireguard.Manager (MeshPeerStats reads the device and the round-trip probe's values)
 ```
 
-On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`, the [round-trip probe](../networking/wireguard.md#round-trip-probe), whose values `MeshPeerStats` hands to the reporter as `MeshPeerStat.RTT`. It runs at the same interval, its first round half an interval after it starts, so a round's answers are in before the report that follows.
+On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`, the [round-trip probe](../networking/wireguard.md#round-trip-probe), whose values `MeshPeerStats` hands to the reporter as `MeshPeerStat.RTT`. It runs at the same interval, its first round half an interval after it starts, so a round's answers are in before the report that follows. `wgMgr.SetRTTProbeInterval` keeps that phase when the interval changes: the next round runs half the new interval after the change, and the handshake reporter's next report one new interval after it.
+
+## Loops on the Heartbeat Interval
+
+`heartbeat.interval` paces eleven loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-six-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
+
+| Loop | Package | Setter | Started by `plexd up` |
+|------|---------|--------|-----------------------|
+| `HeartbeatService` | `internal/agent` | `SetInterval` | Step 17, on every node |
+| `HandshakeReporter` | `internal/agent` | `SetInterval` | Step 17a, when the WireGuard interface came up |
+| `RelayStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Relay Status Report](../bridge/nat-relay.md#relay-status-report)) |
+| `IngressStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Ingress Status Report](../bridge/public-ingress.md#ingress-status-report)) |
+| `UserAccessStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([User Access Status Report](../bridge/user-access-integration.md#user-access-status-report)) |
+| `SiteToSiteStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Site-to-Site Status Report](../bridge/site-to-site-vpn.md#site-to-site-status-report)) |
+| `StatusReporter` | `internal/policy` | `SetInterval` | Step 17e, on every node ([Policy status report](../networking/network-policy.md#policy-status-report)) |
+| `Manager.RunRTTProbe` | `internal/wireguard` | `SetRTTProbeInterval` | Step 17f, when the WireGuard interface came up ([Round-trip probe](../networking/wireguard.md#round-trip-probe)) |
+| `Guard` | `internal/hostfw` | `SetInterval` | Step 17g, on Linux ([Host Firewall Guard](../networking/host-firewall.md)) |
+| `StatusReporter` | `internal/uplink` | `SetInterval` | Step 17h, on every node ([The Status Report](../networking/uplink-node.md#the-status-report)) |
+| `statusReportPublisher` | `cmd/plexd/cmd` | `SetInterval` | Step 19a, the per-key status reports of the node API |
+
+Each loop holds a `pace.Setter` (`internal/pace`, a package that imports nothing of plexd):
+
+```go
+func NewSetter() *Setter
+func (s *Setter) Set(d time.Duration)          // never blocks; d <= 0 is ignored; the latest value wins
+func (s *Setter) Changed() <-chan time.Duration // the same channel for the life of s
+```
+
+The zero value is ready to use, so a loop built as a struct literal takes a value too, and a nil `*Setter` ignores `Set` and returns a channel that never delivers. `Set` replaces a value the loop has not taken yet, so a loop sees only the latest. Each loop selects on `Changed()` beside its ticker or timer, stores the value and resets the ticker or timer, so the next tick comes one new interval after the change. At the top of its `Run` the loop takes a value already waiting without blocking, so a value set before `Run` applies from the first tick, and a loop's `started` line, where it logs one, names it as `interval`. Two loops differ: a parked `HeartbeatService` keeps its probe delay (see [Probe Schedule](#probe-schedule)), and `RunRTTProbe` runs its next round half the new interval after the change and one round per new interval after that, the phase it starts with, so a round's answers stay in before the handshake report that follows. A loop's other timers, such as the 5 s gap of the bridge reporters' on-change sends, keep their constants.
+
+`plexd up` hands a delivered interval to the loops through `intervalFanout` (`cmd/plexd/cmd/agent_settings.go`), which a mutex guards. Each loop registers its setter with `add`, under a name such as `heartbeat` or `round-trip probe`, where `plexd up` builds it, and the agent settings applier's `SetHeartbeatInterval` calls `set`, which calls every registered setter. `add` replays the last `set` to a loop that registers after it, so no constructor changes its arguments: after `Restore`, the fan-out carries the manager's `HeartbeatInterval()` when it differs from the local value, and a restored interval reaches every loop built later. A loop `plexd up` does not start, such as a bridge reporter outside bridge mode, does not register. The manager calls `SetHeartbeatInterval` only when the interval in force changes, so a pull that repeats the interval resets no ticker. The values `plexd up` passes to the constructors keep the local interval; only each loop's own copy changes. See [Applying a delivered setting](agent-settings.md#applying).
 
 ## Interfaces
 

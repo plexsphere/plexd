@@ -332,9 +332,10 @@ type SiteToSiteTunnelReportSource interface {
 func NewSiteToSiteStatusReporter(interval time.Duration, nodeID string, client SiteToSiteStatusClient,
     optedOut bool, tunnels SiteToSiteTunnelReportSource, logger *slog.Logger) *SiteToSiteStatusReporter
 func (r *SiteToSiteStatusReporter) Run(ctx context.Context) error // returns nil when ctx is done
+func (r *SiteToSiteStatusReporter) SetInterval(d time.Duration)
 ```
 
-`*api.ControlPlane` satisfies `SiteToSiteStatusClient`. The state is fixed at construction: `opted_out` when `optedOut` is true, `enabled` otherwise. `tunnels` is nil on an opted-out bridge. A non-positive `interval` becomes 30 s. The reporter's logger carries `component=bridge`.
+`*api.ControlPlane` satisfies `SiteToSiteStatusClient`. The state is fixed at construction: `opted_out` when `optedOut` is true, `enabled` otherwise. `tunnels` is nil on an opted-out bridge. A non-positive `interval` becomes 30 s. `SetInterval` changes the interval while `Run` runs and ignores a value of 0 or less: `Run` takes it at its next select and restarts the interval, and a value set before `Run` applies from the first tick and is the `interval` of the started line. The 5 s gap of on-change sends stays. `plexd up` re-paces the reporter that way with a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](../core/heartbeat-service.md#loops-on-the-heartbeat-interval)). The reporter's logger carries `component=bridge`.
 
 `Run` logs `site-to-site status: reporter started` with `interval` and `state`, sends one report at once, and then:
 

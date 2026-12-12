@@ -939,9 +939,10 @@ type IngressRuleReportSource interface {
 func NewIngressStatusReporter(interval time.Duration, nodeID string, client IngressStatusClient,
     optedOut bool, rules IngressRuleReportSource, logger *slog.Logger) *IngressStatusReporter
 func (r *IngressStatusReporter) Run(ctx context.Context) error // returns nil when ctx is done
+func (r *IngressStatusReporter) SetInterval(d time.Duration)
 ```
 
-`*api.ControlPlane` satisfies `IngressStatusClient`. The state is fixed at construction: `api.IngressStateOptedOut` when `optedOut` is true, `api.IngressStateEnabled` otherwise. `rules` is nil on an opted-out bridge. A non-positive `interval` becomes 30 s, the default `heartbeat.interval`. The reporter's logger carries `component=bridge`.
+`*api.ControlPlane` satisfies `IngressStatusClient`. The state is fixed at construction: `api.IngressStateOptedOut` when `optedOut` is true, `api.IngressStateEnabled` otherwise. `rules` is nil on an opted-out bridge. A non-positive `interval` becomes 30 s, the default `heartbeat.interval`. `SetInterval` changes the interval while `Run` runs and ignores a value of 0 or less: `Run` takes it at its next select and restarts the interval, and a value set before `Run` applies from the first tick and is the `interval` of the started line. The 5 s gap of on-change sends stays. `plexd up` re-paces the reporter that way with a delivered `heartbeat_interval` (see [Loops on the Heartbeat Interval](../core/heartbeat-service.md#loops-on-the-heartbeat-interval)). The reporter's logger carries `component=bridge`.
 
 `Run` logs `ingress status: reporter started` with `interval` and `state`, sends one report at once, and then:
 

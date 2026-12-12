@@ -250,7 +250,7 @@ func coreReconciliationCycle() *Figure {
 	handlers := step(name("Invoke handlers sequentially"))
 	failed := step(name("Any handler failed?"))
 	snapshot := step(name("Update snapshot"))
-	observer := f.state(stateNormal, spec{x: x, y: y, w: 1110 - x, h: 80, lines: []Line{name("Call the cycle observer"), body("the state store writes the pull")}})
+	observer := f.state(stateNormal, spec{x: x, y: y, w: 1110 - x, h: 80, lines: []Line{name("Call the cycle observer"), body("the state store writes the pull, the agent settings manager reads its block")}})
 	done := f.state(stateNormal, spec{x: 0, y: observer.y + observer.h + gap, w: 1110, h: h, lines: []Line{name("Wait for next tick")}})
 
 	down(fetch, dispatch, body("ok"))
