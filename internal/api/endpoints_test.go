@@ -1430,6 +1430,100 @@ func TestReportUplinkStatus_Shapes(t *testing.T) {
 	}
 }
 
+// testAgentSettingsStatusAccepted is a 200 body of PUT
+// /v1/nodes/{node_id}/agent-settings-status.
+const testAgentSettingsStatusAccepted = `{"accepted_at":"2026-12-12T10:15:30.123Z"}`
+
+// ReportAgentSettingsStatus sends a PUT with the report as passed: an empty
+// or nil Settings as [], a nil Revision without the member, and each entry
+// with its value and detail only where they are set.
+func TestReportAgentSettingsStatus_Shapes(t *testing.T) {
+	revision := strings.Repeat("3f1c", 16)
+	warn := "warn"
+	tests := []struct {
+		name string
+		req  AgentSettingsStatusRequest
+		want string
+	}{
+		{
+			name: "nil settings and no revision",
+			req:  AgentSettingsStatusRequest{Accepts: true},
+			want: `{"accepts":true,"settings":[]}`,
+		},
+		{
+			name: "empty settings",
+			req:  AgentSettingsStatusRequest{Revision: &revision, Settings: []AgentSettingReportEntry{}},
+			want: `{"revision":"` + revision + `","accepts":false,"settings":[]}`,
+		},
+		{
+			name: "entries",
+			req: AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []AgentSettingReportEntry{
+				{Key: "log_level", Source: "control_plane", State: "applied", Value: &warn},
+				{Key: "proxy", Source: "local", State: "rolled_back", Detail: "no state pull succeeded within 2m0s"},
+			}},
+			want: `{"revision":"` + revision + `","accepts":true,"settings":[` +
+				`{"key":"log_level","source":"control_plane","state":"applied","value":"warn"},` +
+				`{"key":"proxy","source":"local","state":"rolled_back","detail":"no state pull succeeded within 2m0s"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath string
+			var gotBody []byte
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.RawPath
+				if gotPath == "" {
+					gotPath = r.URL.Path
+				}
+				var err error
+				if gotBody, err = io.ReadAll(r.Body); err != nil {
+					t.Errorf("read request: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, testAgentSettingsStatusAccepted)
+			})
+
+			resp, err := client.ReportAgentSettingsStatus(context.Background(), "node/1", tt.req)
+			if err != nil {
+				t.Fatalf("ReportAgentSettingsStatus: %v", err)
+			}
+			if gotMethod != http.MethodPut {
+				t.Errorf("method = %s, want PUT", gotMethod)
+			}
+			if want := "/v1/nodes/node%2F1/agent-settings-status"; gotPath != want {
+				t.Errorf("path = %s, want %s", gotPath, want)
+			}
+			if got := strings.TrimSpace(string(gotBody)); got != tt.want {
+				t.Errorf("request body =\n  %s\nwant\n  %s", got, tt.want)
+			}
+			wantAcceptedAt := time.Date(2026, 12, 12, 10, 15, 30, 123_000_000, time.UTC)
+			if !resp.AcceptedAt.Equal(wantAcceptedAt) {
+				t.Errorf("AcceptedAt = %v, want %v", resp.AcceptedAt, wantAcceptedAt)
+			}
+		})
+	}
+}
+
+// ReportAgentSettingsStatus returns the *APIError of a refusal, so the
+// reporter can tell a 400 from a control plane that does not serve it.
+func TestReportAgentSettingsStatus_Refusal(t *testing.T) {
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"status":400,"code":"invalid_agent_settings_status","detail":"settings[0].source"}`)
+	})
+	resp, err := client.ReportAgentSettingsStatus(context.Background(), "n1", AgentSettingsStatusRequest{Accepts: true})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Code != "invalid_agent_settings_status" {
+		t.Fatalf("err = %v, want the *APIError 400 invalid_agent_settings_status", err)
+	}
+	if resp != nil {
+		t.Error("a response was returned alongside the error")
+	}
+}
+
 // testIngressStatusAccepted is a 200 body of PUT /v1/nodes/{node_id}/ingress-status.
 const testIngressStatusAccepted = `{"accepted_at":"2026-11-16T10:15:30.123Z"}`
 
@@ -4626,6 +4720,126 @@ func TestFetchUplinkAccessKey_Refusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// serveProxyPassword answers a proxy password fetch with body as the envelope.
+func serveProxyPassword(w http.ResponseWriter, body []byte) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// FetchProxyPassword returns the envelope of a 29- and of a 284-byte body,
+// the bounds of a 1- and a 256-byte password, and refuses an empty, a
+// 28-byte and a 285-byte body with an error wrapping
+// ErrProxyPasswordEnvelope that quotes no byte of the body.
+func TestFetchProxyPassword_EnvelopeSizes(t *testing.T) {
+	tests := []struct {
+		size   int
+		wantOK bool
+	}{
+		{size: 29, wantOK: true},
+		{size: 284, wantOK: true},
+		{size: 0},
+		{size: 28},
+		{size: 285},
+	}
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.size), func(t *testing.T) {
+			body := bytes.Repeat([]byte("Z"), tt.size)
+			var gotMethod, gotPath, gotAuth string
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotMethod, gotAuth = r.Method, r.Header.Get("Authorization")
+				gotPath = r.URL.RawPath
+				if gotPath == "" {
+					gotPath = r.URL.Path
+				}
+				serveProxyPassword(w, body)
+			})
+
+			got, err := client.FetchProxyPassword(context.Background(), "n1", "p/1")
+			if gotMethod != http.MethodGet {
+				t.Errorf("method = %s, want GET", gotMethod)
+			}
+			if want := "/v1/nodes/n1/proxy-passwords/p%2F1"; gotPath != want {
+				t.Errorf("path = %s, want %s", gotPath, want)
+			}
+			if gotAuth != "Bearer test-token" {
+				t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer test-token")
+			}
+			if tt.wantOK {
+				if err != nil {
+					t.Fatalf("FetchProxyPassword: %v", err)
+				}
+				if !bytes.Equal(got, body) {
+					t.Error("the envelope is not the served body")
+				}
+				return
+			}
+			if !errors.Is(err, ErrProxyPasswordEnvelope) {
+				t.Fatalf("err = %v, want one wrapping ErrProxyPasswordEnvelope", err)
+			}
+			if strings.Contains(err.Error(), "Z") {
+				t.Errorf("err = %q quotes the body", err)
+			}
+			if got != nil {
+				t.Error("an envelope was returned alongside the error")
+			}
+		})
+	}
+}
+
+// The operation's own refusals come back as the *APIError the problem body
+// describes, and an expired context as context.DeadlineExceeded.
+func TestFetchProxyPassword_Refusals(t *testing.T) {
+	tests := []struct {
+		status int
+		code   string
+	}{
+		{http.StatusNotFound, "proxy_password_not_found"},
+		{http.StatusServiceUnavailable, "proxy_password_unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(tt.status)
+				_, _ = fmt.Fprintf(w, `{"status":%d,"code":%q}`, tt.status, tt.code)
+			})
+			got, err := client.FetchProxyPassword(context.Background(), "n1", "p1")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v, want *APIError", err)
+			}
+			if apiErr.StatusCode != tt.status || apiErr.Code != tt.code {
+				t.Errorf("APIError = %d %q, want %d %q", apiErr.StatusCode, apiErr.Code, tt.status, tt.code)
+			}
+			if got != nil {
+				t.Error("an envelope was returned alongside the error")
+			}
+		})
+	}
+
+	t.Run("expired context", func(t *testing.T) {
+		var served atomic.Int64
+		client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			served.Add(1)
+			serveProxyPassword(w, bytes.Repeat([]byte("Z"), 29))
+		})
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		got, err := client.FetchProxyPassword(ctx, "n1", "p1")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want one wrapping context.DeadlineExceeded", err)
+		}
+		if got != nil {
+			t.Error("an envelope was returned alongside the error")
+		}
+		if n := served.Load(); n != 0 {
+			t.Errorf("the control plane served %d fetches, want none", n)
+		}
+	})
 }
 
 func TestFetchEdgePSK_Success(t *testing.T) {

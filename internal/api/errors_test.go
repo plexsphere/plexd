@@ -898,6 +898,62 @@ func TestIsUplinkAccessKeyNotServed(t *testing.T) {
 	}
 }
 
+// A 404 with any code but the operation's own proxy_password_not_found, or
+// the 501 proxy_password_not_provisioned, says the fetch is not served.
+func TestIsProxyPasswordNotServed(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404 with another code", &APIError{StatusCode: 404, Code: "not_found"}, true},
+		{"404 without a code", &APIError{StatusCode: 404}, true},
+		{"wrapped 404", fmt.Errorf("fetch proxy password: %w", &APIError{StatusCode: 404}), true},
+		{"501 proxy_password_not_provisioned", &APIError{StatusCode: 501, Code: "proxy_password_not_provisioned"}, true},
+		{"404 proxy_password_not_found", &APIError{StatusCode: 404, Code: "proxy_password_not_found"}, false},
+		{"501 with another code", &APIError{StatusCode: 501, Code: "not_implemented"}, false},
+		{"503 proxy_password_unavailable", &APIError{StatusCode: 503, Code: "proxy_password_unavailable"}, false},
+		{"a transport error", errors.New("dial tcp: connection refused"), false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsProxyPasswordNotServed(tt.err); got != tt.want {
+				t.Errorf("IsProxyPasswordNotServed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// A 404 with any code but the operation's own
+// agent_settings_status_node_gone, or the 501
+// agent_settings_status_not_provisioned, says the report is not served.
+func TestIsAgentSettingsStatusNotServed(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404 with another code", &APIError{StatusCode: 404, Code: "not_found"}, true},
+		{"404 without a code", &APIError{StatusCode: 404}, true},
+		{"wrapped 404", fmt.Errorf("report agent settings status: %w", &APIError{StatusCode: 404}), true},
+		{"501 agent_settings_status_not_provisioned", &APIError{StatusCode: 501, Code: "agent_settings_status_not_provisioned"}, true},
+		{"404 agent_settings_status_node_gone", &APIError{StatusCode: 404, Code: "agent_settings_status_node_gone"}, false},
+		{"501 with another code", &APIError{StatusCode: 501, Code: "not_implemented"}, false},
+		{"400 invalid_agent_settings_status", &APIError{StatusCode: 400, Code: "invalid_agent_settings_status"}, false},
+		{"500 internal", &APIError{StatusCode: 500, Code: "internal"}, false},
+		{"a transport error", errors.New("dial tcp: connection refused"), false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsAgentSettingsStatusNotServed(tt.err); got != tt.want {
+				t.Errorf("IsAgentSettingsStatusNotServed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsIngressStatusNotServed(t *testing.T) {
 	tests := []struct {
 		name string

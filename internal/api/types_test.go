@@ -790,17 +790,18 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 			},
 		},
 		StateFreshness: json.RawMessage(`{"max_age_seconds":86400}`),
+		AgentSettings:  json.RawMessage(`{"revision":"` + strings.Repeat("3f1c", 16) + `","log_level":"warn"}`),
 	}
 	data, got := roundTrip(t, orig)
 	requireEqual(t, orig, got)
 
-	// Exactly the eighteen contract keys must appear.
+	// Exactly the nineteen contract keys must appear.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 18 {
-		t.Errorf("expected exactly 18 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 19 {
+		t.Errorf("expected exactly 19 JSON keys, got %d: %v", len(raw), raw)
 	}
 	if got := string(raw["mesh_ip"]); got != `"10.42.0.9"` {
 		t.Errorf("mesh_ip = %s, want \"10.42.0.9\"", got)
@@ -814,10 +815,13 @@ func TestNodeStateSnapshot_RoundTrip(t *testing.T) {
 	if got := string(raw["state_freshness"]); got != `{"max_age_seconds":86400}` {
 		t.Errorf("state_freshness = %s, want the block byte for byte", got)
 	}
+	if got, want := string(raw["agent_settings"]), string(orig.AgentSettings); got != want {
+		t.Errorf("agent_settings = %s, want the block byte for byte", got)
+	}
 	if got, want := string(raw["area"]), `{"id":"area-1","border":true,"routes":[{"area_id":"area-2","prefixes":["10.42.8.0/22","10.61.0.0/16"],"via":["n-002","n-003"]}]}`; got != want {
 		t.Errorf("area = %s, want %s", got, want)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("expected JSON key %q", key)
 		}
@@ -860,8 +864,8 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 		t.Error("policy:{} should decode to a non-nil pointer, distinct from null")
 	}
 
-	// Marshalling nil blocks emits literal null with all eighteen keys
-	// PRESENT, area and uplink among them.
+	// Marshalling nil blocks emits literal null with all nineteen keys
+	// PRESENT, area, uplink and agent_settings among them.
 	out, err := json.Marshal(NodeStateSnapshot{})
 	if err != nil {
 		t.Fatalf("marshal zero value: %v", err)
@@ -870,10 +874,10 @@ func TestNodeStateSnapshot_NullBlocks(t *testing.T) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 18 {
-		t.Errorf("expected exactly 18 JSON keys, got %d: %v", len(raw), raw)
+	if len(raw) != 19 {
+		t.Errorf("expected exactly 19 JSON keys, got %d: %v", len(raw), raw)
 	}
-	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink"} {
+	for _, key := range []string{"mesh_ip", "peers", "reachability", "policy", "bridge", "state", "reports", "executions", "sessions", "secrets", "signing_key", "hooks", "dns", "failure_detection", "shared_subnets", "area", "state_freshness", "uplink", "agent_settings"} {
 		v, ok := raw[key]
 		if !ok {
 			t.Errorf("key %q absent, want present with null value", key)
@@ -1321,6 +1325,53 @@ func TestNodeStateSnapshot_StateFreshnessBlock(t *testing.T) {
 	block = NodeStateFreshness{}
 	if err := json.Unmarshal([]byte(`{"max_age_seconds":null}`), &block); err != nil || block.MaxAgeSeconds != nil {
 		t.Errorf("decode of {\"max_age_seconds\":null} = %+v, %v, want a nil MaxAgeSeconds and no error", block, err)
+	}
+}
+
+// TestNodeStateSnapshot_AgentSettingsBlock pins the shapes the
+// agent_settings member arrives in: an absent key decodes to nil, null to
+// the raw null, and a block to the raw object byte for byte. A block of
+// another JSON type, or one whose members plexd cannot use, decodes without
+// error too: the member is carried raw, so it never fails the pull that
+// carries the peers and the policy.
+func TestNodeStateSnapshot_AgentSettingsBlock(t *testing.T) {
+	const others = `"peers":[{"node_id":"n-1","mesh_ip":"10.42.0.2","public_key":"pk"}],"reachability":null,` +
+		`"policy":{"revision_id":"rev-1","fingerprint":"fp","rules":[]},"bridge":null,"state":null,"reports":null,"executions":[],"sessions":[]`
+	block := `{"revision":"` + strings.Repeat("3f1c", 16) + `","log_level":"warn","reconcile_interval_seconds":30,` +
+		`"proxy":{"url":"https://ops@proxy.example.com:3128","password_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b7"}}`
+
+	tests := []struct {
+		name    string
+		src     string
+		want    string
+		wantNil bool
+	}{
+		{name: "key absent", src: `{` + others + `}`, wantNil: true},
+		{name: "null", src: `{` + others + `,"agent_settings":null}`, want: "null"},
+		{name: "populated", src: `{` + others + `,"agent_settings":` + block + `}`, want: block},
+		{name: "an array", src: `{` + others + `,"agent_settings":[1,2]}`, want: `[1,2]`},
+		{name: "a member of another type", src: `{` + others + `,"agent_settings":{"log_level":7}}`, want: `{"log_level":7}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var snap NodeStateSnapshot
+			if err := json.Unmarshal([]byte(tt.src), &snap); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if tt.wantNil {
+				if snap.AgentSettings != nil {
+					t.Errorf("agent_settings = %q, want nil", snap.AgentSettings)
+				}
+			} else if got := string(snap.AgentSettings); got != tt.want {
+				t.Errorf("agent_settings = %q, want %q", got, tt.want)
+			}
+			if len(snap.Peers) != 1 || snap.Peers[0].NodeID != "n-1" {
+				t.Errorf("peers = %+v, want the one peer n-1", snap.Peers)
+			}
+			if snap.Policy == nil || snap.Policy.RevisionID != "rev-1" {
+				t.Errorf("policy = %+v, want revision rev-1", snap.Policy)
+			}
+		})
 	}
 }
 

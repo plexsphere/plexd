@@ -138,6 +138,10 @@ var ErrControlPlaneKeyNotPinned = errors.New("api: no certificate in the control
 // header. No such error quotes the body.
 var ErrUplinkAccessKeyEnvelope = errors.New("api: fetch uplink access key: malformed envelope")
 
+// ErrProxyPasswordEnvelope is wrapped by FetchProxyPassword's error for a 200
+// whose body is outside the envelope's bounds. No such error quotes the body.
+var ErrProxyPasswordEnvelope = errors.New("api: fetch proxy password: malformed envelope")
+
 // IsIngestNotProvisioned reports whether err is the control plane's refusal to
 // accept observability ingest because it is not provisioned for the node: a 501
 // carrying the observability_ingest_not_provisioned problem code.
@@ -306,6 +310,48 @@ func IsUplinkAccessKeyNotServed(err error) bool {
 		return apiErr.Code != "uplink_access_key_not_found"
 	case http.StatusNotImplemented:
 		return apiErr.Code == "uplink_access_key_not_provisioned"
+	default:
+		return false
+	}
+}
+
+// IsAgentSettingsStatusNotServed reports whether err says the control plane
+// does not serve PUT /v1/nodes/{node_id}/agent-settings-status: a 404 with
+// any code but agent_settings_status_node_gone, or a 501 carrying the
+// agent_settings_status_not_provisioned problem code. The operation's own
+// 404 is agent_settings_status_node_gone, a verdict on the node rather than
+// a missing surface; IsIngressStatusNotServed says why no code can be
+// required of an older control plane's 404.
+func IsAgentSettingsStatusNotServed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound:
+		return apiErr.Code != "agent_settings_status_node_gone"
+	case http.StatusNotImplemented:
+		return apiErr.Code == "agent_settings_status_not_provisioned"
+	default:
+		return false
+	}
+}
+
+// IsProxyPasswordNotServed reports whether err says the control plane does
+// not serve GET /v1/nodes/{node_id}/proxy-passwords/{password_id}: a 404
+// with any code but proxy_password_not_found, or a 501 carrying the
+// proxy_password_not_provisioned problem code. The operation's own 404,
+// proxy_password_not_found, says the password is not there for this node.
+func IsProxyPasswordNotServed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound:
+		return apiErr.Code != "proxy_password_not_found"
+	case http.StatusNotImplemented:
+		return apiErr.Code == "proxy_password_not_provisioned"
 	default:
 		return false
 	}
