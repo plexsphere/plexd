@@ -237,7 +237,7 @@ carry `omitempty`.
 | `Area` | `*NodeStateArea` | `"area"` | The node's Area and its routes to the other Areas, sent only to a node whose latest heartbeat declared `area_routes`. A `nil` value (the wire's `null`, or a pull from a control plane that predates Areas and omits it) means the Areas do not shape the node: it holds no Area route and forwards nothing between peers. Unlike `Hooks` and `SigningKey`, `null` is a state here, not "keep what you hold". Typed, as `Peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds (see `NodeStateArea` below) |
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
 | `Uplink` | `*NodeStateUplink` | `"uplink"` | The node's uplink role and its Area's serving uplink Nodes. A `nil` value (the wire's `null`, or a pull from a control plane that predates the role and omits it) keeps the role the node holds. Typed, as `Area` is, so a value of another JSON type fails the pull's decode (see `NodeStateUplink` below) |
-| `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the six agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
+| `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the seven agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
 
 Ten members are consumed on the dispatch seam rather than by the differ.
 `mesh_ip` is not desired state the differ converges on: the mesh address
@@ -889,7 +889,7 @@ agent settings manager (`internal/agentsettings`) decodes each member on its
 own at the end of every cycle whose fetch succeeded. A block that is not a JSON
 object, or whose `revision` does not match `^[0-9a-f]{64}$`, is ignored whole
 and logs `agent settings block ignored` at Warn, once until a block decodes. A
-member outside the six keys is ignored, and a member that is `null` counts as
+member outside the seven keys is ignored, and a member that is `null` counts as
 absent. A member that breaks its rule makes its key `invalid` with the detail
 below and changes nothing; a value of another JSON type gives the same detail.
 See [Agent Settings](agent-settings.md#applying).
@@ -903,6 +903,7 @@ See [Agent Settings](agent-settings.md#applying).
 | `proxy` | `proxy` | An object with the string `url` and the optional strings `ca_bundle` and `password_id`, a `null` one counting as absent; other members are ignored. The URL and the bundle then pass `CheckProxy` | `not a proxy object`; `password_id is not a lowercase UUID`; or the message of `CheckProxy` (see [A proxy set while the client runs](control-plane-client.md#setproxy)) |
 | `uplink_choice` | `uplink_choice` | 1 to 16 distinct lowercase UUIDs | `not 1 to 16 distinct node ids` |
 | `discovery_enabled` | `discovery_enabled` | `true` or `false`; `true` only on a client whose `DiscoveryPossible()` holds | `not a boolean`; `discovery needs an https base_url and certificate verification` |
+| `stun_servers` | `stun_servers` | 1 to 8 distinct STUN servers in the canonical `host:port` form the control plane's `ParseAgentStunServer` returns unchanged, each at most 261 bytes, at most 1024 bytes joined by commas (see [The rule of each member](agent-settings.md#member-rules)) | `not 1 to 8 distinct host:port servers` |
 
 **NodeStateSharedSubnet**
 
@@ -1825,16 +1826,16 @@ carries the contract's members and nothing else.
 |------------|-----------------------------|--------------------------|------------------------------------------------|
 | `Revision` | `*string`                   | `"revision,omitempty"`   | The revision of the block the report answers, 64 lowercase hex characters; `nil` while the node processed no block |
 | `Accepts`  | `bool`                      | `"accepts"`              | `false` when the host refuses every delivered setting (`agent_settings.accept: false`) |
-| `Settings` | `[]AgentSettingReportEntry` | `"settings"`             | 0 to 6 entries, each key at most once. `ReportAgentSettingsStatus` sends a `nil` `Settings` as `[]`, on a copy |
+| `Settings` | `[]AgentSettingReportEntry` | `"settings"`             | 0 to 7 entries, each key at most once. `ReportAgentSettingsStatus` sends a `nil` `Settings` as `[]`, on a copy |
 
 **AgentSettingReportEntry**
 
 | Field    | Type      | JSON Tag              | Description                                    |
 |----------|-----------|-----------------------|------------------------------------------------|
-| `Key`    | `string`  | `"key"`               | The setting key: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` or `discovery_enabled` |
+| `Key`    | `string`  | `"key"`               | The setting key: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` or `stun_servers` |
 | `Source` | `string`  | `"source"`            | Where the value in force comes from: `default`, `local` or `control_plane` |
 | `State`  | `string`  | `"state"`             | What the node did with the key's delivered value: `not_delivered`, `applied`, `pinned`, `refused`, `invalid`, `failed` or `rolled_back`. The contract's `pending_restart` is never sent, because every key applies while plexd runs |
-| `Value`  | `*string` | `"value,omitempty"`   | The value in force, at most 1024 bytes: a level's name, an interval as a Go duration of whole seconds, `true` or `false`, or node ids joined by commas. `nil` leaves it out; `proxy` never carries one |
+| `Value`  | `*string` | `"value,omitempty"`   | The value in force, at most 1024 bytes: a level's name, an interval as a Go duration of whole seconds, `true` or `false`, node ids joined by commas, or STUN servers joined by commas. `nil` leaves it out; `proxy` never carries one |
 | `Detail` | `string`  | `"detail,omitempty"`  | Why, for `invalid`, `failed` and `rolled_back` only: at most 256 bytes without a control character |
 
 The api types carry the source and the state as plain strings.

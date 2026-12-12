@@ -19,7 +19,7 @@ Because validation runs on the merged result, a required value may come from any
 
 **Precedence order** (highest to lowest):
 
-1. Agent settings the control plane delivers in the state pull's `agent_settings` block, for the six keys `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` and `discovery_enabled`, unless [`agent_settings.pinned`](#agent-settings) names the key or `agent_settings.accept` is `false` (see [Agent Settings](agent-settings.md#precedence))
+1. Agent settings the control plane delivers in the state pull's `agent_settings` block, for the seven keys `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` and `stun_servers`, unless [`agent_settings.pinned`](#agent-settings) names the key or `agent_settings.accept` is `false` (see [Agent Settings](agent-settings.md#precedence))
 2. CLI flags (`--api`, `--api-proxy`, `--mode`, `--log-level`)
 3. `applyEnvOverrides()` — `PLEXD_*` environment variables (see [Environment Variables](environment-variables.md))
 4. Global env vars via `envOrDefault()` (`PLEXD_CONFIG`, `PLEXD_API`, `PLEXD_MODE`), and `PLEXD_LOG_LEVEL`, which `loadMergedConfig()` reads for `plexd up` after `--log-level` and before the file's `log_level`
@@ -592,7 +592,7 @@ STUN-based NAT traversal. See [NAT Traversal via STUN](../networking/nat-travers
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable NAT traversal. `false` also turns mesh MTU detection off, so the WireGuard interface comes up at `1420` unless `wireguard.mtu` pins another value (see [MTU detection](../networking/wireguard.md#turning-detection-off)). Defaults to `true` via zero-value heuristic: a `nat` block that sets none of `stun_servers`, `refresh_interval`, `timeout` and `min_report_interval` is read as enabled, so `enabled: false` alone keeps detection on. Set one of those fields beside it (see [Config](../networking/nat-traversal.md#config)). |
-| `stun_servers` | []string | (built-in list) | List of STUN server addresses (host:port) |
+| `stun_servers` | []string | (built-in list) | List of STUN server addresses (host:port), asked in order. In `plexd up` a `stun_servers` the control plane delivers replaces the list for endpoint discovery and the path MTU probe, unless `agent_settings.pinned` names the key (see [Agent Settings](agent-settings.md#the-seven-settings)). |
 | `refresh_interval` | duration | `60s` | Interval between STUN binding refreshes. Minimum: `10s`. |
 | `timeout` | duration | `5s` | Per-server STUN request timeout |
 | `min_report_interval` | duration | `10s` | Floor on the endpoint report cadence derived from the control plane's `stale_after`. A short server-side deadline can otherwise drive STUN queries and endpoint reports above `refresh_interval`; raise this to bound how far the control plane may accelerate the loop. Must be positive. |
@@ -900,10 +900,10 @@ agent_settings:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `accept` | bool | `true` | Consent to delivered settings. `false` refuses every delivered setting: plexd applies none, reports `accepts: false` and each delivered key as `refused`, and removes its stored agent settings at start. An omitted key reads as `true`, also without a config file. `PLEXD_AGENT_SETTINGS_ACCEPT` overrides it. |
-| `pinned` | list | `[]` | The keys the host keeps its own value for: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` or `discovery_enabled`, each at most once. plexd reports a pinned key the block delivers as `pinned`. `PLEXD_AGENT_SETTINGS_PINNED` replaces the list. |
+| `pinned` | list | `[]` | The keys the host keeps its own value for: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` or `stun_servers`, each at most once. plexd reports a pinned key the block delivers as `pinned`. `PLEXD_AGENT_SETTINGS_PINNED` replaces the list. |
 | `trial_timeout` | duration | `2m` | How long a delivered change of `proxy`, `uplink_choice` or `discovery_enabled` has to prove itself with a successful state pull before plexd rolls it back, from `30s` to `1h`. It has no flag and no variable. |
 
-A change of the section takes effect at the next start. Validation refuses a `pinned` entry outside the six keys with `agentsettings: config: pinned[<i>]: "<key>" is not a setting key`, an entry listed twice with `agentsettings: config: pinned[<i>]: "<key>" is listed twice`, and a `trial_timeout` outside its bounds with `agentsettings: config: trial_timeout: <duration> is outside 30s to 1h`. `plexd up` logs the effective `accept` and `pinned` as `agent_settings_accepted` and `agent_settings_pinned` in its startup line `starting plexd`.
+A change of the section takes effect at the next start. Validation refuses a `pinned` entry outside the seven keys with `agentsettings: config: pinned[<i>]: "<key>" is not a setting key`, an entry listed twice with `agentsettings: config: pinned[<i>]: "<key>" is listed twice`, and a `trial_timeout` outside its bounds with `agentsettings: config: trial_timeout: <duration> is outside 30s to 1h`. `plexd up` logs the effective `accept` and `pinned` as `agent_settings_accepted` and `agent_settings_pinned` in its startup line `starting plexd`.
 
 Source: `internal/agentsettings/config.go`
 
