@@ -106,7 +106,7 @@ When `Enabled=false`:
 
 The full discovery/report loop is handled by `nat.Discoverer.Run`:
 
-1. Initial STUN discovery — returns error if all servers fail
+1. Initial STUN discovery — when every server fails, logs warn and tries again every `nat.refresh_interval` until a discovery succeeds
 2. Report the endpoint to the control plane; the response's `stale_after` schedules the next report
 3. Deadline-driven loop: re-discover, report, reschedule from `stale_after`
 4. Context cancellation stops the loop
@@ -183,7 +183,7 @@ The Exchanger does not program WireGuard. Inbound peer endpoints reach the devic
 
 | Scenario                        | Behavior                                               |
 |---------------------------------|--------------------------------------------------------|
-| All STUN servers fail (initial) | `Run` returns error from `nat.Discoverer.Run`          |
+| All STUN servers fail (initial) | `nat.Discoverer.Run` logs warn `initial STUN discovery failed` and retries every `nat.refresh_interval` until a discovery succeeds |
 | STUN refresh failure            | Log warn, keep previous endpoint, retry next cycle     |
 | Endpoint report failure         | Log warn, continue report loop                         |
 | Context cancellation            | Clean abort, return `ctx.Err()`                        |

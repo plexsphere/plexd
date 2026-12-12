@@ -960,7 +960,7 @@ The cap keeps a node on a jumbo-frame uplink at the 1420 every node had before d
 
 #### At startup
 
-`plexd up` calls `SetPathMTUProbe` before `Setup` with a function that runs [`nat.ProbePathMTU`](./nat-traversal.md#path-mtu-probe) over `nat.stun_servers` with `nat.MTUProbeTimeout` (2 s). `Setup` chooses the MTU first, before it calls `CreateInterface`:
+`plexd up` calls `SetPathMTUProbe` before `Setup` with a function that runs [`nat.ProbePathMTU`](./nat-traversal.md#path-mtu-probe) with `nat.MTUProbeTimeout` (2 s) over the servers the shared [server list](./nat-traversal.md#server-list) holds when the round starts: `nat.stun_servers`, or the `stun_servers` the [agent settings](../core/agent-settings.md#the-seven-settings) deliver. `Setup` chooses the MTU first, before it calls `CreateInterface`:
 
 | Case | MTU | `mtu_source` |
 |---|---|---|
@@ -1137,9 +1137,11 @@ logger := slog.Default()
 // Create manager with a WGController implementation
 mgr := wireguard.NewManager(ctrl, wireguard.Config{}, logger)
 
-// Size the interface to the uplink; without a probe it comes up at 1420
+// Size the interface to the uplink; without a probe it comes up at 1420.
+// Each round reads the servers in force from the shared list.
+stunServers := nat.NewServerList(natCfg.STUNServers)
 mgr.SetPathMTUProbe(func(ctx context.Context) (int, error) {
-    return nat.ProbePathMTU(ctx, natCfg.STUNServers, nat.MTUProbeTimeout)
+    return nat.ProbePathMTU(ctx, stunServers.Load(), nat.MTUProbeTimeout)
 })
 
 // Setup interface using node identity from registration
