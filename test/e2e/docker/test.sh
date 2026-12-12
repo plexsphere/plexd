@@ -984,9 +984,11 @@ if [ "${CAPS_UNDESCRIBED}" -ne 0 ]; then
     fail "capability manifest carries ${CAPS_UNDESCRIBED} builtins without a description"
 fi
 # Parameter order is registration order, which service.upgrade makes visible.
+# The image is linux-amd64 or linux-arm64, platforms the control plane's mirror
+# serves, so the checksum may be left out for a version the pull pins.
 CAPS_UPGRADE_PARAMS=$(echo "${CAPS_BODY}" | jq -r '[.builtin_actions[] | select(.name == "service.upgrade") | .parameters[]? | "\(.name):\(.required)"] | join(",")')
-if [ "${CAPS_UPGRADE_PARAMS}" != "version:true,checksum:true" ]; then
-    fail "service.upgrade declares parameters [${CAPS_UPGRADE_PARAMS}], want [version:true,checksum:true] in that order"
+if [ "${CAPS_UPGRADE_PARAMS}" != "version:true,checksum:false" ]; then
+    fail "service.upgrade declares parameters [${CAPS_UPGRADE_PARAMS}], want [version:true,checksum:false] in that order"
 fi
 echo "  PASS: capability manifest is contract-shaped (version=${CAPS_VERSION}, 32-byte digest, 11 builtins by name)"
 
@@ -9353,6 +9355,10 @@ echo "=== Phase 18 PASSED: Last-Event-ID resume after a descope window ==="
 # trusted root and the configured signing identity/issuer. This phase drives
 # three dispatches: a valid release (upgraded_restart_pending), a mismatched
 # checksum (checksum_mismatch), and a garbage bundle (bundle_verification_failed).
+# Two more dispatch a version the pull's plexd_release block pins, which plexd
+# downloads from the mock's /downloads/plexd mirror: one with the version
+# alone (upgraded_restart_pending), and one whose checksum differs from the
+# pinned SHA-256 (checksum_mismatch, before any download).
 #
 # It runs last among the functional phases because the first dispatch replaces
 # the on-disk plexd binary with the 109-byte fixture blob. The running process
@@ -9376,23 +9382,29 @@ EMPTY_DIGEST="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 # dispatch_upgrade configures a service.upgrade dispatch in the pull's
 # executions block and asserts its terminal execution callback. Args:
-# execution-id version checksum expected-callback-status expected-output-status.
-# Like Phase 8, a run posts three callbacks (ack -> started -> terminal) and the
-# last-request endpoint captures only the most recent, so polling +3 then
-# reading it yields the terminal callback. The version and checksum travel as
-# JSON strings in the entry's parameters object and reach the builtin verbatim.
+# execution-id parameters-json expected-callback-status expected-output-status
+# [plexd-release-json]. Like Phase 8, a run posts three callbacks (ack ->
+# started -> terminal) and the last-request endpoint captures only the most
+# recent, so polling +3 then reading it yields the terminal callback. The
+# parameters object reaches the builtin verbatim. A plexd_release block, when
+# given, is spliced in the same configure-state call as the dispatch, so the
+# pull that carries the dispatch carries the block too.
 dispatch_upgrade() {
-    local exec_id=$1 version=$2 checksum=$3 want_cb=$4 want_out=$5
+    local exec_id=$1 params=$2 want_cb=$3 want_out=$4 release=${5:-}
 
     # Baseline before configuring: the dispatch helper nudges an immediate pull.
     local cb_before
     cb_before=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "execution_callback_count")
     echo "  [${exec_id}] execution_callback_count before: ${cb_before}"
 
-    local params
-    params=$(printf '{"version": "%s", "checksum": "%s"}' "${version}" "${checksum}")
-    configure_executions "${exec_id}" \
-        "$(exec_entry "${exec_id}" "service.upgrade" "builtin" "pending" "${params}")"
+    local entries
+    entries=$(exec_entry "${exec_id}" "service.upgrade" "builtin" "pending" "${params}")
+    if [ -n "${release}" ]; then
+        splice_state "${exec_id}" '.executions = $v.executions | .plexd_release = $v.release' \
+            "$(jq -nc --argjson e "${entries}" --argjson r "${release}" '{executions: $e, release: $r}')"
+    else
+        configure_executions "${exec_id}" "${entries}"
+    fi
 
     # Poll until the callback counter advances by >= 3 (ack + started +
     # terminal). The first dispatch performs a real Sigstore verification, so
@@ -9438,8 +9450,14 @@ dispatch_upgrade() {
 
 # Dispatch 1: valid release asset + matching checksum. systemctl is absent in
 # the container, so the terminal status is upgraded_restart_pending, exit 0.
+# upgrade_params renders the parameters object of a dispatch: a version and,
+# when given, a checksum.
+upgrade_params() {
+    jq -nc --arg v "$1" --arg c "${2:-}" 'if $c == "" then {version: $v} else {version: $v, checksum: $c} end'
+}
+
 dispatch_upgrade "exec-e2e-upgrade-001" \
-    "v9.9.9" "${FIXTURE_DIGEST}" "succeeded" "upgraded_restart_pending"
+    "$(upgrade_params "v9.9.9" "${FIXTURE_DIGEST}")" "succeeded" "upgraded_restart_pending"
 UPG_CB=$(curl -sf "http://localhost:18080/test/last-request/execution_callback" 2>/dev/null || true)
 UPG_EXIT=$(echo "${UPG_CB}" | jq -r '.exit_code // empty')
 if [ "${UPG_EXIT}" != "0" ]; then
@@ -9450,14 +9468,55 @@ echo "  PASS: v9.9.9 upgrade succeeded with exit_code 0 (restart pending)"
 # Dispatch 2: valid release asset but a checksum that cannot match (empty-input
 # digest) -> checksum_mismatch, callback failed, before the bundle is fetched.
 dispatch_upgrade "exec-e2e-upgrade-002" \
-    "v9.9.9" "${EMPTY_DIGEST}" "failed" "checksum_mismatch"
+    "$(upgrade_params "v9.9.9" "${EMPTY_DIGEST}")" "failed" "checksum_mismatch"
 echo "  PASS: mismatched checksum rejected as checksum_mismatch"
 
 # Dispatch 3: matching checksum but the v9.9.8 tag serves a garbage (non-JSON)
 # Sigstore bundle -> bundle_verification_failed, callback failed.
 dispatch_upgrade "exec-e2e-upgrade-003" \
-    "v9.9.8" "${FIXTURE_DIGEST}" "failed" "bundle_verification_failed"
+    "$(upgrade_params "v9.9.8" "${FIXTURE_DIGEST}")" "failed" "bundle_verification_failed"
 echo "  PASS: garbage Sigstore bundle rejected as bundle_verification_failed"
+
+# Dispatch 4: the version alone, which the pull's plexd_release block pins at
+# the mock's mirror with the fixture's digest for the three platforms. The
+# mirror is the only source: /releases serves no v9.9.7. plexd downloads the
+# binary and its bundle from it, two assets, and verifies both.
+UPG_RELEASE=$(jq -nc --arg d "${FIXTURE_DIGEST}" '{
+    version: "v9.9.7",
+    download_url: "http://mock-api:8080/downloads/plexd",
+    checksums: [
+        {platform: "linux-amd64", sha256: $d},
+        {platform: "linux-arm64", sha256: $d},
+        {platform: "linux-mipsle", sha256: $d}
+    ]
+}')
+UPG_DL_BEFORE=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "plexd_download_count")
+dispatch_upgrade "exec-e2e-upgrade-004" \
+    "$(upgrade_params "9.9.7")" "succeeded" "upgraded_restart_pending" "${UPG_RELEASE}"
+UPG_CB=$(curl -sf "http://localhost:18080/test/last-request/execution_callback" 2>/dev/null || true)
+UPG_EXIT=$(echo "${UPG_CB}" | jq -r '.exit_code // empty')
+if [ "${UPG_EXIT}" != "0" ]; then
+    fail "[exec-e2e-upgrade-004] terminal callback exit_code = '${UPG_EXIT}', want 0"
+fi
+UPG_DL_AFTER=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "plexd_download_count")
+if [ "${UPG_DL_AFTER}" -ne $((UPG_DL_BEFORE + 2)) ]; then
+    fail "[exec-e2e-upgrade-004] plexd_download_count went ${UPG_DL_BEFORE} -> ${UPG_DL_AFTER}, want exactly +2 (the binary and its bundle)"
+fi
+echo "  PASS: a pinned v9.9.7 upgraded from the mirror without a checksum (plexd_download_count ${UPG_DL_BEFORE} -> ${UPG_DL_AFTER})"
+
+# Dispatch 5: the pinned version with a checksum that differs from the pinned
+# SHA-256 -> checksum_mismatch before anything is downloaded. The block from
+# dispatch 4 travels back in the live snapshot.
+dispatch_upgrade "exec-e2e-upgrade-005" \
+    "$(upgrade_params "v9.9.7" "${EMPTY_DIGEST}")" "failed" "checksum_mismatch"
+UPG_DL_LAST=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "plexd_download_count")
+if [ "${UPG_DL_LAST}" -ne "${UPG_DL_AFTER}" ]; then
+    fail "[exec-e2e-upgrade-005] plexd_download_count went ${UPG_DL_AFTER} -> ${UPG_DL_LAST}, want no download"
+fi
+echo "  PASS: a checksum that differs from the pinned SHA-256 rejected as checksum_mismatch without a download"
+
+# The pull pins no release again, as the default fixture.
+splice_state "upgrade-release-cleared" '.plexd_release = $v' 'null'
 
 echo "=== Phase 19 PASSED: release-verdict upgrade flow ==="
 
