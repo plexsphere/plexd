@@ -1118,6 +1118,59 @@ plexsphere/tenancy/uplink-access-key/v1|0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3|<up
 
 **Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `GET`.
 
+### `PUT /v1/nodes/{id}/agent-settings-status`
+
+Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `tenancy.NewAgentSettingsReport` of the control plane, read at plexsphere `c38275f0`) in the control plane's order. `handleAgentSettingsStatus` captures the body under `agent-settings-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/agent-settings-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct with the members of `api.AgentSettingsStatusRequest` whose `accepts` and `settings` are pointers, as the control plane's decode target has them, so a required member that is missing or sent as `null` reads as missing. A `revision`, `value` or `detail` sent as `null` reads as left out, and so does an empty `detail`. plexd sends a report at every start, so every node of every suite reaches this route.
+
+**Validation order.** The handler returns at the first failure:
+
+1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
+2. **Body size** → `413` `agent_settings_status_body_too_large` if the body exceeds 16 KiB (16,384 bytes), read through `http.MaxBytesReader`.
+3. **Body decode** → `400` `malformed_agent_settings_status` for an empty body, a body that is not one JSON object, an unknown member, in an entry too, data after the report, or a member of the wrong JSON type. The `detail` is one fixed sentence that names the members a report may carry.
+4. **Members on their own** → `400` `malformed_agent_settings_status` for a missing or `null` `accepts` (`detail` `accepts is missing`) or `settings` (`settings is missing`), more than 6 entries (`settings holds more than 6 entries`), and an entry whose `key`, `source` or `state` is missing or outside its values (`settings[<i>].key is not one of ...`, and the same for `source` and `state`). The keys are `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice` and `discovery_enabled`; the sources `default`, `local` and `control_plane`; the states `not_delivered`, `applied`, `pending_restart`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. A seventh entry is refused here, before a repeated key could be judged in step 5.
+5. **Rules of the report** → `400` `invalid_agent_settings_status`, checked in this order: a `revision` that is not 64 lowercase hex characters; then, entry by entry, a key listed twice, `applied` from a source other than `control_plane`, `pinned` from a source other than `local`, `refused` while `accepts` is `true`, `applied` while `accepts` is `false`, a `detail` on a state other than `invalid`, `failed` and `rolled_back`, a `detail` longer than 256 bytes or holding a character below U+0020 or U+007F, any `value` on `proxy`, a `value` longer than 1024 bytes, and a `value` that does not parse for its key. A log level parses by name (`debug`, `info`, `warn` or `error`), an interval as a Go duration of whole, positive seconds such as `30s` or `1m0s`, `discovery_enabled` as `true` or `false`, and `uplink_choice` as canonical UUIDs of either letter case joined by commas. The `detail` is the member and the rule, such as `settings[0].source must be control_plane for applied`, and never the value.
+
+**Request body:**
+
+```json
+{
+  "revision": "e48bedaa4aaf14b2303424671c6ea2b675a3e5216a2069d804600930b9dd201e",
+  "accepts": true,
+  "settings": [
+    {"key": "log_level", "source": "control_plane", "state": "applied", "value": "debug"},
+    {"key": "proxy", "source": "control_plane", "state": "rolled_back", "detail": "no state pull succeeded within 30s"}
+  ]
+}
+```
+
+**Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}` and `Cache-Control: no-store`. The mock keeps no report: it derives no sync state, and the state fixture serves whatever `agent_settings` block `POST /test/configure-state` configured.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`).
+
+**Counter:** Increments `agent_settings_status_count` only when every check passes.
+
+**Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`.
+
+### `GET /v1/nodes/{id}/proxy-passwords/{password_id}`
+
+Enforces the proxy password fetch contract (`GetNodeProxyPassword` of the control plane, read at plexsphere `c38275f0`) for the passwords [`POST /test/configure-proxy-passwords`](#post-test-configure-proxy-passwords) configured: the password sealed with AES-256-GCM under the mock NSK, the `nsk` that registration returns, with the contract's additional authenticated data, as the raw response body. The mock serves every configured id, whatever the state fixture's `agent_settings` block names. The control plane serves only the password of the proxy now effective for the node and answers every other id with the same `404`.
+
+**Answer order.** The handler returns at the first refusal:
+
+1. `403` `node_id_mismatch` if `id` is not the registered node.
+2. `404` `proxy_password_not_found` if `password_id`, compared lowercase, was not configured.
+3. `503` `proxy_password_unavailable` if the entry was configured with `unavailable: true`.
+
+**Response:** `200 OK`, an `application/octet-stream` body of `<12-byte nonce> || <password + 16-byte GCM tag>`, 29 to 284 bytes, with a fresh random nonce per response and the header `Cache-Control: no-store`. The envelope is sealed with this additional authenticated data, where `<password_id>` is the lowercase id:
+
+```text
+plexsphere/tenancy/agent-proxy-password/v1|0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3|<password_id>
+```
+
+**Counter:** Increments `proxy_password_count` only on a `200`.
+
+**Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `GET`.
+
 ### `GET /v1/nodes/{id}/hooks/{name}/versions/{version}`
 
 Serves the published hook versions that
@@ -1231,6 +1284,7 @@ address.
 | `area` | `null`, what the control plane serves a node in a Domain without Areas, or one that does not declare `area_routes`: the Areas do not shape the node. A block `POST /test/configure-state` stores is served as configured, and a block with a member `api.NodeStateArea` does not know is refused with `400`. The Docker suite's phase `12i` and the systemd suite's Area section splice blocks of their own. See [Area routes](../networking/wireguard.md#area-routes) |
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
 | `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 21 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
+| `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phase 25 configures blocks of its own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
 
 The `dns` block names the node at its current mesh address, the one
 `POST /v1/register` assigns it and `mesh_ip` carries, and each peer at the mesh
@@ -1497,7 +1551,8 @@ answers `applied`.
   "shared_subnets": [],
   "area": null,
   "state_freshness": null,
-  "uplink": {"serve": null, "uplinks": []}
+  "uplink": {"serve": null, "uplinks": []},
+  "agent_settings": null
 }
 ```
 
@@ -1948,6 +2003,10 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "user_access_status_count": 0,
   "site_to_site_status_count": 0,
   "edge_psk_count": 0,
+  "uplink_status_count": 0,
+  "uplink_access_key_count": 0,
+  "agent_settings_status_count": 0,
+  "proxy_password_count": 0,
   "hook_fetch_count": 0,
   "inject_event_count": 0,
   "events_request_count": 0,
@@ -2365,6 +2424,38 @@ serves.
 
 **Error:** Returns `400` with an `error` for a body that is not valid JSON, an unknown field, or an entry that breaks a rule above, naming it as `keys[<i>]`. A `400` changes nothing. Returns `405` if the HTTP method is not `POST`.
 
+### `POST /test/configure-proxy-passwords`
+
+Replaces the set of proxy passwords that
+[`GET /v1/nodes/{id}/proxy-passwords/{password_id}`](#get-v1-nodes-id-proxy-passwords-password-id)
+serves.
+
+**Request body:** strict-decoded: an unknown field anywhere is a `400`.
+
+```json
+{
+  "passwords": [
+    {
+      "password_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f1",
+      "password": "<1 to 256 bytes>",
+      "unavailable": false
+    }
+  ]
+}
+```
+
+**Response:** `204 No Content`.
+
+**Behavior:**
+
+- One POST replaces the whole set, so `{"passwords":[]}` serves none.
+- `password_id` must be a lowercase UUID, and an id may be configured once per call.
+- `password` must be 1 to 256 bytes, the bounds of an envelope plexd opens, unless `unavailable` is true: such an entry answers `503` and its password is never served.
+- The fetch serves every configured id. A suite delivers a proxy that names one through the `agent_settings` block of [`POST /test/configure-state`](#post-test-configure-state).
+- Request body is captured and retrievable via `GET /test/last-request/configure_proxy_passwords`.
+
+**Error:** Returns `400` with an `error` for a body that is not valid JSON, an unknown field, or an entry that breaks a rule above, naming it as `passwords[<i>]`. A `400` changes nothing. Returns `405` if the HTTP method is not `POST`.
+
 ### `POST /test/configure-events`
 
 Flips the event stream between `streaming` (the default) and `descoped`. Descoping
@@ -2568,6 +2659,8 @@ keeps the new address across a restart.
 Returns the raw request body captured from the last call to the specified endpoint. Useful for asserting that the client sent the correct payload.
 
 **Path parameter:** `endpoint` — the capture key (e.g., `register`, `heartbeat`, `inject_event`).
+
+The agent settings routes capture under `agent-settings-status`, the last report of `PUT /v1/nodes/{id}/agent-settings-status`, and `configure_proxy_passwords`, the last body of `POST /test/configure-proxy-passwords`.
 
 **Response:** `200 OK` with `Content-Type: application/octet-stream` and the raw body bytes.
 
@@ -2773,6 +2866,8 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `edge_psk_count` | `GET /v1/nodes/{id}/peers/{peer_node_id}/psk` (served `200` envelopes only) |
 | `uplink_status_count` | `PUT /v1/nodes/{id}/uplink-status` (accepted reports only, `200`) |
 | `uplink_access_key_count` | `GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}` (served `200` envelopes only) |
+| `agent_settings_status_count` | `PUT /v1/nodes/{id}/agent-settings-status` (accepted reports only, `200`) |
+| `proxy_password_count` | `GET /v1/nodes/{id}/proxy-passwords/{password_id}` (served `200` envelopes only) |
 | `hook_fetch_count` | `GET /v1/nodes/{id}/hooks/{name}/versions/{version}` (served `200` versions only) |
 | `inject_event_count` | `POST /test/inject-event` |
 | `events_request_count` | `GET /v1/nodes/{id}/events` (every request, including descoped `501` and `400`) |
@@ -2807,6 +2902,7 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `UserAccessConfig` / `UserAccessProvider` / `UserAccessDevice` — `internal/api.UserAccessConfig` / `internal/api.UserAccessProvider` / `internal/api.UserAccessDevice`
 - `IngressConfig` / `IngressRule` — `internal/api.IngressConfig` / `internal/api.IngressRule`
 - `SiteToSiteConfig` / `SiteToSiteTunnel` — `internal/api.SiteToSiteConfig` / `internal/api.SiteToSiteTunnel`
+- `AgentSettingsStatusResponse` matches `internal/api.AgentSettingsStatusResponse`. The agent settings report itself decodes into a mock-local struct with the members of `internal/api.AgentSettingsStatusRequest` and `internal/api.AgentSettingReportEntry`.
 
 ## Dockerfile
 
