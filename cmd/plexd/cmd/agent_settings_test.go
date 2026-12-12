@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/nat"
 	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/reconcile"
 	"github.com/plexsphere/plexd/internal/tlstest"
@@ -94,7 +96,7 @@ func TestIntervalFanout(t *testing.T) {
 // loadLocalAgentSettings runs the configuration through loadMergedConfig,
 // as runUp does, with file as the config file ("" for none), env set and
 // --log-level set to flagLevel, and returns localAgentSettings of the
-// result. Every variable the merge reads for the six keys is cleared
+// result. Every variable the merge reads for the seven keys is cleared
 // first, so an ambient one changes nothing.
 func loadLocalAgentSettings(t *testing.T, file string, env map[string]string, flagLevel string) agentsettings.Local {
 	t.Helper()
@@ -163,9 +165,12 @@ func TestLocalAgentSettings(t *testing.T) {
 		DiscoveryEnabled:        true,
 		DiscoveryEnabledSource:  def,
 		DiscoveryPossible:       true,
+		STUNServers:             nat.DefaultSTUNServers,
+		STUNServersSource:       def,
 	}
 	with := func(edit func(l *agentsettings.Local)) agentsettings.Local {
 		l := defaults
+		l.STUNServers = slices.Clone(defaults.STUNServers)
 		edit(&l)
 		return l
 	}
@@ -236,10 +241,22 @@ func TestLocalAgentSettings(t *testing.T) {
 			file: base + "  tls_insecure_skip_verify: true\n",
 			want: with(func(l *agentsettings.Local) { l.DiscoveryPossible = false }),
 		},
+		{
+			name: "stun_servers from the file",
+			file: base + "nat:\n  stun_servers: [\"stun.site.example:3478\", \"192.0.2.1:3478\"]\n",
+			want: with(func(l *agentsettings.Local) {
+				l.STUNServers, l.STUNServersSource = []string{"stun.site.example:3478", "192.0.2.1:3478"}, local
+			}),
+		},
+		{
+			name: "an empty stun_servers from the file",
+			file: base + "nat:\n  enabled: false\n  stun_servers: []\n",
+			want: with(func(l *agentsettings.Local) { l.STUNServers, l.STUNServersSource = []string{}, local }),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := loadLocalAgentSettings(t, tt.file, tt.env, tt.flagLevel); got != tt.want {
+			if got := loadLocalAgentSettings(t, tt.file, tt.env, tt.flagLevel); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("localAgentSettings() =\n%+v\nwant\n%+v", got, tt.want)
 			}
 		})
@@ -310,11 +327,12 @@ func newTestApplier(t *testing.T) *agentSettingsApplier {
 	levelVar := new(slog.LevelVar)
 	levelVar.Set(slog.LevelInfo)
 	return &agentSettingsApplier{
-		levelVar: levelVar,
-		fanout:   &intervalFanout{},
-		client:   client,
-		cfg:      cfg,
-		logger:   discardLogger(),
+		levelVar:    levelVar,
+		fanout:      &intervalFanout{},
+		client:      client,
+		cfg:         cfg,
+		logger:      discardLogger(),
+		stunServers: nat.NewServerList(nat.DefaultSTUNServers),
 	}
 }
 
@@ -391,6 +409,15 @@ func wantClientPath(t *testing.T, a *agentSettingsApplier, kind, uplinkID, when 
 // fan-out, the reconciler once it is handed over, the discoverer seam, and
 // the control plane client.
 func TestAgentSettingsApplier(t *testing.T) {
+	t.Run("SetSTUNServers stores the list", func(t *testing.T) {
+		a := newTestApplier(t)
+		want := []string{"stun.site.example:3478", "192.0.2.1:3478"}
+		a.SetSTUNServers(want)
+		if got := a.stunServers.Load(); !slices.Equal(got, want) {
+			t.Errorf("servers after SetSTUNServers = %q, want %q", got, want)
+		}
+	})
+
 	t.Run("SetLogLevel moves the level variable", func(t *testing.T) {
 		a := newTestApplier(t)
 		a.SetLogLevel("debug")

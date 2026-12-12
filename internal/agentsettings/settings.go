@@ -57,7 +57,8 @@ func (s State) carriesDetail() bool {
 // the value a pinned key keeps. uplink_choice has no local value, so its
 // source is SourceDefault. DiscoveryPossible tells whether the client can
 // discover uplink Nodes at all: it needs an https base URL and certificate
-// verification.
+// verification. STUNServers is nat.stun_servers after defaulting: the
+// host's list, or the built-in one.
 type Local struct {
 	LogLevel                string
 	LogLevelSource          Source
@@ -69,6 +70,8 @@ type Local struct {
 	DiscoveryEnabled        bool
 	DiscoveryEnabledSource  Source
 	DiscoveryPossible       bool
+	STUNServers             []string
+	STUNServersSource       Source
 }
 
 // source returns the local source of key.
@@ -84,6 +87,8 @@ func (l *Local) source(key string) Source {
 		return l.ProxySource
 	case KeyDiscoveryEnabled:
 		return l.DiscoveryEnabledSource
+	case KeySTUNServers:
+		return l.STUNServersSource
 	}
 	return SourceDefault
 }
@@ -225,7 +230,7 @@ const (
 
 // block is a decoded agent_settings block: its revision and the raw member
 // of each setting key it carries. A member that is JSON null is left out,
-// and so is every member outside the six.
+// and so is every member outside the seven.
 type block struct {
 	revision string
 	members  map[string]json.RawMessage

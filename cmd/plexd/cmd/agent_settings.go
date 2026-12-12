@@ -13,6 +13,7 @@ import (
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/nat"
 	"github.com/plexsphere/plexd/internal/reconcile"
 )
 
@@ -35,6 +36,8 @@ var newAgentSettingsManager = agentsettings.New
 //   - proxy is local when a proxy URL is set from any layer.
 //   - discovery_enabled is local when the file sets api.discovery.enabled,
 //     true or false.
+//   - stun_servers is nat.stun_servers after defaulting, local when the file
+//     sets nat.stun_servers, an empty list included.
 //
 // uplink_choice has no local value. DiscoveryPossible tells the manager
 // whether a delivered discovery_enabled: true can take effect at all.
@@ -56,6 +59,8 @@ func localAgentSettings(cfg *agent.AgentConfig) agentsettings.Local {
 		DiscoveryEnabled:        cfg.API.Discovery.IsEnabled(),
 		DiscoveryEnabledSource:  source(cfg.API.Discovery.Enabled != nil),
 		DiscoveryPossible:       cfg.API.DiscoveryPossible(),
+		STUNServers:             slices.Clone(cfg.NAT.STUNServers),
+		STUNServersSource:       source(cfg.Explicit.STUNServers),
 	}
 }
 
@@ -123,8 +128,9 @@ type reconcileControl interface {
 // agentSettingsApplier puts the values the agent settings manager decides
 // in force in plexd up: the level of the process logger, the interval of
 // the heartbeat and the loops on its cadence, the interval of the
-// reconciler, and the proxy, the uplink choice and the discovery switch of
-// the control plane client.
+// reconciler, the proxy, the uplink choice and the discovery switch of the
+// control plane client, and the STUN servers endpoint discovery and the
+// path MTU probe ask.
 //
 // The manager calls it with the manager's lock held, so no method calls
 // back into the manager. The reconciler is built long after the manager,
@@ -139,6 +145,9 @@ type agentSettingsApplier struct {
 	client   *api.ControlPlane
 	cfg      *agent.AgentConfig
 	logger   *slog.Logger
+	// stunServers is the list the NAT discoverer and the path MTU probe
+	// read the STUN servers from.
+	stunServers *nat.ServerList
 
 	mu         sync.Mutex
 	reconciler reconcileControl
@@ -210,6 +219,13 @@ func (a *agentSettingsApplier) SetUplinkChoice(ids []string) {
 // Without a discoverer the client drops the routes it discovered.
 func (a *agentSettingsApplier) SetDiscovery(enabled bool) {
 	a.client.SetDiscoverer(newUplinkDiscoverer(a.cfg, enabled, a.logger))
+}
+
+// SetSTUNServers makes servers the STUN servers the next discovery and the
+// next path MTU probe ask. A discovery or probe already running keeps the
+// servers it started with.
+func (a *agentSettingsApplier) SetSTUNServers(servers []string) {
+	a.stunServers.Store(servers)
 }
 
 // observeContained runs fn, a cycle observer, and logs a panic in it as

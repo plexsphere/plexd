@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// TestCatalog pins the six keys in catalog order. The report lists its
+// TestCatalog pins the seven keys in catalog order. The report lists its
 // entries in this order, and the control plane refuses a key outside it.
 func TestCatalog(t *testing.T) {
-	want := []string{"log_level", "heartbeat_interval", "reconcile_interval", "proxy", "uplink_choice", "discovery_enabled"}
+	want := []string{"log_level", "heartbeat_interval", "reconcile_interval", "proxy", "uplink_choice", "discovery_enabled", "stun_servers"}
 	if !slices.Equal(Catalog, want) {
 		t.Errorf("Catalog = %q, want %q", Catalog, want)
 	}
@@ -38,7 +38,7 @@ func TestConfig_ApplyDefaults(t *testing.T) {
 	}
 }
 
-// TestConfig_Validate covers each rule: a pinned entry outside the six keys,
+// TestConfig_Validate covers each rule: a pinned entry outside the seven keys,
 // an entry listed twice, and a trial_timeout outside 30s to 1h, each named by
 // the error, and the bounds themselves, which are inside.
 func TestConfig_Validate(t *testing.T) {
@@ -52,7 +52,7 @@ func TestConfig_Validate(t *testing.T) {
 		{name: "lower bound", cfg: Config{TrialTimeout: 30 * time.Second}},
 		{name: "upper bound", cfg: Config{TrialTimeout: time.Hour}},
 		{
-			name:    "a key outside the six",
+			name:    "a key outside the seven",
 			cfg:     Config{Pinned: []string{KeyProxy, "api_base_url"}},
 			wantErr: `agentsettings: config: pinned[1]: "api_base_url" is not a setting key`,
 		},

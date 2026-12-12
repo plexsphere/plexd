@@ -293,10 +293,11 @@ func (l *lockedLog) String() string {
 }
 
 // TestRunUp_ReportsAgentSettingsAtStart pins the report a start sends
-// before any block arrived: no revision, the host's consent, and the six
+// before any block arrived: no revision, the host's consent, and the seven
 // keys in catalog order, each not_delivered with the host's own value and
 // its source. The file sets log_level and reconcile.interval, so those two
-// read local, and the rest default.
+// read local, and the rest default; the file sets no nat.stun_servers, so
+// stun_servers reads the built-in list.
 func TestRunUp_ReportsAgentSettingsAtStart(t *testing.T) {
 	rig := newAgentSettingsRig(t, "{}")
 	shutdown := startRunUp(t)
@@ -318,6 +319,7 @@ func TestRunUp_ReportsAgentSettingsAtStart(t *testing.T) {
 		{Key: agentsettings.KeyProxy, Source: "default", State: "not_delivered"},
 		{Key: agentsettings.KeyUplinkChoice, Source: "default", State: "not_delivered"},
 		{Key: agentsettings.KeyDiscoveryEnabled, Source: "default", State: "not_delivered", Value: value("true")},
+		{Key: agentsettings.KeySTUNServers, Source: "default", State: "not_delivered", Value: value("stun.l.google.com:19302,stun.cloudflare.com:3478")},
 	}
 	if len(first.Settings) != len(want) {
 		t.Fatalf("entries = %+v, want %d", first.Settings, len(want))
@@ -371,6 +373,22 @@ func TestRunUp_DeliveredLogLevel(t *testing.T) {
 	waitUntil(t, "the report of the delivered level", func() bool {
 		e, ok := rig.cp.lastEntry(t, agentsettings.KeyLogLevel)
 		return ok && e.State == "applied" && e.Source == "control_plane" && e.Value != nil && *e.Value == "debug"
+	})
+}
+
+// TestRunUp_DeliveredSTUNServers pins that a pull delivering stun_servers
+// reaches the manager plexd up runs: the next report reads the key applied
+// from the control plane with the delivered list.
+func TestRunUp_DeliveredSTUNServers(t *testing.T) {
+	rig := newAgentSettingsRig(t, "{}")
+	shutdown := startRunUp(t)
+	defer shutdown()
+
+	rig.waitForFirstReport(t)
+	rig.cp.setState(fmt.Sprintf(`{"agent_settings":{"revision":%q,"stun_servers":["stun.site.example:3478"]}}`, agentSettingsRevision))
+	waitUntil(t, "the report of the delivered STUN servers", func() bool {
+		e, ok := rig.cp.lastEntry(t, agentsettings.KeySTUNServers)
+		return ok && e.State == "applied" && e.Source == "control_plane" && e.Value != nil && *e.Value == "stun.site.example:3478"
 	})
 }
 

@@ -59,9 +59,10 @@ type storedFile struct {
 // storedApplied holds the delivered values in force of the keys applied at
 // once; a member left out means the local value.
 type storedApplied struct {
-	LogLevel                 *string `json:"log_level,omitempty"`
-	HeartbeatIntervalSeconds *int64  `json:"heartbeat_interval_seconds,omitempty"`
-	ReconcileIntervalSeconds *int64  `json:"reconcile_interval_seconds,omitempty"`
+	LogLevel                 *string  `json:"log_level,omitempty"`
+	HeartbeatIntervalSeconds *int64   `json:"heartbeat_interval_seconds,omitempty"`
+	ReconcileIntervalSeconds *int64   `json:"reconcile_interval_seconds,omitempty"`
+	STUNServers              []string `json:"stun_servers,omitempty"`
 }
 
 // storedPath is a path tuple; a member left out means the local value.
@@ -124,7 +125,7 @@ func (m *Manager) fileLocked() *storedFile {
 		Revision:  m.revision,
 		Delivered: append([]string{}, m.delivered...),
 		Path:      toStoredPath(m.confirmed),
-		Applied:   storedApplied{LogLevel: m.applied.logLevel},
+		Applied:   storedApplied{LogLevel: m.applied.logLevel, STUNServers: m.applied.stunServers},
 	}
 	if v := m.applied.heartbeat; v != nil {
 		seconds := int64(*v / time.Second)
@@ -199,15 +200,15 @@ func (m *Manager) storeLocked() {
 // those keys as refused.
 //
 // Otherwise every key that is not pinned gets its stored value: the log
-// level, the proxy, the uplink choice and the discovery switch through the
-// Applier, the intervals through HeartbeatInterval and ReconcileInterval,
-// which the caller builds its loops from. A stored trial is applied in
-// place of the confirmed path and resumes when Run starts; a rejection that
-// is not final is dropped. A stored proxy whose envelope does not open, or
-// that CheckProxy or SetProxy now refuses, logs Warn "stored delivered
-// proxy dropped" with the detail, and the local proxy applies until a pull
-// delivers it again. Info "delivered agent settings restored" names the
-// keys whose delivered value is in force.
+// level, the STUN servers, the proxy, the uplink choice and the discovery
+// switch through the Applier, the intervals through HeartbeatInterval and
+// ReconcileInterval, which the caller builds its loops from. A stored trial
+// is applied in place of the confirmed path and resumes when Run starts; a
+// rejection that is not final is dropped. A stored proxy whose envelope
+// does not open, or that CheckProxy or SetProxy now refuses, logs Warn
+// "stored delivered proxy dropped" with the detail, and the local proxy
+// applies until a pull delivers it again. Info "delivered agent settings
+// restored" names the keys whose delivered value is in force.
 //
 // Restore notifies the reporter unless a trial resumed.
 func (m *Manager) Restore() {
@@ -292,6 +293,9 @@ func (m *Manager) restoreFileLocked(f *storedFile) bool {
 	if v := f.Applied.ReconcileIntervalSeconds; v != nil && !pinned(KeyReconcileInterval) {
 		d := secondsDuration(*v)
 		m.applied.reconcile = &d
+	}
+	if v := f.Applied.STUNServers; v != nil && !pinned(KeySTUNServers) {
+		m.applied.stunServers = slices.Clone(v)
 	}
 	faults := map[string]keyState{}
 	for key, fault := range f.Faults {
@@ -414,11 +418,14 @@ func (m *Manager) restoreProxyLocked(p *proxyValue, envelopes map[string][]byte)
 
 // applyRestoredLocked puts the restored values in force through the
 // Applier, each only when it differs from the local value: the log level,
-// then the path tuple in force. A proxy SetProxy refuses is dropped, and
-// faults gets its state.
+// the STUN servers, then the path tuple in force. A proxy SetProxy refuses
+// is dropped, and faults gets its state.
 func (m *Manager) applyRestoredLocked(faults map[string]keyState) {
 	if level := m.logLevelLocked(); level != m.local.LogLevel {
 		m.applier.SetLogLevel(level)
+	}
+	if servers := m.stunServersLocked(); !slices.Equal(servers, m.local.STUNServers) {
+		m.applier.SetSTUNServers(slices.Clone(servers))
 	}
 	path := m.inForceLocked()
 	if path.proxy != nil {
@@ -485,6 +492,9 @@ func (f *storedFile) validate() error {
 	}
 	if v := a.ReconcileIntervalSeconds; v != nil && (*v < minReconcileSeconds || *v > maxReconcileSeconds) {
 		return errors.New("applied: reconcile_interval_seconds " + detailReconcileInterval)
+	}
+	if a.STUNServers != nil && !validSTUNServers(a.STUNServers) {
+		return errors.New("applied: stun_servers " + detailSTUNServers)
 	}
 	if err := f.Path.validate("path"); err != nil {
 		return err

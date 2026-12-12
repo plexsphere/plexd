@@ -52,10 +52,10 @@ func writeStored(t *testing.T, dir string, f *storedFile) {
 	}
 }
 
-// confirmAllSix applies allSix under revA and confirms its trial.
-func (h *harness) confirmAllSix() {
+// confirmAllSeven applies allSeven under revA and confirms its trial.
+func (h *harness) confirmAllSeven() {
 	h.t.Helper()
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
 	h.observe("")
 }
 
@@ -65,7 +65,7 @@ func (h *harness) confirmAllSix() {
 // Proxy-Authorization value.
 func TestStore_WritesTheFile(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	info, err := os.Stat(filepath.Join(h.dir, FileName))
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestStore_WritesTheFile(t *testing.T) {
 		t.Errorf("version %d, node %q, revision %q, want 1, %s, %s", f.Version, f.NodeID, f.Revision, mgrNodeID, revA)
 	}
 	if strings.Join(f.Delivered, ",") != strings.Join(Catalog, ",") {
-		t.Errorf("delivered = %q, want all six", f.Delivered)
+		t.Errorf("delivered = %q, want all seven", f.Delivered)
 	}
 	if a := f.Applied; a.LogLevel == nil || *a.LogLevel != "debug" || a.HeartbeatIntervalSeconds == nil ||
 		*a.HeartbeatIntervalSeconds != 30 || a.ReconcileIntervalSeconds == nil || *a.ReconcileIntervalSeconds != 20 {
@@ -110,23 +110,23 @@ func TestStore_WritesTheFile(t *testing.T) {
 // nothing leaves the file alone.
 func TestStore_WritesOnlyOnChange(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	path := filepath.Join(h.dir, FileName)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
 	if _, err := os.Stat(path); err == nil {
 		t.Errorf("an unchanged pull wrote the file again")
 	}
-	h.observe(blk(revB, allSix))
+	h.observe(blk(revB, allSeven))
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("a new revision did not write the file: %v", err)
 	}
 }
 
 // TestRestore_NoFile covers a data directory without the file: nothing
-// applies, the report has no revision and six not_delivered entries, and
+// applies, the report has no revision and seven not_delivered entries, and
 // Notify follows. A pull without the block writes no file.
 func TestRestore_NoFile(t *testing.T) {
 	h := newHarness(t)
@@ -157,11 +157,12 @@ func TestRestore_NoFile(t *testing.T) {
 // block applies nothing.
 func TestRestore_AppliesStoredValues(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	n := h.restart()
 	n.m.Restore()
 	n.wantCalls(
 		"SetLogLevel(debug)",
+		"SetSTUNServers(stun.site.example:3478)",
 		"SetProxy("+proxyOne+" password="+passwordOf(pwFirst)+")",
 		"SetUplinkChoice("+uplinkB+","+uplinkA+")",
 		"SetDiscovery(false)",
@@ -179,7 +180,7 @@ func TestRestore_AppliesStoredValues(t *testing.T) {
 	if lines := n.logs.lines("delivered agent settings restored"); len(lines) != 1 {
 		t.Errorf("restored lines = %q, want one", lines)
 	}
-	n.observe(blk(revA, allSix))
+	n.observe(blk(revA, allSeven))
 	n.wantCalls()
 	n.wantFetches()
 	if n.m.trial != nil {
@@ -209,7 +210,7 @@ func TestRestore_RefusesForeignFiles(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.confirmAllSix()
+			h.confirmAllSeven()
 			path := filepath.Join(h.dir, FileName)
 			if err := os.WriteFile(path, tt.mutate(t, readStored(t, h.dir)), 0o600); err != nil {
 				t.Fatal(err)
@@ -269,17 +270,18 @@ func TestRestore_RefusedWithoutConsent(t *testing.T) {
 // stored key but the proxy applies, and the proxy reads pinned.
 func TestRestore_PinnedProxy(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	n := h.restart(pinned(KeyProxy))
 	n.m.Restore()
 	n.wantCalls(
 		"SetLogLevel(debug)",
+		"SetSTUNServers(stun.site.example:3478)",
 		"SetUplinkChoice("+uplinkB+","+uplinkA+")",
 		"SetDiscovery(false)",
 	)
 	n.wantEntry(KeyProxy, SourceLocal, StatePinned, "-", "")
 	n.wantEntry(KeyUplinkChoice, SourceControlPlane, StateApplied, uplinkB+","+uplinkA, "")
-	n.observe(blk(revA, allSix))
+	n.observe(blk(revA, allSeven))
 	n.wantCalls()
 	n.wantFetches()
 }
@@ -357,7 +359,7 @@ func TestRestore_DropsARejectionThatIsNotFinal(t *testing.T) {
 // again.
 func TestRestore_EnvelopeThatDoesNotOpen(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	f := readStoredFile(t, h.dir)
 	f.ProxyPasswords[0].Envelope = sealPassword(t, h.nsk, mgrNodeID, pwSecond, []byte("other"))
 	writeStored(t, h.dir, f)
@@ -366,6 +368,7 @@ func TestRestore_EnvelopeThatDoesNotOpen(t *testing.T) {
 	n.m.Restore()
 	n.wantCalls(
 		"SetLogLevel(debug)",
+		"SetSTUNServers(stun.site.example:3478)",
 		"SetUplinkChoice("+uplinkB+","+uplinkA+")",
 		"SetDiscovery(false)",
 	)
@@ -374,7 +377,7 @@ func TestRestore_EnvelopeThatDoesNotOpen(t *testing.T) {
 		t.Errorf("dropped lines = %q, want one Warn with the detail", lines)
 	}
 	n.wantEntry(KeyProxy, SourceDefault, StateFailed, "-", "proxy password envelope does not open")
-	n.observe(blk(revA, allSix))
+	n.observe(blk(revA, allSeven))
 	n.wantFetches(pwFirst)
 	n.wantCalls("SetProxy(" + proxyOne + " password=" + passwordOf(pwFirst) + ")")
 }
@@ -383,7 +386,7 @@ func TestRestore_EnvelopeThatDoesNotOpen(t *testing.T) {
 // refuses: it is dropped with a Warn naming CheckProxy's text.
 func TestRestore_ProxyCheckProxyRefuses(t *testing.T) {
 	h := newHarness(t)
-	h.confirmAllSix()
+	h.confirmAllSeven()
 	n := h.restart()
 	n.applier.check = func(api.ProxyOverride) error { return errors.New("tls_insecure_skip_verify is set") }
 	n.m.Restore()
@@ -489,4 +492,78 @@ func TestStore_FailedWriteLogsOnce(t *testing.T) {
 	if f := readStoredFile(t, dir); f.Revision != revB {
 		t.Errorf("stored revision = %q, want %s", f.Revision, revB)
 	}
+}
+
+// TestStore_STUNServersRoundTrip covers a delivered list: the file holds
+// it as applied.stun_servers, and after a restart Restore calls
+// SetSTUNServers with it before the first pull.
+func TestStore_STUNServersRoundTrip(t *testing.T) {
+	h := newHarness(t)
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478","[2001:db8::1]:3478"]`))
+	if data := readStored(t, h.dir); !strings.Contains(string(data), `"applied":{"stun_servers":["stun.site.example:3478","[2001:db8::1]:3478"]}`) {
+		t.Errorf("the stored file lacks applied.stun_servers:\n%s", data)
+	}
+	n := h.restart()
+	n.m.Restore()
+	n.wantCalls("SetSTUNServers(stun.site.example:3478,[2001:db8::1]:3478)")
+	n.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "stun.site.example:3478,[2001:db8::1]:3478", "")
+}
+
+// TestRestore_RefusesStoredSTUNServers covers a stored applied.stun_servers
+// a delivered block could not carry: the file is not restored, with one
+// Warn, and nothing applies.
+func TestRestore_RefusesStoredSTUNServers(t *testing.T) {
+	nine := make([]string, 9)
+	for i := range nine {
+		nine[i] = "stun" + string(rune('a'+i)) + ".site.example:3478"
+	}
+	for _, tt := range []struct {
+		name    string
+		servers []string
+	}{
+		{"an uppercase name", []string{"STUN.x:1"}},
+		{"nine entries", nine},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+			f := readStoredFile(t, h.dir)
+			f.Applied.STUNServers = tt.servers
+			writeStored(t, h.dir, f)
+			n := h.restart()
+			n.m.Restore()
+			n.wantCalls()
+			lines := n.logs.lines("stored agent settings not restored")
+			if len(lines) != 1 || !strings.Contains(lines[0], "level=WARN") || !strings.Contains(lines[0], "applied: stun_servers not 1 to 8 distinct host:port servers") {
+				t.Errorf("not restored lines = %q, want one Warn naming applied: stun_servers", lines)
+			}
+			n.wantEntry(KeySTUNServers, SourceDefault, StateNotDelivered, builtinSTUNServers, "")
+		})
+	}
+}
+
+// TestRestore_STUNServersAbsentOrPinned covers a version 1 file without
+// applied.stun_servers, written before the key existed, which restores
+// with no SetSTUNServers call, and a stored list once the configuration
+// pins stun_servers, which is not restored.
+func TestRestore_STUNServersAbsentOrPinned(t *testing.T) {
+	t.Run("a file without the member", func(t *testing.T) {
+		h := newHarness(t)
+		h.observe(blk(revA, `"log_level":"debug"`))
+		if data := readStored(t, h.dir); strings.Contains(string(data), "stun_servers") {
+			t.Fatalf("the stored file names stun_servers without a delivered list:\n%s", data)
+		}
+		n := h.restart()
+		n.m.Restore()
+		n.wantCalls("SetLogLevel(debug)")
+		n.wantEntry(KeySTUNServers, SourceDefault, StateNotDelivered, builtinSTUNServers, "")
+	})
+	t.Run("pinned", func(t *testing.T) {
+		h := newHarness(t)
+		h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+		n := h.restart(pinned(KeySTUNServers))
+		n.m.Restore()
+		n.wantCalls()
+		n.wantEntry(KeySTUNServers, SourceLocal, StatePinned, builtinSTUNServers, "")
+	})
 }

@@ -36,6 +36,9 @@ type Applier interface {
 	SetUplinkChoice(ids []string)
 	// SetDiscovery switches the client's uplink discovery on or off.
 	SetDiscovery(enabled bool)
+	// SetSTUNServers makes servers the STUN servers endpoint discovery and
+	// the path MTU probe ask, in order. The manager hands it a copy.
+	SetSTUNServers(servers []string)
 }
 
 // Options configures a Manager.
@@ -75,9 +78,10 @@ type keyState struct {
 // appliedValues holds the delivered values in force of the keys applied at
 // once. A nil member means the local value.
 type appliedValues struct {
-	logLevel  *string
-	heartbeat *time.Duration
-	reconcile *time.Duration
+	logLevel    *string
+	heartbeat   *time.Duration
+	reconcile   *time.Duration
+	stunServers []string
 }
 
 // Manager applies the agent_settings block of each state pull over the
@@ -252,6 +256,15 @@ func (m *Manager) reconcileLocked() time.Duration {
 	return m.local.ReconcileInterval
 }
 
+// stunServersLocked returns the STUN servers in force. The caller must not
+// modify the result.
+func (m *Manager) stunServersLocked() []string {
+	if m.applied.stunServers != nil {
+		return m.applied.stunServers
+	}
+	return m.local.STUNServers
+}
+
 // inForceLocked returns the path tuple in force: the trial's while one runs,
 // else the confirmed one.
 func (m *Manager) inForceLocked() pathTuple {
@@ -301,6 +314,7 @@ type delivery struct {
 	proxy     proxyValue
 	choice    []string
 	discovery bool
+	servers   []string
 }
 
 // Observe applies the agent_settings block of a state pull that succeeded.
@@ -313,7 +327,7 @@ type delivery struct {
 // object, or whose revision is not 64 lowercase hex characters, is ignored
 // whole, and Warn "agent settings block ignored" is logged once until a
 // block decodes. With agent_settings.accept false, each key the block
-// carries is refused and nothing applies. Otherwise each of the six members
+// carries is refused and nothing applies. Otherwise each of the seven members
 // is decoded on its own, a value that breaks its key's rule is invalid, a
 // proxy whose password cannot be had is failed, and every other value is
 // applied, a change of a path key on trial.
@@ -475,6 +489,10 @@ func (m *Manager) decideLocked(b *block) map[string]*delivery {
 			if d.discovery, detail = decodeDiscovery(raw, m.local.DiscoveryPossible); detail != "" {
 				invalid(detail)
 			}
+		case KeySTUNServers:
+			if d.servers, ok = decodeSTUNServers(raw); !ok {
+				invalid(detailSTUNServers)
+			}
 		}
 	}
 	return out
@@ -516,6 +534,8 @@ func (m *Manager) valueKeyLocked(key string, path pathTuple) string {
 		return strings.Join(path.choice, ",")
 	case KeyDiscoveryEnabled:
 		return strconv.FormatBool(m.effDiscovery(path.discovery))
+	case KeySTUNServers:
+		return strings.Join(m.stunServersLocked(), ",")
 	}
 	return ""
 }
@@ -536,6 +556,7 @@ func (m *Manager) applyLocked(b *block, ds map[string]*delivery) bool {
 	applyAtOnce(&m.applied.logLevel, ds[KeyLogLevel], ds[KeyLogLevel].logLevel, m.local.LogLevel, m.applier.SetLogLevel)
 	applyAtOnce(&m.applied.heartbeat, ds[KeyHeartbeatInterval], ds[KeyHeartbeatInterval].interval, m.local.HeartbeatInterval, m.applier.SetHeartbeatInterval)
 	applyAtOnce(&m.applied.reconcile, ds[KeyReconcileInterval], ds[KeyReconcileInterval].interval, m.local.ReconcileInterval, m.applier.SetReconcileInterval)
+	m.applySTUNServersLocked(ds[KeySTUNServers])
 	started := m.applyPathLocked(ds)
 
 	m.pruneLocked()
@@ -565,6 +586,24 @@ func applyAtOnce[T comparable](held **T, d *delivery, v, local T, set func(T)) {
 	}
 	if now != old {
 		set(now)
+	}
+}
+
+// applySTUNServersLocked applies stun_servers by applyAtOnce's rule: a
+// delivered list takes the place of the one in force, absent and pinned
+// return to the local list, and invalid and failed keep what is in force.
+// SetSTUNServers gets a copy, only when the list in force changes; the same
+// servers in another order are another list.
+func (m *Manager) applySTUNServersLocked(d *delivery) {
+	old := m.stunServersLocked()
+	switch d.state {
+	case StateNotDelivered, StatePinned:
+		m.applied.stunServers = nil
+	case StateApplied:
+		m.applied.stunServers = slices.Clone(d.servers)
+	}
+	if now := m.stunServersLocked(); !slices.Equal(now, old) {
+		m.applier.SetSTUNServers(slices.Clone(now))
 	}
 }
 
@@ -768,3 +807,4 @@ func (nopApplier) CheckProxy(api.ProxyOverride) error { return nil }
 func (nopApplier) SetProxy(*api.ProxyOverride) error  { return nil }
 func (nopApplier) SetUplinkChoice([]string)           {}
 func (nopApplier) SetDiscovery(bool)                  {}
+func (nopApplier) SetSTUNServers([]string)            {}

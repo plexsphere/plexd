@@ -15778,13 +15778,14 @@ func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
 	)
 	tlsProxyMember := `"proxy":{"url":"` + tlsProxy + `","password_id":"` + testProxyPasswordID + `"}`
 	choiceA := `"uplink_choice":["` + testUplinkNodeID + `"]`
-	allSix := strings.Join([]string{
+	allSeven := strings.Join([]string{
 		`"log_level":"debug"`,
 		`"heartbeat_interval_seconds":30`,
 		`"reconcile_interval_seconds":10`,
 		tlsProxyMember,
 		`"uplink_choice":["` + testUplinkNodeID + `","` + testUplinkKeyID + `"]`,
 		`"discovery_enabled":false`,
+		`"stun_servers":["plexd-e2e-mockapi:3478","[2001:db8::1]:3478"]`,
 	}, ",")
 	ctx := context.Background()
 
@@ -15815,8 +15816,8 @@ func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
 	stored := t.TempDir()
 	m = newSettingsManager(t, stored, accepting)
 	m.Restore()
-	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
-	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSeven))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSeven))
 	add(t, "every key applied, the path keys after their trial", m, agentsettings.StateApplied)
 	m = newSettingsManager(t, stored, accepting)
 	m.Restore()
@@ -15829,8 +15830,8 @@ func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
 	pinning.Pinned = []string{agentsettings.KeyLogLevel, agentsettings.KeyProxy}
 	m = newSettingsManager(t, t.TempDir(), pinning)
 	m.Restore()
-	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
-	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSeven))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSeven))
 	add(t, "log_level and proxy pinned beside applied keys", m, agentsettings.StatePinned, agentsettings.StateApplied)
 
 	m = newSettingsManager(t, t.TempDir(), refusing)
@@ -15841,7 +15842,8 @@ func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
 	m = newSettingsManager(t, t.TempDir(), accepting)
 	m.Restore()
 	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"trace","heartbeat_interval_seconds":9,`+
-		`"reconcile_interval_seconds":1201,"proxy":{"url":"socks5://p:1"},"uplink_choice":[],"discovery_enabled":"yes"`))
+		`"reconcile_interval_seconds":1201,"proxy":{"url":"socks5://p:1"},"uplink_choice":[],"discovery_enabled":"yes",`+
+		`"stun_servers":["STUN.example:1"]`))
 	add(t, "every key invalid", m, agentsettings.StateInvalid)
 
 	m = newSettingsManager(t, t.TempDir(), accepting)
@@ -16013,6 +16015,8 @@ func newSettingsManager(t *testing.T, dir string, cfg agentsettings.Config) *age
 			DiscoveryEnabled:        true,
 			DiscoveryEnabledSource:  agentsettings.SourceLocal,
 			DiscoveryPossible:       true,
+			STUNServers:             []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"},
+			STUNServersSource:       agentsettings.SourceDefault,
 		},
 		Applier:   settingsApplier{check: client.CheckProxy},
 		Passwords: settingsPasswords{},
@@ -16045,6 +16049,7 @@ func (a settingsApplier) CheckProxy(p api.ProxyOverride) error { return a.check(
 func (settingsApplier) SetProxy(*api.ProxyOverride) error      { return nil }
 func (settingsApplier) SetUplinkChoice([]string)               {}
 func (settingsApplier) SetDiscovery(bool)                      {}
+func (settingsApplier) SetSTUNServers([]string)                {}
 
 // settingsPasswords is an agentsettings.PasswordFetcher that serves the
 // password of testProxyPasswordID sealed under testSettingsNSK for the

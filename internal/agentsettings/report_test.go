@@ -10,9 +10,10 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 )
 
-// TestReport_SixKeysInCatalogOrder covers the frame of the report: six
-// entries in catalog order, the revision of the block, and accepts true.
-func TestReport_SixKeysInCatalogOrder(t *testing.T) {
+// TestReport_SevenKeysInCatalogOrder covers the frame of the report: seven
+// entries in catalog order, stun_servers last, the revision of the block,
+// and accepts true.
+func TestReport_SevenKeysInCatalogOrder(t *testing.T) {
 	h := newHarness(t)
 	h.observe(blk(revA, `"log_level":"warn"`))
 	r := h.report()
@@ -24,8 +25,8 @@ func TestReport_SixKeysInCatalogOrder(t *testing.T) {
 			t.Errorf("settings[%d] = %s, want %s", i, e.Key, Catalog[i])
 		}
 	}
-	if len(r.Settings) != 6 {
-		t.Errorf("entries = %d, want 6", len(r.Settings))
+	if len(r.Settings) != 7 || r.Settings[6].Key != KeySTUNServers {
+		t.Errorf("entries = %d, the last %q, want 7 with stun_servers last", len(r.Settings), r.Settings[len(r.Settings)-1].Key)
 	}
 }
 
@@ -171,5 +172,39 @@ func TestReport_IsACopy(t *testing.T) {
 	r.Settings[1].State = "x"
 	if got := h.report(); *got.Revision != revA || *got.Settings[0].Value != "warn" || got.Settings[1].State == "x" {
 		t.Errorf("Report() shares memory with the manager: %s", mustJSON(t, got))
+	}
+}
+
+// TestReport_STUNServersValue covers the value of the stun_servers entry:
+// the built-in list reports source default with the list joined by
+// commas, and a local list the report cannot carry, one with an uppercase
+// name or twenty 60-byte entries (1,219 bytes joined), reports no value.
+func TestReport_STUNServersValue(t *testing.T) {
+	t.Run("the built-in list", func(t *testing.T) {
+		h := newHarness(t)
+		h.wantEntry(KeySTUNServers, SourceDefault, StateNotDelivered, "stun.l.google.com:19302,stun.cloudflare.com:3478", "")
+	})
+
+	twenty := make([]string, 20)
+	for i := range twenty {
+		twenty[i] = "stun" + string(rune('a'+i)) + "0." + strings.Repeat("a", 40) + ".example:3478"
+	}
+	if len(twenty[0]) != 60 {
+		t.Fatalf("an entry of the twenty is %d bytes, want 60", len(twenty[0]))
+	}
+	for _, tt := range []struct {
+		name string
+		list []string
+	}{
+		{"an uppercase name", []string{"STUN.example.com:3478"}},
+		{"twenty 60-byte entries", twenty},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, func(o *Options) {
+				o.Local.STUNServers = tt.list
+				o.Local.STUNServersSource = SourceLocal
+			})
+			h.wantEntry(KeySTUNServers, SourceLocal, StateNotDelivered, "-", "")
+		})
 	}
 }
