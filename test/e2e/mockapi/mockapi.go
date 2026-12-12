@@ -96,6 +96,8 @@ type AssertionCounters struct {
 	EdgePSKCount                  int64 `json:"edge_psk_count"`
 	UplinkStatusCount             int64 `json:"uplink_status_count"`
 	UplinkAccessKeyCount          int64 `json:"uplink_access_key_count"`
+	AgentSettingsStatusCount      int64 `json:"agent_settings_status_count"`
+	ProxyPasswordCount            int64 `json:"proxy_password_count"`
 	HookFetchCount                int64 `json:"hook_fetch_count"`
 	InjectEventCount              int64 `json:"inject_event_count"`
 	EventsRequestCount            int64 `json:"events_request_count"`
@@ -176,6 +178,8 @@ type Server struct {
 	edgePSKCount                   atomic.Int64
 	uplinkStatusCount              atomic.Int64
 	uplinkAccessKeyCount           atomic.Int64
+	agentSettingsStatusCount       atomic.Int64
+	proxyPasswordCount             atomic.Int64
 	hookFetchCount                 atomic.Int64
 	injectEventCount               atomic.Int64
 	eventsRequestCount             atomic.Int64
@@ -319,6 +323,12 @@ type Server struct {
 	uplinkKeysMu sync.RWMutex
 	uplinkKeys   map[uplinkKeyRef]uplinkKey
 
+	// Proxy passwords (issue #266). POST /test/configure-proxy-passwords
+	// replaces proxyPasswords whole, keyed by the lowercase password id and
+	// guarded by proxyPasswordsMu; the fetch serves only the ids it holds.
+	proxyPasswordsMu sync.RWMutex
+	proxyPasswords   map[string]proxyPassword
+
 	// tlsCA is the PEM of the CA that signed the TLS listeners' leaf (issue
 	// #231), served by GET /test/tls-ca so a suite can trust the mock through
 	// tls_ca_file instead of skipping verification. Guarded by tlsCAMu: main
@@ -443,6 +453,8 @@ func (s *Server) Assertions() AssertionCounters {
 		EdgePSKCount:                   s.edgePSKCount.Load(),
 		UplinkStatusCount:              s.uplinkStatusCount.Load(),
 		UplinkAccessKeyCount:           s.uplinkAccessKeyCount.Load(),
+		AgentSettingsStatusCount:       s.agentSettingsStatusCount.Load(),
+		ProxyPasswordCount:             s.proxyPasswordCount.Load(),
 		HookFetchCount:                 s.hookFetchCount.Load(),
 		InjectEventCount:               s.injectEventCount.Load(),
 		EventsRequestCount:             s.eventsRequestCount.Load(),
@@ -856,6 +868,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/nodes/{id}/peers/{peer_node_id}/psk", s.handleEdgePSK)
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/uplink-status", s.handleUplinkStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", s.handleUplinkAccessKey)
+	s.mux.HandleFunc("PUT /v1/nodes/{id}/agent-settings-status", s.handleAgentSettingsStatus)
+	s.mux.HandleFunc("GET /v1/nodes/{id}/proxy-passwords/{password_id}", s.handleProxyPassword)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/hooks/{name}/versions/{version}", s.handleHookVersion)
 
 	// Release channel fixture (outside /v1: this plays the GitHub release host,
@@ -872,6 +886,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /test/configure-register", s.handleConfigureRegister)
 	s.mux.HandleFunc("POST /test/configure-hook-versions", s.handleConfigureHookVersions)
 	s.mux.HandleFunc("POST /test/configure-uplink-keys", s.handleConfigureUplinkKeys)
+	s.mux.HandleFunc("POST /test/configure-proxy-passwords", s.handleConfigureProxyPasswords)
 	s.mux.HandleFunc("POST /test/configure-events", s.handleConfigureEvents)
 	s.mux.HandleFunc("POST /test/inject-event", s.handleInjectEvent)
 	s.mux.HandleFunc("GET /test/last-request/{endpoint}", s.handleLastRequest)
@@ -916,6 +931,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/peers/{peer_node_id}/psk", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/uplink-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/agent-settings-status", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/proxy-passwords/{password_id}", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/test/state", methodNotAllowed)
@@ -927,6 +944,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/configure-register", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-hook-versions", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-uplink-keys", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-proxy-passwords", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-events", methodNotAllowed)
 	s.mux.HandleFunc("/test/inject-event", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-token", methodNotAllowed)
@@ -2918,6 +2936,358 @@ func checkUplinkKeyConfig(k uplinkKeyConfig) error {
 		if c := k.Secret[i]; c < 0x21 || c > 0x7e {
 			return fmt.Errorf("secret byte %d is outside 0x21 to 0x7E", i)
 		}
+	}
+	return nil
+}
+
+// The bounds of an agent settings report, as the control plane's
+// PutNodeAgentSettingsStatus and tenancy.NewAgentSettingsReport hold them.
+const (
+	maxAgentSettingsStatusBody       = 16 << 10
+	maxAgentSettingsReportEntries    = 6
+	maxAgentSettingReportValueBytes  = 1024
+	maxAgentSettingReportDetailBytes = 256
+)
+
+// agentSettingsRevisionRe matches a settings revision: the hex SHA-256 the
+// control plane computes, 64 lowercase hex characters.
+var agentSettingsRevisionRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// The values an agent settings report entry may name, as the control
+// plane's wire schema lists them. agentSettingKeys is in catalog order.
+var (
+	agentSettingKeys    = []string{"log_level", "heartbeat_interval", "reconcile_interval", "proxy", "uplink_choice", "discovery_enabled"}
+	agentSettingSources = []string{"default", "local", "control_plane"}
+	agentSettingStates  = []string{"not_delivered", "applied", "pending_restart", "pinned", "refused", "invalid", "failed", "rolled_back"}
+)
+
+// agentSettingsStatusMalformedDetail is the detail of a body that does not
+// decode as one report, the control plane's sentence: it names the members
+// a report may carry and never quotes what the agent sent.
+const agentSettingsStatusMalformedDetail = "request body is not a valid agent settings status report; " +
+	"it is one JSON object carrying only revision, accepts and settings, " +
+	"each entry carrying only key, source, state, value and detail"
+
+// agentSettingsStatusBody is the mock's reading of an agent settings
+// report: the members of api.AgentSettingsStatusRequest, with accepts and
+// settings as pointers, as the control plane's decode target has them, so
+// a required member that is missing or sent as null reads as missing.
+type agentSettingsStatusBody struct {
+	Revision *string                     `json:"revision"`
+	Accepts  *bool                       `json:"accepts"`
+	Settings *[]agentSettingsStatusEntry `json:"settings"`
+}
+
+// agentSettingsStatusEntry is one entry of an agent settings report. A
+// value or detail sent as null reads as left out, and so does an empty
+// detail, as the control plane reads them.
+type agentSettingsStatusEntry struct {
+	Key    string  `json:"key"`
+	Source string  `json:"source"`
+	State  string  `json:"state"`
+	Value  *string `json:"value"`
+	Detail *string `json:"detail"`
+}
+
+// handleAgentSettingsStatus handles PUT /v1/nodes/{id}/agent-settings-status,
+// the node's report of what it did with the agent_settings block of its
+// pull. It enforces the control plane's gates in its order: the path id
+// (403 node_id_mismatch), the 16 KiB body cap (413
+// agent_settings_status_body_too_large), the strict decode and the shape
+// of each member (400 malformed_agent_settings_status), then the rules of
+// the report (400 invalid_agent_settings_status, whose detail names the
+// member and the rule and never the value). The 200 answer carries
+// accepted_at and Cache-Control: no-store. The body is captured under
+// agent-settings-status before it is judged, and the counter increments
+// only on the 200. The mock keeps no report.
+func (s *Server) handleAgentSettingsStatus(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAgentSettingsStatusBody)
+	data, err := s.captureBody("agent-settings-status", r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeProblem(w, r, http.StatusRequestEntityTooLarge, "agent_settings_status_body_too_large",
+				fmt.Sprintf("request body exceeds the %d-byte agent settings status cap", maxAgentSettingsStatusBody))
+			return
+		}
+		writeProblem(w, r, http.StatusBadRequest, "malformed_agent_settings_status", agentSettingsStatusMalformedDetail)
+		return
+	}
+	req, err := decodeAgentSettingsStatus(data)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_agent_settings_status", agentSettingsStatusMalformedDetail)
+		return
+	}
+	if detail := checkAgentSettingsStatusShape(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_agent_settings_status", detail)
+		return
+	}
+	if detail := checkAgentSettingsStatusRules(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_agent_settings_status", detail)
+		return
+	}
+	s.agentSettingsStatusCount.Add(1)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, api.AgentSettingsStatusResponse{AcceptedAt: time.Now().UTC()})
+}
+
+// decodeAgentSettingsStatus decodes exactly one report from data, refusing
+// unknown members, in the entries too, a value of the wrong JSON type, an
+// empty body and any data after the report.
+func decodeAgentSettingsStatus(data []byte) (agentSettingsStatusBody, error) {
+	var req agentSettingsStatusBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return agentSettingsStatusBody{}, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return agentSettingsStatusBody{}, errors.New("data after the report")
+	}
+	return req, nil
+}
+
+// checkAgentSettingsStatusShape applies the rules the wire schema states
+// for each member on its own, the control plane's
+// malformed_agent_settings_status, and returns the detail of the first
+// violation: accepts or settings missing or null, more than six entries,
+// and a key, source or state outside its values.
+func checkAgentSettingsStatusShape(req agentSettingsStatusBody) string {
+	if req.Accepts == nil {
+		return "accepts is missing"
+	}
+	if req.Settings == nil {
+		return "settings is missing"
+	}
+	if len(*req.Settings) > maxAgentSettingsReportEntries {
+		return fmt.Sprintf("settings holds more than %d entries", maxAgentSettingsReportEntries)
+	}
+	for i, e := range *req.Settings {
+		switch {
+		case !slices.Contains(agentSettingKeys, e.Key):
+			return fmt.Sprintf("settings[%d].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled", i)
+		case !slices.Contains(agentSettingSources, e.Source):
+			return fmt.Sprintf("settings[%d].source is not one of default, local and control_plane", i)
+		case !slices.Contains(agentSettingStates, e.State):
+			return fmt.Sprintf("settings[%d].state is not one of not_delivered, applied, pending_restart, pinned, refused, invalid, failed and rolled_back", i)
+		}
+	}
+	return ""
+}
+
+// checkAgentSettingsStatusRules applies the rules of the control plane's
+// tenancy.NewAgentSettingsReport, in its order, to a report that passed
+// checkAgentSettingsStatusShape, and returns "<member> <rule>" for the
+// first one it breaks, such as "settings[0].source must be control_plane
+// for applied". The detail never quotes a value.
+func checkAgentSettingsStatusRules(req agentSettingsStatusBody) string {
+	if req.Revision != nil && !agentSettingsRevisionRe.MatchString(*req.Revision) {
+		return "revision must be 64 lowercase hex characters"
+	}
+	accepts := *req.Accepts
+	entries := *req.Settings
+	for i, e := range entries {
+		if rule := checkAgentSettingsStatusEntry(e, accepts, entries[:i]); rule != "" {
+			return fmt.Sprintf("settings[%d].%s", i, rule)
+		}
+	}
+	return ""
+}
+
+// checkAgentSettingsStatusEntry checks one entry against the rules of
+// tenancy.checkAgentSettingReportEntry; before holds the entries listed
+// ahead of it. It returns "<member> <rule>" with the member relative to
+// the entry, or "" when the entry keeps every rule.
+func checkAgentSettingsStatusEntry(e agentSettingsStatusEntry, accepts bool, before []agentSettingsStatusEntry) string {
+	switch {
+	case slices.ContainsFunc(before, func(b agentSettingsStatusEntry) bool { return b.Key == e.Key }):
+		return "key must not be listed twice"
+	case e.State == "applied" && e.Source != "control_plane":
+		return "source must be control_plane for applied"
+	case e.State == "pinned" && e.Source != "local":
+		return "source must be local for pinned"
+	case e.State == "refused" && accepts:
+		return "state must not be refused while accepts is true"
+	case e.State == "applied" && !accepts:
+		return "state must not be applied while accepts is false"
+	}
+	if e.Detail != nil && *e.Detail != "" {
+		detail := *e.Detail
+		switch {
+		case e.State != "invalid" && e.State != "failed" && e.State != "rolled_back":
+			return "detail is allowed only for invalid, failed and rolled_back"
+		case len(detail) > maxAgentSettingReportDetailBytes:
+			return fmt.Sprintf("detail must not exceed %d bytes", maxAgentSettingReportDetailBytes)
+		case strings.ContainsFunc(detail, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+			return "detail must not contain a control character"
+		}
+	}
+	if e.Value != nil {
+		if e.Key == "proxy" {
+			return "value must be absent for proxy"
+		}
+		if len(*e.Value) > maxAgentSettingReportValueBytes {
+			return fmt.Sprintf("value must not exceed %d bytes", maxAgentSettingReportValueBytes)
+		}
+		if rule := agentSettingReportValueRule(e.Key, *e.Value); rule != "" {
+			return "value " + rule
+		}
+	}
+	return ""
+}
+
+// agentSettingReportValueRule returns the rule value breaks for key, or ""
+// when it parses: a log level is a level's name, an interval a Go duration
+// of whole, positive seconds, discovery_enabled true or false, and
+// uplink_choice Node ids joined by commas. The control plane parses a Node
+// id with uuid.Parse; the mock takes the canonical form of either case,
+// the form plexd sends.
+func agentSettingReportValueRule(key, value string) string {
+	switch key {
+	case "log_level":
+		if !slices.Contains([]string{"debug", "info", "warn", "error"}, value) {
+			return "must be one of debug, info, warn, error"
+		}
+	case "heartbeat_interval", "reconcile_interval":
+		d, err := time.ParseDuration(value)
+		if err != nil || d <= 0 || d%time.Second != 0 {
+			return "must be a Go duration of whole, positive seconds"
+		}
+	case "discovery_enabled":
+		if value != "true" && value != "false" {
+			return "must be true or false"
+		}
+	case "uplink_choice":
+		for part := range strings.SplitSeq(value, ",") {
+			if !uuidRe.MatchString(part) {
+				return "must be Node ids joined by commas"
+			}
+		}
+	}
+	return ""
+}
+
+// proxyPasswordAADPrefix is the contract's additional data tag of a proxy
+// password envelope: the additional data is
+// <prefix><caller>|<password_id>.
+const proxyPasswordAADPrefix = "plexsphere/tenancy/agent-proxy-password/v1|"
+
+// proxyPassword is one password POST /test/configure-proxy-passwords
+// configured.
+type proxyPassword struct {
+	password    string
+	unavailable bool
+}
+
+// handleProxyPassword handles
+// GET /v1/nodes/{id}/proxy-passwords/{password_id}. It serves a configured
+// password the way the control plane does: sealed with AES-256-GCM under
+// the node's NSK with the contract's additional data, as an octet-stream
+// body with Cache-Control: no-store. A path id other than the registered
+// node is 403 node_id_mismatch, an id POST /test/configure-proxy-passwords
+// did not configure is 404 proxy_password_not_found, and one configured as
+// unavailable is 503 proxy_password_unavailable. The counter increments
+// only on a 200.
+//
+// The mock serves every configured id. The control plane serves only the
+// password of the proxy now effective for the node, the one the pull's
+// agent_settings block names, and answers every other id with the same
+// 404.
+func (s *Server) handleProxyPassword(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if nodeID != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	passwordID := strings.ToLower(r.PathValue("password_id"))
+	s.proxyPasswordsMu.RLock()
+	pw, ok := s.proxyPasswords[passwordID]
+	s.proxyPasswordsMu.RUnlock()
+	if !ok {
+		writeProblem(w, r, http.StatusNotFound, "proxy_password_not_found",
+			"the control plane serves no proxy password with this id to the calling Node")
+		return
+	}
+	if pw.unavailable {
+		writeProblem(w, r, http.StatusServiceUnavailable, "proxy_password_unavailable",
+			"failure armed by POST /test/configure-proxy-passwords")
+		return
+	}
+	aad := proxyPasswordAADPrefix + nodeID + "|" + passwordID
+	envelope := sealEdgePSK(s.nsk, []byte(pw.password), []byte(aad))
+	s.proxyPasswordCount.Add(1)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(envelope); err != nil {
+		slog.Error("handleProxyPassword: write failed", "error", err)
+	}
+}
+
+// proxyPasswordConfig is one entry of POST /test/configure-proxy-passwords.
+type proxyPasswordConfig struct {
+	PasswordID  string `json:"password_id"`
+	Password    string `json:"password"`
+	Unavailable bool   `json:"unavailable"`
+}
+
+// handleConfigureProxyPasswords handles POST /test/configure-proxy-passwords.
+// From {"passwords":[...]} it replaces the whole set of proxy passwords the
+// fetch serves, so {"passwords":[]} serves none. It answers 204.
+//
+// Decoding is strict. An unknown field, a password_id that is not a
+// lowercase UUID, an id configured twice, or a password that is not 1 to
+// 256 bytes (unless the entry is unavailable, whose password is never
+// served) is a 400 and changes nothing.
+func (s *Server) handleConfigureProxyPasswords(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("configure_proxy_passwords", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	var body struct {
+		Passwords []proxyPasswordConfig `json:"passwords"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	passwords := make(map[string]proxyPassword, len(body.Passwords))
+	for i, p := range body.Passwords {
+		if err := checkProxyPasswordConfig(p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("passwords[%d]: %v", i, err)})
+			return
+		}
+		if _, dup := passwords[p.PasswordID]; dup {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("passwords[%d]: password %s is configured twice", i, p.PasswordID)})
+			return
+		}
+		passwords[p.PasswordID] = proxyPassword{password: p.Password, unavailable: p.Unavailable}
+	}
+	s.proxyPasswordsMu.Lock()
+	s.proxyPasswords = passwords
+	s.proxyPasswordsMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkProxyPasswordConfig checks one entry of
+// POST /test/configure-proxy-passwords against what plexd opens: an
+// envelope of a 1 to 256 byte password.
+func checkProxyPasswordConfig(p proxyPasswordConfig) error {
+	if !uuidRe.MatchString(p.PasswordID) || p.PasswordID != strings.ToLower(p.PasswordID) {
+		return fmt.Errorf("password_id %q is not a lowercase UUID", p.PasswordID)
+	}
+	if p.Unavailable {
+		return nil
+	}
+	if n := len(p.Password); n < 1 || n > 256 {
+		return fmt.Errorf("password is %d bytes, want 1 to 256", n)
 	}
 	return nil
 }
@@ -5813,7 +6183,7 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // serves it to every relaying bridge. The uplink block is served as
 // {"serve":null,"uplinks":[]} when the fixture holds none, and its uplinks
 // as [] when the configured block holds none, as the control plane sends the
-// block to every node. The eighteen envelope members carry no omitempty, so
+// block to every node. The nineteen envelope members carry no omitempty, so
 // all keys are emitted (null for unpopulated blocks). The hooks
 // block is left as configured: a fixture without one serves null, which keeps
 // every hook a rollout installed. The dns block is left as configured too: a
@@ -5822,14 +6192,17 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // keeps the failure-detection time the node holds. So is the state_freshness
 // block: the default fixture has none and serves null, what a control plane
 // without a maximum age sends. So is the area block: the default fixture has
-// none and serves null, the state of a node the Areas do not shape.
+// none and serves null, the state of a node the Areas do not shape. So is
+// the agent_settings block: the default fixture has none and serves null,
+// which keeps the settings the node holds.
 //
 // The result is a SHALLOW copy: the policy, state, reports, dns, and area
 // pointers and the peers, executions, sessions, secrets, and shared_subnets
-// backing arrays alias the live fixture, and so do the failure_detection and
-// state_freshness bytes. The bridge pointer aliases it too unless relay_peers
-// had to be filled in, which is done on a copy of the bridge and relay blocks;
-// the other children of the bridge block alias the fixture either way.
+// backing arrays alias the live fixture, and so do the failure_detection,
+// state_freshness and agent_settings bytes. The bridge pointer aliases it
+// too unless relay_peers had to be filled in, which is done on a copy of
+// the bridge and relay blocks; the other children of the bridge block alias
+// the fixture either way.
 // Reading is safe — SetState replaces the whole struct under the mutex, so no
 // caller observes a half-written fixture — but callers must NOT mutate through
 // the returned pointers or slices, which would race the state handler serving a

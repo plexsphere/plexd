@@ -3036,6 +3036,8 @@ func TestConcurrentCounters(t *testing.T) {
 	srv.SetState(api.NodeStateSnapshot{Sessions: &sessions, Hooks: &hooks})
 	// The uplink access key fan-out fetches a configured key.
 	configureUplinkKeys(t, ts.URL, `{"keys":[{"uplink_node_id":"`+testUplinkNodeID+`","key_id":"`+testUplinkKeyID+`","name":"site-e2e","secret":"`+testUplinkSecret+`"}]}`)
+	// The proxy password fan-out fetches a configured password.
+	configureProxyPasswords(t, ts.URL, `{"passwords":[{"password_id":"`+testProxyPasswordID+`","password":"`+testProxyPassword+`"}]}`)
 
 	const n = 100
 
@@ -3067,6 +3069,8 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodGet, "/v1/nodes/" + testMockNodeID + "/hooks/conc-hook/versions/1", ""},
 		{http.MethodPut, uplinkStatusPath, `{"state":"stopped"}`},
 		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
+		{http.MethodPut, agentSettingsStatusPath, agentSettingsStartReport},
+		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
 	}
 
@@ -15407,5 +15411,606 @@ func TestConfigureUplinkKeys(t *testing.T) {
 		resp := doRequest(t, http.MethodGet, ts.URL+uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), "")
 		defer resp.Body.Close()
 		assertProblem(t, resp, http.StatusNotFound, "uplink_access_key_not_found")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Agent settings (issue #266)
+// ---------------------------------------------------------------------------
+
+const (
+	agentSettingsStatusPath = "/v1/nodes/" + testMockNodeID + "/agent-settings-status"
+	// testSettingsRevision is the revision a control plane serves when no
+	// level sets anything: the SHA-256 of agent-settings/v1|||.
+	testSettingsRevision = "e48bedaa4aaf14b2303424671c6ea2b675a3e5216a2069d804600930b9dd201e"
+	testProxyPasswordID  = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f1"
+	testProxyPassword    = "proxy-secret"
+	testUplinkChoice     = testUplinkNodeID + "," + testUplinkKeyID
+)
+
+// agentSettingsStartReport is the report plexd sends at its first start: no
+// revision, and six not_delivered entries with the values in force.
+const agentSettingsStartReport = `{"accepts":true,"settings":[` +
+	`{"key":"log_level","source":"default","state":"not_delivered","value":"info"},` +
+	`{"key":"heartbeat_interval","source":"default","state":"not_delivered","value":"30s"},` +
+	`{"key":"reconcile_interval","source":"local","state":"not_delivered","value":"1m0s"},` +
+	`{"key":"proxy","source":"default","state":"not_delivered"},` +
+	`{"key":"uplink_choice","source":"default","state":"not_delivered"},` +
+	`{"key":"discovery_enabled","source":"default","state":"not_delivered","value":"false"}]}`
+
+// settingsReport is an agent settings report body that answers
+// testSettingsRevision with accepts and the given entries.
+func settingsReport(accepts bool, entries ...string) string {
+	return fmt.Sprintf(`{"revision":%q,"accepts":%t,"settings":[%s]}`, testSettingsRevision, accepts, strings.Join(entries, ","))
+}
+
+// settingEntry is one report entry. extra holds more members, such as
+// `"value":"debug"`, or is empty.
+func settingEntry(key, source, state, extra string) string {
+	e := fmt.Sprintf(`{"key":%q,"source":%q,"state":%q`, key, source, state)
+	if extra != "" {
+		e += "," + extra
+	}
+	return e + "}"
+}
+
+// settingValue returns a pointer to v, for the Value of a report entry.
+func settingValue(v string) *string { return &v }
+
+// mockAgentClient returns a real agent client of the mock that presents the
+// node's bearer envelope.
+func mockAgentClient(t *testing.T, srv *mockapi.Server, baseURL string) *api.ControlPlane {
+	t.Helper()
+	cp, err := api.NewControlPlane(api.Config{BaseURL: baseURL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+	return cp
+}
+
+// The mock's default state serves agent_settings as null, which keeps what
+// the node holds, so no suite changes behavior; a configured block is
+// served back byte for byte, and a signed pull carries it raw.
+func TestState_CarriesTheAgentSettingsMember(t *testing.T) {
+	srv, ts := newTestServer(t)
+
+	raw, ok := stateEnvelope(t, ts.URL)["agent_settings"]
+	if !ok {
+		t.Fatal("envelope missing key \"agent_settings\", want it present as null")
+	}
+	if string(raw) != "null" {
+		t.Errorf("agent_settings = %s, want null", raw)
+	}
+
+	configured := stateEnvelope(t, ts.URL)
+	want := `{"revision":"` + testSettingsRevision + `","log_level":"debug","reconcile_interval_seconds":10,` +
+		`"proxy":{"url":"https://e2e@plexd-e2e-mockapi:8446","password_id":"` + testProxyPasswordID + `"}}`
+	configured["agent_settings"] = json.RawMessage(want)
+	configureStateEnvelope(t, ts.URL, configured)
+	if raw := stateEnvelope(t, ts.URL)["agent_settings"]; string(raw) != want {
+		t.Errorf("agent_settings after configure-state = %s, want %s", raw, want)
+	}
+
+	cp, _ := signedPullClient(t, srv, ts.URL)
+	snap, err := cp.FetchState(context.Background(), testMockNodeID)
+	if err != nil {
+		t.Fatalf("FetchState: %v", err)
+	}
+	if string(snap.AgentSettings) != want {
+		t.Errorf("signed pull agent_settings = %s, want %s", snap.AgentSettings, want)
+	}
+}
+
+// The mock accepts a report in every state, through the real client: the
+// report plexd sends at start, and each of not_delivered, applied, pinned,
+// refused, invalid, failed, rolled_back and pending_restart.
+func TestAgentSettingsStatus_Accepts(t *testing.T) {
+	revision := testSettingsRevision
+	tests := []struct {
+		name string
+		req  api.AgentSettingsStatusRequest
+	}{
+		{"an empty report", api.AgentSettingsStatusRequest{Accepts: true}},
+		{"not_delivered", api.AgentSettingsStatusRequest{Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "default", State: "not_delivered", Value: settingValue("info")},
+			{Key: "heartbeat_interval", Source: "local", State: "not_delivered", Value: settingValue("1m0s")},
+			{Key: "reconcile_interval", Source: "default", State: "not_delivered", Value: settingValue("1m0s")},
+			{Key: "proxy", Source: "local", State: "not_delivered"},
+			{Key: "uplink_choice", Source: "default", State: "not_delivered"},
+			{Key: "discovery_enabled", Source: "local", State: "not_delivered", Value: settingValue("true")},
+		}}},
+		{"applied", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "control_plane", State: "applied", Value: settingValue("debug")},
+			{Key: "heartbeat_interval", Source: "control_plane", State: "applied", Value: settingValue("30s")},
+			{Key: "reconcile_interval", Source: "control_plane", State: "applied", Value: settingValue("10s")},
+			{Key: "proxy", Source: "control_plane", State: "applied"},
+			{Key: "uplink_choice", Source: "control_plane", State: "applied", Value: settingValue(testUplinkChoice)},
+			{Key: "discovery_enabled", Source: "control_plane", State: "applied", Value: settingValue("false")},
+		}}},
+		{"pinned", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "local", State: "pinned", Value: settingValue("warn")},
+			{Key: "proxy", Source: "local", State: "pinned"},
+		}}},
+		{"refused", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: false, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "local", State: "refused", Value: settingValue("info")},
+			{Key: "proxy", Source: "default", State: "refused"},
+			{Key: "uplink_choice", Source: "default", State: "not_delivered"},
+		}}},
+		{"invalid", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "control_plane", State: "invalid", Value: settingValue("debug"), Detail: "not a log level"},
+			{Key: "uplink_choice", Source: "default", State: "invalid", Detail: "not 1 to 16 distinct node ids"},
+		}}},
+		{"failed", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "proxy", Source: "local", State: "failed", Detail: "proxy password not found"},
+		}}},
+		{"rolled_back", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "proxy", Source: "control_plane", State: "rolled_back", Detail: "no state pull succeeded within 30s"},
+			{Key: "discovery_enabled", Source: "local", State: "rolled_back", Value: settingValue("true"), Detail: "no state pull succeeded within 30s"},
+		}}},
+		{"pending_restart", api.AgentSettingsStatusRequest{Revision: &revision, Accepts: true, Settings: []api.AgentSettingReportEntry{
+			{Key: "log_level", Source: "local", State: "pending_restart", Value: settingValue("info")},
+		}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, ts := newTestServer(t)
+			receipt, err := mockAgentClient(t, srv, ts.URL).ReportAgentSettingsStatus(context.Background(), testMockNodeID, tt.req)
+			if err != nil {
+				t.Fatalf("ReportAgentSettingsStatus: %v", err)
+			}
+			if age := time.Since(receipt.AcceptedAt); receipt.AcceptedAt.IsZero() || age < 0 || age > time.Minute {
+				t.Errorf("accepted_at = %v, want now", receipt.AcceptedAt)
+			}
+			if a := getAssertions(t, ts.URL); a.AgentSettingsStatusCount != 1 {
+				t.Errorf("agent_settings_status_count = %d, want 1", a.AgentSettingsStatusCount)
+			}
+			var captured api.AgentSettingsStatusRequest
+			if err := json.Unmarshal(getCapturedBody(t, ts.URL, "agent-settings-status"), &captured); err != nil {
+				t.Fatalf("decode captured body: %v", err)
+			}
+			want := tt.req
+			if want.Settings == nil {
+				want.Settings = []api.AgentSettingReportEntry{}
+			}
+			if !reflect.DeepEqual(captured, want) {
+				t.Errorf("captured report = %+v, want %+v", captured, want)
+			}
+		})
+	}
+
+	t.Run("the start report answers 200 with no-store and accepted_at", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		resp := doRequest(t, http.MethodPut, ts.URL+agentSettingsStatusPath, agentSettingsStartReport)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		dec := json.NewDecoder(resp.Body)
+		dec.DisallowUnknownFields()
+		var receipt api.AgentSettingsStatusResponse
+		if err := dec.Decode(&receipt); err != nil {
+			t.Fatalf("decode receipt: %v", err)
+		}
+		if receipt.AcceptedAt.IsZero() {
+			t.Error("accepted_at is zero, want the mock's clock")
+		}
+	})
+}
+
+// The report route runs the control plane's gates in its order and refuses
+// with the contract's codes; a refused report counts nowhere. A refusal of
+// the rules names the member and the rule, never the value.
+func TestAgentSettingsStatus_Refusals(t *testing.T) {
+	sixKeys := []string{
+		settingEntry("log_level", "default", "not_delivered", ""),
+		settingEntry("heartbeat_interval", "default", "not_delivered", ""),
+		settingEntry("reconcile_interval", "default", "not_delivered", ""),
+		settingEntry("proxy", "default", "not_delivered", ""),
+		settingEntry("uplink_choice", "default", "not_delivered", ""),
+		settingEntry("discovery_enabled", "default", "not_delivered", ""),
+	}
+	overCap := `{"accepts":true,"settings":[]}`
+	overCap += strings.Repeat(" ", 16<<10+1-len(overCap))
+	const (
+		malformed     = "malformed_agent_settings_status"
+		invalid       = "invalid_agent_settings_status"
+		decodeFailure = "request body is not a valid agent settings status report; " +
+			"it is one JSON object carrying only revision, accepts and settings, " +
+			"each entry carrying only key, source, state, value and detail"
+	)
+	tests := []struct {
+		name, path, body string
+		wantStatus       int
+		wantCode         string
+		wantDetail       string
+	}{
+		{"another node's path", "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/agent-settings-status", agentSettingsStartReport,
+			http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id"},
+		{"a body over 16 KiB", agentSettingsStatusPath, overCap,
+			http.StatusRequestEntityTooLarge, "agent_settings_status_body_too_large", "request body exceeds the 16384-byte agent settings status cap"},
+
+		{"an empty body", agentSettingsStatusPath, ``, http.StatusBadRequest, malformed, decodeFailure},
+		{"an unknown member", agentSettingsStatusPath, `{"accepts":true,"settings":[],"outcome":"applied"}`,
+			http.StatusBadRequest, malformed, decodeFailure},
+		{"an unknown entry member", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "default", "not_delivered", `"reason":"x"`)),
+			http.StatusBadRequest, malformed, decodeFailure},
+		{"data after the report", agentSettingsStatusPath, `{"accepts":true,"settings":[]} {}`, http.StatusBadRequest, malformed, decodeFailure},
+		{"accepts of another JSON type", agentSettingsStatusPath, `{"accepts":"true","settings":[]}`, http.StatusBadRequest, malformed, decodeFailure},
+		{"a null body", agentSettingsStatusPath, `null`, http.StatusBadRequest, malformed, "accepts is missing"},
+		{"accepts missing", agentSettingsStatusPath, `{"settings":[]}`, http.StatusBadRequest, malformed, "accepts is missing"},
+		{"accepts null", agentSettingsStatusPath, `{"accepts":null,"settings":[]}`, http.StatusBadRequest, malformed, "accepts is missing"},
+		{"settings missing", agentSettingsStatusPath, `{"accepts":true}`, http.StatusBadRequest, malformed, "settings is missing"},
+		{"settings null", agentSettingsStatusPath, `{"accepts":true,"settings":null}`, http.StatusBadRequest, malformed, "settings is missing"},
+		{"a seventh entry", agentSettingsStatusPath, settingsReport(true, append(slices.Clone(sixKeys), sixKeys[0])...),
+			http.StatusBadRequest, malformed, "settings holds more than 6 entries"},
+		{"a key outside the six", agentSettingsStatusPath, settingsReport(true, sixKeys[0], settingEntry("api_base_url", "local", "not_delivered", "")),
+			http.StatusBadRequest, malformed, "settings[1].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled"},
+		{"a missing key", agentSettingsStatusPath, settingsReport(true, `{"source":"local","state":"not_delivered"}`),
+			http.StatusBadRequest, malformed, "settings[0].key is not one of log_level, heartbeat_interval, reconcile_interval, proxy, uplink_choice and discovery_enabled"},
+		{"a source outside its values", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "host", "not_delivered", "")),
+			http.StatusBadRequest, malformed, "settings[0].source is not one of default, local and control_plane"},
+		{"a state outside its values", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "unknown", "")),
+			http.StatusBadRequest, malformed, "settings[0].state is not one of not_delivered, applied, pending_restart, pinned, refused, invalid, failed and rolled_back"},
+
+		{"a revision of 63 characters", agentSettingsStatusPath, `{"revision":"` + testSettingsRevision[:63] + `","accepts":true,"settings":[]}`,
+			http.StatusBadRequest, invalid, "revision must be 64 lowercase hex characters"},
+		{"an uppercase revision", agentSettingsStatusPath, `{"revision":"` + strings.ToUpper(testSettingsRevision) + `","accepts":true,"settings":[]}`,
+			http.StatusBadRequest, invalid, "revision must be 64 lowercase hex characters"},
+		{"a key listed twice", agentSettingsStatusPath, settingsReport(true, sixKeys[3], sixKeys[3]),
+			http.StatusBadRequest, invalid, "settings[1].key must not be listed twice"},
+		{"applied from a local source", agentSettingsStatusPath, settingsReport(true, settingEntry("log_level", "local", "applied", `"value":"debug"`)),
+			http.StatusBadRequest, invalid, "settings[0].source must be control_plane for applied"},
+		{"pinned from the control plane", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "control_plane", "pinned", "")),
+			http.StatusBadRequest, invalid, "settings[0].source must be local for pinned"},
+		{"refused while accepts is true", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "refused", "")),
+			http.StatusBadRequest, invalid, "settings[0].state must not be refused while accepts is true"},
+		{"applied while accepts is false", agentSettingsStatusPath, settingsReport(false, settingEntry("proxy", "control_plane", "applied", "")),
+			http.StatusBadRequest, invalid, "settings[0].state must not be applied while accepts is false"},
+		{"a detail on applied", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "control_plane", "applied", `"detail":"fine"`)),
+			http.StatusBadRequest, invalid, "settings[0].detail is allowed only for invalid, failed and rolled_back"},
+		{"a detail of 257 bytes", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "failed", `"detail":"`+strings.Repeat("d", 257)+`"`)),
+			http.StatusBadRequest, invalid, "settings[0].detail must not exceed 256 bytes"},
+		{"a detail with a newline", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "failed", `"detail":"proxy\nfailed"`)),
+			http.StatusBadRequest, invalid, "settings[0].detail must not contain a control character"},
+		{"a detail with DEL", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "local", "failed", `"detail":"proxy\u007ffailed"`)),
+			http.StatusBadRequest, invalid, "settings[0].detail must not contain a control character"},
+		{"a value on proxy", agentSettingsStatusPath, settingsReport(true, settingEntry("proxy", "control_plane", "applied", `"value":"https://p:1"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be absent for proxy"},
+		{"a value of 1025 bytes", agentSettingsStatusPath, settingsReport(true, settingEntry("uplink_choice", "control_plane", "applied", `"value":"`+strings.Repeat("a", 1025)+`"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must not exceed 1024 bytes"},
+		{"a log level outside the four", agentSettingsStatusPath, settingsReport(true, settingEntry("log_level", "control_plane", "applied", `"value":"trace"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be one of debug, info, warn, error"},
+		{"a fractional interval", agentSettingsStatusPath, settingsReport(true, settingEntry("heartbeat_interval", "control_plane", "applied", `"value":"1.5s"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be a Go duration of whole, positive seconds"},
+		{"a zero interval", agentSettingsStatusPath, settingsReport(true, settingEntry("reconcile_interval", "default", "not_delivered", `"value":"0s"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be a Go duration of whole, positive seconds"},
+		{"a negative interval", agentSettingsStatusPath, settingsReport(true, settingEntry("reconcile_interval", "default", "not_delivered", `"value":"-30s"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be a Go duration of whole, positive seconds"},
+		{"an interval without a unit", agentSettingsStatusPath, settingsReport(true, settingEntry("heartbeat_interval", "local", "not_delivered", `"value":"30"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be a Go duration of whole, positive seconds"},
+		{"discovery_enabled yes", agentSettingsStatusPath, settingsReport(true, settingEntry("discovery_enabled", "control_plane", "applied", `"value":"yes"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be true or false"},
+		{"an uplink choice that is not node ids", agentSettingsStatusPath, settingsReport(true, settingEntry("uplink_choice", "control_plane", "applied", `"value":"node-a"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be Node ids joined by commas"},
+		{"an uplink choice with an empty part", agentSettingsStatusPath, settingsReport(true, settingEntry("uplink_choice", "control_plane", "applied", `"value":"`+testUplinkNodeID+`,"`)),
+			http.StatusBadRequest, invalid, "settings[0].value must be Node ids joined by commas"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			status, code, detail := answerProblem(t, http.MethodPut, ts.URL+tt.path, tt.body)
+			if status != tt.wantStatus || code != tt.wantCode {
+				t.Fatalf("answer = %d %s, want %d %s", status, code, tt.wantStatus, tt.wantCode)
+			}
+			if detail != tt.wantDetail {
+				t.Errorf("detail = %q, want %q", detail, tt.wantDetail)
+			}
+			if a := getAssertions(t, ts.URL); a.AgentSettingsStatusCount != 0 {
+				t.Errorf("agent_settings_status_count = %d after a refusal, want 0", a.AgentSettingsStatusCount)
+			}
+		})
+	}
+
+	t.Run("the count grows only for accepted reports and the capture holds the last body", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		send := func(body string, wantStatus int, wantCount int64, wantCaptured string) {
+			t.Helper()
+			resp := doRequest(t, http.MethodPut, ts.URL+agentSettingsStatusPath, body)
+			resp.Body.Close()
+			if resp.StatusCode != wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, wantStatus)
+			}
+			if a := getAssertions(t, ts.URL); a.AgentSettingsStatusCount != wantCount {
+				t.Errorf("agent_settings_status_count = %d, want %d", a.AgentSettingsStatusCount, wantCount)
+			}
+			if got := string(getCapturedBody(t, ts.URL, "agent-settings-status")); got != wantCaptured {
+				t.Errorf("captured body = %.80s, want %.80s", got, wantCaptured)
+			}
+		}
+		refused := settingsReport(true, settingEntry("log_level", "local", "applied", `"value":"debug"`))
+		send(agentSettingsStartReport, http.StatusOK, 1, agentSettingsStartReport)
+		send(refused, http.StatusBadRequest, 1, refused)
+		// A body over the cap is not captured: the capture keeps the last
+		// body read whole.
+		send(overCap, http.StatusRequestEntityTooLarge, 1, refused)
+		send(settingsReport(true), http.StatusOK, 2, settingsReport(true))
+	})
+}
+
+// The 16 KiB cap is inclusive.
+func TestAgentSettingsStatus_BodyAtTheCap(t *testing.T) {
+	_, ts := newTestServer(t)
+	body := agentSettingsStartReport + strings.Repeat(" ", 16<<10-len(agentSettingsStartReport))
+	resp := doRequest(t, http.MethodPut, ts.URL+agentSettingsStatusPath, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+
+func TestAgentSettings_WrongMethod_Returns405(t *testing.T) {
+	passwordPath := proxyPasswordPath(testMockNodeID, testProxyPasswordID)
+	for _, tt := range []struct{ method, path string }{
+		{http.MethodGet, agentSettingsStatusPath},
+		{http.MethodPost, agentSettingsStatusPath},
+		{http.MethodDelete, agentSettingsStatusPath},
+		{http.MethodPost, passwordPath},
+		{http.MethodPut, passwordPath},
+		{http.MethodGet, "/test/configure-proxy-passwords"},
+	} {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, tt.method, ts.URL+tt.path, "")
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
+			}
+		})
+	}
+}
+
+// Both node routes sit behind the bearer-envelope gate.
+func TestAgentSettings_RequiresBearer(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	configureProxyPasswords(t, ts.URL, `{"passwords":[{"password_id":"`+testProxyPasswordID+`","password":"`+testProxyPassword+`"}]}`)
+
+	for _, tt := range []struct{ method, path, body string }{
+		{http.MethodPut, agentSettingsStatusPath, agentSettingsStartReport},
+		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
+	} {
+		resp := doRequest(t, tt.method, ts.URL+tt.path, tt.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s status = %d, want %d", tt.method, tt.path, resp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+	if a := srv.Assertions(); a.AgentSettingsStatusCount != 0 || a.ProxyPasswordCount != 0 {
+		t.Errorf("counters = %d, %d without the bearer envelope, want 0", a.AgentSettingsStatusCount, a.ProxyPasswordCount)
+	}
+}
+
+// proxyPasswordPath is the proxy password fetch path.
+func proxyPasswordPath(nodeID, passwordID string) string {
+	return "/v1/nodes/" + nodeID + "/proxy-passwords/" + passwordID
+}
+
+// configureProxyPasswords posts body to POST /test/configure-proxy-passwords
+// and requires a 204.
+func configureProxyPasswords(t *testing.T, baseURL, body string) {
+	t.Helper()
+	resp := doRequest(t, http.MethodPost, baseURL+"/test/configure-proxy-passwords", body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		msg, _ := io.ReadAll(resp.Body)
+		t.Fatalf("configure-proxy-passwords status = %d (%s), want %d", resp.StatusCode, msg, http.StatusNoContent)
+	}
+}
+
+// openTestProxyPassword opens envelope under nsk with the contract's
+// additional data for the mock node and passwordID.
+func openTestProxyPassword(t *testing.T, nsk, envelope []byte, passwordID string) ([]byte, error) {
+	t.Helper()
+	block, err := aes.NewCipher(nsk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad := []byte("plexsphere/tenancy/agent-proxy-password/v1|" + testMockNodeID + "|" + passwordID)
+	return gcm.Open(nil, envelope[:12], envelope[12:], aad)
+}
+
+// The 200 carries the configured password sealed under the mock NSK with
+// the contract's additional data, a fresh nonce first, as an octet-stream
+// body with Cache-Control: no-store, and counts once.
+func TestProxyPassword_ServesTheSealedPassword(t *testing.T) {
+	srv, ts := newTestServer(t)
+	configureProxyPasswords(t, ts.URL, `{"passwords":[{"password_id":"`+testProxyPasswordID+`","password":"`+testProxyPassword+`"}]}`)
+
+	resp := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	for header, want := range map[string]string{
+		"Content-Type":  "application/octet-stream",
+		"Cache-Control": "no-store",
+	} {
+		if got := resp.Header.Get(header); got != want {
+			t.Errorf("%s = %q, want %q", header, got, want)
+		}
+	}
+	envelope, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if want := 12 + len(testProxyPassword) + 16; len(envelope) != want {
+		t.Fatalf("body is %d bytes, want %d", len(envelope), want)
+	}
+	plaintext, err := openTestProxyPassword(t, srv.NSK(), envelope, testProxyPasswordID)
+	if err != nil {
+		t.Fatalf("the envelope does not open with the contract's additional data: %v", err)
+	}
+	if string(plaintext) != testProxyPassword {
+		t.Error("the envelope does not carry the configured password")
+	}
+	again := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+	second, err := io.ReadAll(again.Body)
+	again.Body.Close()
+	if err != nil {
+		t.Fatalf("read second body: %v", err)
+	}
+	if len(second) != len(envelope) || bytes.Equal(envelope[:12], second[:12]) {
+		t.Error("the second fetch carries the first nonce or another size, want a fresh nonce per answer")
+	}
+	if a := getAssertions(t, ts.URL); a.ProxyPasswordCount != 2 {
+		t.Errorf("proxy_password_count = %d, want 2", a.ProxyPasswordCount)
+	}
+}
+
+// The real client takes the envelope of the shortest and the longest
+// password the contract allows, and an uppercase id in the path is served
+// under the lowercase id, as the control plane reads the path.
+func TestProxyPassword_RealClientAndLowercaseID(t *testing.T) {
+	const longID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2"
+	long := strings.Repeat("p", 256)
+	srv, ts := newTestServer(t)
+	configureProxyPasswords(t, ts.URL, `{"passwords":[`+
+		`{"password_id":"`+testProxyPasswordID+`","password":"x"},`+
+		`{"password_id":"`+longID+`","password":"`+long+`"}]}`)
+	cp := mockAgentClient(t, srv, ts.URL)
+	for _, tt := range []struct{ name, pathID, aadID, want string }{
+		{"a 1-byte password", testProxyPasswordID, testProxyPasswordID, "x"},
+		{"a 256-byte password", longID, longID, long},
+		{"an uppercase id", strings.ToUpper(testProxyPasswordID), testProxyPasswordID, "x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			envelope, err := cp.FetchProxyPassword(context.Background(), testMockNodeID, tt.pathID)
+			if err != nil {
+				t.Fatalf("FetchProxyPassword: %v", err)
+			}
+			plaintext, err := openTestProxyPassword(t, srv.NSK(), envelope, tt.aadID)
+			if err != nil {
+				t.Fatalf("the envelope does not open under the lowercase id: %v", err)
+			}
+			if string(plaintext) != tt.want {
+				t.Error("the envelope does not carry the configured password")
+			}
+		})
+	}
+}
+
+func TestProxyPassword_Refusals(t *testing.T) {
+	const unavailableID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2"
+	tests := []struct {
+		name, path string
+		wantStatus int
+		wantCode   string
+	}{
+		{"another node", proxyPasswordPath("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff", testProxyPasswordID),
+			http.StatusForbidden, "node_id_mismatch"},
+		{"an unknown id", proxyPasswordPath(testMockNodeID, "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff"),
+			http.StatusNotFound, "proxy_password_not_found"},
+		{"an id that is not a UUID", proxyPasswordPath(testMockNodeID, "not-a-uuid"),
+			http.StatusNotFound, "proxy_password_not_found"},
+		{"an unavailable password", proxyPasswordPath(testMockNodeID, unavailableID),
+			http.StatusServiceUnavailable, "proxy_password_unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureProxyPasswords(t, ts.URL, `{"passwords":[`+
+				`{"password_id":"`+testProxyPasswordID+`","password":"`+testProxyPassword+`"},`+
+				`{"password_id":"`+unavailableID+`","unavailable":true}]}`)
+			resp := doRequest(t, http.MethodGet, ts.URL+tt.path, "")
+			defer resp.Body.Close()
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+			if a := getAssertions(t, ts.URL); a.ProxyPasswordCount != 0 {
+				t.Errorf("proxy_password_count = %d after a refusal, want 0", a.ProxyPasswordCount)
+			}
+		})
+	}
+}
+
+// POST /test/configure-proxy-passwords replaces the whole set, and refuses
+// an entry plexd could not open without changing the set.
+func TestConfigureProxyPasswords(t *testing.T) {
+	entry := func(id, password string) string {
+		return fmt.Sprintf(`{"password_id":%q,"password":%q}`, id, password)
+	}
+	good := entry(testProxyPasswordID, testProxyPassword)
+	for _, tt := range []struct{ name, body string }{
+		{"an unknown field", `{"passwords":[],"extra":1}`},
+		{"an unknown entry field", `{"passwords":[{"password_id":"` + testProxyPasswordID + `","password":"x","user":"e2e"}]}`},
+		{"an uppercase id", `{"passwords":[` + entry(strings.ToUpper(testProxyPasswordID), testProxyPassword) + `]}`},
+		{"an id that is not a UUID", `{"passwords":[` + entry("password-1", testProxyPassword) + `]}`},
+		{"an id twice", `{"passwords":[` + good + `,` + good + `]}`},
+		{"an empty password", `{"passwords":[` + entry(testProxyPasswordID, "") + `]}`},
+		{"a 257-byte password", `{"passwords":[` + entry(testProxyPasswordID, strings.Repeat("p", 257)) + `]}`},
+		{"a body that is not JSON", `{"passwords":`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureProxyPasswords(t, ts.URL, `{"passwords":[`+good+`]}`)
+			resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-proxy-passwords", tt.body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+			fetch := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+			fetch.Body.Close()
+			if fetch.StatusCode != http.StatusOK {
+				t.Errorf("fetch after a refused configure = %d, want %d (the set unchanged)", fetch.StatusCode, http.StatusOK)
+			}
+		})
+	}
+
+	t.Run("an unavailable entry needs no password", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		configureProxyPasswords(t, ts.URL, `{"passwords":[{"password_id":"`+testProxyPasswordID+`","unavailable":true}]}`)
+		resp := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+		defer resp.Body.Close()
+		assertProblem(t, resp, http.StatusServiceUnavailable, "proxy_password_unavailable")
+	})
+
+	t.Run("a second call replaces the set", func(t *testing.T) {
+		const otherID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2"
+		_, ts := newTestServer(t)
+		configureProxyPasswords(t, ts.URL, `{"passwords":[`+good+`]}`)
+		configureProxyPasswords(t, ts.URL, `{"passwords":[`+entry(otherID, "other-secret")+`]}`)
+		gone := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+		defer gone.Body.Close()
+		assertProblem(t, gone, http.StatusNotFound, "proxy_password_not_found")
+		served := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, otherID), "")
+		served.Body.Close()
+		if served.StatusCode != http.StatusOK {
+			t.Errorf("fetch of the new id = %d, want %d", served.StatusCode, http.StatusOK)
+		}
+	})
+
+	t.Run("an empty list serves none", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		configureProxyPasswords(t, ts.URL, `{"passwords":[`+good+`]}`)
+		configureProxyPasswords(t, ts.URL, `{"passwords":[]}`)
+		resp := doRequest(t, http.MethodGet, ts.URL+proxyPasswordPath(testMockNodeID, testProxyPasswordID), "")
+		defer resp.Body.Close()
+		assertProblem(t, resp, http.StatusNotFound, "proxy_password_not_found")
+	})
+
+	t.Run("the body is captured", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		body := `{"passwords":[` + good + `]}`
+		configureProxyPasswords(t, ts.URL, body)
+		if got := string(getCapturedBody(t, ts.URL, "configure_proxy_passwords")); got != body {
+			t.Errorf("captured body = %s, want %s", got, body)
+		}
 	})
 }
