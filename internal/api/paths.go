@@ -149,8 +149,8 @@ type paths struct {
 	// activeKey is the key of the active route, set with it under mu and
 	// read without mu by the first write of each request on a pathConn.
 	activeKey atomic.Pointer[pathKey]
-	// wake signals RunPathProbe, without blocking, on every SetUplinks and
-	// SetProxy.
+	// wake signals RunPathProbe, without blocking, on every SetUplinks,
+	// SetUplinkChoice, SetProxy and SetDiscoverer(nil).
 	wake chan struct{}
 	// skipVerify is set for a client that skips the verification of the
 	// control plane's certificate, which ranks no uplink route, and
@@ -162,11 +162,16 @@ type paths struct {
 	// the order it returned them, and discoveredAt when that run started,
 	// zero before the first. contradicted holds the discovered routes the
 	// last ranking left out because a local or pull route has their node
-	// id and another fingerprint.
-	discoverer   Discoverer
-	discovered   []UplinkRoute
-	discoveredAt time.Time
-	contradicted []UplinkRoute
+	// id and another fingerprint. discovererGen counts the SetDiscoverer
+	// calls, so a run that started before one stores nothing.
+	discoverer    Discoverer
+	discovered    []UplinkRoute
+	discoveredAt  time.Time
+	contradicted  []UplinkRoute
+	discovererGen uint64
+	// choice is the uplink choice, the node ids of the pull routes to rank
+	// in the order to try them, and nil for none; see SetUplinkChoice.
+	choice []string
 }
 
 // initPaths ranks route 0 and the local uplink routes and makes route 0
@@ -189,21 +194,27 @@ func (c *ControlPlane) initPaths(kind string, local []UplinkRoute) {
 // one, nor any uplink route while skipVerify is set: without verification
 // the uplink Node would hold the TLS session.
 //
+// With an uplink choice the pull routes the choice names come right after
+// route 0, in the choice's order, then the local routes by priority and
+// node id, then the discovered routes. A pull route the choice does not
+// name is not ranked, retained or not, and neither is a discovered route
+// resolved to the node of such a route.
+//
 // A discovered route is resolved first against the local and pull routes,
-// retained ones and the node's own included, in rank order: when its
-// fingerprint is one of theirs it takes the node id and the access key of
-// the first such route; otherwise, when its node id is one of theirs, it
-// is not ranked and goes to contradicted; otherwise it keeps its node id
-// and holds no key. A second discovered route of an identity already
-// ranked is not ranked.
+// retained ones and the node's own included, in rank order without the
+// choice: when its fingerprint is one of theirs it takes the node id and
+// the access key of the first such route; otherwise, when its node id is
+// one of theirs, it is not ranked and goes to contradicted; otherwise it
+// keeps its node id and holds no key. A second discovered route of an
+// identity already ranked is not ranked.
 //
 // A route of the active route's identity becomes the active route, so the
 // active route takes new addresses, port, pin and key; when none is left,
 // the top route becomes active.
 func (p *paths) rankLocked() {
 	activeID := p.active.id()
-	var ups []*route
-	add := func(routes []UplinkRoute) {
+	var chosen, ups []*route
+	add := func(routes []UplinkRoute, pulled bool) {
 		if p.skipVerify {
 			return
 		}
@@ -213,13 +224,22 @@ func (p *paths) rankLocked() {
 			if u.NodeID == p.nodeID || (u.Retained && r.id() != activeID) {
 				continue
 			}
-			ups = append(ups, r)
+			switch {
+			case !pulled || p.choice == nil:
+				ups = append(ups, r)
+			case slices.Contains(p.choice, u.NodeID):
+				chosen = append(chosen, r)
+			}
 		}
 	}
-	add(p.pulled)
-	add(p.local)
+	add(p.pulled, true)
+	add(p.local, false)
+	slices.SortStableFunc(chosen, func(a, b *route) int {
+		return cmp.Compare(slices.Index(p.choice, a.uplink.NodeID), slices.Index(p.choice, b.uplink.NodeID))
+	})
 	slices.SortStableFunc(ups, func(a, b *route) int { return compareUplinks(a.uplink, b.uplink) })
-	p.ranked = append([]*route{p.route0}, ups...)
+	p.ranked = append([]*route{p.route0}, chosen...)
+	p.ranked = append(p.ranked, ups...)
 	p.contradicted = nil
 	if !p.skipVerify {
 		p.rankDiscoveredLocked()
@@ -269,7 +289,7 @@ func (p *paths) rankDiscoveredLocked() {
 		default:
 			u.KeyName, u.KeySecret = "", ""
 		}
-		if u.NodeID == p.nodeID {
+		if u.NodeID == p.nodeID || p.unchosenLocked(u.NodeID) {
 			continue
 		}
 		r := &route{kind: ControlPlanePathUplink, uplink: &u}
@@ -278,6 +298,13 @@ func (p *paths) rankDiscoveredLocked() {
 		}
 		p.ranked = append(p.ranked, r)
 	}
+}
+
+// unchosenLocked reports whether an uplink choice is set and leaves out a
+// pull route of nodeID. p.mu is held.
+func (p *paths) unchosenLocked(nodeID string) bool {
+	return p.choice != nil && !slices.Contains(p.choice, nodeID) &&
+		slices.ContainsFunc(p.pulled, func(u UplinkRoute) bool { return u.NodeID == nodeID })
 }
 
 // compareBool orders false before true.
@@ -346,15 +373,65 @@ func (c *ControlPlane) SetNodeID(id string) {
 	}
 }
 
+// SetUplinkChoice narrows and orders the pull's uplink routes to ids, the
+// node ids of an uplink choice in the order to try them: the pull routes
+// of those nodes rank right after route 0, in that order, and every other
+// pull route is not ranked. A chosen node without a pull route is skipped,
+// and a choice that names no pull route ranks none. The local routes rank
+// after the chosen ones, and the discovered routes last; see rankLocked.
+// nil removes the choice, and the pull routes rank by priority again.
+//
+// The active route stays active when the new ranking holds a route of its
+// identity; otherwise the top route becomes active, and the idle
+// connections are closed. It wakes RunPathProbe. A client that skips the
+// certificate verification keeps the choice and ranks no uplink route. It
+// is safe for concurrent use.
+func (c *ControlPlane) SetUplinkChoice(ids []string) {
+	var choice []string
+	if ids != nil {
+		choice = make([]string, len(ids))
+		for i, id := range ids {
+			choice[i] = strings.ToLower(id)
+		}
+	}
+	p := &c.paths
+	p.mu.Lock()
+	p.choice = choice
+	changed := c.rerankLocked()
+	p.mu.Unlock()
+	if changed {
+		c.httpClient.CloseIdleConnections()
+	}
+	c.wakeProbe()
+}
+
 // SetDiscoverer makes d find uplink Nodes when every ranked route to the
-// control plane has failed; nil removes it. A client discovers only with an
-// https base URL and the certificate verification on. It is safe for
-// concurrent use.
+// control plane has failed. A client discovers only with an https base URL
+// and the certificate verification on. A discovery run that started
+// before the call stores nothing.
+//
+// nil removes the discoverer and drops the routes its runs found: the
+// routes are ranked again without them, and a discoverer set later runs at
+// the next failed dial. When the active route was a discovered one, route
+// 0 becomes active and the idle connections are closed; RunPathProbe is
+// woken. It is safe for concurrent use.
 func (c *ControlPlane) SetDiscoverer(d Discoverer) {
 	p := &c.paths
 	p.mu.Lock()
 	p.discoverer = d
+	p.discovererGen++
+	if d != nil {
+		p.mu.Unlock()
+		return
+	}
+	p.discovered = nil
+	p.discoveredAt = time.Time{}
+	changed := c.rerankLocked()
 	p.mu.Unlock()
+	if changed {
+		c.httpClient.CloseIdleConnections()
+	}
+	c.wakeProbe()
 }
 
 // discoveryDueLocked reports whether a failed dial to the control plane
@@ -374,9 +451,10 @@ func (c *ControlPlane) discoveryDueLocked() bool {
 // It is called under walkMu, with a ctx that no request cancels, and bounds
 // the run with discoveryTimeout. The routes it found replace those of the
 // last run, and the routes are ranked again; the active route keeps its
-// identity as it does across SetUplinks. Each discovered route the ranking
-// left out because it contradicts a local or pull route is logged here,
-// once per run.
+// identity as it does across SetUplinks. A run during which SetDiscoverer
+// was called stores nothing. Each discovered route the ranking left out
+// because it contradicts a local or pull route is logged here, once per
+// run.
 func (c *ControlPlane) discover(ctx context.Context) bool {
 	p := &c.paths
 	p.mu.Lock()
@@ -384,7 +462,7 @@ func (c *ControlPlane) discover(ctx context.Context) bool {
 		p.mu.Unlock()
 		return false
 	}
-	d := p.discoverer
+	d, gen := p.discoverer, p.discovererGen
 	p.discoveredAt = time.Now()
 	p.mu.Unlock()
 
@@ -402,6 +480,10 @@ func (c *ControlPlane) discover(ctx context.Context) bool {
 	}
 
 	p.mu.Lock()
+	if p.discovererGen != gen {
+		p.mu.Unlock()
+		return true
+	}
 	p.discovered = found
 	changed := c.rerankLocked()
 	contradicted := slices.Clone(p.contradicted)
@@ -817,11 +899,12 @@ func (c *ControlPlane) makeActive(r *route, dialed, reason string) {
 }
 
 // RunPathProbe returns the client to a better path. Every
-// pathReprobeInterval, and whenever SetUplinks or SetProxy ran, it tries
-// each route ranked above the active one, in order, with the dial requests
-// use and under the walk's lock, closes the connection, and makes the first
-// that works active. While the active route is the top one it dials
-// nothing. It never runs a discovery. It returns when ctx ends.
+// pathReprobeInterval, and whenever SetUplinks, SetUplinkChoice, SetProxy
+// or SetDiscoverer(nil) ran, it tries each route ranked above the active
+// one, in order, with the dial requests use and under the walk's lock,
+// closes the connection, and makes the first that works active. While the
+// active route is the top one it dials nothing. It never runs a discovery.
+// It returns when ctx ends.
 func (c *ControlPlane) RunPathProbe(ctx context.Context) {
 	ticker := time.NewTicker(pathReprobeInterval)
 	defer ticker.Stop()

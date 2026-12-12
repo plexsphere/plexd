@@ -1734,3 +1734,177 @@ func TestPaths_OneDiscoveryForConcurrentRequests(t *testing.T) {
 		t.Errorf("Discover called %d times for ten concurrent requests, want once", n)
 	}
 }
+
+// SetUplinkChoice([b, a]) ranks route 0, b and a, then the local route, then
+// the discovered routes. The pull route c is not ranked, and neither is the
+// discovered route whose fingerprint resolves to c, while a discovered
+// route of an unknown node still ranks last. SetUplinkChoice(nil) restores
+// the order by priority.
+func TestPaths_UplinkChoiceRanking(t *testing.T) {
+	shortenDiscovery(t, 0)
+	const local = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a000"
+	priority := 65535
+	localRoute := closedRoute(t, local)
+	r := newUplinkRig(t, Config{Uplinks: []UplinkConfig{{
+		NodeID: local, Addresses: localRoute.Addresses, Port: localRoute.Port, Priority: &priority,
+		Fingerprint: base64.StdEncoding.EncodeToString(localRoute.Fingerprint[:]),
+	}}})
+	pullA, pullB, pullC := closedRoute(t, uplinkA), closedRoute(t, uplinkB), closedRoute(t, uplinkC)
+	pullA.Priority, pullB.Priority, pullC.Priority = 100, 200, 0
+	r.c.SetUplinks([]UplinkRoute{pullA, pullB, pullC})
+	asC := closedRoute(t, uplinkD)
+	asC.Fingerprint = pullC.Fingerprint
+	unknown := closedRoute(t, uplinkD)
+	r.c.SetDiscoverer(&fakeDiscoverer{routes: []UplinkRoute{discovered(asC, "dns"), discovered(unknown, "mdns")}})
+	r.c.SetUplinkChoice([]string{uplinkB, strings.ToUpper(uplinkA)})
+
+	r.direct.down.Store(true)
+	if err := getHealth(r.c); err == nil {
+		t.Fatal("GetJSON = nil, want every route to fail")
+	}
+	uplink := func(id string) ControlPlanePath {
+		return ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: id}
+	}
+	direct := ControlPlanePath{Kind: ControlPlanePathDirect}
+	want := []ControlPlanePath{direct, uplink(uplinkB), uplink(uplinkA), uplink(local), uplink(uplinkD)}
+	if got := r.c.rankedPaths(); !slices.Equal(got, want) {
+		t.Errorf("ranking with the choice = %v, want %v", got, want)
+	}
+	if n := len(r.logs.find("discovered uplink Node contradicts a known one")); n != 0 {
+		t.Errorf("logged %d contradictions, want none: the discovered route resolved to c", n)
+	}
+
+	r.c.SetUplinkChoice(nil)
+	want = []ControlPlanePath{direct, uplink(uplinkC), uplink(uplinkA), uplink(uplinkB), uplink(local), uplink(uplinkC), uplink(uplinkD)}
+	if got := r.c.rankedPaths(); !slices.Equal(got, want) {
+		t.Errorf("ranking without a choice = %v, want %v", got, want)
+	}
+}
+
+// A choice that names no pull route ranks none. The active pull route
+// then is not ranked: route 0 becomes active, and the idle connection
+// through the uplink Node is closed, so the next request takes a new one.
+func TestPaths_UplinkChoiceWithoutPullRoutes(t *testing.T) {
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	r.c.SetUplinks([]UplinkRoute{a.route(t, uplinkA)})
+	// The failover closes the idle connections, and net/http then also
+	// closes the one its request took once that is done; the second request
+	// leaves a connection through A idle.
+	keepAlive(t, r)
+	keepAlive(t, r)
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Fatalf("Path() = %+v, want %+v", got, want)
+	}
+
+	r.direct.down.Store(false)
+	r.c.SetUplinkChoice([]string{uplinkD})
+	direct := ControlPlanePath{Kind: ControlPlanePathDirect}
+	if got := r.c.rankedPaths(); !slices.Equal(got, []ControlPlanePath{direct}) {
+		t.Errorf("ranking = %v, want route 0 alone", got)
+	}
+	if got := r.c.Path(); got != direct {
+		t.Errorf("Path() = %+v, want %+v", got, direct)
+	}
+	tunnels, dials := a.proxy.Stats().Tunnels, r.direct.dials.Load()
+	if got, want := getTracingReuse(t, r.c, r.cp.URL), []bool{false}; !slices.Equal(got, want) {
+		t.Errorf("connections taken (reused) = %v, want %v: the idle one through A was closed", got, want)
+	}
+	if got := a.proxy.Stats().Tunnels; got != tunnels {
+		t.Errorf("A carried %d new tunnels, want none", got-tunnels)
+	}
+	if r.direct.dials.Load() == dials {
+		t.Error("the request after the choice did not dial the direct route")
+	}
+}
+
+// SetDiscoverer(nil) removes the discovered routes from the ranking. An
+// active discovered route gives way to route 0, and a discoverer set
+// afterwards runs at the next failed dial although discoveryInterval has
+// not passed.
+func TestPaths_SetDiscovererNilDropsDiscoveredRoutes(t *testing.T) {
+	r := newUplinkRig(t, Config{})
+	s := r.startStandin(t, proxytest.Options{})
+	found := discovered(s.route(t, uplinkD), "mdns")
+	r.c.SetDiscoverer(&fakeDiscoverer{routes: []UplinkRoute{found}})
+	r.direct.down.Store(true)
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON through the discovered route: %v", err)
+	}
+	discoveredPath := ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkD}
+	if got := r.c.Path(); got != discoveredPath {
+		t.Fatalf("Path() = %+v, want %+v", got, discoveredPath)
+	}
+
+	r.direct.down.Store(false)
+	r.c.SetDiscoverer(nil)
+	direct := ControlPlanePath{Kind: ControlPlanePathDirect}
+	if got := r.c.rankedPaths(); !slices.Equal(got, []ControlPlanePath{direct}) {
+		t.Errorf("ranking after SetDiscoverer(nil) = %v, want route 0 alone", got)
+	}
+	if got := r.c.Path(); got != direct {
+		t.Errorf("Path() after SetDiscoverer(nil) = %+v, want %+v", got, direct)
+	}
+	tunnels := s.proxy.Stats().Tunnels
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON after SetDiscoverer(nil): %v", err)
+	}
+	if got := s.proxy.Stats().Tunnels; got != tunnels {
+		t.Errorf("the discovered route carried %d new tunnels, want none", got-tunnels)
+	}
+
+	again := &fakeDiscoverer{routes: []UplinkRoute{found}}
+	r.c.SetDiscoverer(again)
+	r.direct.down.Store(true)
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON with a new discoverer: %v", err)
+	}
+	if n := len(again.recorded()); n != 1 {
+		t.Errorf("the new discoverer ran %d times, want once", n)
+	}
+	if got := r.c.Path(); got != discoveredPath {
+		t.Errorf("Path() with the new discoverer = %+v, want %+v", got, discoveredPath)
+	}
+}
+
+// A discovery run in flight when SetDiscoverer is called stores nothing:
+// its routes are never ranked, and the walk it served fails with the
+// direct route's own error.
+func TestPaths_DiscoveryInFlightAtSetDiscovererStoresNothing(t *testing.T) {
+	tests := []struct {
+		name string
+		next Discoverer
+	}{
+		{name: "nil"},
+		{name: "another discoverer", next: &fakeDiscoverer{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newProxyClient(t, Config{BaseURL: "https://" + closedAddr(t)}, discardLogger())
+			entered, release := make(chan struct{}), make(chan struct{})
+			d := &fakeDiscoverer{
+				routes: []UplinkRoute{discovered(closedRoute(t, uplinkD), "mdns")},
+				before: func() {
+					close(entered)
+					<-release
+				},
+			}
+			c.SetDiscoverer(d)
+
+			errs := make(chan error, 1)
+			go func() { errs <- getHealth(c) }()
+			select {
+			case <-entered:
+			case err := <-errs:
+				t.Fatalf("GetJSON returned %v before the discovery ran", err)
+			}
+			c.SetDiscoverer(tt.next)
+			close(release)
+			wantOwnDialError(t, <-errs)
+			if got, want := c.rankedPaths(), []ControlPlanePath{{Kind: ControlPlanePathDirect}}; !slices.Equal(got, want) {
+				t.Errorf("ranking = %v, want route 0 alone", got)
+			}
+		})
+	}
+}

@@ -524,6 +524,8 @@ func TestConfig_Uplinks(t *testing.T) {
 
 // Discovery is on unless the configuration turns it off, and stays inert
 // where it could not run. Only an explicit enabled: true is refused there.
+// Whether it could run does not depend on the key, so a delivered
+// discovery_enabled: true can be refused where it could not.
 func TestConfig_Discovery(t *testing.T) {
 	const (
 		httpsBase  = "base_url: https://cp.example\n"
@@ -531,16 +533,17 @@ func TestConfig_Discovery(t *testing.T) {
 		skipVerify = "tls_insecure_skip_verify: true\n"
 	)
 	tests := []struct {
-		name        string
-		doc         string
-		wantEnabled bool
-		wantActive  bool
-		wantErr     string
+		name         string
+		doc          string
+		wantEnabled  bool
+		wantActive   bool
+		wantPossible bool
+		wantErr      string
 	}{
-		{name: "no discovery key", doc: httpsBase, wantEnabled: true, wantActive: true},
-		{name: "an empty block", doc: httpsBase + "discovery: {}\n", wantEnabled: true, wantActive: true},
-		{name: "enabled", doc: httpsBase + "discovery: {enabled: true}\n", wantEnabled: true, wantActive: true},
-		{name: "disabled", doc: httpsBase + "discovery: {enabled: false}\n"},
+		{name: "no discovery key", doc: httpsBase, wantEnabled: true, wantActive: true, wantPossible: true},
+		{name: "an empty block", doc: httpsBase + "discovery: {}\n", wantEnabled: true, wantActive: true, wantPossible: true},
+		{name: "enabled", doc: httpsBase + "discovery: {enabled: true}\n", wantEnabled: true, wantActive: true, wantPossible: true},
+		{name: "disabled", doc: httpsBase + "discovery: {enabled: false}\n", wantPossible: true},
 		{name: "an http base URL with the key unset", doc: httpBase, wantEnabled: true},
 		{name: "skip verify with the key unset", doc: httpsBase + skipVerify, wantEnabled: true},
 		{name: "disabled with an http base URL", doc: httpBase + "discovery: {enabled: false}\n"},
@@ -566,6 +569,9 @@ func TestConfig_Discovery(t *testing.T) {
 			}
 			if got := cfg.DiscoveryActive(); got != tt.wantActive {
 				t.Errorf("DiscoveryActive() = %v, want %v", got, tt.wantActive)
+			}
+			if got := cfg.DiscoveryPossible(); got != tt.wantPossible {
+				t.Errorf("DiscoveryPossible() = %v, want %v", got, tt.wantPossible)
 			}
 			err := cfg.Validate()
 			if tt.wantErr == "" {

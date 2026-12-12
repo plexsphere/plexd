@@ -111,12 +111,18 @@ func (d DiscoveryConfig) IsEnabled() bool {
 }
 
 // DiscoveryActive reports whether the client discovers uplink Nodes:
-// discovery is enabled, the base URL is https and the certificate
-// verification is on. Without verification a discovered uplink Node would
-// hold the TLS session, and an http control plane would be spoken to in the
-// clear through it.
+// discovery is enabled and possible; see DiscoveryPossible.
 func (c *Config) DiscoveryActive() bool {
-	if !c.Discovery.IsEnabled() || c.TLSInsecureSkipVerify {
+	return c.Discovery.IsEnabled() && c.DiscoveryPossible()
+}
+
+// DiscoveryPossible reports whether the client can discover uplink Nodes,
+// whether or not discovery is enabled: the base URL is https and the
+// certificate verification is on. Without verification a discovered uplink
+// Node would hold the TLS session, and an http control plane would be
+// spoken to in the clear through it.
+func (c *Config) DiscoveryPossible() bool {
+	if c.TLSInsecureSkipVerify {
 		return false
 	}
 	base, err := url.Parse(c.BaseURL)

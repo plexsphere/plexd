@@ -50,7 +50,7 @@ func runJoin(cmd *cobra.Command, _ []string) error {
 	}
 	// As in plexd up, a registration whose every route fails looks for
 	// uplink Nodes on the site's network.
-	client.SetDiscoverer(newUplinkDiscoverer(cfg, logger))
+	client.SetDiscoverer(newUplinkDiscoverer(cfg, cfg.API.Discovery.IsEnabled(), logger))
 
 	regCfg := cfg.Registration
 	if joinTokenFile != "" {
