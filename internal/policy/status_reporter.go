@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // StatusClient sends policy status reports. *api.ControlPlane satisfies it.
@@ -43,7 +44,10 @@ const defaultStatusInterval = 30 * time.Second
 // either: the contract defines no such report, and the control plane keeps
 // the last one.
 type StatusReporter struct {
+	// interval is the time between two ticks. Run replaces it with each
+	// value SetInterval hands over through pacer.
 	interval time.Duration
+	pacer    pace.Setter
 	nodeID   string
 	client   StatusClient
 	enforcer *Enforcer
@@ -81,10 +85,24 @@ func NewStatusReporter(interval time.Duration, nodeID string, client StatusClien
 	}
 }
 
+// SetInterval sets the interval between two ticks to d. A d <= 0 is ignored.
+// Run takes the value at its next select and ticks d after it; a value set
+// before Run applies from the first tick. SetInterval is safe for concurrent
+// use.
+func (r *StatusReporter) SetInterval(d time.Duration) {
+	r.pacer.Set(d)
+}
+
 // Run sends a report on every change the Enforcer signals and checks on every
 // tick of the interval whether one is due, until ctx is done. It then returns
-// nil without a last report.
+// nil without a last report. A new interval from SetInterval restarts the
+// ticker.
 func (r *StatusReporter) Run(ctx context.Context) error {
+	select {
+	case d := <-r.pacer.Changed():
+		r.interval = d
+	default:
+	}
 	r.logger.Info("policy status: reporter started", "interval", r.interval)
 
 	ticker := time.NewTicker(r.interval)
@@ -94,6 +112,9 @@ func (r *StatusReporter) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-r.pacer.Changed():
+			r.interval = d
+			ticker.Reset(d)
 		case <-r.enforcer.Changed():
 			r.report(ctx, true)
 			// The interval restarts after a send on a change, so the tick

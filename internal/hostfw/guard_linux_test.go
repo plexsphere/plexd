@@ -243,6 +243,8 @@ type guardCheck struct {
 	legacyReads int
 	subscribes  int
 	blocked     []api.ForwardingBlocked
+	// at is when the check ended.
+	at time.Time
 }
 
 // guardHarness runs a guard built with newGuard over an nftFake, with a
@@ -336,6 +338,7 @@ func (h *guardHarness) afterCheck(trigger string) {
 		legacyReads: h.legacy.readCount(),
 		subscribes:  subscribes,
 		blocked:     h.g.Blocked(),
+		at:          time.Now(),
 	}
 	select {
 	case h.checks <- c:
@@ -1431,6 +1434,48 @@ func TestGuard_SubscribeErrorKeepsIntervalChecks(t *testing.T) {
 	guardWantAttrs(t, "host firewall change watch unavailable", h.only(slog.LevelWarn, "host firewall change watch unavailable"), map[string]string{
 		"component": "hostfw", "error": "operation not permitted",
 	})
+}
+
+// TestGuard_SetIntervalBeforeRun covers an interval set before Run: it
+// replaces the hour of Config.Interval, so an interval check follows the
+// start check one new interval later.
+func TestGuard_SetIntervalBeforeRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	h := newGuardHarness(t, Config{PolicyEnabled: true, Open: true, Interval: time.Hour}, guardDocker())
+	h.g.Add(guardTransit)
+	h.g.SetInterval(interval)
+	h.run()
+	start := h.expect(triggerStart)
+
+	c := h.until("with trigger interval", func(c guardCheck) bool { return c.trigger == triggerInterval })
+	if d := c.at.Sub(start.at); d < interval {
+		t.Errorf("interval check %v after the start check, want at least the new %v interval", d, interval)
+	}
+}
+
+// TestGuard_SetIntervalDuringRun covers a change while Run waits out an
+// hour: the next interval check comes one new interval after the change, and
+// the one after it one more interval later, from the same Run.
+func TestGuard_SetIntervalDuringRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	h := newGuardHarness(t, Config{PolicyEnabled: true, Open: true, Interval: time.Hour}, guardDocker())
+	h.g.Add(guardTransit)
+	h.run()
+	h.expect(triggerStart)
+
+	set := time.Now()
+	h.g.SetInterval(interval)
+	first := h.until("with trigger interval", func(c guardCheck) bool { return c.trigger == triggerInterval })
+	second := h.until("with trigger interval after it", func(c guardCheck) bool { return c.trigger == triggerInterval })
+	if d := first.at.Sub(set); d < interval {
+		t.Errorf("interval check %v after the change, want at least the new %v interval", d, interval)
+	}
+	if d := second.at.Sub(set); d < 2*interval {
+		t.Errorf("second interval check %v after the change, want at least two new %v intervals", d, interval)
+	}
+	if h.g.cfg.Interval != time.Hour {
+		t.Errorf("cfg.Interval = %v, want the configured 1h: Run keeps the new interval to itself", h.g.cfg.Interval)
+	}
 }
 
 func TestGuard_RunReturnsTheContextError(t *testing.T) {

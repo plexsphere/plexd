@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // Status is the state of the node's uplink listener as the dispatch handler
@@ -115,9 +116,12 @@ func (t timeTicker) C() <-chan time.Time { return t.Ticker.C }
 // while the pull assigns it a role, recorded as not_consented, and one
 // stopped once the role is withdrawn, then nothing. At shutdown it sends
 // stopped, bounded by 5 s, when the control plane accepted a report
-// before.
+// before. SetInterval changes the interval while Run runs.
 type StatusReporter struct {
+	// interval is the time between two ticks. Run replaces it with each
+	// value SetInterval hands over through pacer.
 	interval time.Duration
+	pacer    pace.Setter
 	nodeID   string
 	client   StatusClient
 	status   *StatusTracker
@@ -169,9 +173,23 @@ func NewStatusReporter(interval time.Duration, nodeID string, client StatusClien
 	}
 }
 
+// SetInterval sets the interval between two ticks to d. A d <= 0 is ignored.
+// Run takes the value at its next select and ticks d after it; a value set
+// before Run applies from the first tick. SetInterval is safe for concurrent
+// use.
+func (r *StatusReporter) SetInterval(d time.Duration) {
+	r.pacer.Set(d)
+}
+
 // Run reports until ctx is done, then sends the shutdown report and
-// returns nil. Every tick scans the addresses again.
+// returns nil. Every tick scans the addresses again. A new interval from
+// SetInterval restarts the ticker.
 func (r *StatusReporter) Run(ctx context.Context) error {
+	select {
+	case d := <-r.pacer.Changed():
+		r.interval = d
+	default:
+	}
 	t := r.newTicker(r.interval)
 	defer t.Stop()
 	for {
@@ -179,6 +197,9 @@ func (r *StatusReporter) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			r.reportShutdown(ctx)
 			return nil
+		case d := <-r.pacer.Changed():
+			r.interval = d
+			t.Reset(d)
 		case <-r.status.Changed():
 			r.reportOnce(ctx, r.srv.addresses())
 			// An unchanged status goes out once per interval, never twice

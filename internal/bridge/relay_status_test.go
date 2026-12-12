@@ -455,6 +455,76 @@ func TestRelayStatusReporter_ChangeRestartsTheInterval(t *testing.T) {
 	}
 }
 
+// TestRelayStatusReporter_SetInterval covers the interval SetInterval hands
+// over, on synctest's fake clock: one set before Run is named by the started
+// line and paces the ticks, and one set while Run waits out an hour moves the
+// next tick to one new interval after the change, without a new Run.
+func TestRelayStatusReporter_SetInterval(t *testing.T) {
+	t.Run("set before Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			status := NewRelayStatusTracker()
+			status.Set(runningAt(51821, relayStart))
+			client := &fakeRelayStatusClient{}
+			logger, logs := newRelayLogger()
+			r := NewRelayStatusReporter(time.Hour, testRelayNodeID, client, status, logger)
+			r.now = func() time.Time { return relayStart.Add(30 * time.Second) }
+			r.SetInterval(time.Minute)
+
+			startRelayStatusReporter(t, r)
+			synctest.Wait()
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 1 {
+				t.Errorf("reports just before the new interval = %d, want 1: the on-change send at start", got)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 2 {
+				t.Errorf("reports just after the new interval = %d, want 2", got)
+			}
+			line := relayLogLine(t, logs, "relay status: reporter started")
+			if !strings.Contains(line, "interval=1m0s") {
+				t.Errorf("started log = %q, want it to contain interval=1m0s", line)
+			}
+		})
+	})
+
+	t.Run("set during Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			status := NewRelayStatusTracker()
+			status.Set(runningAt(51821, relayStart))
+			client := &fakeRelayStatusClient{}
+			logger, logs := newRelayLogger()
+			r := NewRelayStatusReporter(time.Hour, testRelayNodeID, client, status, logger)
+			r.now = func() time.Time { return relayStart.Add(30 * time.Second) }
+
+			startRelayStatusReporter(t, r)
+			synctest.Wait()
+			time.Sleep(10 * time.Second)
+			r.SetInterval(time.Minute)
+			synctest.Wait()
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 1 {
+				t.Errorf("reports just before one new interval after the change = %d, want 1", got)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 2 {
+				t.Errorf("reports just after one new interval after the change = %d, want 2", got)
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if got := client.calls(); got != 3 {
+				t.Errorf("reports one more new interval later = %d, want 3", got)
+			}
+			if n := relayLogLines(logs, "relay status: reporter started"); n != 1 {
+				t.Errorf("started lines = %d, want 1: the change does not restart Run", n)
+			}
+		})
+	})
+}
+
 func TestRelayStatusReporter_ResendsAnUnchangedStatusEveryTick(t *testing.T) {
 	client := &fakeRelayStatusClient{}
 	status := NewRelayStatusTracker()

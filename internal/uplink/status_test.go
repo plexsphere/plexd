@@ -62,17 +62,24 @@ func TestStatusTracker(t *testing.T) {
 	}
 }
 
+// fakeTicker is a ticker the test ticks by hand. It counts its resets and
+// puts the duration of each on resetTo, which holds up to 64 of them.
 type fakeTicker struct {
-	c      chan time.Time
-	mu     sync.Mutex
-	resets int
+	c       chan time.Time
+	resetTo chan time.Duration
+	mu      sync.Mutex
+	resets  int
 }
 
 func (f *fakeTicker) C() <-chan time.Time { return f.c }
-func (f *fakeTicker) Reset(time.Duration) {
+func (f *fakeTicker) Reset(d time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resets++
+	select {
+	case f.resetTo <- d:
+	default:
+	}
 }
 func (f *fakeTicker) Stop() {}
 
@@ -111,7 +118,10 @@ type reporterHarness struct {
 	ts      *testServer
 	tracker *StatusTracker
 	client  *fakeStatusClient
+	r       *StatusReporter
 	tick    *fakeTicker
+	// created receives the interval Run created its ticker with.
+	created chan time.Duration
 	mu      sync.Mutex
 	ifaces  []netInterface
 	cancel  context.CancelFunc
@@ -124,12 +134,20 @@ var reporterNow = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 // interfaces ifaces, on a fake ticker and a clock fixed at reporterNow.
 func startReporter(t *testing.T, consent bool, ifaces []netInterface) *reporterHarness {
 	t.Helper()
+	return startReporterWith(t, consent, ifaces, nil)
+}
+
+// startReporterWith is startReporter with before, when not nil, called on
+// the reporter right before Run starts.
+func startReporterWith(t *testing.T, consent bool, ifaces []netInterface, before func(*StatusReporter)) *reporterHarness {
+	t.Helper()
 	h := &reporterHarness{
-		t:      t,
-		client: &fakeStatusClient{sent: make(chan sentReport, 64)},
-		tick:   &fakeTicker{c: make(chan time.Time)},
-		ifaces: ifaces,
-		done:   make(chan struct{}),
+		t:       t,
+		client:  &fakeStatusClient{sent: make(chan sentReport, 64)},
+		tick:    &fakeTicker{c: make(chan time.Time), resetTo: make(chan time.Duration, 64)},
+		created: make(chan time.Duration, 1),
+		ifaces:  ifaces,
+		done:    make(chan struct{}),
 	}
 	h.ts = newTestServer(t, ServerConfig{BaseURL: "https://api.example.com", Config: Config{Enabled: consent}}, func(s *Server) {
 		s.interfaces = func() ([]netInterface, error) {
@@ -143,7 +161,14 @@ func startReporter(t *testing.T, consent bool, ifaces []netInterface) *reporterH
 	signaled(h.tracker.Changed())
 	r := NewStatusReporter(time.Minute, "node-1", h.client, h.tracker, h.ts.Server, h.ts.logger)
 	r.now = func() time.Time { return reporterNow }
-	r.newTicker = func(time.Duration) ticker { return h.tick }
+	r.newTicker = func(d time.Duration) ticker {
+		h.created <- d
+		return h.tick
+	}
+	h.r = r
+	if before != nil {
+		before(r)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	go func() {
@@ -261,6 +286,59 @@ func TestStatusReporter_SendsOnChangeAndPerInterval(t *testing.T) {
 	if n := len(h.ts.logs.records(t, "uplink status: reported")); n != 7 {
 		t.Errorf("reported lines = %d, want one per changed body", n)
 	}
+}
+
+// nextDuration waits up to 5 s for a duration on ch.
+func nextDuration(t *testing.T, ch <-chan time.Duration, what string) time.Duration {
+	t.Helper()
+	select {
+	case d := <-ch:
+		return d
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no %s within 5s", what)
+		return 0
+	}
+}
+
+// TestStatusReporter_SetInterval covers the interval SetInterval hands over,
+// on the fake ticker: one set before Run creates the ticker at it, and one
+// set while Run runs resets the ticker to it, so the next tick comes one new
+// interval after the change. An on-change send then restarts the ticker at
+// the new interval, and the same Run goes on reporting on every tick.
+func TestStatusReporter_SetInterval(t *testing.T) {
+	const want = `{"state":"running","listen_port":8443,"bound_seconds":42,"fingerprint":"FP1","addresses":["192.0.2.10"]}`
+	running := Status{State: api.UplinkStateRunning, ListenPort: 8443, BoundAt: reporterNow.Add(-42 * time.Second), Fingerprint: "FP1"}
+
+	t.Run("set before Run", func(t *testing.T) {
+		h := startReporterWith(t, true, eth0, func(r *StatusReporter) { r.SetInterval(10 * time.Second) })
+		if d := nextDuration(t, h.created, "ticker"); d != 10*time.Second {
+			t.Errorf("ticker created at %v, want the new 10s interval", d)
+		}
+		h.tracker.Set(running)
+		h.expect(want)
+		if d := nextDuration(t, h.tick.resetTo, "reset after the on-change send"); d != 10*time.Second {
+			t.Errorf("ticker reset to %v after the on-change send, want the new 10s interval", d)
+		}
+	})
+
+	t.Run("set during Run", func(t *testing.T) {
+		h := startReporter(t, true, eth0)
+		if d := nextDuration(t, h.created, "ticker"); d != time.Minute {
+			t.Errorf("ticker created at %v, want the 1m interval", d)
+		}
+		h.r.SetInterval(10 * time.Second)
+		if d := nextDuration(t, h.tick.resetTo, "reset for the change"); d != 10*time.Second {
+			t.Errorf("ticker reset to %v for the change, want the new 10s interval", d)
+		}
+
+		h.tracker.Set(running)
+		h.expect(want)
+		if d := nextDuration(t, h.tick.resetTo, "reset after the on-change send"); d != 10*time.Second {
+			t.Errorf("ticker reset to %v after the on-change send, want the new 10s interval", d)
+		}
+		h.tickOnce()
+		h.expect(want)
+	})
 }
 
 func TestStatusReporter_RunningWithoutAnAddress(t *testing.T) {

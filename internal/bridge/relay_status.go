@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 )
 
 // RelayStatus is the relay's state as plexd reports it.
@@ -112,7 +113,10 @@ const defaultRelayStatusInterval = 30 * time.Second
 // its pairs away and back, and in a Domain with one bridge the pairs lose their
 // fallback_endpoint until the restarted agent reports running.
 type RelayStatusReporter struct {
+	// interval is the time between two ticks. Run replaces it with each
+	// value SetInterval hands over through pacer.
 	interval time.Duration
+	pacer    pace.Setter
 	nodeID   string
 	client   RelayStatusClient
 	status   *RelayStatusTracker
@@ -157,12 +161,26 @@ func NewRelayStatusReporter(interval time.Duration, nodeID string, client RelayS
 	}
 }
 
+// SetInterval sets the interval between two ticks to d. A d <= 0 is ignored.
+// Run takes the value at its next select and ticks d after it; a value set
+// before Run applies from the first tick. SetInterval is safe for concurrent
+// use.
+func (r *RelayStatusReporter) SetInterval(d time.Duration) {
+	r.pacer.Set(d)
+}
+
 // Run sends the status on every change and on every tick of the interval until
 // ctx is done. It then sends the shutdown report and returns nil. No answer
 // ends the loop and none touches the relay: a control plane that does not
 // serve the operation yet is asked again every interval, so an upgrade is
-// picked up without a restart.
+// picked up without a restart. A new interval from SetInterval restarts the
+// ticker.
 func (r *RelayStatusReporter) Run(ctx context.Context) error {
+	select {
+	case d := <-r.pacer.Changed():
+		r.interval = d
+	default:
+	}
 	r.logger.Info("relay status: reporter started", "interval", r.interval)
 
 	ticker := time.NewTicker(r.interval)
@@ -173,6 +191,9 @@ func (r *RelayStatusReporter) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			r.reportShutdown(ctx)
 			return nil
+		case d := <-r.pacer.Changed():
+			r.interval = d
+			ticker.Reset(d)
 		case <-r.status.Changed():
 			r.reportOnce(ctx)
 			// The interval restarts after an on-change send, so an unchanged

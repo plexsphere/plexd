@@ -909,6 +909,87 @@ func TestHandshakeReporter_RunReturnsNilAfterCancel(t *testing.T) {
 	}
 }
 
+// reportTimes makes r put the time of every report it builds on the returned
+// channel, which holds up to 16 of them.
+func reportTimes(r *HandshakeReporter) <-chan time.Time {
+	built := make(chan time.Time, 16)
+	r.now = func() time.Time {
+		now := time.Now()
+		select {
+		case built <- now:
+		default:
+		}
+		return now
+	}
+	return built
+}
+
+// nextReport waits up to 5 s for the next report on built.
+func nextReport(t *testing.T, built <-chan time.Time) time.Time {
+	t.Helper()
+	select {
+	case at := <-built:
+		return at
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report within 5s")
+		return time.Time{}
+	}
+}
+
+// TestHandshakeReporter_SetIntervalBeforeRun covers an interval set before
+// Run: the started line names it, and the reports come at it rather than at
+// the hour the reporter was built with.
+func TestHandshakeReporter_SetIntervalBeforeRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	logger, logs := newDebugLogger()
+	r := NewHandshakeReporter(time.Hour, testHandshakeNodeID, &fakeHandshakeClient{}, &fakeStatsSource{}, logger)
+	built := reportTimes(r)
+	r.SetInterval(interval)
+
+	start := time.Now()
+	startReporter(t, r)
+	first := nextReport(t, built)
+	second := nextReport(t, built)
+
+	if d := first.Sub(start); d < interval {
+		t.Errorf("first report %v after the start, want at least the new %v interval", d, interval)
+	}
+	if d := second.Sub(start); d < 2*interval {
+		t.Errorf("second report %v after the start, want at least two new %v intervals", d, interval)
+	}
+	line := logLine(t, logs.String(), "agent: handshake report: started")
+	if !strings.Contains(line, "interval=20ms") {
+		t.Errorf("started log = %q, want interval=20ms", line)
+	}
+}
+
+// TestHandshakeReporter_SetIntervalDuringRun covers a change while Run waits
+// out an hour: the next report comes one new interval after the change, and
+// the one after it one more interval later, from the same Run.
+func TestHandshakeReporter_SetIntervalDuringRun(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	logger, logs := newDebugLogger()
+	r := NewHandshakeReporter(time.Hour, testHandshakeNodeID, &fakeHandshakeClient{}, &fakeStatsSource{}, logger)
+	built := reportTimes(r)
+
+	startReporter(t, r)
+	waitFor(t, 5*time.Second, func() bool { return countLogLines(logs.String(), "agent: handshake report: started") == 1 })
+	set := time.Now()
+	r.SetInterval(interval)
+	next := nextReport(t, built)
+	after := nextReport(t, built)
+
+	if d := next.Sub(set); d < interval {
+		t.Errorf("next report %v after the change, want at least the new %v interval", d, interval)
+	}
+	if d := after.Sub(set); d < 2*interval {
+		t.Errorf("report after it %v after the change, want at least two new %v intervals", d, interval)
+	}
+	if n := countLogLines(logs.String(), "agent: handshake report: started"); n != 1 {
+		t.Errorf("started lines = %d, want 1: the change does not restart Run", n)
+	}
+}
+
 func TestHandshakeReporter_SourceErrorSkipsTheTick(t *testing.T) {
 	clock := &steppingClock{next: testObservedAt, step: 10 * time.Second}
 	client := &fakeHandshakeClient{}

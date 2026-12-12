@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/pace"
 	"github.com/plexsphere/plexd/internal/registration"
 )
 
@@ -73,6 +74,9 @@ type Manager struct {
 	// rtt is the round-trip probe's state per peer, which MeshPeerStats
 	// reports as MeshPeerStat.RTT. It has a mutex of its own.
 	rtt rttTable
+	// rttPace carries the interval SetRTTProbeInterval hands over to
+	// RunRTTProbe.
+	rttPace pace.Setter
 
 	// localPrefixes returns the prefixes of this host's interface addresses
 	// that a candidate may be on-link with. The reconcile handler reads it to

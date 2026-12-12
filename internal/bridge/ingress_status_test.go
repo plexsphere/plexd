@@ -160,6 +160,70 @@ func TestIngressStatusReporter_ResendsEveryTick(t *testing.T) {
 	})
 }
 
+// TestIngressStatusReporter_SetInterval covers the interval SetInterval hands
+// over: one set before Run is named by the started line and paces the ticks,
+// and one set while Run waits out an hour moves the next tick to one new
+// interval after the change, without a new Run.
+func TestIngressStatusReporter_SetInterval(t *testing.T) {
+	t.Run("set before Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client := &fakeIngressStatusClient{}
+			logger, logs := newRelayLogger()
+			r := NewIngressStatusReporter(time.Hour, testIngressNodeID, client, true, nil, logger)
+			r.SetInterval(time.Minute)
+
+			startIngressStatusReporter(t, r)
+			synctest.Wait()
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 1 {
+				t.Errorf("reports just before the new interval = %d, want 1: the one at start", got)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 2 {
+				t.Errorf("reports just after the new interval = %d, want 2", got)
+			}
+			line := relayLogLine(t, logs, "ingress status: reporter started")
+			if !strings.Contains(line, "interval=1m0s") {
+				t.Errorf("started log = %q, want it to contain interval=1m0s", line)
+			}
+		})
+	})
+
+	t.Run("set during Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client := &fakeIngressStatusClient{}
+			logger, logs := newRelayLogger()
+			r := NewIngressStatusReporter(time.Hour, testIngressNodeID, client, true, nil, logger)
+
+			startIngressStatusReporter(t, r)
+			synctest.Wait()
+			time.Sleep(10 * time.Second)
+			r.SetInterval(time.Minute)
+			synctest.Wait()
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 1 {
+				t.Errorf("reports just before one new interval after the change = %d, want 1", got)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if got := client.calls(); got != 2 {
+				t.Errorf("reports just after one new interval after the change = %d, want 2", got)
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if got := client.calls(); got != 3 {
+				t.Errorf("reports one more new interval later = %d, want 3", got)
+			}
+			if n := relayLogLines(logs, "ingress status: reporter started"); n != 1 {
+				t.Errorf("started lines = %d, want 1: the change does not restart Run", n)
+			}
+		})
+	})
+}
+
 func TestNewIngressStatusReporter_NonPositiveIntervalRunsAtDefault(t *testing.T) {
 	for _, interval := range []time.Duration{0, -time.Second} {
 		t.Run(interval.String(), func(t *testing.T) {

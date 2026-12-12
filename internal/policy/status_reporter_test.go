@@ -338,6 +338,79 @@ func TestStatusReporter_TickSendsMovedCountersAndRetriesFailures(t *testing.T) {
 	})
 }
 
+// TestStatusReporter_SetInterval covers the interval SetInterval hands over,
+// with drop counters that move before every tick so each tick sends: one set
+// before Run is named by the started line and paces the ticks, and one set
+// while Run waits out an hour moves the next tick to one new interval after
+// the change, without a new Run.
+func TestStatusReporter_SetInterval(t *testing.T) {
+	t.Run("set before Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := &countingBackend{packets: 1, bytes: 40}
+			e := newEnabledEnforcer(backend)
+			client := &fakeStatusClient{}
+			logger, logs := recordingLogger()
+			r := NewStatusReporter(time.Hour, testStatusNodeID, client, e, logger)
+			r.SetInterval(time.Minute)
+			startStatusReporter(t, r)
+
+			e.Sync(statusBlock("fp-a", "rev-a"), "wg0")
+			synctest.Wait()
+			backend.set(2, 80)
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if n := client.calls(); n != 1 {
+				t.Errorf("reports just before the new interval = %d, want 1: the one on the Sync", n)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if n := client.calls(); n != 2 {
+				t.Errorf("reports just after the new interval = %d, want 2", n)
+			}
+			if n := logs.count(`msg="policy status: reporter started" component=policy interval=1m0s`); n != 1 {
+				t.Errorf("started lines with interval=1m0s = %d, want 1", n)
+			}
+		})
+	})
+
+	t.Run("set during Run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := &countingBackend{packets: 1, bytes: 40}
+			e := newEnabledEnforcer(backend)
+			client := &fakeStatusClient{}
+			logger, logs := recordingLogger()
+			r := NewStatusReporter(time.Hour, testStatusNodeID, client, e, logger)
+			startStatusReporter(t, r)
+
+			e.Sync(statusBlock("fp-a", "rev-a"), "wg0")
+			synctest.Wait()
+			time.Sleep(10 * time.Second)
+			backend.set(2, 80)
+			r.SetInterval(time.Minute)
+			synctest.Wait()
+			time.Sleep(time.Minute - time.Millisecond)
+			synctest.Wait()
+			if n := client.calls(); n != 1 {
+				t.Errorf("reports just before one new interval after the change = %d, want 1", n)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if n := client.calls(); n != 2 {
+				t.Errorf("reports just after one new interval after the change = %d, want 2", n)
+			}
+			backend.set(3, 120)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if n := client.calls(); n != 3 {
+				t.Errorf("reports one more new interval later = %d, want 3", n)
+			}
+			if n := logs.count(`msg="policy status: reporter started"`); n != 1 {
+				t.Errorf("started lines = %d, want 1: the change does not restart Run", n)
+			}
+		})
+	})
+}
+
 func TestStatusReporter_NotServedStopsReporting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnabledEnforcer(&mockFirewallController{})
