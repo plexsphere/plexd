@@ -256,11 +256,15 @@ func (d *Discoverer) LastResult() *DiscoveryResult {
 }
 
 // Run performs initial STUN discovery, reports the endpoint, then enters a refresh loop.
-// It blocks until ctx is cancelled or an unrecoverable error occurs.
+// It blocks until ctx is cancelled, and then returns ctx.Err().
+//
+// A first discovery that fails logs Warn "initial STUN discovery failed"
+// and is tried again after the refresh interval, until one succeeds: the
+// servers may become reachable, or another list may take their place.
 func (d *Discoverer) Run(ctx context.Context, reporter EndpointReporter, nodeID string) error {
-	result, err := d.Discover(ctx)
+	result, err := d.initialDiscover(ctx)
 	if err != nil {
-		return fmt.Errorf("nat: initial discovery: %w", err)
+		return err
 	}
 
 	staleAfter := d.reportEndpoint(ctx, reporter, nodeID, result)
@@ -293,6 +297,28 @@ func (d *Discoverer) Run(ctx context.Context, reporter EndpointReporter, nodeID 
 
 			staleAfter := d.reportEndpoint(ctx, reporter, nodeID, result)
 			timer.Reset(d.nextDelay(staleAfter))
+		}
+	}
+}
+
+// initialDiscover runs Discover until it succeeds, waiting the refresh
+// interval after each failure, and returns ctx.Err() once ctx ends.
+func (d *Discoverer) initialDiscover(ctx context.Context) (*DiscoveryResult, error) {
+	for {
+		result, err := d.Discover(ctx)
+		if err == nil {
+			return result, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		d.logger.Warn("initial STUN discovery failed", "component", "nat", "error", err, "retry_in", d.cfg.RefreshInterval)
+		timer := time.NewTimer(d.cfg.RefreshInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
 	}
 }

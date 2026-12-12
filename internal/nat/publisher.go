@@ -19,8 +19,8 @@ type CandidateReporter interface {
 // CandidatePublisher reports the node's local endpoint candidates to the
 // control plane on its own loop. It is independent of STUN discovery: a node
 // whose STUN servers are unreachable still has LAN addresses a peer on the
-// same network can dial, and a failed initial discovery ends the Discoverer
-// for good.
+// same network can dial, and the Discoverer reports no endpoint until a
+// discovery succeeds.
 type CandidatePublisher struct {
 	gather func() ([]string, int, error)
 	cfg    Config
