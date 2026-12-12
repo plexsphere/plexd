@@ -2,6 +2,8 @@ package agentsettings
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,7 +11,7 @@ import (
 
 // TestDecodeBlock covers the block's frame: nil and null keep what is
 // held, a block that is not an object or carries no valid revision is
-// ignored, and a decoded block keeps the six members that are not null and
+// ignored, and a decoded block keeps the seven members that are not null and
 // drops every other member.
 func TestDecodeBlock(t *testing.T) {
 	tests := []struct {
@@ -127,4 +129,100 @@ func TestIsLowercaseUUID(t *testing.T) {
 			t.Errorf("isLowercaseUUID(%q) = %v, want %v", s, got, want)
 		}
 	}
+}
+
+// TestDecodeSTUNServers_Accepts covers lists the control plane sends: each
+// decodes to its entries in order.
+func TestDecodeSTUNServers_Accepts(t *testing.T) {
+	eight := make([]string, 8)
+	for i := range eight {
+		eight[i] = fmt.Sprintf("stun%d.site.example:3478", i)
+	}
+	for _, want := range [][]string{
+		{"stun.site.example:3478"},
+		{"192.0.2.1:3478", "[2001:db8::1]:3478"},
+		{"plexd-e2e-mockapi:3478"},
+		eight,
+	} {
+		raw, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := decodeSTUNServers(raw)
+		if !ok || !slices.Equal(got, want) {
+			t.Errorf("decodeSTUNServers(%s) = %q, %v, want %q, true", raw, got, ok, want)
+		}
+	}
+}
+
+// TestObserve_STUNServersInvalid covers each stun_servers member plexd
+// refuses: the key reports invalid with its detail, and nothing applies.
+func TestObserve_STUNServersInvalid(t *testing.T) {
+	list := func(entries ...string) string {
+		raw, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	nine := make([]string, 9)
+	for i := range nine {
+		nine[i] = fmt.Sprintf("stun%d.site.example:3478", i)
+	}
+	// label63 is a DNS label of 63 bytes, the longest a name holds.
+	label63 := strings.Repeat("a", 63)
+	// entry250 returns a canonical server of 250 bytes whose host starts
+	// with c: 245 bytes of name and :3478.
+	entry250 := func(c string) string {
+		return c + label63[1:] + "." + label63 + "." + label63 + "." + strings.Repeat("b", 53) + ":3478"
+	}
+	tests := []struct{ name, member string }{
+		{"the empty array", `[]`},
+		{"nine entries", list(nine...)},
+		{"an entry listed twice", list("stun.site.example:3478", "stun.site.example:3478")},
+		{"an uppercase name", list("STUN.site.example:3478")},
+		{"no port", list("stun.site.example")},
+		{"a port with a leading zero", list("stun.site.example:03478")},
+		{"port 0", list("stun.site.example:0")},
+		{"port 65536", list("stun.site.example:65536")},
+		{"a signed port", list("stun.site.example:+3478")},
+		{"loopback", list("127.0.0.1:3478")},
+		{"unspecified", list("0.0.0.0:3478")},
+		{"multicast", list("224.0.0.1:3478")},
+		{"link-local", list("[fe80::1]:3478")},
+		{"a zone", list("[fe80::1%eth0]:3478")},
+		{"mapped loopback", list("[::ffff:127.0.0.1]:3478")},
+		{"IPv4 in brackets", list("[192.0.2.1]:3478")},
+		{"IPv6 without brackets", list("2001:db8::1:3478")},
+		{"uppercase IPv6", list("[2001:DB8::1]:3478")},
+		{"a numeric last label", list("host.123:3478")},
+		{"a label starting with a hyphen", list("-a.example:3478")},
+		{"a label of 64 bytes", list(label63 + "a.example:3478")},
+		{"an entry over 261 bytes", list(strings.Repeat(label63+".", 4) + "ab:3478")},
+		{"1254 bytes joined", list(entry250("a"), entry250("b"), entry250("c"), entry250("d"), entry250("e"))},
+		{"a string", `"stun.site.example:3478"`},
+		{"a number entry", `[3478]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.observe(blk(revA, `"stun_servers":`+tt.member))
+			h.wantCalls()
+			h.wantEntry(KeySTUNServers, SourceDefault, StateInvalid, builtinSTUNServers, "not 1 to 8 distinct host:port servers")
+		})
+	}
+	// Each 250-byte entry alone is a server plexd takes: the five are
+	// refused for their joined length only.
+	if !canonicalSTUNServer(entry250("a")) || len(entry250("a")) != 250 {
+		t.Errorf("entry250 = %d bytes, canonical %v, want a canonical 250-byte server", len(entry250("a")), canonicalSTUNServer(entry250("a")))
+	}
+}
+
+// TestObserve_STUNServersNull covers a stun_servers member of null: the key
+// is not delivered.
+func TestObserve_STUNServersNull(t *testing.T) {
+	h := newHarness(t)
+	h.observe(blk(revA, `"stun_servers":null`))
+	h.wantCalls()
+	h.wantEntry(KeySTUNServers, SourceDefault, StateNotDelivered, builtinSTUNServers, "")
 }

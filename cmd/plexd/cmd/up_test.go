@@ -210,11 +210,12 @@ func TestLoadMergedConfig_AbsentFile(t *testing.T) {
 }
 
 func TestMeshMTUProbe(t *testing.T) {
-	if probe := meshMTUProbe(nat.Config{Enabled: false}); probe != nil {
+	if probe := meshMTUProbe(nat.Config{Enabled: false}, nat.NewServerList([]string{"127.0.0.1:1"})); probe != nil {
 		t.Error("meshMTUProbe(nat.enabled false) returned a probe, want nil")
 	}
 
-	probe := meshMTUProbe(nat.Config{Enabled: true, STUNServers: []string{"127.0.0.1:1"}})
+	servers := nat.NewServerList([]string{"127.0.0.1:1"})
+	probe := meshMTUProbe(nat.Config{Enabled: true}, servers)
 	if probe == nil {
 		t.Fatal("meshMTUProbe(nat.enabled true) = nil, want a probe")
 	}
@@ -237,6 +238,16 @@ func TestMeshMTUProbe(t *testing.T) {
 		t.Errorf("probe() error = %q, want it to start with %q", err, want)
 	}
 
+	// The probe reads the list at the start of each round: a list stored
+	// after the probe was built is the one the next round asks.
+	servers.Store([]string{"127.0.0.1:2"})
+	want = nat.ErrMTUProbeInconclusive.Error() + ": 127.0.0.1:2: "
+	if _, err := probe(context.Background()); !errors.Is(err, nat.ErrMTUProbeInconclusive) {
+		t.Errorf("probe() after Store error = %v, want nat.ErrMTUProbeInconclusive", err)
+	} else if !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("probe() after Store error = %q, want it to start with %q", err, want)
+	}
+
 	// A server that never answers holds every probe until the round's
 	// timeout ends it, which must be nat.MTUProbeTimeout. The context runs
 	// out after that plus a 2s margin, so a closure that gave the round a
@@ -249,7 +260,7 @@ func TestMeshMTUProbe(t *testing.T) {
 	t.Cleanup(func() { _ = silent.Close() })
 	addr := silent.LocalAddr().String()
 
-	probe = meshMTUProbe(nat.Config{Enabled: true, STUNServers: []string{addr}})
+	probe = meshMTUProbe(nat.Config{Enabled: true}, nat.NewServerList([]string{addr}))
 	bound := nat.MTUProbeTimeout + 2*time.Second
 	ctx, cancel = context.WithTimeout(context.Background(), bound)
 	defer cancel()

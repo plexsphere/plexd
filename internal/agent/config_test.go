@@ -813,7 +813,7 @@ func TestAgentConfig_Validate_AgentSettings(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "a pin outside the six keys",
+			name:    "a pin outside the seven keys",
 			yaml:    "agent_settings:\n  pinned: [api_base_url]\n",
 			wantErr: `agentsettings: config: pinned[0]: "api_base_url" is not a setting key`,
 		},

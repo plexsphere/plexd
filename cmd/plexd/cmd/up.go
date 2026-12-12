@@ -385,15 +385,20 @@ func runAgent(ctx context.Context) error {
 	// hands the restored heartbeat interval to each loop as it registers.
 	// The manager applies each pull's agent_settings block from the
 	// reconciler's cycle observer, after the state store, and its Run and
-	// the reporter's Run start beside the path probe (step 17j).
+	// the reporter's Run start beside the path probe (step 17j). The STUN
+	// servers in force live in stunServers, which the path MTU probe (step
+	// 5a) and the NAT discoverer (step 5b) read, so a restored list is in
+	// place before either asks a server.
 	localSettings := localAgentSettings(cfg)
 	heartbeatFanout := newIntervalFanout()
+	stunServers := nat.NewServerList(cfg.NAT.STUNServers)
 	settingsApplier := &agentSettingsApplier{
-		levelVar: levelVar,
-		fanout:   heartbeatFanout,
-		client:   client,
-		cfg:      cfg,
-		logger:   logger,
+		levelVar:    levelVar,
+		fanout:      heartbeatFanout,
+		client:      client,
+		cfg:         cfg,
+		logger:      logger,
+		stunServers: stunServers,
 	}
 	var settingsReporter *agentsettings.Reporter
 	agentSettings := newAgentSettingsManager(agentsettings.Options{
@@ -454,7 +459,7 @@ func runAgent(ctx context.Context) error {
 	if wgCtrl != nil {
 		// Setup sizes the interface to what the uplink carries, measured with
 		// the STUN servers NAT discovery uses, unless wireguard.mtu pins it.
-		if probe := meshMTUProbe(cfg.NAT); probe != nil {
+		if probe := meshMTUProbe(cfg.NAT, stunServers); probe != nil {
 			wgMgr.SetPathMTUProbe(probe)
 		} else if cfg.WireGuard.MTU == 0 {
 			logger.Info("mesh mtu detection disabled by nat.enabled")
@@ -596,6 +601,7 @@ func runAgent(ctx context.Context) error {
 	// 5b. Initialize NAT traversal and peer exchange.
 	stunClient := &nat.UDPSTUNClient{Timeout: cfg.NAT.Timeout}
 	natDiscoverer := nat.NewDiscoverer(stunClient, cfg.NAT, cfg.WireGuard.ListenPort, logger)
+	natDiscoverer.UseServerList(stunServers)
 	exchanger := peerexchange.NewExchanger(natDiscoverer, client, cfg.PeerExchange, logger)
 
 	// The policy enforcer addresses the interface by the name the kernel knows
@@ -2444,16 +2450,16 @@ func meshInterfaceOwned(name, meshIP string) (bool, error) {
 }
 
 // meshMTUProbe returns the function the WireGuard manager measures the uplink
-// with: one round of padded STUN probes against the configured servers. It
-// returns nil when nat.enabled is off, which turns the MTU probe off; Validate
-// checks the server list only while it is on.
-func meshMTUProbe(natCfg nat.Config) func(context.Context) (int, error) {
+// with: one round of padded STUN probes against the STUN servers in force,
+// read from servers at the start of each round, so a delivered list reaches
+// the next round. It returns nil when nat.enabled is off, which turns the MTU
+// probe off; Validate checks the server list only while it is on.
+func meshMTUProbe(natCfg nat.Config, servers *nat.ServerList) func(context.Context) (int, error) {
 	if !natCfg.Enabled {
 		return nil
 	}
-	servers := natCfg.STUNServers
 	return func(ctx context.Context) (int, error) {
-		return nat.ProbePathMTU(ctx, servers, nat.MTUProbeTimeout)
+		return nat.ProbePathMTU(ctx, servers.Load(), nat.MTUProbeTimeout)
 	}
 }
 

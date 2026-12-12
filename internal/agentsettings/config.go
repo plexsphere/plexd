@@ -1,8 +1,9 @@
 // Package agentsettings applies the settings the control plane delivers in
-// the agent_settings block of the state pull. Six keys can be delivered: the
-// log level, the heartbeat and reconcile intervals, the proxy, the uplink
-// choice and the discovery switch. A delivered value overrides the host's
-// own value unless the host refuses delivered settings or pins the key.
+// the agent_settings block of the state pull. Seven keys can be delivered:
+// the log level, the heartbeat and reconcile intervals, the proxy, the
+// uplink choice, the discovery switch and the STUN servers. A delivered
+// value overrides the host's own value unless the host refuses delivered
+// settings or pins the key.
 //
 // The host's say over delivered settings is the agent_settings section of
 // the agent configuration, which Config holds.
@@ -30,6 +31,9 @@ const (
 	KeyUplinkChoice = "uplink_choice"
 	// KeyDiscoveryEnabled is the switch of the client's uplink discovery.
 	KeyDiscoveryEnabled = "discovery_enabled"
+	// KeySTUNServers is the list of STUN servers endpoint discovery and the
+	// path MTU probe ask.
+	KeySTUNServers = "stun_servers"
 )
 
 // Catalog lists the setting keys in catalog order, which is the order of the
@@ -41,6 +45,7 @@ var Catalog = []string{
 	KeyProxy,
 	KeyUplinkChoice,
 	KeyDiscoveryEnabled,
+	KeySTUNServers,
 }
 
 const (

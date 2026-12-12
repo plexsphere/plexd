@@ -333,7 +333,7 @@ type NodeStateSnapshot struct {
 	// a value of another JSON type fails the pull's decode.
 	Uplink *NodeStateUplink `json:"uplink"`
 	// AgentSettings is the pull's agent_settings block, the values of the
-	// six agent setting keys the control plane delivers to the node. It is
+	// seven agent setting keys the control plane delivers to the node. It is
 	// carried raw, as StateFreshness is, so the agent settings manager
 	// decodes each member on its own: a member plexd cannot decode makes
 	// that one key invalid and never fails the pull that carries the peers

@@ -83,14 +83,17 @@ func (m *Manager) deliveredInForceLocked(key string, path pathTuple) bool {
 		return path.choice != nil
 	case KeyDiscoveryEnabled:
 		return path.discovery != nil
+	case KeySTUNServers:
+		return m.applied.stunServers != nil
 	}
 	return false
 }
 
 // valueLocked returns the report's value of key in force: the level's name,
 // an interval of whole positive seconds as a Go duration, the discovery
-// switch as true or false, the chosen node ids joined by commas; nil for
-// proxy, for no choice, and for a value the report cannot carry.
+// switch as true or false, the chosen node ids joined by commas, the STUN
+// servers joined by commas; nil for proxy, for no choice, and for a value
+// the report cannot carry.
 func (m *Manager) valueLocked(key string, path pathTuple) *string {
 	var v string
 	switch key {
@@ -109,6 +112,12 @@ func (m *Manager) valueLocked(key string, path pathTuple) *string {
 		v = strings.Join(path.choice, ",")
 	case KeyDiscoveryEnabled:
 		v = strconv.FormatBool(m.effDiscovery(path.discovery))
+	case KeySTUNServers:
+		servers := m.stunServersLocked()
+		if !reportableSTUNServers(servers) {
+			return nil
+		}
+		v = strings.Join(servers, ",")
 	default:
 		return nil
 	}

@@ -131,6 +131,10 @@ func (a *recordingApplier) SetDiscovery(enabled bool) {
 	a.record("SetDiscovery(" + strconv.FormatBool(enabled) + ")")
 }
 
+func (a *recordingApplier) SetSTUNServers(servers []string) {
+	a.record("SetSTUNServers(" + strings.Join(servers, ",") + ")")
+}
+
 // take returns the calls recorded since the last take.
 func (a *recordingApplier) take() []string {
 	a.mu.Lock()
@@ -288,8 +292,13 @@ func testLocal() Local {
 		DiscoveryEnabled:        true,
 		DiscoveryEnabledSource:  SourceDefault,
 		DiscoveryPossible:       true,
+		STUNServers:             []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"},
+		STUNServersSource:       SourceDefault,
 	}
 }
+
+// builtinSTUNServers is the report's value of the built-in STUN servers.
+const builtinSTUNServers = "stun.l.google.com:19302,stun.cloudflare.com:3478"
 
 // pinned returns an option mutation that pins keys.
 func pinned(keys ...string) func(*Options) {
@@ -320,15 +329,16 @@ func proxyMember(url, passwordID string) string {
 	return `"proxy":{"url":"` + url + `","password_id":"` + passwordID + `"}`
 }
 
-// allSix is a block member list delivering all six keys, each with a value
-// other than the local one.
-var allSix = strings.Join([]string{
+// allSeven is a block member list delivering all seven keys, each with a
+// value other than the local one.
+var allSeven = strings.Join([]string{
 	`"log_level":"debug"`,
 	`"heartbeat_interval_seconds":30`,
 	`"reconcile_interval_seconds":20`,
 	proxyMember(proxyOne, pwFirst),
 	`"uplink_choice":["` + uplinkB + `","` + uplinkA + `"]`,
 	`"discovery_enabled":false`,
+	`"stun_servers":["stun.site.example:3478"]`,
 }, ",")
 
 // observe runs Observe with a pull whose agent_settings member is raw; ""
@@ -400,8 +410,8 @@ func (h *harness) wantFetches(want ...string) {
 
 // checkReportRules fails t when r breaks a rule the control plane checks a
 // report against (internal/identity/tenancy/agent_settings_report.go at
-// plexsphere c38275f0), or one this package keeps beyond them: six entries
-// in catalog order and a non-nil Settings.
+// plexsphere f87b3355), or one this package keeps beyond them: seven
+// entries in catalog order and a non-nil Settings.
 func checkReportRules(t *testing.T, r api.AgentSettingsStatusRequest) {
 	t.Helper()
 	if r.Revision != nil && !revisionPattern.MatchString(*r.Revision) {
@@ -490,6 +500,12 @@ func checkReportRules(t *testing.T, r api.AgentSettingsStatusRequest) {
 					fail("value %q is not node ids joined by commas", v)
 				}
 			}
+		case KeySTUNServers:
+			for part := range strings.SplitSeq(v, ",") {
+				if !canonicalSTUNServer(part) {
+					fail("value %q is not host:port entries joined by commas", v)
+				}
+			}
 		}
 	}
 }
@@ -514,33 +530,34 @@ func TestNew_Defaults(t *testing.T) {
 		}
 	}
 	m.Restore()
-	m.Observe(context.Background(), &api.NodeStateSnapshot{AgentSettings: json.RawMessage(blk(revA, allSix))})
+	m.Observe(context.Background(), &api.NodeStateSnapshot{AgentSettings: json.RawMessage(blk(revA, allSeven))})
 	if got := m.LogLevel(); got != "debug" {
 		t.Errorf("LogLevel() = %q, want debug through a manager without an Applier", got)
 	}
 }
 
-// TestObserve_AppliesAllSixOnce covers a block with all six members: each
+// TestObserve_AppliesAllSevenOnce covers a block with all seven members: each
 // applies through the Applier once, the path keys on trial, and the same
 // block again applies nothing and confirms the trial. The getters return
 // the delivered values.
-func TestObserve_AppliesAllSixOnce(t *testing.T) {
+func TestObserve_AppliesAllSevenOnce(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
 	h.wantCalls(
 		"SetLogLevel(debug)",
 		"SetHeartbeatInterval(30s)",
 		"SetReconcileInterval(20s)",
+		"SetSTUNServers(stun.site.example:3478)",
 		"SetProxy("+proxyOne+" password="+passwordOf(pwFirst)+")",
 		"SetUplinkChoice("+uplinkB+","+uplinkA+")",
 		"SetDiscovery(false)",
 	)
 	h.wantFetches(pwFirst)
 
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
 	h.wantCalls()
 	h.wantFetches()
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
 	h.wantCalls()
 
 	h.wantEntry(KeyLogLevel, SourceControlPlane, StateApplied, "debug", "")
@@ -549,13 +566,14 @@ func TestObserve_AppliesAllSixOnce(t *testing.T) {
 	h.wantEntry(KeyProxy, SourceControlPlane, StateApplied, "-", "")
 	h.wantEntry(KeyUplinkChoice, SourceControlPlane, StateApplied, uplinkB+","+uplinkA, "")
 	h.wantEntry(KeyDiscoveryEnabled, SourceControlPlane, StateApplied, "false", "")
+	h.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "stun.site.example:3478", "")
 	if h.m.LogLevel() != "debug" || h.m.HeartbeatInterval() != 30*time.Second ||
 		h.m.ReconcileInterval() != 20*time.Second || h.m.DiscoveryEnabled() {
 		t.Errorf("getters = %s, %s, %s, %v, want the delivered values",
 			h.m.LogLevel(), h.m.HeartbeatInterval(), h.m.ReconcileInterval(), h.m.DiscoveryEnabled())
 	}
-	if n := h.logs.count("delivered agent setting applied"); n != 6 {
-		t.Errorf("'delivered agent setting applied' logged %d times over three equal pulls, want 6:\n%s", n, h.logs)
+	if n := h.logs.count("delivered agent setting applied"); n != 7 {
+		t.Errorf("'delivered agent setting applied' logged %d times over three equal pulls, want 7:\n%s", n, h.logs)
 	}
 	for _, line := range h.logs.lines("delivered agent setting applied") {
 		if strings.Contains(line, "key=proxy") && (strings.Contains(line, "value=") || strings.Contains(line, "proxy-one")) {
@@ -568,13 +586,13 @@ func TestObserve_AppliesAllSixOnce(t *testing.T) {
 }
 
 // TestObserve_RevisionOnlyReturnsToLocal covers a block with only revision
-// after all six applied: the keys applied at once return to the local
+// after all seven applied: the keys applied at once return to the local
 // value, the path keys return on trial, and once the next pull confirms the
-// return, the report holds six not_delivered entries with local sources.
+// return, the report holds seven not_delivered entries with local sources.
 func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSix))
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allSeven))
 	h.applier.take()
 
 	h.observe(blk(revB, ""))
@@ -582,6 +600,7 @@ func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 		"SetLogLevel(info)",
 		"SetHeartbeatInterval(1m0s)",
 		"SetReconcileInterval(1m0s)",
+		"SetSTUNServers("+builtinSTUNServers+")",
 		"SetProxy(nil)",
 		"SetUplinkChoice(nil)",
 		"SetDiscovery(true)",
@@ -600,6 +619,8 @@ func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 			want = "1m0s"
 		case KeyDiscoveryEnabled:
 			want = "true"
+		case KeySTUNServers:
+			want = builtinSTUNServers
 		}
 		h.wantEntry(key, SourceDefault, StateNotDelivered, want, "")
 	}
@@ -613,8 +634,8 @@ func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 // the same report.
 func TestObserve_NoBlockChangesNothing(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSix))
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allSeven))
 	h.applier.take()
 	want := h.report()
 
@@ -741,7 +762,7 @@ func TestObserve_InvalidValues(t *testing.T) {
 	}
 }
 
-// TestObserve_UnknownMemberIgnored covers a member outside the six, such as
+// TestObserve_UnknownMemberIgnored covers a member outside the seven, such as
 // api_base_url: it is ignored and never reported, and the block's own keys
 // apply.
 func TestObserve_UnknownMemberIgnored(t *testing.T) {
@@ -972,8 +993,8 @@ func TestObserve_PinnedKeys(t *testing.T) {
 // refused, and the Info line names the refused keys once per change.
 func TestObserve_RefusesWithoutConsent(t *testing.T) {
 	h := newHarness(t, refusing)
-	h.observe(blk(revA, allSix))
-	h.observe(blk(revA, allSix))
+	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allSeven))
 	h.wantCalls()
 	h.wantFetches()
 	if h.triggers.Load() != 0 {
@@ -1084,4 +1105,86 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// TestObserve_STUNServersApplied covers a delivered stun_servers list: it
+// calls SetSTUNServers once with the list, reports applied from the
+// control plane with the list joined by commas, and logs the Info line.
+// The same list in the next pull calls nothing; the same servers in
+// another order are another list and call SetSTUNServers again.
+func TestObserve_STUNServersApplied(t *testing.T) {
+	h := newHarness(t)
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478","192.0.2.1:3478"]`))
+	h.wantCalls("SetSTUNServers(stun.site.example:3478,192.0.2.1:3478)")
+	h.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "stun.site.example:3478,192.0.2.1:3478", "")
+	lines := h.logs.lines("delivered agent setting applied")
+	if len(lines) != 1 || !strings.Contains(lines[0], "level=INFO") || !strings.Contains(lines[0], "key=stun_servers") ||
+		!strings.Contains(lines[0], "value=stun.site.example:3478,192.0.2.1:3478") {
+		t.Errorf("applied lines = %q, want one Info line with key=stun_servers and the list", lines)
+	}
+
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478","192.0.2.1:3478"]`))
+	h.wantCalls()
+
+	h.observe(blk(revB, `"stun_servers":["192.0.2.1:3478","stun.site.example:3478"]`))
+	h.wantCalls("SetSTUNServers(192.0.2.1:3478,stun.site.example:3478)")
+	h.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "192.0.2.1:3478,stun.site.example:3478", "")
+}
+
+// TestObserve_STUNServersReturnToLocal covers a block without the member
+// after a delivered list: SetSTUNServers gets the local list, and the key
+// reports not_delivered with the local source and value.
+func TestObserve_STUNServersReturnToLocal(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.Local.STUNServers = []string{"stun.host.example:3478"}
+		o.Local.STUNServersSource = SourceLocal
+	})
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+	h.wantCalls("SetSTUNServers(stun.site.example:3478)")
+	h.observe(blk(revB, ""))
+	h.wantCalls("SetSTUNServers(stun.host.example:3478)")
+	h.wantEntry(KeySTUNServers, SourceLocal, StateNotDelivered, "stun.host.example:3478", "")
+}
+
+// TestObserve_STUNServersInvalidKeepsTheDeliveredList covers an invalid
+// list after a delivered one: nothing is called, and the key reports
+// invalid with the detail, from the control plane, with the delivered list
+// as its value.
+func TestObserve_STUNServersInvalidKeepsTheDeliveredList(t *testing.T) {
+	h := newHarness(t)
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+	h.wantCalls("SetSTUNServers(stun.site.example:3478)")
+	h.observe(blk(revB, `"stun_servers":["STUN.site.example:3478"]`))
+	h.wantCalls()
+	h.wantEntry(KeySTUNServers, SourceControlPlane, StateInvalid, "stun.site.example:3478", "not 1 to 8 distinct host:port servers")
+}
+
+// TestObserve_STUNServersNullBlockKeepsTheList covers a null agent_settings
+// block after a delivered list: the list stays in force.
+func TestObserve_STUNServersNullBlockKeepsTheList(t *testing.T) {
+	h := newHarness(t)
+	h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+	h.wantCalls("SetSTUNServers(stun.site.example:3478)")
+	h.observe("null")
+	h.wantCalls()
+	h.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "stun.site.example:3478", "")
+}
+
+// TestObserve_STUNServersPinnedAndRefused covers a delivered list on a host
+// that pins stun_servers, which calls nothing and reports pinned from
+// local, and on one that refuses delivered settings, which reports
+// refused.
+func TestObserve_STUNServersPinnedAndRefused(t *testing.T) {
+	t.Run("pinned", func(t *testing.T) {
+		h := newHarness(t, pinned(KeySTUNServers))
+		h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+		h.wantCalls()
+		h.wantEntry(KeySTUNServers, SourceLocal, StatePinned, builtinSTUNServers, "")
+	})
+	t.Run("refused", func(t *testing.T) {
+		h := newHarness(t, refusing)
+		h.observe(blk(revA, `"stun_servers":["stun.site.example:3478"]`))
+		h.wantCalls()
+		h.wantEntry(KeySTUNServers, SourceDefault, StateRefused, builtinSTUNServers, "")
+	})
 }
