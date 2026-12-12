@@ -214,6 +214,36 @@ func TestMaxAge_FloorAndCap(t *testing.T) {
 	}
 }
 
+// The floor follows SetInterval: it is three of the new intervals when the
+// interval grows, a SetInterval of 0 or less leaves it, and a limit above
+// three of a shorter new interval applies as set.
+func TestMaxAge_FloorFollowsSetInterval(t *testing.T) {
+	r := NewReconciler(&mockFetcher{}, Config{Interval: 60 * time.Second}, discardLogger())
+	r.SetMaxAgeSeconds(100)
+	if got := r.MaxAge(); got != 180*time.Second {
+		t.Fatalf("MaxAge() for 100 at a 60s interval = %v, want 3m0s", got)
+	}
+
+	r.SetInterval(120 * time.Second)
+	if got := r.MaxAge(); got != 360*time.Second {
+		t.Errorf("MaxAge() after SetInterval(2m) = %v, want 6m0s, three of the new intervals", got)
+	}
+
+	r.SetInterval(0)
+	r.SetInterval(-time.Second)
+	if got := r.MaxAge(); got != 360*time.Second {
+		t.Errorf("MaxAge() after SetInterval(0) and SetInterval(-1s) = %v, want 6m0s as before", got)
+	}
+
+	r.SetInterval(20 * time.Second)
+	if got := r.MaxAge(); got != 100*time.Second {
+		t.Errorf("MaxAge() after SetInterval(20s) = %v, want the limit of 1m40s above the 1m floor", got)
+	}
+	if got := r.MaxAgeSeconds(); got != 100 {
+		t.Errorf("MaxAgeSeconds() = %d, want 100: the floor never changes the limit as set", got)
+	}
+}
+
 // A successful pull records its time and takes its state_freshness block; a
 // failed one does neither.
 func TestReconciler_PullRecordsTimeAndFreshness(t *testing.T) {

@@ -41,6 +41,11 @@ type Reconciler struct {
 	// The fields below belong to the reconcile goroutine, or to the caller
 	// before Run, and need no lock.
 
+	// interval is the time between two cycles: cfg.Interval at first, then
+	// the value SetInterval set last. Run's ticker and the state age floor
+	// (see MaxAge) read it.
+	interval time.Duration
+
 	// now is the clock the maximum age is measured with.
 	now func() time.Time
 	// lastPull is when FetchState last returned without error.
@@ -69,17 +74,41 @@ type Reconciler struct {
 }
 
 // NewReconciler creates a new Reconciler with the given configuration.
-// Config defaults are applied automatically.
+// Config defaults are applied automatically. cfg.Interval is the interval
+// until SetInterval changes it.
 func NewReconciler(client StateFetcher, cfg Config, logger *slog.Logger) *Reconciler {
 	cfg.ApplyDefaults()
-	return &Reconciler{
+	r := &Reconciler{
 		client:    client,
 		cfg:       cfg,
 		logger:    logger,
 		snapshot:  NewStateSnapshot(),
 		triggerCh: make(chan struct{}, 1),
 		now:       time.Now,
+		interval:  cfg.Interval,
 	}
+	return r
+}
+
+// SetInterval sets the time between two cycles to d. A d <= 0 is ignored.
+// Run resets its ticker after the cycle that calls it, or after the next
+// cycle when it is called between two, so the cycle after that comes d
+// later. The state age floor is three of the new intervals from the call on
+// (see MaxAge).
+//
+// It is for the reconcile goroutine, a handler or the cycle observer, or for
+// the caller before Run.
+func (r *Reconciler) SetInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	r.interval = d
+}
+
+// currentInterval returns the time between two cycles: cfg.Interval, or the
+// value SetInterval set last.
+func (r *Reconciler) currentInterval() time.Duration {
+	return r.interval
 }
 
 // RegisterHandler adds a reconciliation handler invoked on drift detection.
@@ -121,8 +150,9 @@ func (r *Reconciler) TriggerReconcile() {
 }
 
 // Run starts the reconciliation loop. It blocks until ctx is cancelled.
-// The first cycle runs immediately; subsequent cycles run at cfg.Interval
-// or when TriggerReconcile is called. Under a maximum age (see
+// The first cycle runs immediately; subsequent cycles run at the interval
+// (cfg.Interval, or the value SetInterval set last) or when TriggerReconcile
+// is called. Under a maximum age (see
 // SetMaxAgeSeconds), a timer armed after every cycle fires when the last
 // successful pull, or the restore, grows older than MaxAge, and Run then
 // withdraws the desired state.
@@ -137,7 +167,7 @@ func (r *Reconciler) Run(ctx context.Context, nodeID string) error {
 	r.logger.Info("reconciler started",
 		"component", "reconcile",
 		"node_id", nodeID,
-		"interval", r.cfg.Interval,
+		"interval", r.currentInterval(),
 	)
 
 	// The expiry timer is armed for the time the desired state passes its
@@ -161,7 +191,11 @@ func (r *Reconciler) Run(ctx context.Context, nodeID string) error {
 	r.runCycle(ctx, nodeID)
 	rearm()
 
-	ticker := time.NewTicker(r.cfg.Interval)
+	// ticking is the interval the ticker runs on. A cycle after which the
+	// interval differs (see SetInterval) resets the ticker to it, so the
+	// next cycle comes one new interval after that cycle.
+	ticking := r.currentInterval()
+	ticker := time.NewTicker(ticking)
 	defer ticker.Stop()
 
 	for {
@@ -175,12 +209,17 @@ func (r *Reconciler) Run(ctx context.Context, nodeID string) error {
 
 		case <-ticker.C:
 			r.runCycle(ctx, nodeID)
+			if d := r.currentInterval(); d != ticking {
+				ticking = d
+				ticker.Reset(ticking)
+			}
 			rearm()
 
 		case <-r.triggerCh:
 			r.runCycle(ctx, nodeID)
 			// Reset the ticker after a triggered cycle.
-			ticker.Reset(r.cfg.Interval)
+			ticking = r.currentInterval()
+			ticker.Reset(ticking)
 			rearm()
 
 		case <-expired:
