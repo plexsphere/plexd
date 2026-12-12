@@ -531,17 +531,19 @@ Windows has no signal that maps to a reload, so on Windows the action fails with
 
 ### service.upgrade
 
-Upgrades plexd to a specified version from the release channel. The action downloads the release binary for the platform it runs on, verifies its SHA-256 against the dispatched `checksum`, downloads and verifies the release's Sigstore bundle **offline**, and only then replaces the current binary and restarts through the host's service manager. It never fetches the binary from the control plane.
+Upgrades plexd to a specified version, from the release channel or, when the state pull pins that version, from the control plane's mirror. The action downloads the release binary for the platform it runs on, verifies its SHA-256 against the dispatched `checksum` or the pinned one, downloads and verifies the release's Sigstore bundle **offline**, and only then replaces the current binary and restarts through the host's service manager. The control plane can name the mirror and the SHA-256, but not the signer: the bundle is verified against the embedded trusted root and `upgrade.signing_identity_regexp` wherever the binary came from.
 
 | Parameter  | Type   | Required | Description                                      |
 |------------|--------|----------|--------------------------------------------------|
 | `version`  | string | yes      | Target version (e.g. `1.5.0`)                    |
-| `checksum` | string | yes      | Expected SHA-256 checksum (hex, optional `sha256:` prefix) |
+| `checksum` | string | yes, except on `linux-amd64`, `linux-arm64` and `linux-mipsle` | Expected SHA-256 checksum (hex, optional `sha256:` prefix). May be left out when the state pull's `plexd_release` names the version and this platform (see [From the control plane's mirror](#upgrade-from-the-mirror)) |
+
+The capability manifest declares `checksum` with `required: false` on the three platforms the mirror serves (`upgrade.ChecksumRequired()`), and `required: true` elsewhere, where every upgrade needs it.
 
 **Order of operations:**
 
-1. Download `plexd-{GOOS}-{GOARCH}` — with a `.exe` suffix on Windows — from `{upgrade.release_base_url}/{tag}/…` (`{tag}` is the `v`-prefixed version) into a temporary file, streaming its SHA-256.
-2. Compare the SHA-256 to the dispatched `checksum`. On a mismatch the action ends with `checksum_mismatch` (exit 1); the running binary is untouched.
+1. Download `plexd-{GOOS}-{GOARCH}` — with a `.exe` suffix on Windows — from `{upgrade.release_base_url}/{tag}/…` (`{tag}` is the `v`-prefixed version), or a pinned version's binary from the mirror, into a temporary file, streaming its SHA-256.
+2. Compare the SHA-256 to the dispatched `checksum`, or to the pinned SHA-256 for a pinned version. On a mismatch the action ends with `checksum_mismatch` (exit 1); the running binary is untouched.
 3. Download the release's Sigstore bundle (`plexd-{GOOS}-{GOARCH}.sigstore.json`, or `plexd-windows-{GOARCH}.exe.sigstore.json` on Windows). A release with no bundle asset fails this download and is refused (the action fails with a download error rather than a terminal status object).
 4. Verify the bundle offline against the embedded Sigstore public-good trusted root: the certificate identity must satisfy `upgrade.signing_issuer` / `upgrade.signing_identity_regexp`, and the signed artifact digest must match the downloaded binary. On failure the action ends with `bundle_verification_failed` (exit 1), the temporary file is removed, and the running binary is untouched.
 5. `chmod 0755`, replace the current binary, then restart through the host's service manager. On Linux and macOS the replacement is a single rename over the running executable. Windows refuses to rename over a running image, so the running binary is renamed to `plexd.exe.old` first; a failed swap puts it back, and the leftover is removed by the next upgrade or by `plexd uninstall`.
@@ -553,7 +555,7 @@ Upgrades plexd to a specified version from the release channel. The action downl
 | `upgraded` | 0 | Binary replaced and the service manager restarted plexd |
 | `upgraded_restart_pending` | 0 | Binary replaced but the service manager is unavailable; restart is manual |
 | `upgraded_restart_failed` | 1 | Binary replaced but the restart failed |
-| `checksum_mismatch` | 1 | Download SHA-256 differs from the dispatched `checksum`; binary untouched |
+| `checksum_mismatch` | 1 | Download SHA-256 differs from the dispatched `checksum` or the pinned one, or a dispatched `checksum` differs from the pinned one; binary untouched |
 | `bundle_verification_failed` | 1 | Sigstore bundle verification failed; binary untouched |
 
 The restart step reports a stop the way [`service.restart`](#service-restart) does. A restart that fails while the run's context has ended comes after the new binary is in place, so stdout still carries the `upgraded_restart_failed` JSON, with the `message` `binary replaced, restart failed: <error>`, and the exit code is 1. The error returned wraps the context's, so a cancel request reports `cancelled` and the run deadline reports `failed` with `error` `action timed out`. The steps ahead of the restart return their errors as well, so a download that a cancel request or the deadline cuts short reports the same way. A restart through `systemctl restart plexd` stops plexd itself, as it does for `service.restart`, so the run's report, if it lands before plexd exits, usually reads `cancelled`, and reads `failed` when plexd sees the `systemctl` child die before the shutdown has ended the run's context.
@@ -577,6 +579,26 @@ On success:
   "message": "binary replaced and service restarted"
 }
 ```
+
+#### From the control plane's mirror {#upgrade-from-the-mirror}
+
+The state pull's `plexd_release` block names the plexd release the control plane pins, the base URL of a mirror that serves it, and the SHA-256 of each platform's binary (see `NodeStatePlexdRelease` under [State](../core/api-types.md#state)). A node whose egress allows only the control plane upgrades from that mirror.
+
+`upgrade.ReleaseHolder` takes the block of every successful pull through its dispatch handler, which `plexd up` registers right before the dispatcher's, so an Execution reads the block of the pull that carried it. It holds nothing across pulls or restarts:
+
+- A `null` block or an absent member pins no release.
+- A block `upgrade.DecodeRelease` refuses pins none either, and logs Warn `plexd release block ignored` with `reason`, once until a block decodes. The reason names the broken rule, never a value: `version is empty`, `download_url is not an http or https URL`, `checksums[<i>].sha256 is not 64 lowercase hex digits`, and the like.
+- A decoded block whose version or download URL differs from the one held logs Info `plexd release pinned` with `version` and `download_url`.
+
+A dispatched version is pinned when a block is held, the two versions are equal once a leading `v` is trimmed from each, so `9.9.7` matches `v9.9.7`, and `checksums` lists this platform, `<GOOS>-<GOARCH>` such as `linux-arm64`. The mirror serves `linux-amd64`, `linux-arm64` and `linux-mipsle`. For a pinned version:
+
+1. `checksum` may be left out. A dispatched one, with `sha256:` trimmed, that differs from the pinned SHA-256 ends the action with `checksum_mismatch` (exit 1) and the message `dispatched checksum <checksum> differs from the pinned release's <sha256>`, before anything is downloaded.
+2. The binary comes from `<download_url>/<platform>` and the bundle from `<download_url>/<platform>.sigstore.json`, capped at 512 MiB and 8 MiB as the channel's are. A failed download reads `download binary: download pinned release asset <platform>: <error>`.
+3. The binary's SHA-256 is compared with the pinned one. The Sigstore verification, the replacement and the restart are unchanged.
+
+A version the block does not pin runs from the release channel, and without a `checksum` fails with `missing required parameter: checksum`.
+
+The mirror is reached over the control plane's own path, through [`ControlPlane.DownloadRelease`](../core/control-plane-client.md#downloadrelease): directly, through the proxy, or through an uplink Node, whichever the client uses, under the control plane's CA and with `api.pinned_keys` checked on the mirror's host too. It sends no `Authorization` header and follows no redirect, and a mirror whose scheme is weaker than `api.base_url`'s is refused. The run's deadline bounds the download, not `api.request_timeout`. A mirror that answers another status than `200` fails the download with the control plane's problem, such as `api: HTTP 502 (plexd_download_upstream_unavailable): <detail>` while the mirror cannot fetch the release itself.
 
 ### system.info
 
@@ -1349,13 +1371,16 @@ exec := actions.NewExecutor(cfg, reporter, verifier, logger)
 // 3. Register built-in actions. svcCtl is a *packaging.Service over the host's
 //    service manager: packaging.NewService(packaging.NewServiceManager(logger),
 //    packaging.InstallConfig{}). sysReader is the platform metrics.SystemReader
-//    from newSystemReader(logger), nil on a platform without a reader
+//    from newSystemReader(logger), nil on a platform without a reader.
+//    releaseHolder is upgrade.NewReleaseHolder(logger), and pinnedReleases
+//    (cmd/plexd/cmd/release.go) hands its release to a mirror fetcher over
+//    the control plane client
 exec.RegisterBuiltin("diagnostics.collect", "Collect system diagnostics", collectParams, actions.DiagnosticsCollect(sysReader))
 exec.RegisterBuiltin("diagnostics.ping_peer", "Ping a mesh peer", peerIDParam, actions.PingPeer(nodeInfo))
 exec.RegisterBuiltin("diagnostics.traceroute_peer", "Traceroute to peer", peerIDParam, actions.DiagnosticsTraceroutePeer(nodeInfo))
 exec.RegisterBuiltin("service.restart", "Restart service", nil, actions.ServiceRestart(svcCtl))
 exec.RegisterBuiltin("service.reload_config", "Reload config", nil, actions.ServiceReloadConfig())
-exec.RegisterBuiltin("service.upgrade", "Upgrade plexd binary", upgradeParams, actions.ServiceUpgrade(upgradeFetcher, upgradeVerifier, svcCtl))
+exec.RegisterBuiltin("service.upgrade", "Upgrade plexd binary", upgradeParams, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl))
 exec.RegisterBuiltin("system.info", "Report system and runtime info", nil, actions.SystemInfo(nodeInfo))
 exec.RegisterBuiltin("health.check", "Check health", healthParams, actions.HealthCheck(healthProvider))
 exec.RegisterBuiltin("mesh.reconnect", "Reconnect mesh", nil, actions.MeshReconnect(reconnector))
@@ -1378,12 +1403,14 @@ if err != nil {
     logger.Error("rolled-out hooks disabled", "error", err)
 }
 
-// 5. Register the installer's Handle and then the dispatcher on the
-//    reconciler. Handle only hands the pull's hooks block to installer.Run;
-//    the dispatcher consumes the executions block on every successful cycle
+// 5. Register the installer's Handle, the release holder's and then the
+//    dispatcher on the reconciler. Handle only hands the pull's hooks block
+//    to installer.Run; the release holder takes the plexd_release block
+//    before the dispatcher consumes the executions block of the same pull
 if installer != nil {
     reconciler.RegisterDispatchHandler(installer.Handle)
 }
+reconciler.RegisterDispatchHandler(releaseHolder.Handle)
 dispatcher := actions.NewDispatcher(exec, nodeID, logger)
 reconciler.RegisterDispatchHandler(dispatcher.Handle)
 

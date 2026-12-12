@@ -71,7 +71,7 @@ No secret is written inline. With `enabled: true`, `plexd up` reads each `secret
 
 The role's **effective sources** are each pull prefix intersected with each local prefix: of every overlapping pair the narrower one is kept. Without local `allowed_sources` they are the pull's ranges. They are deduplicated and sorted. When none is left, the listener keeps running and admits no source, and each apply that produces this logs Warn `uplink: no source range is allowed by both the pull and uplink.allowed_sources` with `pull` and `local`.
 
-The **destinations** are the host and port of `api.base_url` (443 for `https` and 80 for `http` when the URL names no port) and each `serve.destinations` entry, the host lowercased.
+The **destinations** are the host and port of `api.base_url` (443 for `https` and 80 for `http` when the URL names no port) and each `serve.destinations` entry, the host lowercased. The control plane lists its enrol address, the plexd download mirror and the object store there, so a node behind the uplink Node downloads a pinned plexd release through it (see [`DownloadRelease`](../core/control-plane-client.md#downloadrelease)).
 
 A connection runs through these steps in order. Each refusal ends it and names a reason:
 

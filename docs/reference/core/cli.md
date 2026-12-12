@@ -395,7 +395,7 @@ plexd actions run diagnostics.collect --param include_network=false
 | `diagnostics.traceroute_peer` | Traceroute to a mesh peer | `peer_id` (required), `max_hops` |
 | `service.restart` | Ask the host's service manager to restart plexd | — |
 | `service.reload_config` | Send SIGHUP to reload config (Unix only; fails on Windows) | — |
-| `service.upgrade` | Download a release binary, verify its checksum and Sigstore bundle, then swap and restart | `version` (required), `checksum` (required) |
+| `service.upgrade` | Download a release binary, from the control plane's mirror when the state pull pins the version, verify its checksum and Sigstore bundle, then swap and restart | `version` (required), `checksum` (required, except for a version the state pull pins on `linux-amd64`, `linux-arm64` and `linux-mipsle`) |
 | `system.info` | Report OS, kernel, hardware, and runtime info | — |
 | `health.check` | Run all health checks and report status | `include_peers` |
 | `mesh.reconnect` | Tear down and re-establish all mesh tunnels | — |
