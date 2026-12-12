@@ -34,12 +34,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
 	"go.uber.org/goleak"
 	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/plexsphere/plexd/internal/agentsettings"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/dnssd"
 	"github.com/plexsphere/plexd/internal/nodeapi"
@@ -15750,6 +15752,339 @@ func TestAgentSettingsStatus_BodyAtTheCap(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
+}
+
+// The mock accepts every report a real agentsettings.Manager builds, driven
+// through its exported API, in each of the seven states plexd reports:
+// not_delivered, applied, pinned, refused, invalid, failed and rolled_back.
+// Each report goes through a real client and is answered 200, counted and
+// captured as sent. The rolled_back reports come from a trial no pull
+// confirms, in a synctest bubble; the bubble only builds them, and they are
+// sent after it, since real network I/O does not belong in a bubble.
+func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
+	const (
+		otherRevision = "5e7a0c2b9d1f4e6a8b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a"
+		unservedID    = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2"
+		tlsProxy      = "https://e2e@plexd-e2e-mockapi:8446"
+		plainProxy    = "http://plexd-e2e-mockapi:8445"
+	)
+	tlsProxyMember := `"proxy":{"url":"` + tlsProxy + `","password_id":"` + testProxyPasswordID + `"}`
+	choiceA := `"uplink_choice":["` + testUplinkNodeID + `"]`
+	allSix := strings.Join([]string{
+		`"log_level":"debug"`,
+		`"heartbeat_interval_seconds":30`,
+		`"reconcile_interval_seconds":10`,
+		tlsProxyMember,
+		`"uplink_choice":["` + testUplinkNodeID + `","` + testUplinkKeyID + `"]`,
+		`"discovery_enabled":false`,
+	}, ",")
+	ctx := context.Background()
+
+	var reports []builtSettingsReport
+	// add keeps the report m builds now and fails t unless it holds each
+	// of states, so a case cannot drift away from what its name says.
+	add := func(t *testing.T, name string, m *agentsettings.Manager, states ...agentsettings.State) {
+		t.Helper()
+		req := m.Report()
+		for _, st := range states {
+			if !slices.ContainsFunc(req.Settings, func(e api.AgentSettingReportEntry) bool { return e.State == string(st) }) {
+				t.Errorf("%s: the report holds no %s entry: %s", name, st, settingsJSON(t, req))
+			}
+		}
+		reports = append(reports, builtSettingsReport{name: name, req: req})
+	}
+	accepting := agentsettings.Config{TrialTimeout: 30 * time.Second}
+	refusing := accepting
+	no := false
+	refusing.Accept = &no
+
+	m := newSettingsManager(t, t.TempDir(), accepting)
+	m.Restore()
+	add(t, "the start report without a stored file", m, agentsettings.StateNotDelivered)
+	m.Observe(ctx, settingsPull(testSettingsRevision, ""))
+	add(t, "a block with only a revision", m, agentsettings.StateNotDelivered)
+
+	stored := t.TempDir()
+	m = newSettingsManager(t, stored, accepting)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	add(t, "every key applied, the path keys after their trial", m, agentsettings.StateApplied)
+	m = newSettingsManager(t, stored, accepting)
+	m.Restore()
+	add(t, "every key restored from the file", m, agentsettings.StateApplied)
+	m = newSettingsManager(t, stored, refusing)
+	m.Restore()
+	add(t, "the stored keys refused at start", m, agentsettings.StateRefused)
+
+	pinning := accepting
+	pinning.Pinned = []string{agentsettings.KeyLogLevel, agentsettings.KeyProxy}
+	m = newSettingsManager(t, t.TempDir(), pinning)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	m.Observe(ctx, settingsPull(testSettingsRevision, allSix))
+	add(t, "log_level and proxy pinned beside applied keys", m, agentsettings.StatePinned, agentsettings.StateApplied)
+
+	m = newSettingsManager(t, t.TempDir(), refusing)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"debug",`+tlsProxyMember+`,`+choiceA))
+	add(t, "three delivered keys refused", m, agentsettings.StateRefused, agentsettings.StateNotDelivered)
+
+	m = newSettingsManager(t, t.TempDir(), accepting)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"trace","heartbeat_interval_seconds":9,`+
+		`"reconcile_interval_seconds":1201,"proxy":{"url":"socks5://p:1"},"uplink_choice":[],"discovery_enabled":"yes"`))
+	add(t, "every key invalid", m, agentsettings.StateInvalid)
+
+	m = newSettingsManager(t, t.TempDir(), accepting)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"debug","heartbeat_interval_seconds":30`))
+	m.Observe(ctx, settingsPull(otherRevision, `"log_level":"trace","heartbeat_interval_seconds":3601,`+
+		`"proxy":{"url":"`+tlsProxy+`","password_id":"not-a-uuid"}`))
+	add(t, "invalid keys keeping delivered values", m, agentsettings.StateInvalid)
+
+	m = newSettingsManager(t, t.TempDir(), accepting)
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"debug","proxy":{"url":"`+tlsProxy+`","password_id":"`+unservedID+`"}`))
+	add(t, "a proxy whose password is not found", m, agentsettings.StateFailed, agentsettings.StateApplied)
+
+	synctest.Test(t, func(t *testing.T) {
+		// run starts m.Run in the bubble and returns the function that
+		// ends it.
+		run := func(m *agentsettings.Manager) (stop func()) {
+			runCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- m.Run(runCtx) }()
+			return func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("Run() = %v, want nil", err)
+				}
+			}
+		}
+
+		m := newSettingsManager(t, t.TempDir(), accepting)
+		m.Restore()
+		stop := run(m)
+		m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"debug",`+tlsProxyMember+`,`+choiceA+`,"discovery_enabled":false`))
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		add(t, "a trial from the local path rolled back", m, agentsettings.StateRolledBack, agentsettings.StateApplied)
+		stop()
+
+		m = newSettingsManager(t, t.TempDir(), accepting)
+		m.Restore()
+		stop = run(m)
+		m.Observe(ctx, settingsPull(testSettingsRevision, tlsProxyMember+`,`+choiceA))
+		m.Observe(ctx, nil)
+		m.Observe(ctx, settingsPull(otherRevision, `"proxy":{"url":"`+plainProxy+`"},`+
+			`"uplink_choice":["`+testUplinkKeyID+`","`+testUplinkNodeID+`"]`))
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		add(t, "a trial from delivered values rolled back", m, agentsettings.StateRolledBack)
+		stop()
+	})
+
+	srv := mockapi.New()
+	gated := withBearerEnvelope(srv)
+	var mu sync.Mutex
+	var status int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != agentSettingsStatusPath {
+			gated.ServeHTTP(w, r)
+			return
+		}
+		gated.ServeHTTP(&statusRecorder{ResponseWriter: w, record: func(code int) {
+			mu.Lock()
+			defer mu.Unlock()
+			status = code
+		}}, r)
+	}))
+	t.Cleanup(ts.Close)
+	cp := mockAgentClient(t, srv, ts.URL)
+
+	covered := map[string]bool{}
+	var accepted int64
+	for _, b := range reports {
+		t.Run(b.name, func(t *testing.T) {
+			body := settingsJSON(t, b.req)
+			mu.Lock()
+			status = 0
+			mu.Unlock()
+			receipt, err := cp.ReportAgentSettingsStatus(ctx, testMockNodeID, b.req)
+			mu.Lock()
+			got := status
+			mu.Unlock()
+			if err != nil {
+				var apiErr *api.APIError
+				if errors.As(err, &apiErr) {
+					t.Fatalf("the mock answered %d %s (%s) to the report plexd built: %s", apiErr.StatusCode, apiErr.Code, apiErr.Message, body)
+				}
+				t.Fatalf("ReportAgentSettingsStatus: %v; report %s", err, body)
+			}
+			if got != http.StatusOK {
+				t.Fatalf("status = %d, want %d for %s", got, http.StatusOK, body)
+			}
+			accepted++
+			if receipt.AcceptedAt.IsZero() {
+				t.Error("accepted_at is zero, want the mock's clock")
+			}
+			if a := getAssertions(t, ts.URL); a.AgentSettingsStatusCount != accepted {
+				t.Errorf("agent_settings_status_count = %d, want %d", a.AgentSettingsStatusCount, accepted)
+			}
+			var captured api.AgentSettingsStatusRequest
+			if err := json.Unmarshal(getCapturedBody(t, ts.URL, "agent-settings-status"), &captured); err != nil {
+				t.Fatalf("decode captured body: %v", err)
+			}
+			if !reflect.DeepEqual(captured, b.req) {
+				t.Errorf("captured report = %s, want %s", settingsJSON(t, captured), body)
+			}
+			for _, e := range b.req.Settings {
+				covered[e.State] = true
+			}
+		})
+	}
+	for _, st := range []agentsettings.State{
+		agentsettings.StateNotDelivered, agentsettings.StateApplied, agentsettings.StatePinned, agentsettings.StateRefused,
+		agentsettings.StateInvalid, agentsettings.StateFailed, agentsettings.StateRolledBack,
+	} {
+		if !covered[string(st)] {
+			t.Errorf("no accepted report holds a %s entry", st)
+		}
+	}
+	if covered["pending_restart"] {
+		t.Error("a report plexd built holds pending_restart, which plexd never reports")
+	}
+}
+
+// settingsJSON returns v as JSON, for a failure message.
+func settingsJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(data)
+}
+
+// builtSettingsReport is a report a manager built and the case that built
+// it.
+type builtSettingsReport struct {
+	name string
+	req  api.AgentSettingsStatusRequest
+}
+
+// testSettingsNSK is the node secret key the managers of
+// TestAgentSettingsStatus_AcceptsWhatPlexdBuilds open proxy passwords
+// under.
+var testSettingsNSK = bytes.Repeat([]byte{7}, 32)
+
+// newSettingsManager returns a manager for the mock's node in dir on a host
+// whose log level, heartbeat interval of 1500ms, proxy and discovery switch
+// are its own, and whose reconcile interval is the default. Its Applier puts
+// nothing in force, and its passwords come from settingsPasswords.
+func newSettingsManager(t *testing.T, dir string, cfg agentsettings.Config) *agentsettings.Manager {
+	t.Helper()
+	client, err := api.NewControlPlane(api.Config{BaseURL: "https://cp.example"}, "test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	return agentsettings.New(agentsettings.Options{
+		DataDir: dir,
+		NodeID:  testMockNodeID,
+		NSK:     testSettingsNSK,
+		Config:  cfg,
+		Local: agentsettings.Local{
+			LogLevel:                "warn",
+			LogLevelSource:          agentsettings.SourceLocal,
+			HeartbeatInterval:       1500 * time.Millisecond,
+			HeartbeatIntervalSource: agentsettings.SourceLocal,
+			ReconcileInterval:       time.Minute,
+			ReconcileIntervalSource: agentsettings.SourceDefault,
+			ProxySource:             agentsettings.SourceLocal,
+			DiscoveryEnabled:        true,
+			DiscoveryEnabledSource:  agentsettings.SourceLocal,
+			DiscoveryPossible:       true,
+		},
+		Applier:   settingsApplier{check: client.CheckProxy},
+		Passwords: settingsPasswords{},
+		Logger:    slog.New(slog.DiscardHandler),
+	})
+}
+
+// settingsPull returns a pull whose agent_settings block has the revision
+// rev and the members members, written as JSON object members without the
+// braces.
+func settingsPull(rev, members string) *api.NodeStateSnapshot {
+	raw := `{"revision":"` + rev + `"`
+	if members != "" {
+		raw += "," + members
+	}
+	return &api.NodeStateSnapshot{AgentSettings: json.RawMessage(raw + "}")}
+}
+
+// settingsApplier is an agentsettings.Applier that puts nothing in force.
+// Its CheckProxy is a real client's, so a refused proxy reports the
+// client's own detail.
+type settingsApplier struct {
+	check func(api.ProxyOverride) error
+}
+
+func (settingsApplier) SetLogLevel(string)                     {}
+func (settingsApplier) SetHeartbeatInterval(time.Duration)     {}
+func (settingsApplier) SetReconcileInterval(time.Duration)     {}
+func (a settingsApplier) CheckProxy(p api.ProxyOverride) error { return a.check(p) }
+func (settingsApplier) SetProxy(*api.ProxyOverride) error      { return nil }
+func (settingsApplier) SetUplinkChoice([]string)               {}
+func (settingsApplier) SetDiscovery(bool)                      {}
+
+// settingsPasswords is an agentsettings.PasswordFetcher that serves the
+// password of testProxyPasswordID sealed under testSettingsNSK for the
+// mock's node, as the control plane seals it, and answers 404
+// proxy_password_not_found for every other id.
+type settingsPasswords struct{}
+
+func (settingsPasswords) FetchProxyPassword(_ context.Context, nodeID, passwordID string) ([]byte, error) {
+	if passwordID != testProxyPasswordID {
+		return nil, &api.APIError{StatusCode: http.StatusNotFound, Code: "proxy_password_not_found"}
+	}
+	block, err := aes.NewCipher(testSettingsNSK)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	aad := []byte("plexsphere/tenancy/agent-proxy-password/v1|" + nodeID + "|" + passwordID)
+	return gcm.Seal(nonce, nonce, []byte(testProxyPassword), aad), nil
+}
+
+// statusRecorder passes the status code its handler writes to record
+// before any byte of the response goes out.
+type statusRecorder struct {
+	http.ResponseWriter
+	record  func(code int)
+	written bool
+}
+
+func (w *statusRecorder) WriteHeader(code int) {
+	if !w.written {
+		w.written = true
+		w.record(code)
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusRecorder) Write(p []byte) (int, error) {
+	if !w.written {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 func TestAgentSettings_WrongMethod_Returns405(t *testing.T) {
