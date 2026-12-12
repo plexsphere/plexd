@@ -446,7 +446,7 @@ On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`
 
 ## Loops on the Heartbeat Interval
 
-`heartbeat.interval` paces eleven loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-six-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
+`heartbeat.interval` paces eleven loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-seven-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
 
 | Loop | Package | Setter | Started by `plexd up` |
 |------|---------|--------|-----------------------|
