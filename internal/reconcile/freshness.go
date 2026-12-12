@@ -67,15 +67,15 @@ func (r *Reconciler) MaxAgeSeconds() int64 {
 }
 
 // MaxAge returns the maximum age the reconciler applies: the limit read as at
-// most ten years and raised to at least three reconcile intervals; 0 for
-// none.
+// most ten years and raised to at least three reconcile intervals, of the
+// interval in force (see SetInterval); 0 for none.
 //
 // It is for the reconcile goroutine, or for the caller before Run.
 func (r *Reconciler) MaxAge() time.Duration {
 	if r.maxAgeSeconds < 1 {
 		return 0
 	}
-	return max(cappedStateAge(r.maxAgeSeconds), stateAgeFloorIntervals*r.cfg.Interval)
+	return max(cappedStateAge(r.maxAgeSeconds), stateAgeFloorIntervals*r.currentInterval())
 }
 
 // cappedStateAge converts v seconds into a duration of at most ten years.

@@ -834,3 +834,144 @@ func TestReconciler_CycleObserverPanicRecovered(t *testing.T) {
 	}
 	wantString(t, rec, "component", "reconcile")
 }
+
+// fetchTimes returns a fetcher that puts the time of every fetch on the
+// returned channel, which holds up to 16 of them, and answers each with an
+// empty snapshot.
+func fetchTimes() (*mockFetcher, <-chan time.Time) {
+	fetched := make(chan time.Time, 16)
+	return &mockFetcher{fetchFunc: func(context.Context, string) (*api.NodeStateSnapshot, error) {
+		select {
+		case fetched <- time.Now():
+		default:
+		}
+		return &api.NodeStateSnapshot{}, nil
+	}}, fetched
+}
+
+// nextTime waits up to 5 s for the next time on ch.
+func nextTime(t *testing.T, ch <-chan time.Time, what string) time.Time {
+	t.Helper()
+	select {
+	case at := <-ch:
+		return at
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no %s within 5s", what)
+		return time.Time{}
+	}
+}
+
+// startReconciler runs r.Run on its own goroutine and returns a stop that
+// cancels it and waits for Run to return context.Canceled. The stop is also
+// registered as a cleanup, so a failed assertion does not leave the
+// goroutine to goleak.
+func startReconciler(t *testing.T, r *Reconciler) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, "node-1") }()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("Run() = %v, want context.Canceled", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Errorf("Run did not return within 5s of the context being cancelled")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestReconciler_SetInterval covers SetInterval on a running reconciler and
+// before Run. Called from the cycle observer of a ticker-driven cycle, it
+// moves the next cycle to one new interval after that cycle, where the old
+// ticker would have run it much sooner. Called from a triggered cycle, the
+// ticker the trigger resets runs at the new interval instead of the hour the
+// reconciler was built with. Called before Run, it is the interval of the
+// started line and of the ticker.
+func TestReconciler_SetInterval(t *testing.T) {
+	t.Run("from a ticker-driven cycle", func(t *testing.T) {
+		const newInterval = 200 * time.Millisecond
+		fetcher, fetched := fetchTimes()
+		r := NewReconciler(fetcher, Config{Interval: 20 * time.Millisecond}, discardLogger())
+		changed := make(chan time.Time, 1)
+		cycles := 0 // only the reconcile goroutine touches it
+		r.SetCycleObserver(func(context.Context, *api.NodeStateSnapshot) {
+			cycles++
+			if cycles == 2 {
+				r.SetInterval(newInterval)
+				changed <- time.Now()
+			}
+		})
+
+		startReconciler(t, r)
+		nextTime(t, fetched, "first fetch")
+		nextTime(t, fetched, "second fetch, the first the ticker drives")
+		set := nextTime(t, changed, "SetInterval from the second cycle")
+		third := nextTime(t, fetched, "third fetch")
+
+		if d := third.Sub(set); d < newInterval {
+			t.Errorf("third fetch %v after SetInterval, want at least the new %v interval", d, newInterval)
+		}
+	})
+
+	t.Run("from a triggered cycle", func(t *testing.T) {
+		const newInterval = 20 * time.Millisecond
+		fetcher, fetched := fetchTimes()
+		r := NewReconciler(fetcher, Config{Interval: time.Hour}, discardLogger())
+		changed := make(chan time.Time, 1)
+		cycles := 0 // only the reconcile goroutine touches it
+		r.SetCycleObserver(func(context.Context, *api.NodeStateSnapshot) {
+			cycles++
+			if cycles == 2 {
+				r.SetInterval(newInterval)
+				changed <- time.Now()
+			}
+		})
+
+		startReconciler(t, r)
+		nextTime(t, fetched, "first fetch")
+		r.TriggerReconcile()
+		nextTime(t, fetched, "second fetch, the triggered one")
+		set := nextTime(t, changed, "SetInterval from the triggered cycle")
+		third := nextTime(t, fetched, "third fetch, driven by the ticker")
+
+		if d := third.Sub(set); d < newInterval {
+			t.Errorf("third fetch %v after SetInterval, want at least the new %v interval", d, newInterval)
+		}
+	})
+
+	t.Run("before Run", func(t *testing.T) {
+		const newInterval = 20 * time.Millisecond
+		fetcher, fetched := fetchTimes()
+		logs := newRecordingHandler()
+		r := NewReconciler(fetcher, Config{Interval: time.Hour}, slog.New(logs))
+		r.SetInterval(newInterval)
+
+		startReconciler(t, r)
+		first := nextTime(t, fetched, "first fetch")
+		second := nextTime(t, fetched, "second fetch, driven by the ticker")
+
+		if d := second.Sub(first); d < newInterval {
+			t.Errorf("second fetch %v after the first, want at least the new %v interval", d, newInterval)
+		}
+		if got := logs.last(t, "reconciler started").attrs["interval"].Duration(); got != newInterval {
+			t.Errorf("started line interval = %v, want the new %v", got, newInterval)
+		}
+	})
+
+	t.Run("a non-positive interval is ignored", func(t *testing.T) {
+		r := NewReconciler(&mockFetcher{}, Config{Interval: time.Minute}, discardLogger())
+		r.SetInterval(0)
+		r.SetInterval(-time.Second)
+		if got := r.currentInterval(); got != time.Minute {
+			t.Errorf("interval after SetInterval(0) and SetInterval(-1s) = %v, want the configured 1m", got)
+		}
+	})
+}
