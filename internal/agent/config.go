@@ -104,6 +104,9 @@ type ExplicitKeys struct {
 	HeartbeatInterval bool
 	// ReconcileInterval is set when the file sets reconcile.interval.
 	ReconcileInterval bool
+	// STUNServers is set when the file sets nat.stun_servers, an empty
+	// list included.
+	STUNServers bool
 }
 
 // ApplyDefaults sets default values for zero-valued fields.
@@ -263,6 +266,7 @@ func ParseConfig(path string) (*AgentConfig, bool, error) {
 		LogLevel:          cfg.LogLevel != "",
 		HeartbeatInterval: cfg.Heartbeat.Interval != 0,
 		ReconcileInterval: cfg.Reconcile.Interval != 0,
+		STUNServers:       cfg.NAT.STUNServers != nil,
 	}
 	cfg.ApplyDefaults()
 	return &cfg, true, nil
