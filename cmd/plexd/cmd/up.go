@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -178,8 +179,11 @@ func runAgent(ctx context.Context) error {
 		return fmt.Errorf("plexd up: %w", err)
 	}
 
-	// 2. Set up structured logger.
-	logger := setupLogger(cfg.LogLevel)
+	// 2. Set up structured logger. Its level is a variable, so a level set
+	// while plexd runs applies to every line logged after it.
+	levelVar := new(slog.LevelVar)
+	levelVar.Set(parseLogLevel(cfg.LogLevel))
+	logger := setupLogger(levelVar)
 
 	// Validate the merged result, not the file: a required value may come from
 	// any layer. The warning goes out first so a missing file is named even
@@ -3370,6 +3374,11 @@ func preflightLocalEndpointTLS(cfg *agent.AgentConfig, logger *slog.Logger) erro
 // — and merges the CLI flag values and then the PLEXD_* environment overrides
 // on top. The returned bool reports whether the file was found. The merged
 // result is what the caller validates.
+//
+// The log level is taken from --log-level, then PLEXD_LOG_LEVEL, then the
+// file, and info when none of them names one. --log-level has no default of
+// its own, so the file's log_level applies when neither the flag nor the
+// variable is set.
 func loadMergedConfig(path string) (*agent.AgentConfig, bool, error) {
 	cfg, found, err := agent.ParseConfig(path)
 	if err != nil {
@@ -3381,8 +3390,9 @@ func loadMergedConfig(path string) (*agent.AgentConfig, bool, error) {
 	if mode != "" {
 		cfg.Mode = mode
 	}
-	if logLevel != "" {
-		cfg.LogLevel = logLevel
+	if level := cmp.Or(logLevel, os.Getenv("PLEXD_LOG_LEVEL")); level != "" {
+		cfg.LogLevel = level
+		cfg.Explicit.LogLevel = true
 	}
 	if projectID != "" {
 		cfg.Registration.ProjectID = projectID
@@ -3527,25 +3537,33 @@ func applyEnvOverrides(cfg *agent.AgentConfig) {
 	}
 }
 
-func setupLogger(level string) *slog.Logger {
-	var lvl slog.Level
+// setupLogger builds the process logger. Its handler reads the level from lvl
+// for every record, so a level set on lvl later applies without a new logger.
+func setupLogger(lvl *slog.LevelVar) *slog.Logger {
+	return slog.New(newLogHandler(lvl))
+}
+
+// parseLogLevel maps a level name to its slog level. A name outside debug,
+// info, warn and error reads as info.
+func parseLogLevel(level string) slog.Level {
 	switch level {
 	case "debug":
-		lvl = slog.LevelDebug
+		return slog.LevelDebug
 	case "warn":
-		lvl = slog.LevelWarn
+		return slog.LevelWarn
 	case "error":
-		lvl = slog.LevelError
+		return slog.LevelError
 	default:
-		lvl = slog.LevelInfo
+		return slog.LevelInfo
 	}
-	return slog.New(newLogHandler(lvl))
 }
 
 // newLogHandler builds the handler setupLogger writes through. It is a var so
 // the Windows service entry can redirect the daemon's output to the Event Log,
-// which is the only sink a process without a console has.
-var newLogHandler = func(lvl slog.Level) slog.Handler {
+// which is the only sink a process without a console has. The handler must
+// read its level from lvl for every record rather than once, so the level
+// can change while plexd runs.
+var newLogHandler = func(lvl slog.Leveler) slog.Handler {
 	return slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})
 }
 

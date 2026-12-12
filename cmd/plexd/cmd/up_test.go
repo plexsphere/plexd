@@ -1691,6 +1691,69 @@ func TestLoadMergedConfig_ProxyURLPrecedence(t *testing.T) {
 	}
 }
 
+// TestLoadMergedConfig_LogLevelPrecedence covers the order of the places that
+// name the log level: --log-level, PLEXD_LOG_LEVEL, the config file, and info
+// when none of them does. A run without the flag takes the flag's default,
+// which must not hide the file's log_level, and every place that names a
+// level marks it explicit, so a delivered level reports the local source.
+func TestLoadMergedConfig_LogLevelPrecedence(t *testing.T) {
+	flag := rootCmd.PersistentFlags().Lookup("log-level")
+	if flag == nil {
+		t.Fatal("rootCmd has no --log-level flag")
+	}
+	oldLogLevel := logLevel
+	t.Cleanup(func() { logLevel = oldLogLevel })
+
+	tests := []struct {
+		name            string
+		file, env, flag string
+		want            string
+		wantExplicit    bool
+	}{
+		{name: "file alone", file: "debug", want: "debug", wantExplicit: true},
+		{name: "variable over the file", file: "debug", env: "warn", want: "warn", wantExplicit: true},
+		{name: "variable without a file key", env: "warn", want: "warn", wantExplicit: true},
+		{name: "flag over the variable and the file", file: "debug", env: "warn", flag: "error", want: "error", wantExplicit: true},
+		{name: "nothing set", want: "info", wantExplicit: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_LOG_LEVEL", tt.env)
+			// Without a flag on the command line the variable holds the
+			// flag's default.
+			value := tt.flag
+			if value == "" {
+				value = flag.DefValue
+			}
+			if err := rootCmd.PersistentFlags().Set("log-level", value); err != nil {
+				t.Fatalf("set --log-level: %v", err)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			file := "api:\n  base_url: https://cp.example.com\n"
+			if tt.file != "" {
+				file += "log_level: " + tt.file + "\n"
+			}
+			if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, _, err := loadMergedConfig(path)
+			if err != nil {
+				t.Fatalf("loadMergedConfig: %v", err)
+			}
+			if cfg.LogLevel != tt.want {
+				t.Errorf("LogLevel with log_level %q, PLEXD_LOG_LEVEL=%q and --log-level %q = %q, want %q", tt.file, tt.env, tt.flag, cfg.LogLevel, tt.want)
+			}
+			if cfg.Explicit.LogLevel != tt.wantExplicit {
+				t.Errorf("Explicit.LogLevel = %v, want %v", cfg.Explicit.LogLevel, tt.wantExplicit)
+			}
+			if got := parseLogLevel(cfg.LogLevel); got.String() != strings.ToUpper(tt.want) {
+				t.Errorf("parseLogLevel(%q) = %v, want %s", cfg.LogLevel, got, strings.ToUpper(tt.want))
+			}
+		})
+	}
+}
+
 // TestLoadMergedConfig_ProxyFilesFromEnv covers the proxy's CA file and
 // password file from the environment, each merged over the path the config
 // file names.
@@ -1806,12 +1869,13 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 
 	// The blocks this helper pins in the file are also reachable from the
 	// environment, so an ambient PLEXD_POLICY_ENABLED, PLEXD_HEALTH_*,
-	// PLEXD_API_TLS_CA_FILE, PLEXD_API_PROXY* or PLEXD_AGENT_SETTINGS_*
-	// would override what the config says and quietly change what the test
-	// exercises; the API ones would stop every runUp test at validation or
-	// client creation, before the step it is about. A caller that wants one of
-	// them sets it after this call: t.Setenv cleanup is LIFO, so the later
-	// value wins and both are still restored.
+	// PLEXD_API_TLS_CA_FILE, PLEXD_API_PROXY*, PLEXD_AGENT_SETTINGS_* or
+	// PLEXD_LOG_LEVEL would override what the config says and quietly change
+	// what the test exercises; the API ones would stop every runUp test at
+	// validation or client creation, before the step it is about. A caller
+	// that wants one of them sets it after this call: t.Setenv cleanup is
+	// LIFO, so the later value wins and both are still restored.
+	t.Setenv("PLEXD_LOG_LEVEL", "")
 	t.Setenv("PLEXD_POLICY_ENABLED", "")
 	t.Setenv("PLEXD_HEALTH_ENABLED", "")
 	t.Setenv("PLEXD_HEALTH_LISTEN", "")
@@ -4654,7 +4718,7 @@ func useRecordingDaemonLog(t *testing.T) *recordingHandler {
 	rec := newRecordingHandler()
 	old := newLogHandler
 	t.Cleanup(func() { newLogHandler = old })
-	newLogHandler = func(slog.Level) slog.Handler { return rec }
+	newLogHandler = func(slog.Leveler) slog.Handler { return rec }
 	return rec
 }
 

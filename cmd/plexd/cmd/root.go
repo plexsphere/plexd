@@ -127,7 +127,10 @@ var rootCmd = &cobra.Command{
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", envOrDefault("PLEXD_CONFIG", paths.ConfigFile()), "config file path")
-	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", envOrDefault("PLEXD_LOG_LEVEL", "info"), "log level (debug, info, warn, error)")
+	// --log-level has no default of its own: loadMergedConfig falls back to
+	// PLEXD_LOG_LEVEL, then the file's log_level, then info, and a default
+	// here would hide both.
+	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "", "log level: debug, info, warn, error (default info)")
 	rootCmd.PersistentFlags().StringVar(&apiURL, "api", os.Getenv("PLEXD_API"), "control plane API URL (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&apiProxy, "api-proxy", "", "HTTP proxy URL for the control plane (overrides config)")
 	rootCmd.PersistentFlags().StringVar(&mode, "mode", envOrDefault("PLEXD_MODE", ""), "operating mode: node or bridge (overrides config)")

@@ -258,6 +258,35 @@ func TestEventLogHandler_LevelsRoute(t *testing.T) {
 	}
 }
 
+// TestEventLogHandler_FollowsTheLevelVar pins that the Event Log handler
+// reads its level from the level variable for every record rather than once,
+// and so does a handler derived from it with attributes, so a level set while
+// the service runs reaches the Event Log.
+func TestEventLogHandler_FollowsTheLevelVar(t *testing.T) {
+	rep := &fakeEventReporter{}
+	var level slog.LevelVar
+	h := newEventLogHandler(rep, &level)
+	derived := h.WithAttrs([]slog.Attr{slog.String("component", "test")})
+	ctx := context.Background()
+
+	if h.Enabled(ctx, slog.LevelDebug) || derived.Enabled(ctx, slog.LevelDebug) {
+		t.Error("Enabled(debug) = true at level info, want false")
+	}
+
+	level.Set(slog.LevelDebug)
+	if !h.Enabled(ctx, slog.LevelDebug) {
+		t.Error("Enabled(debug) = false after the level variable moved to debug, want true")
+	}
+	if !derived.Enabled(ctx, slog.LevelDebug) {
+		t.Error("the derived handler's Enabled(debug) = false after the level variable moved to debug, want true")
+	}
+	slog.New(derived).Debug("kept at debug")
+
+	if len(rep.infos) != 1 || !strings.Contains(rep.infos[0], `msg="kept at debug"`) {
+		t.Errorf("reported infos %q, want the Debug line once", rep.infos)
+	}
+}
+
 func TestEventLogHandler_DropsTime(t *testing.T) {
 	rep := &fakeEventReporter{}
 	h := newEventLogHandler(rep, slog.LevelInfo)
