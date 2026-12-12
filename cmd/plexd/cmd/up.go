@@ -3503,6 +3503,28 @@ func applyEnvOverrides(cfg *agent.AgentConfig) {
 			cfg.DNS.Enabled = &enabled
 		}
 	}
+	if v := os.Getenv("PLEXD_AGENT_SETTINGS_ACCEPT"); v != "" {
+		// Parsed like PLEXD_ACTIONS_ENABLED: a "False" rendered from a values
+		// file is a host owner refusing delivered settings and must not read
+		// as consent. An unparseable value leaves the file's setting alone and
+		// says so.
+		accept, err := strconv.ParseBool(v)
+		if err != nil {
+			slog.Warn("invalid PLEXD_AGENT_SETTINGS_ACCEPT, leaving agent_settings.accept unchanged", "value", v)
+		} else {
+			cfg.AgentSettings.Accept = &accept
+		}
+	}
+	if pins := os.Getenv("PLEXD_AGENT_SETTINGS_PINNED"); strings.TrimSpace(pins) != "" {
+		// Read as PLEXD_API_PINNED_KEYS is: the comma-separated entries, each
+		// trimmed, replace the file's list. An empty entry stays, so Validate
+		// refuses it by its index, and a variable of whitespace alone leaves
+		// the file's list.
+		cfg.AgentSettings.Pinned = strings.Split(pins, ",")
+		for i, pin := range cfg.AgentSettings.Pinned {
+			cfg.AgentSettings.Pinned[i] = strings.TrimSpace(pin)
+		}
+	}
 }
 
 func setupLogger(level string) *slog.Logger {
