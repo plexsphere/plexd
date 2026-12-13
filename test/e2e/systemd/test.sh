@@ -121,6 +121,14 @@
 #     listener, refused without api.tls_ca_file, stopped before any request
 #     by a missing CA file and by the file beside the skip-verify option,
 #     and registered through the file alone
+#   - Upgrade under the generated unit: with plexd-upgrade-helper.service
+#     moved away a dispatched service.upgrade fails on the unit's read-only
+#     /usr and leaves the binary as it was, the helper refuses a stage
+#     nobody signed, and with the unit back service.upgrade stages the
+#     mock's signed fixture release, the helper replaces
+#     /usr/local/bin/plexd and the unit restarts without a SIGKILL; the
+#     built binary is restored and the Execution ends the way a
+#     self-restarting upgrade does
 #   - Shutdown log message verification
 set -euo pipefail
 
@@ -164,6 +172,15 @@ if printf 'QQ==' | base64 -d >/dev/null 2>&1; then
     b64_decode() { base64 -d; }
 else
     b64_decode() { base64 -D; }
+fi
+
+# --- Helper: lowercase-hex SHA-256 of stdin, taking field 1 ---
+# GNU coreutils ships sha256sum; BSD/macOS ships shasum. Both print
+# "<hex>  <name>", so field 1 is the digest.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_hex() { sha256sum | awk '{print $1}'; }
+else
+    sha256_hex() { shasum -a 256 | awk '{print $1}'; }
 fi
 
 # Counter JSON keys (shared across extraction, checking, and reporting).
@@ -374,6 +391,7 @@ docker run -d \
     -v "${REPO_ROOT}/deploy/systemd/plexd.service:/opt/plexd.service:ro" \
     -v "${REPO_ROOT}/deploy/systemd/plexd-session-helper.socket:/opt/plexd-session-helper.socket:ro" \
     -v "${REPO_ROOT}/deploy/systemd/plexd-session-helper@.service:/opt/plexd-session-helper@.service:ro" \
+    -v "${REPO_ROOT}/deploy/systemd/plexd-upgrade-helper.service:/opt/plexd-upgrade-helper.service:ro" \
     "${SYSTEMD_IMAGE}"
 
 # Wait for systemd to finish booting inside the container.
@@ -396,7 +414,7 @@ fi
 # Install plexd binary and service unit.
 echo "=== Installing plexd into systemd container ==="
 docker exec "${SYSTEMD_CONTAINER}" bash -c \
-    'cp /opt/plexd-binary /usr/local/bin/plexd && chmod +x /usr/local/bin/plexd && cp /opt/plexd.service /opt/plexd-session-helper.socket /opt/plexd-session-helper@.service /etc/systemd/system/'
+    'cp /opt/plexd-binary /usr/local/bin/plexd && chmod +x /usr/local/bin/plexd && cp /opt/plexd.service /opt/plexd-session-helper.socket /opt/plexd-session-helper@.service /opt/plexd-upgrade-helper.service /etc/systemd/system/'
 
 # The mock's TLS listeners present a leaf its own CA signed, and that CA is in
 # no trust store of the container. plexd trusts it through tls_ca_file, for
@@ -455,6 +473,11 @@ audit_fwd:
     url: https://${MOCKAPI_CONTAINER}:8443/local/audit
     secret_key: local-bearer-token
     tls_ca_file: /etc/plexd/mock-ca.pem
+
+upgrade:
+  release_base_url: http://${MOCKAPI_CONTAINER}:8080/releases
+  signing_identity_regexp: '^https://github\.com/sigstore-conformance/extremely-dangerous-public-oidc-beacon/\.github/workflows/extremely-dangerous-oidc-beacon\.yml@refs/heads/main$'
+  signing_issuer: \"https://token.actions.githubusercontent.com\"
 EOF"
 
 # Write the bootstrap token file before the service starts: the unit can only
@@ -8810,6 +8833,331 @@ CA_JOIN_RM=$(docker exec "${SYSTEMD_CONTAINER}" rm -rf "${CA_JOIN_DIR}" 2>&1) \
     || fail "could not remove ${CA_JOIN_DIR} in ${SYSTEMD_CONTAINER}: ${CA_JOIN_RM}"
 rm -rf "${CA_JOIN_TMP}"
 echo "=== Custom CA for the control plane PASSED ==="
+
+# --- Upgrade under the generated unit ---
+# service.upgrade under the units plexd install writes. plexd's unit keeps /usr
+# read-only, so plexd stages the release in /var/lib/plexd/upgrade and starts
+# plexd-upgrade-helper.service, which runs outside the sandbox, verifies the
+# bundle again against the upgrade section of /etc/plexd/config.yaml and
+# replaces /usr/local/bin/plexd. plexd then restarts through systemd. The
+# release is the mock's v9.9.9, the signed fixture, which is 109 bytes of text
+# and no executable: the phase proves the replacement and the restart, not that
+# plexd comes back on a new binary, and restores the built binary before the
+# Execution's end is read. It runs last because it replaces the binary; the
+# restored one serves the shutdown check below.
+echo "=== Testing an upgrade under the generated unit ==="
+UPG_BINARY=/usr/local/bin/plexd
+UPG_HELPER_UNIT=/etc/systemd/system/plexd-upgrade-helper.service
+UPG_HELPER_MOVED=/root/plexd-upgrade-helper.service
+UPG_STAGE=/var/lib/plexd/upgrade
+
+# upg_sum <tag> leaves the SHA-256 of the installed binary in UPG_SUM.
+upg_sum() {
+    UPG_SUM=$(docker exec "${SYSTEMD_CONTAINER}" sha256sum "${UPG_BINARY}" 2>&1) \
+        || fail "[$1] sha256sum ${UPG_BINARY} failed: ${UPG_SUM}"
+    UPG_SUM=${UPG_SUM%% *}
+}
+
+# upg_now leaves the container's clock in UPG_NOW, in the form journalctl
+# --since takes.
+upg_now() {
+    UPG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" date '+%Y-%m-%d %H:%M:%S' 2>&1) \
+        || fail "date in ${SYSTEMD_CONTAINER} failed: ${UPG_NOW}"
+}
+
+# upg_journal <unit> <since> leaves the unit's journal since <since> in
+# UPG_JOURNAL.
+upg_journal() {
+    UPG_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u "$1" --since "$2" --no-pager 2>&1) \
+        || fail "journalctl -u $1 --since '$2' failed: ${UPG_JOURNAL}"
+}
+
+# upg_wait_helper_journal <tag> <since> <needle>... waits up to 15 s for a
+# line of the helper unit's journal since <since> that carries every needle:
+# journald may write the line after systemctl start returned.
+upg_wait_helper_journal() {
+    local tag=$1 since=$2 i
+    shift 2
+    for i in $(seq 1 15); do
+        upg_journal plexd-upgrade-helper.service "${since}"
+        if journal_has "${UPG_JOURNAL}" "$@"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "[${tag}] journalctl -u plexd-upgrade-helper.service has no line that carries '$*': ${UPG_JOURNAL}"
+}
+
+# upg_stage_empty <tag> fails unless both staged files are gone.
+upg_stage_empty() {
+    local left
+    left=$(docker exec "${SYSTEMD_CONTAINER}" sh -c 'ls -A "$1" 2>/dev/null || true' sh "${UPG_STAGE}" 2>&1) \
+        || fail "[$1] could not list ${UPG_STAGE}: ${left}"
+    if [ -n "${left}" ]; then
+        fail "[$1] ${UPG_STAGE} holds '${left}', want no entry"
+    fi
+}
+
+# upg_dispatch <tag> <execution-id> splices a pending service.upgrade of
+# v9.9.9 with the fixture's checksum into the executions block of the live
+# snapshot and nudges plexd into a pull, as the executions phase does. It
+# reads execution_callback_count into UPG_CB_BEFORE before the splice.
+upg_dispatch() {
+    local tag=$1 exec_id=$2 entries snapshot spliced status
+    UPG_CB_BEFORE=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "execution_callback_count")
+    entries=$(jq -nc --arg id "${exec_id}" --arg sum "${FIXTURE_DIGEST}" '[{
+        execution_id: $id, action: "service.upgrade", type: "builtin",
+        parameters: {version: "v9.9.9", checksum: $sum}, status: "pending",
+        requested_at: "2026-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z"}]')
+    snapshot=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+    if [ -z "${snapshot}" ]; then
+        fail "[${tag}] could not read the live node state snapshot"
+    fi
+    spliced=$(printf '%s' "${snapshot}" | jq --argjson e "${entries}" '.executions = $e') \
+        || fail "[${tag}] could not splice ${exec_id} into the live snapshot"
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "${spliced}" \
+        "http://localhost:18080/test/configure-state" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] configure-state returned status ${status}, want 204"
+    fi
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "{\"id\": \"evt-e2e-nudge-${exec_id}\", \"type\": \"node_state_updated\", \"scope\": \"node\", \"payload\": {\"node_id\": \"e2e-systemd-node\"}}" \
+        "http://localhost:18080/test/inject-event" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] executions nudge injection returned status ${status}, want 204"
+    fi
+    echo "  ${exec_id}: service.upgrade of v9.9.9 dispatched, execution_callback_count ${UPG_CB_BEFORE}"
+}
+
+# upg_wait_callbacks <tag> <seconds> waits until execution_callback_count is
+# at least 3 above UPG_CB_BEFORE (ack, started and the terminal callback),
+# then leaves the last callback's body in UPG_CB_BODY.
+upg_wait_callbacks() {
+    local tag=$1 timeout=$2 elapsed=0 count=0
+    while [ "${elapsed}" -lt "${timeout}" ]; do
+        count=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "execution_callback_count")
+        if [ "${count}" -ge $((UPG_CB_BEFORE + 3)) ]; then
+            break
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    if [ "${count}" -lt $((UPG_CB_BEFORE + 3)) ]; then
+        fail "[${tag}] execution_callback_count is ${count} after ${timeout}s, want at least $((UPG_CB_BEFORE + 3))"
+    fi
+    UPG_CB_BODY=$(curl -sf "http://localhost:18080/test/last-request/execution_callback" 2>/dev/null || true)
+    if [ -z "${UPG_CB_BODY}" ]; then
+        fail "[${tag}] no execution_callback body captured"
+    fi
+    echo "  PASS: [${tag}] execution_callback_count went from ${UPG_CB_BEFORE} to ${count}"
+}
+
+# 1. Baseline: the unit runs the built binary.
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[baseline] systemctl reset-failed plexd failed"
+UPG_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+if [ "${UPG_ACTIVE}" != "active" ]; then
+    fail "[baseline] systemctl is-active plexd prints '${UPG_ACTIVE}', want active"
+fi
+rs_main_pid
+UPG_OLD_PID=${RS_PID}
+upg_sum baseline
+BUILT_SUM=${UPG_SUM}
+FIXTURE_DIGEST=$(sha256_hex < "${SCRIPT_DIR}/../mockapi/testdata/fixture.bin")
+if [ -z "${FIXTURE_DIGEST}" ] || [ "${FIXTURE_DIGEST}" = "${BUILT_SUM}" ]; then
+    fail "[baseline] fixture.bin has SHA-256 '${FIXTURE_DIGEST}', want one that differs from the built binary's ${BUILT_SUM}"
+fi
+echo "  PASS: [baseline] plexd is active as ${UPG_OLD_PID}; ${UPG_BINARY} has SHA-256 ${BUILT_SUM}, fixture.bin ${FIXTURE_DIGEST}"
+
+# 2. Grants: the unit does not make the binary's directory writable, and the
+# helper unit is installed.
+UPG_RWP=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p ReadWritePaths --value plexd 2>&1) \
+    || fail "[grants] systemctl show -p ReadWritePaths plexd failed: ${UPG_RWP}"
+case "${UPG_RWP}" in
+    *"/usr/local/bin"*) fail "[grants] plexd's ReadWritePaths is '${UPG_RWP}', want no /usr/local/bin" ;;
+esac
+UPG_CAT=$(docker exec "${SYSTEMD_CONTAINER}" systemctl cat plexd-upgrade-helper.service 2>&1) \
+    || fail "[grants] systemctl cat plexd-upgrade-helper.service failed: ${UPG_CAT}"
+echo "  PASS: [grants] plexd's ReadWritePaths is '${UPG_RWP}', and plexd-upgrade-helper.service is installed"
+
+# 3. A host without the helper unit, as plexd install of an earlier release
+# left it: plexd falls back to replacing the binary in place, which the
+# unit's read-only /usr refuses. This is the failure an upgrade under the
+# generated unit had before the helper.
+docker exec "${SYSTEMD_CONTAINER}" mv "${UPG_HELPER_UNIT}" "${UPG_HELPER_MOVED}" \
+    || fail "[no-helper] could not move ${UPG_HELPER_UNIT} away"
+docker exec "${SYSTEMD_CONTAINER}" systemctl daemon-reload || fail "[no-helper] systemctl daemon-reload failed"
+upg_dispatch no-helper exec-e2e-systemd-upgrade-000
+upg_wait_callbacks no-helper 60
+UPG_CB_STATUS=$(jq -r '.status // empty' <<< "${UPG_CB_BODY}")
+UPG_CB_ERROR=$(jq -r '.error // empty' <<< "${UPG_CB_BODY}")
+case "${UPG_CB_STATUS}|${UPG_CB_ERROR}" in
+    "failed|"*"create temp file"*"read-only file system"*) ;;
+    *) fail "[no-helper] the terminal callback has status '${UPG_CB_STATUS}' and error '${UPG_CB_ERROR}', want failed with 'create temp file' and 'read-only file system'" ;;
+esac
+echo "  PASS: [no-helper] the dispatch failed: ${UPG_CB_ERROR}"
+upg_sum no-helper
+if [ "${UPG_SUM}" != "${BUILT_SUM}" ]; then
+    fail "[no-helper] ${UPG_BINARY} has SHA-256 ${UPG_SUM}, want the built binary's ${BUILT_SUM}"
+fi
+echo "  PASS: [no-helper] ${UPG_BINARY} still has SHA-256 ${BUILT_SUM}"
+docker exec "${SYSTEMD_CONTAINER}" mv "${UPG_HELPER_MOVED}" "${UPG_HELPER_UNIT}" \
+    || fail "[no-helper] could not move ${UPG_HELPER_UNIT} back"
+docker exec "${SYSTEMD_CONTAINER}" systemctl daemon-reload || fail "[no-helper] systemctl daemon-reload failed"
+rs_main_pid
+if [ "${RS_PID}" != "${UPG_OLD_PID}" ]; then
+    fail "[no-helper] plexd's MainPID went from ${UPG_OLD_PID} to ${RS_PID}, want the same process"
+fi
+echo "  PASS: [no-helper] the helper unit is back and plexd still runs as ${UPG_OLD_PID}"
+
+# 4. A stage nobody signed, written as the container's root outside the unit:
+# the helper refuses it, leaves the binary as it was and removes the stage.
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'mkdir -p -m 0700 "$1" && printf "not a release\n" > "$1/plexd" && curl -sf -o "$1/plexd.sigstore.json" "$2"' \
+    sh "${UPG_STAGE}" "http://${MOCKAPI_CONTAINER}:8080/releases/v9.9.9/plexd-linux-amd64.sigstore.json" \
+    || fail "[unsigned] could not stage 'not a release' and the fixture's bundle in ${UPG_STAGE}"
+upg_now
+UPG_UNSIGNED_SINCE=${UPG_NOW}
+UPG_HELPER_RC=0
+UPG_HELPER_OUT=$(docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd-upgrade-helper.service 2>&1) || UPG_HELPER_RC=$?
+if [ "${UPG_HELPER_RC}" -eq 0 ]; then
+    fail "[unsigned] systemctl start plexd-upgrade-helper.service exited 0, want non-zero"
+fi
+echo "  PASS: [unsigned] systemctl start plexd-upgrade-helper.service exited ${UPG_HELPER_RC}: ${UPG_HELPER_OUT}"
+upg_sum unsigned
+if [ "${UPG_SUM}" != "${BUILT_SUM}" ]; then
+    fail "[unsigned] ${UPG_BINARY} has SHA-256 ${UPG_SUM}, want the built binary's ${BUILT_SUM}"
+fi
+upg_wait_helper_journal unsigned "${UPG_UNSIGNED_SINCE}" "staged release refused"
+upg_stage_empty unsigned
+echo "  PASS: [unsigned] the binary kept SHA-256 ${BUILT_SUM}, the helper's journal reads 'staged release refused', and ${UPG_STAGE} is empty"
+
+# 5. Dispatch the upgrade with the helper unit in place.
+upg_now
+UPG_DISPATCH_SINCE=${UPG_NOW}
+upg_dispatch staged exec-e2e-systemd-upgrade-001
+UPG_STAGED_CB_BEFORE=${UPG_CB_BEFORE}
+
+# 6. Replaced: the helper installed the fixture as root, mode 0755, and left
+# neither a stage nor a temporary file.
+UPG_ELAPSED=0
+while [ "${UPG_ELAPSED}" -lt 60 ]; do
+    upg_sum replaced
+    if [ "${UPG_SUM}" = "${FIXTURE_DIGEST}" ]; then
+        break
+    fi
+    sleep 2
+    UPG_ELAPSED=$((UPG_ELAPSED + 2))
+done
+if [ "${UPG_SUM}" != "${FIXTURE_DIGEST}" ]; then
+    fail "[replaced] ${UPG_BINARY} has SHA-256 ${UPG_SUM} after 60s, want the fixture's ${FIXTURE_DIGEST}"
+fi
+echo "  PASS: [replaced] ${UPG_BINARY} has the fixture's SHA-256 ${FIXTURE_DIGEST}"
+UPG_STAT=$(docker exec "${SYSTEMD_CONTAINER}" stat -c '%a %U' "${UPG_BINARY}" 2>&1) \
+    || fail "[replaced] stat ${UPG_BINARY} failed: ${UPG_STAT}"
+if [ "${UPG_STAT}" != "755 root" ]; then
+    fail "[replaced] stat -c '%a %U' ${UPG_BINARY} prints '${UPG_STAT}', want '755 root'"
+fi
+upg_wait_helper_journal replaced "${UPG_DISPATCH_SINCE}" "staged release installed" "sha256=${FIXTURE_DIGEST}"
+upg_stage_empty replaced
+UPG_TEMPS=$(docker exec "${SYSTEMD_CONTAINER}" find /usr/local/bin -maxdepth 1 -name '.plexd-upgrade-*' 2>&1) \
+    || fail "[replaced] find in /usr/local/bin failed: ${UPG_TEMPS}"
+if [ -n "${UPG_TEMPS}" ]; then
+    fail "[replaced] /usr/local/bin holds '${UPG_TEMPS}', want no .plexd-upgrade-* file"
+fi
+echo "  PASS: [replaced] mode and owner are '${UPG_STAT}', the helper's journal reads 'staged release installed' with sha256=${FIXTURE_DIGEST}, and neither ${UPG_STAGE} nor /usr/local/bin holds a leftover"
+
+# 7. Restarted: systemd stopped the old process on the restart's SIGTERM. The
+# fixture is no executable, so the expectation is that the unit fails with
+# status=203/EXEC until the start limit; only the changed MainPID is asserted,
+# which holds whatever state the unit reaches.
+UPG_ELAPSED=0
+UPG_PID=${UPG_OLD_PID}
+while [ "${UPG_ELAPSED}" -lt 60 ]; do
+    UPG_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd 2>&1) \
+        || fail "[restarted] systemctl show -p MainPID plexd failed: ${UPG_PID}"
+    if [ "${UPG_PID}" != "${UPG_OLD_PID}" ]; then
+        break
+    fi
+    sleep 2
+    UPG_ELAPSED=$((UPG_ELAPSED + 2))
+done
+if [ "${UPG_PID}" = "${UPG_OLD_PID}" ]; then
+    fail "[restarted] plexd's MainPID is still ${UPG_OLD_PID} after 60s, want the unit restarted"
+fi
+upg_journal plexd "${UPG_DISPATCH_SINCE}"
+if journal_has "$(tr '[:upper:]' '[:lower:]' <<< "${UPG_JOURNAL}")" "sigkill"; then
+    fail "[restarted] journalctl -u plexd since the dispatch names SIGKILL: ${UPG_JOURNAL}"
+fi
+echo "  PASS: [restarted] plexd's MainPID went from ${UPG_OLD_PID} to ${UPG_PID}, and its journal since the dispatch names no SIGKILL"
+
+# 8. Restore the built binary and start the unit again.
+docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[restore] systemctl stop plexd failed"
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'cp /opt/plexd-binary "$1" && chmod 0755 "$1"' sh "${UPG_BINARY}" \
+    || fail "[restore] could not copy /opt/plexd-binary to ${UPG_BINARY}"
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[restore] systemctl reset-failed plexd failed"
+UPG_HB_BEFORE=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "heartbeat_count")
+docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd || fail "[restore] systemctl start plexd failed"
+UPG_ELAPSED=0
+UPG_HB=${UPG_HB_BEFORE}
+UPG_ACTIVE=""
+while [ "${UPG_ELAPSED}" -lt 60 ]; do
+    UPG_ACTIVE=$(docker exec "${SYSTEMD_CONTAINER}" systemctl is-active plexd 2>&1 || true)
+    UPG_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "heartbeat_count")
+    if [ "${UPG_ACTIVE}" = "active" ] && [ "${UPG_HB}" -gt "${UPG_HB_BEFORE}" ]; then
+        break
+    fi
+    sleep 2
+    UPG_ELAPSED=$((UPG_ELAPSED + 2))
+done
+if [ "${UPG_ACTIVE}" != "active" ] || [ "${UPG_HB}" -le "${UPG_HB_BEFORE}" ]; then
+    fail "[restore] after 60s systemctl is-active plexd prints '${UPG_ACTIVE}' and heartbeat_count is ${UPG_HB}, want active and above ${UPG_HB_BEFORE}"
+fi
+upg_sum restore
+if [ "${UPG_SUM}" != "${BUILT_SUM}" ]; then
+    fail "[restore] ${UPG_BINARY} has SHA-256 ${UPG_SUM}, want the built binary's ${BUILT_SUM}"
+fi
+echo "  PASS: [restore] plexd is active on the built binary and heartbeat_count went from ${UPG_HB_BEFORE} to ${UPG_HB}"
+
+# 9. The Execution ends the way plexsphere's scenario accepts for an upgrade
+# that restarts plexd (upgrade_accepted in
+# tests/e2e/mesh/agent-settings-upgrade-systemd/run.sh of
+# plexsphere/plexsphere): cancelled, when the old process reported the stop;
+# failed with the orphan error, when the restored process reported the run
+# lost; or failed without an error and with upgraded_restart_failed in its
+# output, when the old process saw systemctl die first. succeeded fails.
+UPG_CB_BEFORE=${UPG_STAGED_CB_BEFORE}
+upg_wait_callbacks terminal 90
+UPG_CB_STATUS=$(jq -r '.status // empty' <<< "${UPG_CB_BODY}")
+UPG_CB_ERROR=$(jq -r '.error // empty' <<< "${UPG_CB_BODY}")
+UPG_CB_OUT_STATUS=""
+UPG_CB_INLINE=$(jq -r '.output.inline // empty' <<< "${UPG_CB_BODY}")
+if [ -n "${UPG_CB_INLINE}" ]; then
+    UPG_CB_OUT_STATUS=$(printf '%s' "${UPG_CB_INLINE}" | b64_decode | jq -r '.status // empty' 2>/dev/null || true)
+fi
+case "${UPG_CB_STATUS}|${UPG_CB_ERROR}|${UPG_CB_OUT_STATUS}" in
+    "cancelled|"*) ;;
+    "failed|execution lost to an agent restart|"*) ;;
+    "failed||upgraded_restart_failed") ;;
+    *) fail "[terminal] the terminal callback has status '${UPG_CB_STATUS}', error '${UPG_CB_ERROR}' and output status '${UPG_CB_OUT_STATUS}', want cancelled, failed with 'execution lost to an agent restart', or failed without an error and with upgraded_restart_failed" ;;
+esac
+echo "  PASS: [terminal] the Execution ended with status ${UPG_CB_STATUS}${UPG_CB_ERROR:+, error '${UPG_CB_ERROR}'}${UPG_CB_OUT_STATUS:+, output status ${UPG_CB_OUT_STATUS}}"
+
+# The pull carries no Execution again, and the phase's starts no longer count
+# toward the unit's start limit.
+UPG_SNAPSHOT=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+if [ -z "${UPG_SNAPSHOT}" ]; then
+    fail "[terminal] could not read the live node state snapshot"
+fi
+UPG_STATUS=$(printf '%s' "${UPG_SNAPSHOT}" | jq '.executions = []' | curl -sf -o /dev/null -w "%{http_code}" \
+    -X POST -H "Content-Type: application/json" -d @- \
+    "http://localhost:18080/test/configure-state" 2>/dev/null || true)
+if [ "${UPG_STATUS}" != "204" ]; then
+    fail "[terminal] configure-state returned status ${UPG_STATUS}, want 204"
+fi
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[terminal] systemctl reset-failed plexd failed"
+echo "=== Upgrade under the generated unit PASSED ==="
 
 # --- Clean shutdown verification ---
 echo "=== Stopping plexd service ==="
