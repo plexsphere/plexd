@@ -1,0 +1,11 @@
+[Unit]
+Description=plexd upgrade helper (installs one staged release)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/plexd upgrade-helper --config /etc/plexd/config.yaml
+TimeoutStartSec=300
+StandardInput=null
+StandardOutput=journal
+StandardError=journal

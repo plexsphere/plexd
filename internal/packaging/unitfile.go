@@ -12,6 +12,11 @@ const (
 	SessionHelperServiceUnitName = "plexd-session-helper@.service"
 )
 
+// UpgradeHelperServiceUnitName is the unit that installs a release
+// service.upgrade staged, from outside plexd's sandbox. Its file lives beside
+// plexd.service.
+const UpgradeHelperServiceUnitName = "plexd-upgrade-helper.service"
+
 // sessionHelperSocketPath is where the helper socket listens. It is
 // tunnel.DefaultSessionHelperSocket, which plexd dials; a test pins that the two
 // agree, since packaging does not import tunnel.
@@ -118,5 +123,33 @@ StandardInput=null
 StandardOutput=journal
 StandardError=journal
 KillMode=control-group
+`, cfg.BinaryPath, path.Join(cfg.ConfigDir, "config.yaml"))
+}
+
+// GenerateUpgradeHelperServiceUnit produces plexd-upgrade-helper.service, the
+// oneshot unit plexd starts to install a release it staged in its data
+// directory. It calls cfg.ApplyDefaults() to fill in zero-valued fields.
+//
+// The unit carries no sandbox directives on purpose: it replaces the binary in
+// a directory plexd's unit keeps read-only. Its guard is the helper's own
+// Sigstore check of the staged binary against the configuration file, which
+// plexd cannot write either. The unit has no [Install] section, since plexd
+// starts it on demand. Type=oneshot makes systemctl start return with the
+// helper's result, TimeoutStartSec bounds a helper that hangs (a oneshot has
+// no start timeout by default), and CollectMode=inactive-or-failed unloads a
+// failed run so a refused stage does not leave the host degraded.
+func GenerateUpgradeHelperServiceUnit(cfg InstallConfig) string {
+	cfg.ApplyDefaults()
+	return fmt.Sprintf(`[Unit]
+Description=plexd upgrade helper (installs one staged release)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=%s upgrade-helper --config %s
+TimeoutStartSec=300
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
 `, cfg.BinaryPath, path.Join(cfg.ConfigDir, "config.yaml"))
 }

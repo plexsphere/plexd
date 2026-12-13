@@ -393,9 +393,9 @@ func TestInstall_WritesUnitFile(t *testing.T) {
 	}
 
 	content := string(data)
-	for _, helper := range []string{"plexd-session-helper.socket", "plexd-session-helper@.service"} {
+	for _, helper := range []string{"plexd-session-helper.socket", "plexd-session-helper@.service", "plexd-upgrade-helper.service"} {
 		if _, err := os.Stat(filepath.Join(filepath.Dir(unitPath), helper)); err != nil {
-			t.Errorf("session helper unit %s not written: %v", helper, err)
+			t.Errorf("helper unit %s not written: %v", helper, err)
 		}
 	}
 	if !strings.Contains(content, "[Unit]") {

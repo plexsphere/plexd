@@ -119,6 +119,7 @@ func (m *systemdManager) Register(cfg InstallConfig) error {
 	for _, unit := range []struct{ name, content string }{
 		{SessionHelperSocketUnitName, GenerateSessionHelperSocketUnit()},
 		{SessionHelperServiceUnitName, GenerateSessionHelperServiceUnit(cfg)},
+		{UpgradeHelperServiceUnitName, GenerateUpgradeHelperServiceUnit(cfg)},
 	} {
 		unitPath := filepath.Join(unitDir, unit.name)
 		if err := os.WriteFile(unitPath, []byte(unit.content), 0o644); err != nil {
@@ -155,6 +156,9 @@ func (m *systemdManager) Unregister(cfg InstallConfig) error {
 		cfg.UnitFilePath,
 		filepath.Join(unitDir, SessionHelperSocketUnitName),
 		filepath.Join(unitDir, SessionHelperServiceUnitName),
+		// The upgrade helper is never enabled, and a run in flight ends on
+		// its own, so it is neither stopped nor disabled.
+		filepath.Join(unitDir, UpgradeHelperServiceUnitName),
 	} {
 		if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("packaging: remove unit file: %w", err)
