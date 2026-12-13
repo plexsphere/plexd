@@ -36,3 +36,7 @@ func defaultLogDir() string { return "" }
 func NewServiceManager(logger *slog.Logger) ServiceManager {
 	return NewSCMManager(logger)
 }
+
+// NewUpgradeHelper returns nil: the Service Control Manager runs plexd without
+// a sandbox, so service.upgrade replaces the binary in place.
+func NewUpgradeHelper(string) *UpgradeHelper { return nil }

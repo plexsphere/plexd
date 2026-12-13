@@ -2,7 +2,10 @@
 
 package packaging
 
-import "log/slog"
+import (
+	"log/slog"
+	"path/filepath"
+)
 
 // The install paths on every Unix but macOS, unchanged from what plexd shipped
 // before it resolved them per platform.
@@ -21,4 +24,12 @@ func defaultLogDir() string { return "" }
 // NewServiceManager returns the host's own service manager.
 func NewServiceManager(logger *slog.Logger) ServiceManager {
 	return NewSystemdManager(NewSystemdController(), logger)
+}
+
+// NewUpgradeHelper returns the helper that installs a release staged in
+// stageDir through plexd-upgrade-helper.service beside the default unit file.
+// It is available only where systemd runs and the unit is installed.
+func NewUpgradeHelper(stageDir string) *UpgradeHelper {
+	unitPath := filepath.Join(filepath.Dir(DefaultUnitFilePath), UpgradeHelperServiceUnitName)
+	return NewSystemdUpgradeHelper(NewSystemdController(), unitPath, stageDir)
 }

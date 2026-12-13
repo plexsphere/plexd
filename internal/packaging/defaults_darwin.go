@@ -19,3 +19,7 @@ func defaultLogDir() string { return "/Library/Logs/plexd" }
 func NewServiceManager(logger *slog.Logger) ServiceManager {
 	return NewLaunchdManager(execLaunchctl, logger)
 }
+
+// NewUpgradeHelper returns nil: launchd runs plexd without a sandbox, so
+// service.upgrade replaces the binary in place.
+func NewUpgradeHelper(string) *UpgradeHelper { return nil }
