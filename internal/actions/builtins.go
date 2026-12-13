@@ -19,6 +19,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/metrics"
+	"github.com/plexsphere/plexd/internal/upgrade"
 )
 
 // BuiltinFunc is the signature for built-in action implementations.
@@ -76,6 +77,17 @@ type ServiceController interface {
 // BundleVerifier verifies a Sigstore bundle against an artifact digest.
 type BundleVerifier interface {
 	Verify(bundleJSON []byte, sha256Hex string) error
+}
+
+// UpgradeHelper installs a staged release from outside plexd's sandbox.
+// packaging.UpgradeHelper implements it.
+type UpgradeHelper interface {
+	// Available reports whether the helper can install a release now.
+	Available() bool
+	// StageDir is the directory the release is staged in.
+	StageDir() string
+	// Install installs the staged release and returns once it is in place.
+	Install() error
 }
 
 // LogProvider supplies recent log lines.
@@ -423,12 +435,13 @@ var resolveExecutable = os.Executable
 // binary's directory; without this guard a second concurrent upgrade (a distinct
 // execution ID passes the executor's duplicate check) would remove the temp file
 // the first is still streaming into, and two upgrades could each rename over the
-// binary, leaving a non-deterministic installed version.
+// binary, leaving a non-deterministic installed version. It keeps two staged
+// upgrades out of the one stage directory the same way.
 var upgradeMu sync.Mutex
 
-// ServiceUpgrade returns a BuiltinFunc that performs an in-place binary upgrade
-// from the GitHub release channel, or from the control plane's mirror when the
-// state pull pins the dispatched version for this host.
+// ServiceUpgrade returns a BuiltinFunc that upgrades the plexd binary from the
+// GitHub release channel, or from the control plane's mirror when the state
+// pull pins the dispatched version for this host.
 //
 // It downloads the target release binary, verifies its SHA-256 checksum against
 // the expected value, then downloads and verifies the release's Sigstore
@@ -445,11 +458,19 @@ var upgradeMu sync.Mutex
 // downloaded. Otherwise they come from fetcher, and the dispatched checksum is
 // the expected one.
 //
+// When helper, which may be nil, is available, plexd does not replace the
+// binary itself: its sandbox may keep the binary's directory read-only. It
+// streams the download into helper.StageDir() instead, and once both checks
+// pass it stages the binary and the bundle there and calls helper.Install,
+// which verifies the bundle again from outside the sandbox and replaces the
+// installed binary. The staged files are removed on every return. The restart
+// and the results are the same on both paths.
+//
 // Parameters:
 //   - version: target version string (e.g. "1.5.0"), required
 //   - checksum: expected SHA-256 checksum of the new binary (hex-encoded, with
 //     or without "sha256:" prefix), required unless pinned pins the version
-func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier BundleVerifier, ctl ServiceController) BuiltinFunc {
+func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier BundleVerifier, ctl ServiceController, helper UpgradeHelper) BuiltinFunc {
 	return func(ctx context.Context, params map[string]string) (string, string, int, error) {
 		upgradeMu.Lock()
 		defer upgradeMu.Unlock()
@@ -485,14 +506,34 @@ func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier Bund
 			checksum = pinnedSum
 		}
 
-		// Determine current binary path.
-		binaryPath, err := resolveExecutable()
-		if err != nil {
-			return "", "", 1, fmt.Errorf("resolve executable path: %w", err)
-		}
-		binaryPath, err = filepath.EvalSymlinks(binaryPath)
-		if err != nil {
-			return "", "", 1, fmt.Errorf("resolve symlinks: %w", err)
+		// A staged upgrade writes into the helper's stage directory and leaves
+		// the binary to the helper, which resolves it itself. An in-place
+		// upgrade writes next to the binary it replaces.
+		staged := helper != nil && helper.Available()
+		var binaryPath, dir string
+		if staged {
+			dir = helper.StageDir()
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return "", "", 1, fmt.Errorf("create stage directory: %w", err)
+			}
+			// The helper removes what it read, but a refused download or a
+			// failed helper start leaves the stage to plexd.
+			defer func() {
+				os.Remove(filepath.Join(dir, upgrade.StagedBinaryName))
+				os.Remove(filepath.Join(dir, upgrade.StagedBundleName))
+			}()
+		} else {
+			// Determine current binary path.
+			var err error
+			binaryPath, err = resolveExecutable()
+			if err != nil {
+				return "", "", 1, fmt.Errorf("resolve executable path: %w", err)
+			}
+			binaryPath, err = filepath.EvalSymlinks(binaryPath)
+			if err != nil {
+				return "", "", 1, fmt.Errorf("resolve symlinks: %w", err)
+			}
+			dir = filepath.Dir(binaryPath)
 		}
 
 		// Download the new binary from the release channel or the mirror.
@@ -502,15 +543,23 @@ func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier Bund
 		}
 		defer rc.Close()
 
-		// Write to a temporary file next to the current binary. First sweep any
-		// temp files orphaned by a previous upgrade that was killed (SIGKILL,
-		// OOM, power loss) between CreateTemp and Rename, before its deferred
-		// cleanup could run — otherwise partially-streamed downloads accumulate
-		// here (up to maxBinaryBytes each) until the binary's partition fills.
-		dir := filepath.Dir(binaryPath)
-		orphans, _ := filepath.Glob(filepath.Join(dir, ".plexd-upgrade-*"))
-		for _, orphan := range orphans {
-			os.Remove(orphan)
+		// Write to a temporary file next to the current binary, or in the
+		// stage directory. First sweep any temp files orphaned by a previous
+		// upgrade that was killed (SIGKILL, OOM, power loss) between
+		// CreateTemp and Rename, before its deferred cleanup could run —
+		// otherwise partially-streamed downloads accumulate here (up to
+		// maxBinaryBytes each) until the partition fills. The stage directory
+		// is plexd's own, so everything a killed upgrade left there goes.
+		if staged {
+			entries, _ := os.ReadDir(dir)
+			for _, entry := range entries {
+				os.RemoveAll(filepath.Join(dir, entry.Name()))
+			}
+		} else {
+			orphans, _ := filepath.Glob(filepath.Join(dir, ".plexd-upgrade-*"))
+			for _, orphan := range orphans {
+				os.Remove(orphan)
+			}
 		}
 		tmpFile, err := os.CreateTemp(dir, ".plexd-upgrade-*")
 		if err != nil {
@@ -562,16 +611,31 @@ func ServiceUpgrade(fetcher ReleaseFetcher, pinned PinnedReleases, verifier Bund
 			return string(data), "", 1, nil
 		}
 
-		// Make the verified binary executable, then atomically replace the
-		// current binary with it.
-		if err := os.Chmod(tmpPath, 0755); err != nil {
-			return "", "", 1, fmt.Errorf("chmod binary: %w", err)
+		if staged {
+			// Stage the verified release and let the helper install it. Its
+			// error is systemctl's output, which names the journal that holds
+			// the helper's own error.
+			if err := os.WriteFile(filepath.Join(dir, upgrade.StagedBundleName), bundle, 0o600); err != nil {
+				return "", "", 1, fmt.Errorf("stage bundle: %w", err)
+			}
+			if err := os.Rename(tmpPath, filepath.Join(dir, upgrade.StagedBinaryName)); err != nil {
+				return "", "", 1, fmt.Errorf("stage binary: %w", err)
+			}
+			if err := helper.Install(); err != nil {
+				return "", "", 1, fmt.Errorf("replace binary: upgrade helper: %w", err)
+			}
+		} else {
+			// Make the verified binary executable, then atomically replace the
+			// current binary with it.
+			if err := os.Chmod(tmpPath, 0755); err != nil {
+				return "", "", 1, fmt.Errorf("chmod binary: %w", err)
+			}
+			if err := replaceExecutable(tmpPath, binaryPath); err != nil {
+				return "", "", 1, fmt.Errorf("replace binary: %w", err)
+			}
+			// Prevent deferred removal of the (now-replaced) file.
+			tmpPath = ""
 		}
-		if err := replaceExecutable(tmpPath, binaryPath); err != nil {
-			return "", "", 1, fmt.Errorf("replace binary: %w", err)
-		}
-		// Prevent deferred removal of the (now-replaced) file.
-		tmpPath = ""
 
 		// Restart through the host's service manager.
 		if !ctl.Available() {

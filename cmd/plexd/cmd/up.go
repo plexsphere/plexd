@@ -1288,7 +1288,7 @@ func runAgent(ctx context.Context) error {
 			{Name: "version", Type: "string", Required: true, Description: "Target version"},
 			{Name: "checksum", Type: "string", Required: upgrade.ChecksumRequired(),
 				Description: "Expected SHA-256 checksum; may be left out when the state pull's plexd_release names the version and this platform"},
-		}, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl))
+		}, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl, nil))
 	executor.RegisterBuiltin("system.info", "Report OS, kernel, hardware, and runtime info", nil, actions.GatherInfo(nodeInfo))
 	executor.RegisterBuiltin("health.check", "Run all health checks and report status",
 		[]api.ActionParam{
