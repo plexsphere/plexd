@@ -145,6 +145,45 @@ Its `error` starts with `api: HTTP 400 (malformed_heartbeat_request):`. The cont
 
 plexd has no fallback: it does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first, then the agents. A control plane without [plexsphere/plexsphere#1283](https://github.com/plexsphere/plexsphere/pull/1283) refuses every node of a release after v0.44.0, whatever it declares, because every heartbeat carries `platform` and `control_plane_path`. With a release through v0.44.0, which sends neither, only a node that declares a feature, or reports a blocked path, is refused. plexd declares `mesh_readdress` when the node can follow a move to another mesh address: its WireGuard interface came up with the Domain mesh CIDR and its controller can replace an address. It declares `area_routes` whenever its WireGuard interface came up with an IPv4 mesh IP, a node with a host `/32` as its mesh prefix included, and on Linux `area_forwarding` as well when the node can forward between Areas (see [Declaring the features](../reference/networking/wireguard.md#declaring-the-features)). With such a release, a node that declares nothing, because its WireGuard interface did not come up, sends no `features` and is accepted. A Linux node sends `forwarding_blocked` only while its host firewall drops a path the guard checks and plexd did not open it, the Area transit of every node that declares `area_forwarding` included, border Node or not, so against a control plane that knows `features` and predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) only such a node of a release through v0.44.0 is refused, and its heartbeats are accepted again once nothing is blocked (see [A bridge or border Node forwards nothing through the host firewall](#a-bridge-or-border-node-forwards-nothing-through-the-host-firewall)). The same code on a heartbeat that carries none of these members logs `agent: heartbeat: send failed` instead, and points at another cause. No plexd release through v0.39.0 sends `features`, so rolling the agent back to one also ends the refusals: it keeps the mesh address its `identity.json` holds and is not moved again. See [Upgrade order](../reference/core/heartbeat-service.md#upgrade-order).
 
+## An upgrade fails with a read-only file system
+
+```bash
+systemctl cat plexd-upgrade-helper.service
+journalctl -u plexd-upgrade-helper.service
+```
+
+A `service.upgrade` whose Execution reports the `error`
+`create temp file: open /usr/local/bin/.plexd-upgrade-<n>: read-only file system`
+ran on a host whose units a release without the upgrade helper wrote. plexd's
+unit keeps `/usr` read-only for plexd, and without
+`plexd-upgrade-helper.service` plexd tries to write the new binary beside the
+old one (see [Upgrade helper unit](../reference/deployment/bare-metal-packaging.md#upgrade-helper-unit)).
+A self-upgrade replaces the binary alone and never writes units, so the first
+command above prints `No files found`. Run `plexd install` again on the host,
+which writes the units and keeps the configuration, then
+`systemctl restart plexd`, and dispatch the upgrade again.
+
+A host that carries a drop-in with `ReadWritePaths=/usr/local/bin` for plexd
+keeps upgrading in place until `plexd install` writes the helper unit. From then
+on plexd upgrades through the helper, and the drop-in can be removed: delete it,
+then run `systemctl daemon-reload` and `systemctl restart plexd`.
+
+An Execution whose `error` starts with `replace binary: upgrade helper:` reached
+the helper, and the binary is still the old one. The error is systemctl's; the
+helper's own is the `Error:` line of the second command above:
+
+| Helper error | Meaning | What to do |
+|------|---------|------------|
+| `upgrade helper: upgrade: apply: staged release refused: …` | The bundle does not verify against `upgrade.signing_issuer` and `upgrade.signing_identity_regexp` of `/etc/plexd/config.yaml`. plexd checked the same bundle under the same file before it staged it, so the file changed in between, or the stage was not plexd's | Check the `upgrade` section of the configuration file, and what else writes `/var/lib/plexd/upgrade` |
+| `upgrade helper: upgrade: apply: create temp file: …` | The binary's directory is not writable for root, such as a read-only `/usr` | Make the binary's filesystem writable, or install plexd on a writable one |
+| `upgrade helper: upgrade: apply: no staged release in …`, `… staged binary is not a regular file`, `… stage directory … is not a directory` | The stage is missing or is not what plexd writes | Check what else writes `/var/lib/plexd/upgrade`, then dispatch the upgrade again |
+| `upgrade helper: …` with a configuration error | The helper cannot read `/etc/plexd/config.yaml` or build its verifier | Correct the configuration file; plexd itself reads it only at start |
+
+The helper's other errors are listed under
+[plexd upgrade-helper](../reference/deployment/bare-metal-packaging.md#plexd-upgrade-helper).
+An upgrade through the helper also needs the binary's size free twice: on the
+filesystem of `/var/lib/plexd` and on that of `/usr/local/bin`.
+
 ## An upgrade from the control plane's mirror fails
 
 ```bash
