@@ -468,6 +468,8 @@ Release download and Sigstore bundle verification for the `service.upgrade` acti
 | `signing_issuer` | string | `https://token.actions.githubusercontent.com` | Exact OIDC issuer the signing certificate must carry. |
 | `trusted_root_path` | string | — (empty) | Path to a Sigstore trusted root JSON file. Empty uses the embedded Sigstore public-good trusted root. |
 
+Under systemd, the [upgrade helper](../deployment/bare-metal-packaging.md#upgrade-helper-unit) that installs a staged release reads `signing_identity_regexp`, `signing_issuer` and `trusted_root_path` from the same file and verifies the release again. plexd's unit keeps `/etc/plexd` read-only for plexd, so a compromised plexd cannot change what the helper accepts. A `trusted_root_path` inside a directory plexd can write, such as `/var/lib/plexd`, would give it the choice of trusted root: keep the file where plexd cannot write it.
+
 Source: `internal/upgrade/config.go`
 
 ---

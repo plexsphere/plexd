@@ -546,7 +546,18 @@ The capability manifest declares `checksum` with `required: false` on the three 
 2. Compare the SHA-256 to the dispatched `checksum`, or to the pinned SHA-256 for a pinned version. On a mismatch the action ends with `checksum_mismatch` (exit 1); the running binary is untouched.
 3. Download the release's Sigstore bundle (`plexd-{GOOS}-{GOARCH}.sigstore.json`, or `plexd-windows-{GOARCH}.exe.sigstore.json` on Windows). A release with no bundle asset fails this download and is refused (the action fails with a download error rather than a terminal status object).
 4. Verify the bundle offline against the embedded Sigstore public-good trusted root: the certificate identity must satisfy `upgrade.signing_issuer` / `upgrade.signing_identity_regexp`, and the signed artifact digest must match the downloaded binary. On failure the action ends with `bundle_verification_failed` (exit 1), the temporary file is removed, and the running binary is untouched.
-5. `chmod 0755`, replace the current binary, then restart through the host's service manager. On Linux and macOS the replacement is a single rename over the running executable. Windows refuses to rename over a running image, so the running binary is renamed to `plexd.exe.old` first; a failed swap puts it back, and the leftover is removed by the next upgrade or by `plexd uninstall`.
+5. Replace the current binary, then restart through the host's service manager. Under systemd with `plexd-upgrade-helper.service` installed, plexd stages the release in `<data_dir>/upgrade` (mode 0700): the download goes there instead of beside the binary, and after step 4 plexd writes the bundle as `plexd.sigstore.json`, renames the download to `plexd` and runs `systemctl start plexd-upgrade-helper.service`. The helper verifies the bundle again against the configuration file plexd cannot write and renames its own copy over the binary, from outside the unit's read-only `/usr` (see [Upgrade helper unit](../deployment/bare-metal-packaging.md#upgrade-helper-unit)). plexd removes the staged files on every return. Without the unit, and on macOS and Windows, plexd sets `chmod 0755` and replaces the binary in place. On Linux and macOS the replacement is a single rename over the running executable. Windows refuses to rename over a running image, so the running binary is renamed to `plexd.exe.old` first; a failed swap puts it back, and the leftover is removed by the next upgrade or by `plexd uninstall`.
+
+**Errors** (exit 1, no terminal status object):
+
+| Error | Cause |
+|-------|-------|
+| `create stage directory: <error>` | plexd cannot create `<data_dir>/upgrade`; nothing was downloaded |
+| `create temp file: <error>` | The download's directory is not writable: the stage directory, or the binary's directory when plexd replaces in place. Under a unit without the upgrade helper this reads `read-only file system` (see [Troubleshooting](../../guide/troubleshooting.md#an-upgrade-fails-with-a-read-only-file-system)) |
+| `download binary: <error>`, `stream binary: <error>`, `close temp file: <error>`, `download bundle: <error>` | The download or its bundle failed |
+| `stage bundle: <error>`, `stage binary: <error>` | plexd could not write the bundle or move the download into place in the stage directory |
+| `replace binary: upgrade helper: <error>` | `systemctl start plexd-upgrade-helper.service` failed; the error is systemctl's, and the helper's own error is in `journalctl -u plexd-upgrade-helper.service` |
+| `resolve executable path: <error>`, `resolve symlinks: <error>`, `chmod binary: <error>`, `replace binary: <error>` | The in-place path could not find or replace the binary |
 
 **Terminal statuses:**
 
@@ -1374,13 +1385,15 @@ exec := actions.NewExecutor(cfg, reporter, verifier, logger)
 //    from newSystemReader(logger), nil on a platform without a reader.
 //    releaseHolder is upgrade.NewReleaseHolder(logger), and pinnedReleases
 //    (cmd/plexd/cmd/release.go) hands its release to a mirror fetcher over
-//    the control plane client
+//    the control plane client. upgradeHelper is
+//    packaging.NewUpgradeHelper(upgrade.StageDir(cfg.DataDir)), nil on macOS
+//    and Windows
 exec.RegisterBuiltin("diagnostics.collect", "Collect system diagnostics", collectParams, actions.DiagnosticsCollect(sysReader))
 exec.RegisterBuiltin("diagnostics.ping_peer", "Ping a mesh peer", peerIDParam, actions.PingPeer(nodeInfo))
 exec.RegisterBuiltin("diagnostics.traceroute_peer", "Traceroute to peer", peerIDParam, actions.DiagnosticsTraceroutePeer(nodeInfo))
 exec.RegisterBuiltin("service.restart", "Restart service", nil, actions.ServiceRestart(svcCtl))
 exec.RegisterBuiltin("service.reload_config", "Reload config", nil, actions.ServiceReloadConfig())
-exec.RegisterBuiltin("service.upgrade", "Upgrade plexd binary", upgradeParams, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl))
+exec.RegisterBuiltin("service.upgrade", "Upgrade plexd binary", upgradeParams, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl, upgradeHelper))
 exec.RegisterBuiltin("system.info", "Report system and runtime info", nil, actions.SystemInfo(nodeInfo))
 exec.RegisterBuiltin("health.check", "Check health", healthParams, actions.HealthCheck(healthProvider))
 exec.RegisterBuiltin("mesh.reconnect", "Reconnect mesh", nil, actions.MeshReconnect(reconnector))

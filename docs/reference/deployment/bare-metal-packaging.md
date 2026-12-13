@@ -184,7 +184,8 @@ It carries no sandbox directives on purpose: it exists to run outside plexd's
 sandbox, where a shell can become the login user, and its guard is the helper's
 own check of the session token against a key plexd cannot write.
 `KillMode=control-group` takes down whatever a session left behind.
-`deploy/systemd/` ships all three units byte-identical to the generators' output
+`deploy/systemd/` ships all four units, the [upgrade helper
+unit](#upgrade-helper-unit) included, byte-identical to the generators' output
 for the Linux defaults, which a unit test keeps true.
 
 ### plexd session-helper
@@ -208,6 +209,98 @@ no pin exists yet (`session helper: node is not registered; no signing key to
 pin`), and on any other error reading the pin
 (`session helper: read pinned key <path>`); the helper then answers nothing and
 the client's login gets a launch error.
+
+## Upgrade helper unit
+
+```go
+func GenerateUpgradeHelperServiceUnit(cfg InstallConfig) string
+```
+
+The upgrade helper installs a release that
+[`service.upgrade`](../actions/remote-actions-hooks.md#service-upgrade) staged.
+plexd's unit keeps `/usr` read-only for plexd and every hook it runs, so plexd
+cannot replace its own binary under it. `plexd-upgrade-helper.service` calls
+`cfg.ApplyDefaults()` for `{BinaryPath}` and `{ConfigDir}`:
+
+```ini
+[Unit]
+Description=plexd upgrade helper (installs one staged release)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart={BinaryPath} upgrade-helper --config {ConfigDir}/config.yaml
+TimeoutStartSec=300
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+```
+
+It has no `[Install]` section: nothing enables it, and plexd starts it with
+`systemctl start plexd-upgrade-helper.service`, which returns once the helper has
+exited. It carries no sandbox directives on purpose: it exists to write the
+binary's directory, which plexd's unit keeps read-only. Its guard is the
+helper's own verification of the staged release's Sigstore bundle against the
+`upgrade` section of the configuration file, which plexd cannot write.
+`CollectMode=inactive-or-failed` makes systemd forget a failed run, so the next
+upgrade starts the unit again, and `TimeoutStartSec=300` ends a run that hangs.
+
+plexd uses the helper when `systemctl` is on `PATH` and the unit file exists
+beside `plexd.service`, which it checks on every `service.upgrade`. Otherwise
+`service.upgrade` replaces the binary in place, as before: on a host whose units
+a release without the helper wrote, and on macOS and Windows. An upgrade through
+the helper needs the binary's size free twice, each at most 512 MiB: on the
+data directory's filesystem for the staged copy, and on the binary's for the
+helper's temporary copy.
+
+### plexd upgrade-helper
+
+A hidden command that installs the release staged in `<data_dir>/upgrade` and
+exits 0, or 1 on an error, which it prints to stderr, and so to the unit's
+journal, as `Error: <error>`. It takes no argument and no flag besides
+`--config`, and is not run by hand. In order, it:
+
+1. Reads `--config` and builds the Sigstore verifier from its `upgrade` section.
+   An error returns `upgrade helper: <error>`.
+2. Resolves the binary it runs from and follows its symlinks, failing with
+   `upgrade helper: resolve executable path:` or
+   `upgrade helper: resolve symlinks:`. The unit starts the installed binary,
+   so that is the binary it replaces.
+3. Checks the stage without following symlinks: `<data_dir>/upgrade` must be a
+   directory, `plexd` a regular file of 1 byte to 512 MiB, and
+   `plexd.sigstore.json` a regular file of at most 8 MiB. Each file must still
+   be the same file when it is opened.
+4. Removes the `.plexd-upgrade-*` files a killed run left beside the binary,
+   copies the staged binary into a new temporary file there while it hashes it,
+   and syncs the copy.
+5. Verifies the bundle against the copy's SHA-256, so the bytes it verified are
+   the bytes it installs.
+6. Sets mode 0755, renames the copy over the binary, and logs
+   `staged release installed` with `path` and `sha256`.
+
+Once the stage directory passed its check, the helper removes both staged files
+on every return, and its temporary copy on every error. It does not compare
+versions: a signed release older than the running one is installed like any
+other. It does not restart plexd; `service.upgrade` does that once
+`systemctl start` returned.
+
+The errors of steps 3 to 6 start with `upgrade helper: upgrade: apply:`:
+
+| Error | Cause |
+|-------|-------|
+| `no staged release in <dir>` | The stage directory or its `plexd` does not exist |
+| `no staged bundle in <dir>` | `plexd.sigstore.json` does not exist |
+| `stage directory <dir> is not a directory` | The stage path is a file or a symlink; nothing is removed |
+| `staged binary is empty` | `plexd` has no bytes |
+| `staged binary is not a regular file`, `staged bundle is not a regular file` | A symlink, a directory or a device, or a file replaced between the check and the open |
+| `staged binary exceeds <n> bytes`, `staged bundle exceeds <n> bytes` | Over 512 MiB or 8 MiB |
+| `create temp file: <error>` | The binary's directory is not writable |
+| `staged release refused: <error>` | The bundle does not verify against the copy under `upgrade.signing_issuer` and `upgrade.signing_identity_regexp` |
+| `replace binary: <error>` | The rename over the binary failed |
+
+An I/O error of a step names the step instead: `stat staged binary`,
+`read staged bundle`, `copy staged binary`, `sync binary`, `close binary` or
+`chmod binary`.
 
 ## GenerateLaunchdPlist
 
@@ -351,8 +444,8 @@ type ServiceManager interface {
 | `Name`       | `systemd`                                   | `launchd`                                                 | `service control manager`                            |
 | `Available`  | `systemctl` on `PATH`                       | `launchctl` on `PATH`                                     | the SCM accepts a connection                         |
 | `Registered` | the unit file exists                        | the plist exists                                          | `OpenService` finds the service                      |
-| `Register`   | write `plexd.service` and the two session helper units beside it, `systemctl daemon-reload` | write the plist and the newsyslog rule | `CreateService` or `UpdateConfig`, recovery actions, Event Log source |
-| `Unregister` | `systemctl stop` and `disable` for plexd and `plexd-session-helper.socket`, remove the three unit files, `daemon-reload` | `launchctl bootout`, remove the plist and the newsyslog rule | stop, `Delete`, remove the Event Log source |
+| `Register`   | write `plexd.service`, the two session helper units and the upgrade helper unit beside it, `systemctl daemon-reload` | write the plist and the newsyslog rule | `CreateService` or `UpdateConfig`, recovery actions, Event Log source |
+| `Unregister` | `systemctl stop` and `disable` for plexd and `plexd-session-helper.socket`, remove the four unit files, `daemon-reload` | `launchctl bootout`, remove the plist and the newsyslog rule | stop, `Delete`, remove the Event Log source |
 | `Start`      | `systemctl start`                           | `launchctl bootstrap system <plist>`                      | `Service.Start`                                      |
 | `Stop`       | `systemctl stop`                            | `launchctl bootout` when loaded                           | `Service.Control(svc.Stop)`, then poll for `Stopped` |
 | `Restart`    | `systemctl restart`                         | `launchctl kickstart -k`                                  | a detached `Restart-Service`                         |
@@ -409,6 +502,8 @@ Linux:
 | `/etc/systemd/system/plexd.service`       | 0644       | Install    | Systemd unit file        |
 | `/etc/systemd/system/plexd-session-helper.socket` | 0644 | Install | Session helper socket unit |
 | `/etc/systemd/system/plexd-session-helper@.service` | 0644 | Install | Session helper service template |
+| `/etc/systemd/system/plexd-upgrade-helper.service` | 0644 | Install | Upgrade helper unit |
+| `/var/lib/plexd/upgrade/`                 | 0700       | plexd      | Holds a staged release only during an upgrade |
 | `/run/plexd-session-helper.sock`          | 0600       | systemd    | Session helper socket, root only |
 | `/etc/plexd/session-signing-key`          | 0644       | Session helper | The pinned signing key ssh session tokens verify against; written on the helper's first run when `tunnel.session_signing_public_key` is unset |
 
