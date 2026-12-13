@@ -60,6 +60,7 @@ func TestSystemdManager_RegisterWritesUnitAndReloads(t *testing.T) {
 	for name, want := range map[string]string{
 		"plexd-session-helper.socket":   GenerateSessionHelperSocketUnit(),
 		"plexd-session-helper@.service": GenerateSessionHelperServiceUnit(cfg),
+		"plexd-upgrade-helper.service":  GenerateUpgradeHelperServiceUnit(cfg),
 	} {
 		unitPath := filepath.Join(filepath.Dir(cfg.UnitFilePath), name)
 		got, err := os.ReadFile(unitPath)
@@ -128,6 +129,7 @@ func TestSystemdManager_UnregisterStopsDisablesRemovesReloads(t *testing.T) {
 		cfg.UnitFilePath,
 		filepath.Join(unitDir, "plexd-session-helper.socket"),
 		filepath.Join(unitDir, "plexd-session-helper@.service"),
+		filepath.Join(unitDir, "plexd-upgrade-helper.service"),
 	} {
 		if _, err := os.Stat(unitPath); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("Stat(%s) = %v, want os.ErrNotExist", unitPath, err)

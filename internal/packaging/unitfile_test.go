@@ -243,6 +243,36 @@ KillMode=control-group
 	}
 }
 
+func TestGenerateUpgradeHelperServiceUnit(t *testing.T) {
+	want := `[Unit]
+Description=plexd upgrade helper (installs one staged release)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/opt/plexd/bin/plexd upgrade-helper --config /srv/plexd/config.yaml
+TimeoutStartSec=300
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+`
+	got := GenerateUpgradeHelperServiceUnit(InstallConfig{BinaryPath: "/opt/plexd/bin/plexd", ConfigDir: "/srv/plexd"})
+	if got != want {
+		t.Errorf("upgrade helper unit =\n%s\nwant\n%s", got, want)
+	}
+	// plexd starts the unit on demand, so nothing enables it.
+	if strings.Contains(got, "[Install]") {
+		t.Errorf("upgrade helper unit has an [Install] section:\n%s", got)
+	}
+	// The unit runs outside the sandbox on purpose: it writes the binary's
+	// directory, which plexd's unit keeps read-only.
+	for _, directive := range []string{"Protect", "CapabilityBoundingSet", "ReadWritePaths", "NoNewPrivileges"} {
+		if strings.Contains(got, directive) {
+			t.Errorf("upgrade helper unit carries the sandbox directive %s", directive)
+		}
+	}
+}
+
 // TestDeployUnitsMatchGenerators keeps the unit files the repository ships,
 // which the systemd e2e suite installs, byte-identical to what plexd install
 // writes. The config is spelled out rather than defaulted, so the Linux
@@ -262,6 +292,7 @@ func TestDeployUnitsMatchGenerators(t *testing.T) {
 		{"plexd.service", GenerateUnitFile(cfg)},
 		{"plexd-session-helper.socket", GenerateSessionHelperSocketUnit()},
 		{"plexd-session-helper@.service", GenerateSessionHelperServiceUnit(cfg)},
+		{"plexd-upgrade-helper.service", GenerateUpgradeHelperServiceUnit(cfg)},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", tc.file))
