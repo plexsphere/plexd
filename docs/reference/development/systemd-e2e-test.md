@@ -47,7 +47,7 @@ Creates a Docker bridge network and starts the mock API and the systemd containe
 
 ### 5. Service installation
 
-Copies the plexd binary, the production `deploy/systemd/plexd.service` unit file and the two session helper units (`plexd-session-helper.socket`, `plexd-session-helper@.service`) into the systemd container. Fetches the mock's CA from `GET http://localhost:18080/test/tls-ca` on the host, fails when the fetch fails or the body is empty, and writes it to `/etc/plexd/mock-ca.pem` (mode 0644) in the container, which the three local endpoints of `config.yaml` name in `tls_ca_file`. Writes `config.yaml` pointing at the mock-api container and the bootstrap token to `/etc/plexd/bootstrap-token` (mode 0600), before the service starts so the unit can grant write access to it, and creates `/etc/plexd/hooks` as `plexd install` would. Runs `systemctl daemon-reload` and `systemctl enable --now plexd`, then checks that `systemctl is-active plexd-session-helper.socket` prints `active`: `plexd.service` wants the socket and names it in `Also=`.
+Copies the plexd binary, the production `deploy/systemd/plexd.service` unit file, the two session helper units (`plexd-session-helper.socket`, `plexd-session-helper@.service`) and the upgrade helper unit (`plexd-upgrade-helper.service`) into the systemd container. Fetches the mock's CA from `GET http://localhost:18080/test/tls-ca` on the host, fails when the fetch fails or the body is empty, and writes it to `/etc/plexd/mock-ca.pem` (mode 0644) in the container, which the three local endpoints of `config.yaml` name in `tls_ca_file`. Writes `config.yaml` pointing at the mock-api container and the bootstrap token to `/etc/plexd/bootstrap-token` (mode 0600), before the service starts so the unit can grant write access to it, and creates `/etc/plexd/hooks` as `plexd install` would. Runs `systemctl daemon-reload` and `systemctl enable --now plexd`, then checks that `systemctl is-active plexd-session-helper.socket` prints `active`: `plexd.service` wants the socket and names it in `Also=`.
 
 ### 6. Assertion polling
 
@@ -432,13 +432,27 @@ Cases 5 to 10 pin keys with `CA_PIN`, the pin of the mock's CA that phase 24 com
 9. **`pin-skip-verify`.** With `pinned_keys: ["<CA_PIN>"]`, `tls_insecure_skip_verify: true` and no CA file, join must fail with `pinned_keys and tls_insecure_skip_verify are mutually exclusive` before any request.
 10. **`pin-http`.** With `base_url: http://plexd-e2e-mockapi:8080`, `pinned_keys: ["<CA_PIN>"]` and no CA file, join must fail with `pinned_keys need an https base_url` before any request.
 
-The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 24 included. Like the joins of phase 24, its registrations replace the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit but phase 25, which is unaffected for the reason phase 24 gives. Every phase but 22, 23, 24, 25 and 26 reaches the control plane over plain HTTP on port 8080.
+The phase then removes `/tmp/plexd-ca-join` and the files on the host, those of phase 24 included. Like the joins of phase 24, its registrations replace the public key the mock compares key rotations against, so the joins of both phases come after every phase that runs the unit but phases 25 and 27, which are unaffected for the reason phase 24 gives. Every phase but 22, 23, 24, 25 and 26 reaches the control plane over plain HTTP on port 8080.
 
-### 27. Shutdown verification
+### 27. Upgrade under the generated unit
+
+The phase runs `service.upgrade` under the units `plexd install` writes. plexd's unit keeps `/usr` read-only, so plexd stages the release in `/var/lib/plexd/upgrade` and starts `plexd-upgrade-helper.service`, which verifies the bundle again and replaces `/usr/local/bin/plexd` (see [Upgrade helper unit](../deployment/bare-metal-packaging.md#upgrade-helper-unit)). The release is the mock's `v9.9.9`, the signed fixture `test/e2e/mockapi/testdata/fixture.bin`, which the `upgrade` section of `config.yaml` trusts. The fixture is 109 bytes of text and no executable, so the phase proves the replacement and the restart, not that plexd comes back on a new binary, and it restores the built binary before it reads the Execution's end. It runs last because it replaces the binary; the restored binary serves phase 28. Each dispatch splices one `service.upgrade` entry with `version` `v9.9.9` and the fixture's SHA-256 as `checksum` into the live snapshot and nudges plexd, as the executions phase does, after it read `execution_callback_count`.
+
+1. **Baseline.** After `systemctl reset-failed plexd`, `systemctl is-active plexd` must print `active`. The phase records the unit's `MainPID`, the SHA-256 of `/usr/local/bin/plexd` (the built binary) and that of `fixture.bin`, which must differ.
+2. **Grants.** `systemctl show -p ReadWritePaths --value plexd` must not contain `/usr/local/bin`, and `systemctl cat plexd-upgrade-helper.service` must exit 0.
+3. **A host without the helper unit.** The phase moves `/etc/systemd/system/plexd-upgrade-helper.service` to `/root/`, runs `systemctl daemon-reload` and dispatches `exec-e2e-systemd-upgrade-000`. Within 60 s `execution_callback_count` must grow by 3, and the last callback must have `status` `failed` and an `error` that contains `create temp file` and `read-only file system`: plexd fell back to the in-place replacement, which the unit refuses. The binary must keep its SHA-256. The phase moves the unit back and runs `systemctl daemon-reload`; the `MainPID` must be unchanged, so plexd was not restarted and reads the unit's presence on every run. This step is the failure every upgrade under the unit had before the helper.
+4. **A stage nobody signed.** As the container's root, outside the unit, the phase creates `/var/lib/plexd/upgrade` with mode 0700, writes `not a release` to its `plexd`, and fetches the fixture's bundle into its `plexd.sigstore.json` with `curl`. `systemctl start plexd-upgrade-helper.service` must exit non-zero, the binary must keep its SHA-256, the helper unit's journal must contain `staged release refused` within 15 s, and the stage directory must be empty.
+5. **Dispatch.** With the helper unit in place, the phase dispatches `exec-e2e-systemd-upgrade-001`.
+6. **Replaced.** Within 60 s the SHA-256 of `/usr/local/bin/plexd` must equal the fixture's. `stat -c '%a %U'` must print `755 root`, the helper unit's journal since the dispatch must contain `staged release installed` with `sha256=<fixture SHA-256>`, the stage directory must be empty, and `/usr/local/bin` must hold no `.plexd-upgrade-*` file.
+7. **Restarted.** Within 60 s the unit's `MainPID` must differ from the baseline's. systemd cannot run the fixture, so the unit fails with `status=203/EXEC` until its start limit; the step asserts only the changed `MainPID`, which holds whatever state the unit reaches. `journalctl -u plexd` since the dispatch must not name `SIGKILL`: the old process stopped on the restart's SIGTERM.
+8. **Restore.** `systemctl stop plexd`, a copy of `/opt/plexd-binary` over `/usr/local/bin/plexd` with mode 0755, `systemctl reset-failed plexd` and `systemctl start plexd`. Within 60 s `is-active` must print `active` and `heartbeat_count` must grow, and the binary must have the built SHA-256 again.
+9. **Terminal callback.** Within 90 s `execution_callback_count` must be at least 3 above its value before step 5, and the last callback must end the way plexsphere's own scenario accepts for an upgrade that restarts plexd (`upgrade_accepted` in `tests/e2e/mesh/agent-settings-upgrade-systemd/run.sh` of plexsphere/plexsphere): `status` `cancelled`, when the old process reported the stop; `status` `failed` with `error` `execution lost to an agent restart`, when the restored process reported the run lost; or `status` `failed` with no `error` and an output whose `status` is `upgraded_restart_failed`, when the old process saw `systemctl` die first. `succeeded` fails the step. The phase then sets `executions` to an empty list in the snapshot and runs `systemctl reset-failed plexd`, so its starts do not count toward the unit's start limit.
+
+### 28. Shutdown verification
 
 Stops the service with `systemctl stop plexd`, verifies `inactive` state and exit code 0, checks `journalctl -u plexd` for absence of crash indicators (`core dumped`, `segfault`, `SIGABRT`, `SIGKILL`), and verifies the shutdown message was logged. The crash check leaves out the lines `plexd.service: Sent signal SIGKILL to main process <pid> (plexd) on client request.` with which systemd records the deliberate kills of step 7 of phase 17 and step 7 of phase 18, and checks every other line. It runs with the opt-out of phase 15, the bridge mode, environment file and ingress opt-out of phase 16, the user access opt-out of phase 17 and the site-to-site opt-out of phase 18 in place, so it stops a bridge that opts out of public ingress, of user access and of site-to-site tunnels.
 
-### 28. Cleanup
+### 29. Cleanup
 
 The `cleanup` function runs on `EXIT` trap (both success and failure). It unpauses the mock API if the mesh DNS phase left it paused, prints diagnostics on failure, then removes the eight containers and the Docker network.
 
@@ -515,7 +529,14 @@ audit_fwd:
     url: https://plexd-e2e-mockapi:8443/local/audit
     secret_key: local-bearer-token
     tls_ca_file: /etc/plexd/mock-ca.pem
+
+upgrade:
+  release_base_url: http://plexd-e2e-mockapi:8080/releases
+  signing_identity_regexp: '^https://github\.com/sigstore-conformance/extremely-dangerous-public-oidc-beacon/\.github/workflows/extremely-dangerous-oidc-beacon\.yml@refs/heads/main$'
+  signing_issuer: "https://token.actions.githubusercontent.com"
 ```
+
+The `upgrade` section trusts the identity that signed the mock's release fixture, as the Docker suite's configuration does, so the fixture verifies for plexd and for the upgrade helper of phase 27, which reads the same file.
 
 The bootstrap token is written to `/etc/plexd/bootstrap-token` (mode 0600) before the service starts, and the mock's CA to `/etc/plexd/mock-ca.pem` (mode 0644) before the config. No environment file exists until phase 16 writes `/etc/plexd/environment` with `SSL_CERT_FILE=/etc/plexd/pebble.minica.pem`, which the unit reads through `EnvironmentFile=-/etc/plexd/environment`. Phase 22 appends `PLEXD_API` and `PLEXD_API_TLS_CA_FILE` to that file and restores it at its end, phase 23 appends the same two lines and restores the file at its end, phase 24 appends its proxy variables and `PLEXD_API_PINNED_KEYS` for its first part and then restores it, and phase 25 appends `PLEXD_API`, `PLEXD_API_TLS_CA_FILE`, `PLEXD_API_PROXY` and `PLEXD_API_PROXY_PASSWORD_FILE` and restores the file at its end. Phase 23 also rewrites `/etc/resolv.conf` in place for its first three steps and restores it from a copy.
 
@@ -737,6 +758,16 @@ Common causes:
 - Step 4 sees no rollback within 90 seconds, or a detail that names `2m0s`: the config must carry `trial_timeout: 30s` under `agent_settings:`, because the default trial lasts 2 minutes.
 - Step 6 still logs at Debug: plexd reads `pinned` at start, so the config must carry it before the restart.
 
+**The upgrade phase fails:**
+
+```bash
+docker exec plexd-e2e-systemd journalctl -u plexd-upgrade-helper.service --no-pager
+docker exec plexd-e2e-systemd systemctl status plexd-upgrade-helper.service
+docker exec plexd-e2e-systemd ls -la /var/lib/plexd/upgrade /usr/local/bin
+```
+
+The helper's journal holds its `Error:` line or its `staged release installed` line. A step 3 that does not fail with `read-only file system` means plexd's unit grants it write access to `/usr/local/bin`; a step 6 that times out with the helper's `staged release refused` means the `upgrade` section of `config.yaml` does not trust the fixture's signer.
+
 **Leftover containers from previous run:**
 
 The script performs pre-cleanup, but if issues persist:
@@ -778,6 +809,8 @@ On any failure, the `print_diagnostics` function outputs:
 | `test/e2e/meshpeer/http-target.sh` | The HTTP target of step 19 of phase 16: socat runs it per connection, and it answers one request with a body that names the server and repeats the request head it read |
 | `deploy/systemd/plexd.service` | Production unit file (copied verbatim into container) |
 | `deploy/systemd/plexd-session-helper.socket`, `deploy/systemd/plexd-session-helper@.service` | Session helper units (copied verbatim into container) |
+| `deploy/systemd/plexd-upgrade-helper.service` | Upgrade helper unit (copied verbatim into container); phase 27 moves it away and back |
+| `test/e2e/mockapi/testdata/fixture.bin` | The signed release fixture the mock serves as `v9.9.9`; phase 27 compares the installed binary's SHA-256 with it |
 | `Makefile` | `test-e2e-systemd` target |
 
 ## See also
