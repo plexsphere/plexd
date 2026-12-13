@@ -21,6 +21,7 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/hostinfo"
 	"github.com/plexsphere/plexd/internal/metrics"
+	"github.com/plexsphere/plexd/internal/upgrade"
 )
 
 type mockNodeInfo struct {
@@ -482,7 +483,7 @@ func TestBuiltinTraceroutePeer_InvalidPeerID(t *testing.T) {
 }
 
 func TestBuiltinServiceUpgrade_MissingVersion(t *testing.T) {
-	fn := ServiceUpgrade(nil, nil, nil, nil)
+	fn := ServiceUpgrade(nil, nil, nil, nil, nil)
 	_, _, exitCode, err := fn(context.Background(), nil)
 
 	if err == nil {
@@ -494,7 +495,7 @@ func TestBuiltinServiceUpgrade_MissingVersion(t *testing.T) {
 }
 
 func TestBuiltinServiceUpgrade_MissingChecksum(t *testing.T) {
-	fn := ServiceUpgrade(nil, nil, nil, nil)
+	fn := ServiceUpgrade(nil, nil, nil, nil, nil)
 	params := map[string]string{"version": "1.5.0"}
 	_, _, exitCode, err := fn(context.Background(), params)
 
@@ -592,7 +593,7 @@ func TestBuiltinServiceUpgrade_HappyPath(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: false})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: false}, nil)
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": "sha256:" + checksum,
@@ -656,7 +657,7 @@ func TestBuiltinServiceUpgrade_SweepsOrphanedTempFiles(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true}, nil)
 	if _, _, _, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -711,11 +712,11 @@ func TestBuiltinServiceUpgrade_SerializesConcurrentUpgrades(t *testing.T) {
 	first := ServiceUpgrade(&fakeReleaseFetcher{
 		binaryReader: &blockingReader{data: newBinary, parked: parked, release: release},
 		bundle:       []byte(`{"bundle":true}`),
-	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true})
+	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true}, nil)
 	second := ServiceUpgrade(&fakeReleaseFetcher{
 		binary: newBinary,
 		bundle: []byte(`{"bundle":true}`),
-	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true})
+	}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true}, nil)
 
 	var wg sync.WaitGroup
 	var errFirst, errSecond error
@@ -765,7 +766,7 @@ func TestBuiltinServiceUpgrade_ChecksumMismatch(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: []byte{}}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true}, nil)
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": strings.Repeat("ab", 32),
@@ -813,7 +814,7 @@ func TestBuiltinServiceUpgrade_BundleVerificationFailed(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}
 	verifier := &fakeBundleVerifier{err: fmt.Errorf("upgrade: verify bundle: untrusted signer")}
 
-	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true}, nil)
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -861,7 +862,7 @@ func TestBuiltinServiceUpgrade_BundleFetchError(t *testing.T) {
 	fetcher := &fakeReleaseFetcher{binary: newBinary, bundleErr: fmt.Errorf("unexpected status 404")}
 	verifier := &fakeBundleVerifier{}
 
-	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true})
+	fn := ServiceUpgrade(fetcher, nil, verifier, &fakeServiceController{available: true}, nil)
 	_, _, exitCode, err := fn(context.Background(), map[string]string{
 		"version":  "1.5.0",
 		"checksum": checksum,
@@ -1246,6 +1247,7 @@ func TestBuiltinServiceUpgrade_Restarts(t *testing.T) {
 		nil,
 		&fakeBundleVerifier{},
 		ctl,
+		nil,
 	)
 
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
@@ -1293,6 +1295,7 @@ func TestBuiltinServiceUpgrade_RestartFails(t *testing.T) {
 		nil,
 		&fakeBundleVerifier{},
 		ctl,
+		nil,
 	)
 
 	stdout, _, exitCode, err := fn(context.Background(), map[string]string{
@@ -1472,6 +1475,7 @@ func testBuiltinsStopped(t *testing.T, ctx context.Context, stop error) {
 					nil,
 					&fakeBundleVerifier{},
 					ctl,
+					nil,
 				)
 
 				stdout, _, exitCode, err := fn(ctx, map[string]string{
@@ -1606,7 +1610,7 @@ func newPinnedUpgrade(t *testing.T) *pinnedUpgrade {
 	u.mirror = &fakeReleaseFetcher{binary: u.newBinary, bundle: []byte(`{"bundle":"pinned"}`)}
 	u.verifier = &fakeBundleVerifier{}
 	u.fn = ServiceUpgrade(u.channel, &fakePinnedReleases{version: "9.9.7", fetcher: u.mirror, sha256: u.sum},
-		u.verifier, &fakeServiceController{available: false})
+		u.verifier, &fakeServiceController{available: false}, nil)
 	return u
 }
 
@@ -1759,10 +1763,330 @@ func TestBuiltinServiceUpgrade_NotPinnedNeedsTheChecksum(t *testing.T) {
 		"no lookup":              nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			fn := ServiceUpgrade(nil, pinned, nil, nil)
+			fn := ServiceUpgrade(nil, pinned, nil, nil, nil)
 			_, _, exitCode, err := fn(context.Background(), map[string]string{"version": "9.9.7"})
 			if exitCode != 1 || err == nil || err.Error() != "missing required parameter: checksum" {
 				t.Errorf("upgrade = exit %d, %v, want exit 1 and \"missing required parameter: checksum\"", exitCode, err)
+			}
+		})
+	}
+}
+
+// fakeUpgradeHelper is an UpgradeHelper over a stage directory of the test's
+// own. Install records what the stage holds at that moment and returns err.
+type fakeUpgradeHelper struct {
+	available bool
+	stageDir  string
+	err       error
+
+	installCalls int
+	stagedBinary []byte
+	stagedBundle []byte
+	stagedNames  []string
+}
+
+func (h *fakeUpgradeHelper) Available() bool  { return h.available }
+func (h *fakeUpgradeHelper) StageDir() string { return h.stageDir }
+
+func (h *fakeUpgradeHelper) Install() error {
+	h.installCalls++
+	h.stagedBinary, _ = os.ReadFile(filepath.Join(h.stageDir, upgrade.StagedBinaryName))
+	h.stagedBundle, _ = os.ReadFile(filepath.Join(h.stageDir, upgrade.StagedBundleName))
+	entries, _ := os.ReadDir(h.stageDir)
+	for _, entry := range entries {
+		h.stagedNames = append(h.stagedNames, entry.Name())
+	}
+	return h.err
+}
+
+// nilSafeUpgradeHelper answers Available false on a nil receiver, as the nil
+// *packaging.UpgradeHelper of macOS and Windows does. Install would panic on
+// a nil receiver, so a call to it fails the test.
+type nilSafeUpgradeHelper struct{ installCalls int }
+
+func (h *nilSafeUpgradeHelper) Available() bool  { return h != nil }
+func (h *nilSafeUpgradeHelper) StageDir() string { return "" }
+
+func (h *nilSafeUpgradeHelper) Install() error {
+	h.installCalls++
+	return nil
+}
+
+// newStagedHelper returns an available helper whose stage directory does not
+// exist yet, so ServiceUpgrade has to create it.
+func newStagedHelper(t *testing.T) *fakeUpgradeHelper {
+	t.Helper()
+	return &fakeUpgradeHelper{available: true, stageDir: filepath.Join(t.TempDir(), "upgrade")}
+}
+
+// assertStageEmpty fails unless the stage directory has no entry.
+func assertStageEmpty(t *testing.T, stageDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		t.Fatalf("read stage directory: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Errorf("stage directory holds %v, want it empty", names)
+	}
+}
+
+// assertBinaryUnchanged fails unless the file at path still holds want.
+func assertBinaryUnchanged(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read binary at the seam: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("binary at the seam = %q, want it untouched (%q)", got, want)
+	}
+}
+
+// decodeUpgradeResult decodes a ServiceUpgrade stdout.
+func decodeUpgradeResult(t *testing.T, stdout string) serviceUpgradeResult {
+	t.Helper()
+	var result serviceUpgradeResult
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\nstdout: %s", err, stdout)
+	}
+	return result
+}
+
+func TestBuiltinServiceUpgrade_StagedInstallsThroughTheHelper(t *testing.T) {
+	newBinary := []byte("staged-plexd-binary-bytes")
+	bundle := []byte(`{"bundle":"staged"}`)
+	sum := sha256.Sum256(newBinary)
+	checksum := hex.EncodeToString(sum[:])
+
+	for _, tc := range []struct {
+		name         string
+		ctl          *fakeServiceController
+		wantStatus   string
+		wantRestarts int
+	}{
+		{"service manager unavailable", &fakeServiceController{available: false}, "upgraded_restart_pending", 0},
+		{"restart succeeds", &fakeServiceController{available: true}, "upgraded", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := upgradeSeamFile(t, []byte("old binary"))
+			helper := newStagedHelper(t)
+			verifier := &fakeBundleVerifier{}
+			fn := ServiceUpgrade(&fakeReleaseFetcher{binary: newBinary, bundle: bundle}, nil, verifier, tc.ctl, helper)
+
+			stdout, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": checksum})
+			if err != nil || exitCode != 0 {
+				t.Fatalf("upgrade = exit %d, %v, want exit 0 and no error", exitCode, err)
+			}
+			if got := decodeUpgradeResult(t, stdout).Status; got != tc.wantStatus {
+				t.Errorf("status = %q, want %q", got, tc.wantStatus)
+			}
+			if helper.installCalls != 1 {
+				t.Fatalf("Install called %d times, want 1", helper.installCalls)
+			}
+			if !bytes.Equal(helper.stagedBinary, newBinary) {
+				t.Errorf("staged binary at Install = %q, want the fetched bytes %q", helper.stagedBinary, newBinary)
+			}
+			if !bytes.Equal(helper.stagedBundle, bundle) {
+				t.Errorf("staged bundle at Install = %q, want the fetched bundle %q", helper.stagedBundle, bundle)
+			}
+			if verifier.calls != 1 || verifier.gotHex != checksum {
+				t.Errorf("verifier saw %d calls with %q, want 1 with %q", verifier.calls, verifier.gotHex, checksum)
+			}
+			if tc.ctl.calls != tc.wantRestarts {
+				t.Errorf("Restart called %d times, want %d", tc.ctl.calls, tc.wantRestarts)
+			}
+			assertBinaryUnchanged(t, path, []byte("old binary"))
+			assertStageEmpty(t, helper.stageDir)
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(helper.stageDir)
+				if err != nil {
+					t.Fatalf("stat stage directory: %v", err)
+				}
+				if info.Mode().Perm() != 0o700 {
+					t.Errorf("stage directory mode = %o, want 0700", info.Mode().Perm())
+				}
+			}
+		})
+	}
+}
+
+func TestBuiltinServiceUpgrade_StagedHelperFails(t *testing.T) {
+	newBinary := []byte("staged-plexd-binary-bytes")
+	sum := sha256.Sum256(newBinary)
+	path := upgradeSeamFile(t, []byte("old binary"))
+	helper := newStagedHelper(t)
+	helper.err = errors.New("packaging: systemctl start: Job for plexd-upgrade-helper.service failed because the control process exited with error code.\n" +
+		`See "systemctl status plexd-upgrade-helper.service" and "journalctl -xeu plexd-upgrade-helper.service" for details.: exit status 1`)
+	ctl := &fakeServiceController{available: true}
+	fn := ServiceUpgrade(&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}, nil, &fakeBundleVerifier{}, ctl, helper)
+
+	_, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": hex.EncodeToString(sum[:])})
+	if exitCode != 1 {
+		t.Errorf("exit code = %d, want 1", exitCode)
+	}
+	if err == nil || !strings.HasPrefix(err.Error(), "replace binary: upgrade helper:") {
+		t.Fatalf("error = %v, want one that starts with 'replace binary: upgrade helper:'", err)
+	}
+	if !errors.Is(err, helper.err) {
+		t.Errorf("error = %v, want it to wrap the helper's", err)
+	}
+	if ctl.calls != 0 {
+		t.Errorf("Restart called %d times, want 0", ctl.calls)
+	}
+	assertBinaryUnchanged(t, path, []byte("old binary"))
+	assertStageEmpty(t, helper.stageDir)
+}
+
+func TestBuiltinServiceUpgrade_StagedChecksumMismatch(t *testing.T) {
+	path := upgradeSeamFile(t, []byte("old binary"))
+	helper := newStagedHelper(t)
+	fetcher := &fakeReleaseFetcher{binary: []byte{}}
+	fn := ServiceUpgrade(fetcher, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true}, helper)
+
+	stdout, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": strings.Repeat("ab", 32)})
+	if err != nil || exitCode != 1 {
+		t.Fatalf("upgrade = exit %d, %v, want exit 1 and no error", exitCode, err)
+	}
+	if got := decodeUpgradeResult(t, stdout).Status; got != "checksum_mismatch" {
+		t.Errorf("status = %q, want checksum_mismatch", got)
+	}
+	if helper.installCalls != 0 {
+		t.Errorf("Install called %d times, want 0", helper.installCalls)
+	}
+	if fetcher.bundleCalled {
+		t.Error("FetchBundle must not be called on a checksum mismatch")
+	}
+	assertBinaryUnchanged(t, path, []byte("old binary"))
+	assertStageEmpty(t, helper.stageDir)
+}
+
+func TestBuiltinServiceUpgrade_StagedBundleVerificationFailed(t *testing.T) {
+	newBinary := []byte("candidate binary")
+	sum := sha256.Sum256(newBinary)
+	path := upgradeSeamFile(t, []byte("old binary"))
+	helper := newStagedHelper(t)
+	verifier := &fakeBundleVerifier{err: errors.New("upgrade: verify bundle: untrusted signer")}
+	fn := ServiceUpgrade(&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}, nil, verifier, &fakeServiceController{available: true}, helper)
+
+	stdout, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": hex.EncodeToString(sum[:])})
+	if err != nil || exitCode != 1 {
+		t.Fatalf("upgrade = exit %d, %v, want exit 1 and no error", exitCode, err)
+	}
+	if got := decodeUpgradeResult(t, stdout).Status; got != "bundle_verification_failed" {
+		t.Errorf("status = %q, want bundle_verification_failed", got)
+	}
+	if helper.installCalls != 0 {
+		t.Errorf("Install called %d times, want 0", helper.installCalls)
+	}
+	assertBinaryUnchanged(t, path, []byte("old binary"))
+	assertStageEmpty(t, helper.stageDir)
+}
+
+func TestBuiltinServiceUpgrade_StagedSweepsTheStageDirectory(t *testing.T) {
+	newBinary := []byte("staged-plexd-binary-bytes")
+	sum := sha256.Sum256(newBinary)
+	upgradeSeamFile(t, []byte("old binary"))
+	helper := newStagedHelper(t)
+
+	// What a killed upgrade left: a partial download, a stale stage and a
+	// directory.
+	if err := os.MkdirAll(filepath.Join(helper.stageDir, "leftover", "nested"), 0o700); err != nil {
+		t.Fatalf("create leftover directory: %v", err)
+	}
+	for name, content := range map[string]string{
+		".plexd-upgrade-orphaned":      "partial download",
+		upgrade.StagedBinaryName:       "stale staged binary",
+		upgrade.StagedBundleName:       "stale staged bundle",
+		filepath.Join("leftover", "x"): "leftover file",
+	} {
+		if err := os.WriteFile(filepath.Join(helper.stageDir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	fn := ServiceUpgrade(&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: false}, helper)
+
+	if _, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": hex.EncodeToString(sum[:])}); err != nil || exitCode != 0 {
+		t.Fatalf("upgrade = exit %d, %v, want exit 0 and no error", exitCode, err)
+	}
+	want := []string{upgrade.StagedBinaryName, upgrade.StagedBundleName}
+	if fmt.Sprint(helper.stagedNames) != fmt.Sprint(want) {
+		t.Errorf("stage directory at Install holds %v, want %v", helper.stagedNames, want)
+	}
+	if !bytes.Equal(helper.stagedBinary, newBinary) {
+		t.Errorf("staged binary at Install = %q, want the fetched bytes", helper.stagedBinary)
+	}
+}
+
+func TestBuiltinServiceUpgrade_StageDirCannotBeCreated(t *testing.T) {
+	path := upgradeSeamFile(t, []byte("old binary"))
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("a regular file"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	helper := &fakeUpgradeHelper{available: true, stageDir: filepath.Join(file, "upgrade")}
+	fetcher := &fakeReleaseFetcher{binary: []byte("unused"), bundle: []byte(`{"bundle":true}`)}
+	fn := ServiceUpgrade(fetcher, nil, &fakeBundleVerifier{}, &fakeServiceController{available: true}, helper)
+
+	_, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": strings.Repeat("ab", 32)})
+	if exitCode != 1 {
+		t.Errorf("exit code = %d, want 1", exitCode)
+	}
+	if err == nil || !strings.HasPrefix(err.Error(), "create stage directory:") {
+		t.Fatalf("error = %v, want one that starts with 'create stage directory:'", err)
+	}
+	if fetcher.binaryCalled || fetcher.bundleCalled {
+		t.Error("the fetcher must not be called when the stage directory cannot be created")
+	}
+	if helper.installCalls != 0 {
+		t.Errorf("Install called %d times, want 0", helper.installCalls)
+	}
+	assertBinaryUnchanged(t, path, []byte("old binary"))
+}
+
+func TestBuiltinServiceUpgrade_HelperUnavailableReplacesInPlace(t *testing.T) {
+	newBinary := []byte("brand-new-plexd-binary-bytes")
+	sum := sha256.Sum256(newBinary)
+	checksum := hex.EncodeToString(sum[:])
+
+	unavailable := &fakeUpgradeHelper{available: false}
+	var nilHelper *nilSafeUpgradeHelper
+	for _, tc := range []struct {
+		name   string
+		helper UpgradeHelper
+	}{
+		{"Available is false", unavailable},
+		{"nil pointer whose Available answers false", nilHelper},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unavailable.stageDir = filepath.Join(t.TempDir(), "upgrade")
+			path := upgradeSeamFile(t, []byte("old binary"))
+			fn := ServiceUpgrade(&fakeReleaseFetcher{binary: newBinary, bundle: []byte(`{"bundle":true}`)}, nil, &fakeBundleVerifier{}, &fakeServiceController{available: false}, tc.helper)
+
+			stdout, _, exitCode, err := fn(context.Background(), map[string]string{"version": "1.5.0", "checksum": checksum})
+			if err != nil || exitCode != 0 {
+				t.Fatalf("upgrade = exit %d, %v, want exit 0 and no error", exitCode, err)
+			}
+			if got := decodeUpgradeResult(t, stdout).Status; got != "upgraded_restart_pending" {
+				t.Errorf("status = %q, want upgraded_restart_pending", got)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read replaced binary: %v", err)
+			}
+			if !bytes.Equal(got, newBinary) {
+				t.Errorf("binary at the seam = %q, want it replaced in place with %q", got, newBinary)
+			}
+			assertNoUpgradeTempFiles(t, filepath.Dir(path))
+			if unavailable.installCalls != 0 {
+				t.Errorf("Install called %d times, want 0", unavailable.installCalls)
+			}
+			if _, err := os.Stat(unavailable.stageDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stage directory was created: Stat error = %v", err)
 			}
 		})
 	}
