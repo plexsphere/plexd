@@ -1250,6 +1250,10 @@ func runAgent(ctx context.Context) error {
 	// process is running from. The release holder holds the state pull's
 	// plexd_release block: a service.upgrade of the version it pins for this
 	// host downloads from the control plane's mirror instead of the channel.
+	// The upgrade helper is plexd-upgrade-helper.service: where systemd runs
+	// it, service.upgrade stages the release in <data_dir>/upgrade and the
+	// helper replaces the binary from outside the unit's sandbox. It is nil on
+	// macOS and Windows, where the binary is replaced in place.
 	upgradeFetcher := upgrade.NewFetcher(cfg.Upgrade)
 	releaseHolder := upgrade.NewReleaseHolder(logger.With("component", "upgrade"))
 	upgradeVerifier, err := upgrade.NewVerifier(cfg.Upgrade)
@@ -1257,6 +1261,7 @@ func runAgent(ctx context.Context) error {
 		return fmt.Errorf("plexd up: upgrade verifier: %w", err)
 	}
 	svcCtl := packaging.NewService(packaging.NewServiceManager(logger), packaging.InstallConfig{})
+	upgradeHelper := packaging.NewUpgradeHelper(upgrade.StageDir(cfg.DataDir))
 
 	// The platform system reader serves both diagnostics.collect and the
 	// metrics collector, so it is built once. It is nil where no reader exists.
@@ -1288,7 +1293,7 @@ func runAgent(ctx context.Context) error {
 			{Name: "version", Type: "string", Required: true, Description: "Target version"},
 			{Name: "checksum", Type: "string", Required: upgrade.ChecksumRequired(),
 				Description: "Expected SHA-256 checksum; may be left out when the state pull's plexd_release names the version and this platform"},
-		}, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl, nil))
+		}, actions.ServiceUpgrade(upgradeFetcher, pinnedReleases{releaseHolder, client}, upgradeVerifier, svcCtl, upgradeHelper))
 	executor.RegisterBuiltin("system.info", "Report OS, kernel, hardware, and runtime info", nil, actions.GatherInfo(nodeInfo))
 	executor.RegisterBuiltin("health.check", "Run all health checks and report status",
 		[]api.ActionParam{
