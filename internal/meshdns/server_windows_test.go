@@ -66,7 +66,13 @@ func reserveTCPPorts(t *testing.T) int {
 			continue
 		}
 		var token uint64
-		if rc, _, _ := procCreatePersistentTCPPortReservation.Call(htons(first), reservedPorts, uintptr(unsafe.Pointer(&token))); rc != 0 {
+		rc, _, _ := procCreatePersistentTCPPortReservation.Call(htons(first), reservedPorts, uintptr(unsafe.Pointer(&token)))
+		if syscall.Errno(rc) == windows.ERROR_SHARING_VIOLATION {
+			// One of the ports is in use. free binds loopback alone, so it
+			// can miss that.
+			continue
+		}
+		if rc != 0 {
 			t.Fatalf("CreatePersistentTcpPortReservation(%d, %d) = %v", first, reservedPorts, syscall.Errno(rc))
 		}
 		t.Cleanup(func() {

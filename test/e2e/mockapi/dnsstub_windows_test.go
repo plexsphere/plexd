@@ -64,22 +64,27 @@ func TestDNSStub_ListenPortZeroAtReservedTCPPorts(t *testing.T) {
 		}
 		return true
 	}
+	iphlpapi := windows.NewLazySystemDLL("iphlpapi.dll")
+	// Both calls take the first port in network byte order.
+	htons := func(port int) uintptr { return uintptr(uint16(port)<<8 | uint16(port)>>8) }
+	// reserve returns false when one of the ports is in use. free binds
+	// loopback alone, so it can miss that.
+	reserve := func(first int) bool {
+		var token uint64
+		rc, _, _ := iphlpapi.NewProc("CreatePersistentTcpPortReservation").Call(htons(first), reserved, uintptr(unsafe.Pointer(&token)))
+		if rc != 0 && syscall.Errno(rc) != windows.ERROR_SHARING_VIOLATION {
+			t.Fatalf("CreatePersistentTcpPortReservation(%d, %d) = %v", first, reserved, syscall.Errno(rc))
+		}
+		return rc == 0
+	}
 	first := 56000
-	for !free(first) {
+	for !free(first) || !reserve(first) {
 		if first += 2 * reserved; first >= 64000 {
 			t.Fatalf("no %d neighbouring ports between 56000 and 64000 are free for UDP and TCP", reserved)
 		}
 	}
-
-	iphlpapi := windows.NewLazySystemDLL("iphlpapi.dll")
-	// Both calls take the first port in network byte order.
-	start := uintptr(uint16(first)<<8 | uint16(first)>>8)
-	var token uint64
-	if rc, _, _ := iphlpapi.NewProc("CreatePersistentTcpPortReservation").Call(start, reserved, uintptr(unsafe.Pointer(&token))); rc != 0 {
-		t.Fatalf("CreatePersistentTcpPortReservation(%d, %d) = %v", first, reserved, syscall.Errno(rc))
-	}
 	t.Cleanup(func() {
-		if rc, _, _ := iphlpapi.NewProc("DeletePersistentTcpPortReservation").Call(start, reserved); rc != 0 {
+		if rc, _, _ := iphlpapi.NewProc("DeletePersistentTcpPortReservation").Call(htons(first), reserved); rc != 0 {
 			t.Errorf("DeletePersistentTcpPortReservation(%d, %d) = %v", first, reserved, syscall.Errno(rc))
 		}
 	})
