@@ -633,6 +633,46 @@ func TestPaths_SetUplinksWakesTheProbe(t *testing.T) {
 	wantAttrs(t, toB, map[string]string{"reason": "preferred", "from_uplink_node_id": uplinkA})
 }
 
+// net/http cancels a dial nobody waits for when idle connections are
+// closed. Such a dial fails on a route that works, so it moves no path,
+// runs no discovery and logs nothing, although another route would work.
+func TestPaths_CanceledDialMovesNothing(t *testing.T) {
+	shortenDiscovery(t, 0)
+	r := newUplinkRig(t, Config{})
+	a := r.startStandin(t, proxytest.Options{})
+	b := r.startStandin(t, proxytest.Options{})
+	r.direct.down.Store(true)
+	routeA, routeB := a.route(t, uplinkA), b.route(t, uplinkB)
+	routeB.Priority = 200
+	r.c.SetUplinks([]UplinkRoute{routeA, routeB})
+	if err := getHealth(r.c); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	d := &fakeDiscoverer{}
+	r.c.SetDiscoverer(d)
+	lines, tunnelsB := pathLineCount(r.logs), b.proxy.Stats().Tunnels
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, err := r.c.dialControlPlane(ctx, "tcp", r.c.cpAddress)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("the canceled dial returned a connection, want its error")
+	}
+	if got, want := r.c.Path(), (ControlPlanePath{Kind: ControlPlanePathUplink, UplinkNodeID: uplinkA}); got != want {
+		t.Errorf("Path() after the canceled dial = %+v, want %+v", got, want)
+	}
+	if got := b.proxy.Stats().Tunnels - tunnelsB; got != 0 {
+		t.Errorf("B carried %d new tunnels, want none", got)
+	}
+	if n := len(d.recorded()); n != 0 {
+		t.Errorf("Discover called %d times, want never", n)
+	}
+	if n := pathLineCount(r.logs) - lines; n != 0 {
+		t.Errorf("the canceled dial logged %d path lines, want none", n)
+	}
+}
+
 func TestPaths_ProbeEndsWithItsContext(t *testing.T) {
 	c := newProxyClient(t, Config{BaseURL: "https://cp.example"}, discardLogger())
 	ctx, cancel := context.WithCancel(context.Background())
