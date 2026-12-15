@@ -70,7 +70,7 @@ The documentation source is in [docs/](docs/); preview locally with
 
 ## Development
 
-Requires Go 1.26+. The Linux data plane and the e2e suites also need WireGuard
+Requires Go 1.27.5+. The Linux data plane and the e2e suites also need WireGuard
 tools and nftables.
 
 ```bash

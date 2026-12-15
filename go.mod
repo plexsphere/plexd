@@ -1,6 +1,6 @@
 module github.com/plexsphere/plexd
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/cilium/ebpf v0.22.0

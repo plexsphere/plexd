@@ -37,7 +37,7 @@ Cross-compiles a static binary for each target and uploads it with its checksum 
 | Step              | Command / Action                                           | Purpose                                        |
 |-------------------|------------------------------------------------------------|------------------------------------------------|
 | Checkout          | `actions/checkout@v4`                                      | Clone repository at the tagged commit          |
-| Setup Go          | `actions/setup-go@v5` (`go-version: '1.26'`)              | Install Go with module caching                 |
+| Setup Go          | `actions/setup-go@v5` (`go-version: '1.27'`)              | Install Go with module caching                 |
 | Build binary      | `go build -ldflags "..." -o plexd-$GOOS-$GOARCH$EXT ./cmd/plexd` | Cross-compile static binary               |
 | Generate checksum | `sha256sum plexd-$GOOS-$GOARCH$EXT > plexd-$GOOS-$GOARCH$EXT.sha256` | Create per-artifact checksum file     |
 | Upload artifact   | `actions/upload-artifact@v4`                               | Upload binary and checksum for release job     |

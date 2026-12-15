@@ -212,7 +212,7 @@ func peekClientHello(conn net.Conn, timeout time.Duration) (hello clientHello, p
 4. The wrapper fails a read with `errSNIPeekLimit` once it has recorded more than `sniPeekLimit` bytes.
 5. On success it clears the read deadline.
 
-`crypto/tls` parses the hello, so a hello that spans several reads or TLS records, and a server name behind any other extension, are read in full. A ClientHello of Go 1.26 with its default key shares is 1,505 bytes.
+`crypto/tls` parses the hello, so a hello that spans several reads or TLS records, and a server name behind any other extension, are read in full. A ClientHello of Go 1.27 with its default key shares is 1,576 bytes.
 
 | Client | Result |
 |---|---|
