@@ -15,3 +15,9 @@ func NewLoopbackUserspaceBackend(t *testing.T) *UserspaceBackend {
 	b.newBind = newDefaultBind
 	return b
 }
+
+// DeviceListenPort returns the UDP port the device of b named name listens on.
+func DeviceListenPort(t *testing.T, b *UserspaceBackend, name string) int {
+	t.Helper()
+	return listenPort(t, ipcGet(t, b, name))
+}
