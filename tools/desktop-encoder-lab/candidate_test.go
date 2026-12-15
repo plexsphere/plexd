@@ -11,7 +11,9 @@ import (
 
 func TestCandidates_EncodeOneFrame(t *testing.T) {
 	for _, s := range specs() {
-		if s.Class == ClassBaseline {
+		// The null candidate encodes nothing, and the candidates encode_test.go
+		// registers exit, block or sleep on purpose.
+		if s.Class == ClassBaseline || strings.HasPrefix(s.ID, "test-") {
 			continue
 		}
 		t.Run(s.ID, func(t *testing.T) {
