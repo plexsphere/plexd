@@ -572,7 +572,8 @@ func (c *ControlPlane) rankedPaths() []ControlPlanePath {
 // A dial to any other host and port, such as an execution output upload
 // URL, takes the active route once and never moves it: an uplink Node
 // refuses a destination outside its list, and that refusal says nothing
-// about the path.
+// about the path. Neither does a dial whose ctx ended: it returns its error
+// and moves nothing.
 func (c *ControlPlane) dialControlPlane(ctx context.Context, _, address string) (net.Conn, error) {
 	p := &c.paths
 	p.mu.Lock()
@@ -586,6 +587,12 @@ func (c *ControlPlane) dialControlPlane(ctx context.Context, _, address string) 
 	if err == nil {
 		c.routeWorked(r)
 		return conn, nil
+	}
+	// net/http cancels the dial of a request that an idle connection served
+	// meanwhile, or that gave up, when idle connections are closed. Nobody
+	// waits for this dial, and its error says nothing about the route.
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
 	p.mu.Lock()
