@@ -271,6 +271,88 @@ func TestServer_GracefulShutdown(t *testing.T) {
 	}
 }
 
+// TestServer_ShutdownClosesSilentConnections holds a connection that never
+// sends a request on the local listener and one on the TCP listener, and
+// requires both to be closed once Start has returned. Such a connection makes
+// http.Server's Shutdown miss ShutdownTimeout, and Shutdown then returns
+// without closing it.
+func TestServer_ShutdownClosesSilentConnections(t *testing.T) {
+	defer verifyNoLeaks(t)
+
+	srv, cfg := newTestServer(t, &serverTestClient{})
+
+	tokenFile := filepath.Join(cfg.DataDir, "token")
+	if err := os.WriteFile(tokenFile, []byte("test-token-123"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	srv.cfg.HTTPEnabled = true
+	srv.cfg.HTTPListen = addr
+	srv.cfg.HTTPTokenFile = tokenFile
+	srv.cfg.ShutdownTimeout = 100 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(ctx, "node-1") }()
+
+	if !waitForSocket(t, cfg.SocketPath, 2*time.Second) {
+		t.Fatal("socket did not appear")
+	}
+	if !waitForTCP(t, addr, 2*time.Second) {
+		t.Fatal("TCP listener not ready")
+	}
+
+	local, err := DialLocal(ctx, cfg.SocketPath)
+	if err != nil {
+		t.Fatalf("dial local listener: %v", err)
+	}
+	defer local.Close()
+	tcp, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial TCP listener: %v", err)
+	}
+	defer tcp.Close()
+
+	// A listener accepts in order, so an answer to a later connection shows
+	// that the server holds the silent one.
+	tcpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	for _, probe := range []struct {
+		client *http.Client
+		url    string
+	}{
+		{localClient(cfg.SocketPath), "http://unix/v1/state"},
+		{tcpClient, "http://" + addr + "/v1/state"},
+	} {
+		resp, err := probe.client.Get(probe.url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", probe.url, err)
+		}
+		resp.Body.Close()
+	}
+
+	cancel()
+	if err := <-errCh; err != nil && err != context.Canceled {
+		t.Fatalf("Start returned: %v", err)
+	}
+
+	for name, conn := range map[string]net.Conn{"local": local, "TCP": tcp} {
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatalf("%s connection: SetReadDeadline: %v", name, err)
+		}
+		if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("%s connection is still open after Start returned (read: %v)", name, err)
+		}
+	}
+}
+
 // TestListenLocal_CloseReturnsWithAcceptInFlight closes the local listener
 // right after its one client connected and went away, while the accept loop
 // is on its way into the next Accept, and requires Close to return and Accept
@@ -856,9 +938,15 @@ func waitForTCP(t *testing.T, addr string, timeout time.Duration) bool {
 	return false
 }
 
+// localClient returns a client that opens one connection per request. With
+// keep-alive, a request that finds no idle connection starts a dial, and when
+// another connection turns idle first, the dialed one stays open without ever
+// carrying a request. The server's shutdown then waits for it until
+// ShutdownTimeout.
 func localClient(socketPath string) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return DialLocal(ctx, socketPath)
 			},

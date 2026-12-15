@@ -264,9 +264,9 @@ func (s *Server) Start(ctx context.Context, nodeID string) error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer shutdownCancel()
 
-	_ = localServer.Shutdown(shutdownCtx)
+	shutdownHTTP(shutdownCtx, localServer)
 	if tcpServer != nil {
-		_ = tcpServer.Shutdown(shutdownCtx)
+		shutdownHTTP(shutdownCtx, tcpServer)
 	}
 
 	// Stop syncer.
@@ -281,6 +281,16 @@ func (s *Server) Start(ctx context.Context, nodeID string) error {
 	s.logger.Info("server stopped")
 
 	return ctx.Err()
+}
+
+// shutdownHTTP shuts srv down gracefully until ctx ends, then closes the
+// connections that are still open. http.Server.Shutdown returns without
+// closing those, and it counts a connection that never sent a request as busy
+// for its first 5 seconds.
+func shutdownHTTP(ctx context.Context, srv *http.Server) {
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
 }
 
 // ReconcileHandler returns a reconcile.ReconcileHandler that refreshes the cache
