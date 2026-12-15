@@ -35,7 +35,7 @@ Every candidate that passes the first four gates on an operating system fails ga
 
 ### What adopting it costs
 
-plexd's root module says `go 1.26.0`, and its workflows install Go with `go-version: '1.26'`. govpx v0.5.3, the library of the three Go encoders, says `go 1.27.4`, so a Go encoder, chosen or as the fallback, raises plexd's `go` directive to 1.27.4, and the workflows' `go-version` with it. hwmediacodec v0.6.0, the library of `os-h264`, says `go 1.27.0`, which 1.27.4 covers. The tile encoders need no newer Go: `image/jpeg` and `image/png` are in the standard library, and nativewebp v1.3.0 says `go 1.22.2`. The chosen library and the fallback's library become requirements of the root `go.mod`; how plexd pins or forks them is #289's decision.
+No candidate needs a newer Go than plexd's: the root module says `go 1.27.5`, and its workflows install Go with `go-version: '1.27'`. govpx v0.5.3, the library of the three Go encoders, says `go 1.27.4`, and hwmediacodec v0.6.0, the library of `os-h264`, says `go 1.27.0`. Of the tile encoders, `image/jpeg` and `image/png` are in the standard library, and nativewebp v1.3.0 says `go 1.22.2`. The chosen library and the fallback's library become requirements of the root `go.mod`; how plexd pins or forks them is #289's decision.
 
 No build tag is part of the cost. The lab is built with `-tags go264_nohwaccel` only because it imports go.264, whose VA-API and NVENC backends would otherwise make its Linux binary dynamic; go.264 can never be chosen, so plexd never imports it. govpx needs no tag, and since a plain `go build` decides, #289 builds plexd as `.github/workflows/release.yml` does, with `CGO_ENABLED=0` and no `GOEXPERIMENT`.
 

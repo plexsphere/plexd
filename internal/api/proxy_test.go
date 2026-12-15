@@ -89,9 +89,21 @@ func dialOnly(c *ControlPlane, addr string) {
 	}
 }
 
-// getHealth sends one request through c.
+// getHealth sends one request through c, as GetJSON does, on a connection
+// that is closed afterwards, so the next request dials. net/http would
+// otherwise hand the connection back to its pool at some point after
+// getHealth returned, because it reads the unread answer in the background.
 func getHealth(c *ControlPlane) error {
-	return c.GetJSON(context.Background(), "/v1/health", nil)
+	req, err := c.newRequest(context.Background(), http.MethodGet, "/v1/health", "", nil, false)
+	if err != nil {
+		return err
+	}
+	req.Close = true
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	return handleResponse(resp, nil)
 }
 
 // hasProxyConnectError reports whether err wraps a *net.OpError with the Op

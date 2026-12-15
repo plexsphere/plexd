@@ -48,7 +48,7 @@ the README there for requirements and step-by-step instructions.
 
 ### From Source
 
-Requires Go 1.26+. Building needs nothing else. Running the Linux data plane additionally needs WireGuard tools and nftables on the host; macOS and Windows need nothing beyond the binary, because both carry their own userspace WireGuard.
+Requires Go 1.27.5+. Building needs nothing else. Running the Linux data plane additionally needs WireGuard tools and nftables on the host; macOS and Windows need nothing beyond the binary, because both carry their own userspace WireGuard.
 
 ```bash
 git clone https://github.com/plexsphere/plexd.git

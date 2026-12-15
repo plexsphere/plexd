@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Build stage — Go version must match go.mod (currently 1.26)
-FROM golang:1.26-alpine AS builder
+# Build stage — Go version must match go.mod (currently 1.27)
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /build
 

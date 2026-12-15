@@ -8,7 +8,7 @@ feature: PXD-0026
 
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.27.5+
 - WireGuard tools (`wg`, `wg-quick`) and nftables, for the Linux data plane and the e2e suites
 - Docker (for integration tests)
 

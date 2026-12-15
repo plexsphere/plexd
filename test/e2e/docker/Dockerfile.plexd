@@ -10,7 +10,7 @@ RUN mkdir -p /shellfs/bin \
     && cp /bin/busybox /shellfs/bin/busybox \
     && for applet in sh head tr; do ln -s busybox "/shellfs/bin/${applet}"; done
 
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /build
 

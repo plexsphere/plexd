@@ -15,7 +15,7 @@ import (
 const sniPeekTimeout = 5 * time.Second
 
 // sniPeekLimit bounds the bytes read while waiting for a client's TLS
-// ClientHello. A Go 1.26 client with its default key shares sends 1,505
+// ClientHello. A Go 1.27 client with its default key shares sends 1,576
 // bytes.
 const sniPeekLimit = 16 << 10
 
