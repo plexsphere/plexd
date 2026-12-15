@@ -116,9 +116,66 @@ Runs only test functions matching the `Integration` pattern.
 
 The `-run Integration` flag performs substring matching, selecting test functions such as `TestIntegration_*`, `TestRelayIntegration_*`, `TestBridgeReconcileIntegration_*`, and `TestUserAccessIntegration_*`. Packages with no matching tests are skipped gracefully.
 
+## desktop-encoder-lab
+
+The `.github/workflows/desktop-encoder-lab.yml` workflow builds, tests and runs `tools/desktop-encoder-lab`, the nested Go module that measures video encoders for a desktop stream on hosted runners of all three operating systems. The root module's `go build ./...`, `go vet ./...` and `go test ./...` skip a nested module, so this workflow is the only CI the lab has. The measurement and the encoders chosen from it are on [Desktop Video Encoder Decision](../desktop/video-encoder-decision.md).
+
+| Event               | Filter                                                                                 | Description                                                     |
+|---------------------|----------------------------------------------------------------------------------------|-----------------------------------------------------------------|
+| `pull_request`      | `paths`: `tools/desktop-encoder-lab/**`, `.github/workflows/desktop-encoder-lab.yml`   | Runs when a pull request changes the lab or the workflow        |
+| `workflow_dispatch` | —                                                                                      | Manual run against any branch, `main` to renew the measurement  |
+
+The workflow has no `push` trigger: the committed result files come from one run on a pull request, and measuring every merge again would occupy six runners for up to an hour each. It holds `permissions: contents: read` and sets `GOFLAGS: '-tags=go264_nohwaccel'` for every step, so every build of the lab leaves out go.264's VA-API and NVENC backends, whose `dlopen` would make the Linux binary dynamic. Every `run` step runs in `bash` in `tools/desktop-encoder-lab` (`defaults.run`), in Git Bash on Windows. `TestDesktopEncoderLabWorkflow_AllActionsPinned` and `TestDesktopEncoderLabWorkflow_Triggers` in `internal/cicheck` pin its actions to full SHAs and its two triggers.
+
+Unlike the jobs of `ci.yml`, which install Go with `go-version: '1.26'`, both jobs take their Go version from the lab's module with `go-version-file: tools/desktop-encoder-lab/go.mod`: it says `go 1.27.4`, the version govpx v0.5.3 requires. `cache-dependency-path: tools/desktop-encoder-lab/go.sum` keys the module cache on the lab's `go.sum` rather than the root one.
+
+### check
+
+Runs on `ubuntu-latest` with `timeout-minutes: 15`.
+
+| Step                   | Command / Action                                                                                   | Purpose                                                                          |
+|------------------------|----------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------|
+| Checkout               | `actions/checkout@v4`                                                                              | Clone repository                                                                 |
+| Setup Go               | `actions/setup-go@v5` (`go-version-file: tools/desktop-encoder-lab/go.mod`)                        | Install Go 1.27.4 with module caching                                            |
+| Run go vet             | `go vet ./...`                                                                                     | Static analysis of the lab                                                       |
+| Run tests              | `go test -race -count=1 ./...`                                                                     | Run the lab's tests with race detection, `TestReport_PageMatchesResults` among them |
+| Record the build facts | `go run -tags go264_nohwaccel . targets -out targets.json` with `GOFLAGS` empty, unless the run was cancelled | Build a one-call program of each library for the seven release targets and record the results |
+| Upload                 | `actions/upload-artifact@v4` (`if-no-files-found: error`), unless the run was cancelled            | Keep `targets.json` as the artifact `desktop-encoder-lab-targets`                |
+
+`TestReport_PageMatchesResults` fails until the result files of a run are committed and `report` has rewritten the decision page, and that run must still upload `targets.json`, so the last two steps also run after a failed test. `targets` builds go.264 with and without `-tags go264_nohwaccel` itself; the step clears `GOFLAGS` to keep the workflow's tag out of the builds that must go without it.
+
+### measure
+
+Runs one leg per matrix entry with `timeout-minutes: 60` and `fail-fast: false`, so a failed leg cancels none of the others and the decision page lists it as not measured. The job takes its runner from the entry's `runner` and is named after its leg, as in `measure (linux-amd64)`.
+
+| Leg             | Runner             | Runs                            |
+|-----------------|--------------------|---------------------------------|
+| `linux-amd64`   | `ubuntu-latest`    | `encode`, `browse`              |
+| `darwin-arm64`  | `macos-latest`     | `encode`, `browse` with Safari  |
+| `windows-amd64` | `windows-latest`   | `encode`, `browse`              |
+| `linux-arm64`   | `ubuntu-24.04-arm` | `encode`                        |
+| `darwin-amd64`  | `macos-26-intel`   | `encode`                        |
+| `windows-arm64` | `windows-11-arm`   | `encode`                        |
+
+The three legs that run `browse` decide for their operating system; the other three are measured for cost and shown beside them.
+
+| Step                              | Command / Action                                                                                                     | Purpose                                                                 |
+|-----------------------------------|----------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------|
+| Checkout                          | `actions/checkout@v4`                                                                                                | Clone repository                                                        |
+| Setup Go                          | `actions/setup-go@v5` (`go-version-file: tools/desktop-encoder-lab/go.mod`)                                          | Install Go 1.27.4 with module caching                                   |
+| Build the lab                     | `go build -o "lab$EXT" .`, then `GOEXPERIMENT=simd go build -o "lab-simd$EXT" .`, with `EXT` set to `.exe` on Windows and empty elsewhere and written to `$GITHUB_ENV` | Build the plain lab, whose figures decide, and the `simd` lab, whose govpx figures are recorded beside them |
+| Enable safaridriver               | `sudo safaridriver --enable` (`darwin-arm64` only)                                                                   | Let the lab drive Safari over WebDriver                                 |
+| Set up Edge's sandbox helper      | `sudo chown root:root` and `sudo chmod 4755` on `/opt/microsoft/msedge/msedge-sandbox` (`linux-amd64` only)          | Let Edge start: without user namespaces it needs its setuid sandbox helper |
+| Read the Media Foundation feature | `(Get-WindowsFeature -Name Server-Media-Foundation).InstallState` in `pwsh`, `unknown` when the cmdlet fails, written to `$GITHUB_ENV` as `MEDIA_FOUNDATION` (`windows-amd64` only) | Record whether the image has the Windows Server feature Media Foundation belongs to |
+| Measure the encoders              | `./lab$EXT encode -out <leg>.json -simd-binary ./lab-simd$EXT`, plus `-note media_foundation=$MEDIA_FOUNDATION` on `windows-amd64` | Run every candidate on the five `encode` scenes                         |
+| Measure the browsers              | `./lab$EXT browse -out <leg>.json -captures captures` (legs with `browse: true` only)                               | Send the candidates to Chrome, Edge, Firefox and, on `darwin-arm64`, Safari, and add the rows to `<leg>.json` |
+| Upload                            | `actions/upload-artifact@v4` (`if: always()`, `if-no-files-found: warn`)                                             | Keep `<leg>.json` and `captures/` as the artifact `desktop-encoder-lab-<leg>`, also after a failed step |
+
+A leg fails when the lab fails, not when a candidate does not qualify: a candidate that cannot be opened or does not reach a browser is a row of the result file. A runner label GitHub no longer offers fails its leg the same way.
+
 ## Go Version
 
-All jobs pin Go 1.26 via `go-version: '1.26'` (not `1.26.0`), which resolves to the latest patch release. This matches the version specified in `go.mod`.
+All jobs pin Go 1.26 via `go-version: '1.26'` (not `1.26.0`), which resolves to the latest patch release. This matches the version specified in `go.mod`. The [desktop-encoder-lab](#desktop-encoder-lab) workflow is the exception: it installs Go 1.27.4, the version of the lab's own `go.mod`.
 
 ## Module Caching
 
@@ -142,3 +199,4 @@ All actions are pinned to full SHA hashes for supply-chain hardening. The versio
 | `actions/checkout`               | `v4.3.1` | `34e114876b0b11c390a56381ad16ebd13914f8d5`   | Repository checkout               |
 | `actions/setup-go`               | `v5.6.0` | `40f1582b2485089dde7abd97c1529aa768e1baff`   | Go installation and module cache  |
 | `golangci/golangci-lint-action`  | `v9.2.1` | `82606bf257cbaff209d206a39f5134f0cfbfd2ee`   | golangci-lint installation and run|
+| `actions/upload-artifact`        | `v4.6.2` | `ea165f8d65b6e75b540449e92b4886f43607fa02`   | Result files of the desktop encoder lab |

@@ -130,6 +130,13 @@ export default defineConfig({
             ],
           },
           {
+            text: 'Desktop Sessions',
+            collapsed: true,
+            items: [
+              { text: 'Video Encoder Decision', link: '/reference/desktop/video-encoder-decision' },
+            ],
+          },
+          {
             text: 'Observability',
             collapsed: true,
             items: [
