@@ -54,14 +54,13 @@ func (b *logBuffer) String() string {
 
 // tunController is a WGController that runs the interface as a wireguard-go
 // device of a userspace backend on a channel TUN, so the test reads and writes
-// the interface's packets. The device listens on port, which the test picks,
-// not on the port the Manager asks for. A channel TUN has no address, MTU or
+// the interface's packets. The device listens on a port it picks itself, not
+// on the port the Manager asks for. A channel TUN has no address, MTU or
 // interface flag, so those writes do nothing. AddPeer, RemovePeer,
 // SetPrivateKey and PeerStats are the backend's.
 type tunController struct {
 	*wireguard.UserspaceBackend
-	tun  *tuntest.ChannelTUN
-	port int
+	tun *tuntest.ChannelTUN
 }
 
 var (
@@ -70,7 +69,7 @@ var (
 )
 
 func (c *tunController) CreateInterface(name string, privateKey []byte, _ int) error {
-	return c.CreateDevice(name, c.tun.TUN(), privateKey, c.port)
+	return c.CreateDevice(name, c.tun.TUN(), privateKey, 0)
 }
 
 func (c *tunController) DeleteInterface(name string) error { return c.DeleteDevice(name) }
@@ -110,10 +109,9 @@ func newMeshNode(t *testing.T, id, ip string) *meshNode {
 
 // newMeshNodeKeepalive sets up a Manager for id with mesh IP ip in
 // 10.99.0.0/24, keepalive as its persistent keepalive, and its log at Debug
-// in a buffer of its own. Its device listens on a free UDP port (see
-// freeUDPPort), so a partner can dial it directly (see direct). Endpoint
-// selection is not running yet (see startSelection). The node is torn down on
-// cleanup.
+// in a buffer of its own. Its port is the one its device picked, so a partner
+// can dial it directly (see direct). Endpoint selection is not running yet
+// (see startSelection). The node is torn down on cleanup.
 func newMeshNodeKeepalive(t *testing.T, id, ip string, keepalive time.Duration) *meshNode {
 	t.Helper()
 	key, err := wgtypes.GeneratePrivateKey()
@@ -124,14 +122,13 @@ func newMeshNodeKeepalive(t *testing.T, id, ip string, keepalive time.Duration) 
 		id:       id,
 		ip:       netip.MustParseAddr(ip),
 		key:      key,
-		port:     freeUDPPort(t),
 		tun:      tuntest.NewChannelTUN(),
 		logs:     &logBuffer{},
 		received: make(chan []byte, 64),
 		stop:     make(chan struct{}),
 		drained:  make(chan struct{}),
 	}
-	ctrl := &tunController{UserspaceBackend: wireguard.NewLoopbackUserspaceBackend(t), tun: n.tun, port: n.port}
+	ctrl := &tunController{UserspaceBackend: wireguard.NewLoopbackUserspaceBackend(t), tun: n.tun}
 	logger := slog.New(slog.NewTextHandler(n.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	n.mgr = wireguard.NewManager(ctrl, wireguard.Config{
 		InterfaceName:       "wg-" + id,
@@ -155,6 +152,7 @@ func newMeshNodeKeepalive(t *testing.T, id, ip string, keepalive time.Duration) 
 	}); err != nil {
 		t.Fatalf("%s: Setup: %v", id, err)
 	}
+	n.port = wireguard.DeviceListenPort(t, ctrl.UserspaceBackend, "wg-"+id)
 	return n
 }
 
@@ -272,13 +270,15 @@ func startRelay(t *testing.T, logs *logBuffer, name string, a, b *meshNode) (*br
 	return r, netip.AddrPortFrom(relayLoopback, uint16(port)).String()
 }
 
-// freeUDPPort returns a UDP port that was free on relayLoopback a moment
-// ago: the port of a socket it opens there on port 0 and closes again.
+// freeUDPPort returns a UDP port that was free on every address a moment ago:
+// the port of a socket it opens on port 0 and closes again. The relay binds
+// every address too, and a port that is free on relayLoopback alone can be
+// taken on another one.
 func freeUDPPort(t *testing.T) int {
 	t.Helper()
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: relayLoopback.AsSlice()})
+	c, err := net.ListenUDP("udp", &net.UDPAddr{})
 	if err != nil {
-		t.Fatalf("listen on %s: %v", relayLoopback, err)
+		t.Fatalf("listen on port 0: %v", err)
 	}
 	port := c.LocalAddr().(*net.UDPAddr).Port
 	if err := c.Close(); err != nil {
