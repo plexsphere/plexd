@@ -1,0 +1,176 @@
+name: Desktop Encoder Lab
+
+# One run on a pull request is the measurement whose artifacts become the
+# lab's committed result files, so the lab runs when it or this workflow
+# changes and on demand. A push trigger would measure every merge again on
+# six runners.
+on:
+  pull_request:
+    paths:
+      - 'tools/desktop-encoder-lab/**'
+      - '.github/workflows/desktop-encoder-lab.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Without this tag go.264 reaches VA-API and NVENC through purego, whose
+# dlopen makes the lab's Linux binary dynamic; plexd could never ship that.
+env:
+  GOFLAGS: '-tags=go264_nohwaccel'
+
+# The lab is a nested module the root's go commands skip. Bash runs every
+# step on all three operating systems, Git Bash on Windows, so one script
+# serves every leg.
+defaults:
+  run:
+    working-directory: tools/desktop-encoder-lab
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: tools/desktop-encoder-lab/go.mod
+          cache-dependency-path: tools/desktop-encoder-lab/go.sum
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -race -count=1 ./...
+
+      # The page test stays red until a run's artifacts are committed as the
+      # result files, and that run must still upload targets.json, so this
+      # step and its upload run after a failed test too. targets builds
+      # go.264 with and without the tag itself; the empty GOFLAGS keeps the
+      # workflow's tag out of the builds that must go without it.
+      - name: Record the build facts
+        if: ${{ !cancelled() }}
+        env:
+          GOFLAGS: ''
+        run: go run -tags go264_nohwaccel . targets -out targets.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-encoder-lab-targets
+          path: tools/desktop-encoder-lab/targets.json
+          if-no-files-found: error
+
+  measure:
+    name: measure (${{ matrix.leg }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      # Each leg is one operating system and architecture of the record. A
+      # failed leg must not cancel the others: the page lists it as not
+      # measured and the rest still decide.
+      fail-fast: false
+      matrix:
+        # The legs with browse: true decide for their operating system; the
+        # other architecture of each is measured for cost and shown beside.
+        include:
+          - leg: linux-amd64
+            runner: ubuntu-latest
+            browse: true
+          - leg: darwin-arm64
+            runner: macos-latest
+            browse: true
+          - leg: windows-amd64
+            runner: windows-latest
+            browse: true
+          - leg: linux-arm64
+            runner: ubuntu-24.04-arm
+            browse: false
+          - leg: darwin-amd64
+            runner: macos-26-intel
+            browse: false
+          - leg: windows-arm64
+            runner: windows-11-arm
+            browse: false
+    env:
+      LEG: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: tools/desktop-encoder-lab/go.mod
+          cache-dependency-path: tools/desktop-encoder-lab/go.sum
+
+      # The plain build decides. encode runs the govpx candidates a second
+      # time through the simd build, whose figures are recorded beside the
+      # plain ones and qualify nothing. go build names a binary exactly as -o
+      # says, so the Windows legs add .exe themselves.
+      - name: Build the lab
+        run: |
+          ext=
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          echo "EXT=$ext" >> "$GITHUB_ENV"
+          go build -o "lab$ext" .
+          GOEXPERIMENT=simd go build -o "lab-simd$ext" .
+
+      # Safari takes WebDriver sessions only once safaridriver is enabled,
+      # which needs root. Safari is required on this leg alone.
+      - name: Enable safaridriver
+        if: matrix.leg == 'darwin-arm64'
+        run: sudo safaridriver --enable
+
+      # Edge cannot create user namespaces on ubuntu-latest, so it falls back
+      # to its setuid sandbox helper, which the image ships without the
+      # setuid bit, and aborts at start. Chrome starts there as it is.
+      - name: Set up Edge's sandbox helper
+        if: matrix.leg == 'linux-amd64'
+        run: |
+          sudo chown root:root /opt/microsoft/msedge/msedge-sandbox
+          sudo chmod 4755 /opt/microsoft/msedge/msedge-sandbox
+
+      # Media Foundation's H.264 encoder belongs to a Windows Server feature
+      # the image may leave out. The record notes its state, which explains
+      # an unavailable os-h264 on this leg.
+      - name: Read the Media Foundation feature
+        if: matrix.leg == 'windows-amd64'
+        shell: pwsh
+        run: |
+          $state = 'unknown'
+          try {
+            $feature = Get-WindowsFeature -Name Server-Media-Foundation -ErrorAction Stop
+            if ($feature) { $state = [string]$feature.InstallState }
+          } catch {
+            Write-Host "Get-WindowsFeature: $_"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "MEDIA_FOUNDATION=$state"
+
+      # A candidate that does not qualify is a row of the result file, not a
+      # failure: the leg fails only when the lab itself fails.
+      - name: Measure the encoders
+        run: |
+          args=(-out "$LEG.json" -simd-binary "./lab-simd$EXT")
+          if [ "$LEG" = windows-amd64 ]; then
+            args+=(-note "media_foundation=$MEDIA_FOUNDATION")
+          fi
+          "./lab$EXT" encode "${args[@]}"
+
+      # The lab finds the browsers at their vendors' install paths and on
+      # PATH, and fails the leg when a required one is missing.
+      - name: Measure the browsers
+        if: matrix.browse
+        run: |
+          "./lab$EXT" browse -out "$LEG.json" -captures captures
+
+      # Upload what exists after a failed step as well, so the captures of a
+      # browse that stopped half-way can be looked at.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: desktop-encoder-lab-${{ matrix.leg }}
+          path: |
+            tools/desktop-encoder-lab/${{ matrix.leg }}.json
+            tools/desktop-encoder-lab/captures/
+          if-no-files-found: warn
