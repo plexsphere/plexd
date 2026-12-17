@@ -220,7 +220,7 @@ WantedBy=sockets.target
 
 func TestGenerateSessionHelperServiceUnit(t *testing.T) {
 	want := `[Unit]
-Description=plexd session helper (one mediated ssh process)
+Description=plexd session helper (one mediated session process)
 CollectMode=inactive-or-failed
 
 [Service]
