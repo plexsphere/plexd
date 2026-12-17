@@ -2360,6 +2360,36 @@ func TestTypesNodeStateSession(t *testing.T) {
 			targetKey:  "tcp",
 			targetKeys: []string{"host", "port"},
 		},
+		{
+			name: "desktop, a new desktop with approval",
+			session: NodeStateSession{
+				SessionID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b3",
+				JTI:       "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b3",
+				Kind:      SessionKindDesktop,
+				Target: SessionTarget{Desktop: &SessionTargetDesktop{
+					Mode:             DesktopModeNewDesktop,
+					User:             "alice",
+					ApprovalRequired: true,
+				}},
+				ExpiresAt:          now.Add(1 * time.Hour),
+				IdleTimeoutSeconds: 900,
+			},
+			targetKey:  "desktop",
+			targetKeys: []string{"mode", "user", "approval_required"},
+		},
+		{
+			name: "desktop, the current screen without approval",
+			session: NodeStateSession{
+				SessionID:          "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b4",
+				JTI:                "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b4",
+				Kind:               SessionKindDesktop,
+				Target:             SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen}},
+				ExpiresAt:          now.Add(1 * time.Hour),
+				IdleTimeoutSeconds: 900,
+			},
+			targetKey:  "desktop",
+			targetKeys: []string{"mode"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -2397,6 +2427,9 @@ func TestTypesNodeStateSession(t *testing.T) {
 			if err := json.Unmarshal(member, &fields); err != nil {
 				t.Fatalf("decode target.%s: %v", tt.targetKey, err)
 			}
+			if len(fields) != len(tt.targetKeys) {
+				t.Errorf("target.%s = %s, want exactly the keys %v", tt.targetKey, member, tt.targetKeys)
+			}
 			for _, key := range tt.targetKeys {
 				if _, ok := fields[key]; !ok {
 					t.Errorf("target.%s missing key %q", tt.targetKey, key)
@@ -2422,8 +2455,116 @@ func TestTypesNodeStateSession(t *testing.T) {
 	if got.Target.TCP == nil || got.Target.TCP.Port != 5432 {
 		t.Errorf("Target.TCP = %+v, want host 10.42.0.5 port 5432", got.Target.TCP)
 	}
-	if got.Target.SSH != nil || got.Target.K8s != nil {
+	if got.Target.SSH != nil || got.Target.K8s != nil || got.Target.Desktop != nil {
 		t.Errorf("unset one-of members should stay nil, got %+v", got.Target)
+	}
+}
+
+// contractDesktopSessionExample is the desktop entry of the pull's sessions
+// block that the contract prints in "The desktop entry of the pull", a part of
+// its section "Desktop sessions" (plexsphere/plexsphere@47ea9214,
+// docs/reference/api/plexd-agent-contract.md).
+const contractDesktopSessionExample = `{
+  "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+  "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+  "kind": "desktop",
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true } },
+  "expires_at": "2026-12-14T14:00:00Z",
+  "idle_timeout_seconds": 900
+}`
+
+func TestSessionTargetDesktop_DecodesContractExample(t *testing.T) {
+	var got NodeStateSession
+	if err := json.Unmarshal([]byte(contractDesktopSessionExample), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := NodeStateSession{
+		SessionID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+		JTI:       "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+		Kind:      SessionKindDesktop,
+		Target: SessionTarget{Desktop: &SessionTargetDesktop{
+			Mode:             DesktopModeNewDesktop,
+			User:             "alice",
+			ApprovalRequired: true,
+		}},
+		ExpiresAt:          time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC),
+		IdleTimeoutSeconds: 900,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("session = %+v with target.desktop %+v, want %+v with %+v", got, got.Target.Desktop, want, want.Target.Desktop)
+	}
+
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(contractDesktopSessionExample)); err != nil {
+		t.Fatalf("compact the contract's example: %v", err)
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(data) != compact.String() {
+		t.Errorf("marshal = %s, want the contract's example %s", data, compact.String())
+	}
+}
+
+// A desktop target decodes into the Desktop member alone, and a target of
+// another kind leaves that member nil. The control plane sends
+// approval_required only when it is true, so an absent one asks nobody.
+func TestSessionTarget_DecodesEachKind(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want SessionTarget
+	}{
+		{
+			name: "desktop, the current screen",
+			raw:  `{"desktop":{"mode":"current_screen"}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen}},
+		},
+		{
+			name: "desktop, the current screen with approval",
+			raw:  `{"desktop":{"mode":"current_screen","approval_required":true}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen, ApprovalRequired: true}},
+		},
+		{
+			name: "desktop, a new desktop without approval",
+			raw:  `{"desktop":{"mode":"new_desktop","user":"alice"}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeNewDesktop, User: "alice"}},
+		},
+		{
+			name: "ssh",
+			raw:  `{"ssh":{"user":"operator","allowed_commands":["uptime"]}}`,
+			want: SessionTarget{SSH: &SessionTargetSSH{User: "operator", AllowedCommands: []string{"uptime"}}},
+		},
+		{
+			name: "k8s",
+			raw:  `{"k8s":{"user":"alice@example.com","impersonate_groups":["sre"]}}`,
+			want: SessionTarget{K8s: &SessionTargetK8s{User: "alice@example.com", ImpersonateGroups: []string{"sre"}}},
+		},
+		{
+			name: "tcp",
+			raw:  `{"tcp":{"host":"10.42.0.5","port":5432}}`,
+			want: SessionTarget{TCP: &SessionTargetTCP{Host: "10.42.0.5", Port: 5432}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got SessionTarget
+			if err := json.Unmarshal([]byte(tt.raw), &got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				gotJSON, _ := json.Marshal(got)
+				t.Errorf("target = %s, want %s", gotJSON, tt.raw)
+			}
+			data, err := json.Marshal(tt.want)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(data) != tt.raw {
+				t.Errorf("marshal = %s, want %s", data, tt.raw)
+			}
+		})
 	}
 }
 
@@ -4429,6 +4570,112 @@ func TestSSHActivity_LifecycleRowMarshal(t *testing.T) {
 	}
 }
 
+// The wanted rows are the table of the contract's "Desktop activity rows", a
+// part of its section "Desktop sessions" (plexsphere/plexsphere@47ea9214). The
+// control plane refuses a member on a phase it does not belong to, so every
+// member a row leaves empty has to stay off the wire.
+func TestSessionActivityRequest_DesktopRows(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		row  DesktopActivity
+		want string
+	}{
+		{
+			name: "session_started",
+			row:  DesktopActivity{Phase: DesktopPhaseSessionStarted},
+			want: `{"desktop":{"phase":"session_started"}}`,
+		},
+		{
+			name: "session_active",
+			row:  DesktopActivity{Phase: DesktopPhaseSessionActive},
+			want: `{"desktop":{"phase":"session_active"}}`,
+		},
+		{
+			name: "stream_started",
+			row:  DesktopActivity{Phase: DesktopPhaseStreamStarted, Path: DesktopPathDirect},
+			want: `{"desktop":{"phase":"stream_started","path":"direct"}}`,
+		},
+		{
+			name: "stream_ended",
+			row:  DesktopActivity{Phase: DesktopPhaseStreamEnded},
+			want: `{"desktop":{"phase":"stream_ended"}}`,
+		},
+		{
+			name: "session_declined",
+			row:  DesktopActivity{Phase: DesktopPhaseSessionDeclined, DeclineReason: DesktopDeclineApprovalRefused},
+			want: `{"desktop":{"phase":"session_declined","decline_reason":"approval_refused"}}`,
+		},
+		{
+			name: "session_ended",
+			row:  DesktopActivity{Phase: DesktopPhaseSessionEnded, TerminatedBy: TerminatedByIdleTimeout},
+			want: `{"desktop":{"phase":"session_ended","terminated_by":"idle_timeout"}}`,
+		},
+		{
+			// Not in the table: the contract's text adds decline_detail.
+			name: "session_declined with a detail",
+			row: DesktopActivity{
+				Phase:         DesktopPhaseSessionDeclined,
+				DeclineReason: DesktopDeclineScreenUnavailable,
+				DeclineDetail: "no session is active on this screen",
+			},
+			want: `{"desktop":{"phase":"session_declined","decline_reason":"screen_unavailable",` +
+				`"decline_detail":"no session is active on this screen"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, got := roundTrip(t, SessionActivityRequest{Desktop: &tc.row})
+			if string(data) != tc.want {
+				t.Errorf("marshal = %s, want %s", data, tc.want)
+			}
+			if got.Desktop == nil || *got.Desktop != tc.row {
+				t.Errorf("round trip = %+v, want %+v", got.Desktop, tc.row)
+			}
+		})
+	}
+}
+
+// The control plane matches these values byte for byte, so their spelling is
+// pinned here against the contract's section "Desktop sessions"
+// (plexsphere/plexsphere@47ea9214).
+func TestDesktopWireValues(t *testing.T) {
+	for _, tt := range []struct{ got, want string }{
+		{SessionKindDesktop, "desktop"},
+		{DesktopModeCurrentScreen, "current_screen"},
+		{DesktopModeNewDesktop, "new_desktop"},
+		{DesktopStateEnabled, "enabled"},
+		{DesktopStateOptedOut, "opted_out"},
+		{DesktopPhaseSessionStarted, "session_started"},
+		{DesktopPhaseSessionActive, "session_active"},
+		{DesktopPhaseStreamStarted, "stream_started"},
+		{DesktopPhaseStreamEnded, "stream_ended"},
+		{DesktopPhaseSessionDeclined, "session_declined"},
+		{DesktopPhaseSessionEnded, "session_ended"},
+		{DesktopPathDirect, "direct"},
+		{DesktopDeclineTurnedOff, "turned_off"},
+		{DesktopDeclineTokenRefused, "token_refused"},
+		{DesktopDeclineProtocolUnsupported, "protocol_unsupported"},
+		{DesktopDeclineApprovalRefused, "approval_refused"},
+		{DesktopDeclineApprovalTimedOut, "approval_timed_out"},
+		{DesktopDeclineScreenCaptureNotGranted, "screen_capture_not_granted"},
+		{DesktopDeclineInputControlNotGranted, "input_control_not_granted"},
+		{DesktopDeclineScreenUnavailable, "screen_unavailable"},
+		{DesktopDeclineUserUnknown, "user_unknown"},
+		{DesktopDeclineNewDesktopUnavailable, "new_desktop_unavailable"},
+		// The terminated_by of a session_ended row.
+		{TerminatedByTTLExpired, "ttl_expired"},
+		{TerminatedByIdleTimeout, "idle_timeout"},
+		{TerminatedByPlexdClose, "plexd_close"},
+		{TerminatedByOperatorRevoke, "operator_revoke"},
+	} {
+		if tt.got != tt.want {
+			t.Errorf("constant = %q, want %q", tt.got, tt.want)
+		}
+	}
+	if MaxDesktopDeclineDetailChars != 256 {
+		t.Errorf("MaxDesktopDeclineDetailChars = %d, want 256", MaxDesktopDeclineDetailChars)
+	}
+}
+
 func TestSessionActivityRequest_K8sRoundTrip(t *testing.T) {
 	orig := SessionActivityRequest{
 		K8s: &K8sActivity{
@@ -4909,6 +5156,55 @@ func TestIngressStatusRequest_JSON(t *testing.T) {
 			}
 			if string(got) != tt.want {
 				t.Errorf("JSON =\n  %s\nwant\n  %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDesktopStatusRequest_JSON(t *testing.T) {
+	// The report of "Desktop status" in the contract's section "Desktop
+	// sessions" (plexsphere/plexsphere@47ea9214), as the contract writes it.
+	const contractExampleText = `{ "state": "enabled", "modes": ["current_screen"] }`
+	var contractExample bytes.Buffer
+	if err := json.Compact(&contractExample, []byte(contractExampleText)); err != nil {
+		t.Fatalf("compact the contract's report: %v", err)
+	}
+	tests := []struct {
+		name string
+		req  DesktopStatusRequest
+		want string
+	}{
+		{
+			name: "the contract's example",
+			req:  DesktopStatusRequest{State: DesktopStateEnabled, Modes: []string{DesktopModeCurrentScreen}},
+			want: contractExample.String(),
+		},
+		{
+			name: "opted out",
+			req:  DesktopStatusRequest{State: DesktopStateOptedOut},
+			want: `{"state":"opted_out"}`,
+		},
+		{
+			name: "opted out with an empty list",
+			req:  DesktopStatusRequest{State: DesktopStateOptedOut, Modes: []string{}},
+			want: `{"state":"opted_out"}`,
+		},
+		{
+			name: "both modes",
+			req: DesktopStatusRequest{State: DesktopStateEnabled, Modes: []string{
+				DesktopModeCurrentScreen, DesktopModeNewDesktop,
+			}},
+			want: `{"state":"enabled","modes":["current_screen","new_desktop"]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := json.Marshal(tt.req)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("JSON = %s, want %s", got, tt.want)
 			}
 		})
 	}

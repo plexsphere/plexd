@@ -834,9 +834,9 @@ type SessionRevocation struct {
 }
 
 // SessionConnectRequest is the payload of the session_connect event: the ssh or
-// desktop session a client attached to, the one-time id of the connection the node is
-// asked to open for it, and the instant after which the control plane no
-// longer accepts that connection. Its shape is the control plane's
+// desktop session a client attached to, the one-time id of the connection the
+// node is asked to open for it, and the instant after which the control plane
+// no longer accepts that connection. Its shape is the control plane's
 // access.SessionConnectRequested event, whose event_id and occurred_at header
 // members plexd does not read.
 type SessionConnectRequest struct {
