@@ -8,23 +8,31 @@ import (
 
 // SessionActivityReporter reports a session's session_started row to the
 // control plane: the tcp row, which carries the target, for a tcp entry, and the
-// ssh lifecycle row for an ssh entry. The session dispatcher posts it once the
-// session is up. For a tcp entry listenerEndpoint is the bound listener address,
-// the operator's only route to the listener; an ssh session binds none, so it is
-// empty, and the row tells the control plane the session is ready to serve the
-// connections it asks for. Either way the error is returned rather than
-// swallowed: a dropped row leaves a session nobody can reach. The matching
-// session_ended row is emitted from the SessionManager's on-closed callback, not
-// through here.
+// lifecycle row of its kind for an ssh or desktop entry. The session dispatcher
+// posts it once the session is up. For a tcp entry listenerEndpoint is the bound
+// listener address, the operator's only route to the listener; an ssh or desktop
+// session binds none, so it is empty, and the row tells the control plane the
+// session is ready to serve the connections it asks for. Either way the error is
+// returned rather than swallowed: a dropped row leaves a session nobody can
+// reach. The matching session_ended row is emitted from the SessionManager's
+// on-closed callback, not through here.
 type SessionActivityReporter interface {
 	ReportSessionStarted(ctx context.Context, entry api.NodeStateSession, listenerEndpoint string) error
 }
 
+// DesktopReporter posts the rows only a desktop session has: stream_started,
+// stream_ended and session_declined. Its session_started, session_active and
+// session_ended rows go the way they go for every kind. The error is the post's.
+type DesktopReporter interface {
+	ReportDesktopActivity(ctx context.Context, sessionID string, activity api.DesktopActivity) error
+}
+
 // ActivityReporter posts a session's session_active row: the session was used
 // since its previous one, which for a tcp session means its tunnel forwarded
-// bytes. kind is the session's api.SessionKind* value and selects the row. It
-// returns the post's error, which decides whether the session stops reporting,
-// warns, or retries the row at the end of its interval.
+// bytes, and for a desktop session that its viewer sent input. kind is the
+// session's api.SessionKind* value and selects the row. It returns the post's
+// error, which decides whether the session stops reporting, warns, or retries
+// the row at the end of its interval.
 type ActivityReporter interface {
 	ReportSessionActive(ctx context.Context, sessionID, kind string) error
 }
@@ -39,7 +47,7 @@ const (
 	// reasonDrained is the session's entry leaving the pull's sessions block
 	// before its local expiry lapsed.
 	reasonDrained = "drained"
-	// reasonIdle is the idle window elapsing without byte flow.
+	// reasonIdle is the idle window elapsing without activity.
 	reasonIdle = "idle"
 	// reasonShutdown is the node going down.
 	reasonShutdown = "shutdown"
@@ -52,9 +60,10 @@ const (
 )
 
 // TerminatedByFromReason maps an internal session close reason to the wire
-// terminated_by enum reported on a session_ended row: reasonExpired becomes
-// ttl_expired, reasonIdle becomes idle_timeout, reasonRevoked becomes
-// operator_revoke, and every other reason becomes plexd_close.
+// terminated_by enum reported on a session_ended row, which the viewer of a
+// desktop session reads as well: reasonExpired becomes ttl_expired, reasonIdle
+// becomes idle_timeout, reasonRevoked becomes operator_revoke, and every other
+// reason becomes plexd_close.
 //
 // api.TerminatedByOperatorRevoke is produced only for reasonRevoked, which only
 // the session_revoked handler passes: the agent contract defines

@@ -17,9 +17,11 @@ import (
 const sessionConnectTimeout = sessionStartedReportTimeout
 
 // SessionConnector opens the connection a session_connect event asked for, to
-// the control plane, and returns it carrying the session's SSH bytes.
+// the control plane, and returns it carrying the bytes of an ssh session's
+// login or a desktop session's negotiation.
 // api.ControlPlane.OpenSessionConnection, bound to the node's id, is the
-// production implementation.
+// production implementation. It is the dialing side; the session that serves
+// the connection is a sessionConnector.
 type SessionConnector interface {
 	OpenSessionConnection(ctx context.Context, sessionID, connectionID string) (net.Conn, error)
 }
@@ -30,10 +32,10 @@ var errSessionConnectUnnamed = errors.New("tunnel: session_connect payload names
 
 // SessionConnectHandler returns the handler for the session_connect event. The
 // SSE stream has verified the envelope's signature and freshness before any
-// handler runs, and the payload names the ssh session a client attached to and
-// the connection the control plane waits for, so the handler opens that
-// connection with connector and serves the session's SSH login on it
-// (SessionManager.ConnectSession).
+// handler runs, and the payload names the session a client attached to and the
+// connection the control plane waits for, so the handler opens that connection
+// with connector and serves the session on it: an ssh session's login, or a
+// desktop session's negotiation (SessionManager.ConnectSession).
 //
 // The open runs on its own goroutine, because it blocks on the control plane
 // and the SSE stream dispatches its handlers one after another. It logs one
@@ -81,6 +83,9 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 				d.logger.Warn("session_connect cannot be served on this node; not connecting", append(attrs, "error", err)...)
 			case errors.Is(err, errSessionClosedWhileConnecting):
 				d.logger.Info("session closed while its connection opened; closed the connection", attrs...)
+			case errors.Is(err, errDesktopAttachReplaced):
+				// The viewer asked again, and the newer connection serves it.
+				d.logger.Info("a newer attach replaced this one while its connection opened; closed the connection", attrs...)
 			default:
 				d.logger.Warn("session connection to the control plane failed", append(attrs, "error", err)...)
 			}

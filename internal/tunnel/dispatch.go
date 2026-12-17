@@ -33,15 +33,16 @@ const sessionStartedReportTimeout = 15 * time.Second
 // revocation, and for a hard expiry, the absence is the only signal there is —
 // there is no revocation callback to answer and no terminal status to report.
 //
-// tcp sessions are provisioned everywhere, and ssh sessions on Linux and
-// macOS. A k8s entry, and an ssh entry elsewhere, is decoded and settled as
-// unsupported: one warning, no listener, no activity row.
+// tcp sessions are provisioned everywhere, ssh sessions on Linux and macOS, and
+// desktop sessions on linux/amd64 and linux/arm64. A k8s entry, and an ssh or
+// desktop entry elsewhere, is decoded and settled as unsupported: one warning,
+// no listener, no activity row.
 //
 // Handle is not safe for concurrent use. It is invoked only from the reconcile
 // goroutine, one cycle at a time, so the maps only it touches need no mutex. The
-// handler SessionRevokedHandler returns runs on the SSE goroutine, concurrently
-// with Handle; it touches only the SessionManager, which locks for itself, and
-// the revoked set, which revokedMu guards.
+// handlers SessionRevokedHandler and SessionConnectHandler return run beside
+// Handle. They touch only the SessionManager, which locks for itself, and the
+// revoked set, which revokedMu guards.
 //
 // The pass carries no dispatch budget, unlike the executions block's: it is
 // bounded by the live sessions the manager caps at MaxSessions plus the length
@@ -55,9 +56,9 @@ type Dispatcher struct {
 	// known is the set of session ids this dispatcher has already handled while
 	// their entry stands in the block — provisioned, observed live, or
 	// permanently settled (unsupported kind, mismatched target, missing or
-	// lapsed expiry, tunneling disabled). A known id is a no-op on every later
-	// pull until its entry drains, which is also the signal to forget it again,
-	// so the map stays bounded by the size of the block.
+	// lapsed expiry, tunneling or the kind disabled). A known id is a no-op on
+	// every later pull until its entry drains, which is also the signal to
+	// forget it again, so the map stays bounded by the size of the block.
 	known map[string]struct{}
 
 	// unreported maps the id of a provisioned session whose started row has not
@@ -66,10 +67,10 @@ type Dispatcher struct {
 	// than the listener being rebuilt: a tcp session's ephemeral port is the
 	// operator's only route in, so giving it up would publish a different
 	// listener_endpoint per attempt and pair each one with a spurious
-	// session_ended row. An ssh session binds no listener, so its address is
-	// empty, and its row is re-posted the same way. It drains on the first
-	// delivered row or a revoked-or-expired answer, and otherwise with the entry
-	// itself.
+	// session_ended row. An ssh or desktop session binds no listener, so its
+	// address is empty, and its row is re-posted the same way. It drains on the
+	// first delivered row or a revoked-or-expired answer, and otherwise with the
+	// entry itself.
 	unreported map[string]string
 
 	// goneStanding holds the ids the control plane answered as revoked or
@@ -290,22 +291,22 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 		}
 
 		// k8s sessions are part of the contract but not of this agent's
-		// mediation, and ssh sessions are served on Linux and macOS only. Both
-		// are settled rather than retried, so the warning is emitted once per
-		// entry rather than once per pull.
-		if entry.Kind == api.SessionKindK8s || (entry.Kind == api.SessionKindSSH && !sshSessionsSupported) {
-			d.logger.Warn("unsupported session kind; no listener provisioned",
-				"session_id", entry.SessionID,
-				"kind", entry.Kind,
-			)
-			d.known[entry.SessionID] = struct{}{}
+		// mediation, ssh sessions are served on Linux and macOS only, and desktop
+		// sessions on two Linux targets. All are settled rather than retried, so
+		// the warning is emitted once per entry rather than once per pull.
+		if entry.Kind == api.SessionKindK8s ||
+			(entry.Kind == api.SessionKindSSH && !sshSessionsSupported) ||
+			(entry.Kind == api.SessionKindDesktop && !desktopSessionsSupported) {
+			d.settleUnsupported(entry)
 			continue
 		}
 
-		// A kind outside the three the contract names is one a later control
+		// A kind outside the four the contract names is one a later control
 		// plane started emitting: nothing is wrong with the entry's target, so
 		// the operator is told about the kind rather than sent to inspect it.
-		if entry.Kind != api.SessionKindTCP && entry.Kind != api.SessionKindSSH {
+		switch entry.Kind {
+		case api.SessionKindTCP, api.SessionKindSSH, api.SessionKindDesktop:
+		default:
 			d.logger.Warn("unrecognised session kind; no listener provisioned",
 				"session_id", entry.SessionID,
 				"kind", entry.Kind,
@@ -314,9 +315,9 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			continue
 		}
 
-		// What is left must be a tcp or ssh session carrying exactly its own
-		// target: an entry without the target of its kind, or one with a second
-		// member set, describes a session this build cannot place.
+		// What is left must be a tcp, ssh or desktop session carrying exactly its
+		// own target: an entry without the target of its kind, or one with a
+		// second member set, describes a session this build cannot place.
 		if !targetMatchesKind(entry) {
 			d.logger.Warn("session target does not match kind",
 				"session_id", entry.SessionID,
@@ -363,6 +364,18 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			)
 			d.known[entry.SessionID] = struct{}{}
 
+		case errors.Is(err, ErrDesktopSessionsDisabled):
+			// The node owner's choice as well.
+			d.logger.Warn("desktop sessions are disabled on this node; no session provisioned",
+				"session_id", entry.SessionID,
+			)
+			d.known[entry.SessionID] = struct{}{}
+
+		case errors.Is(err, ErrDesktopSessionsUnsupported):
+			// This build could serve a screen, but nothing that opens one is
+			// wired.
+			d.settleUnsupported(entry)
+
 		default:
 			// Capacity reached, an unusable target, a listener that would not
 			// bind: the entry is left unsettled so the next pull retries it —
@@ -394,9 +407,9 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			// same endpoint; tearing it down instead would forfeit the port, and
 			// a control plane too slow to answer within the bound would then see
 			// a session_ended row and a fresh listener_endpoint on every pull for
-			// the whole TTL of the entry. An ssh session's row carries no
-			// endpoint, and until it lands the control plane asks for no
-			// connection; it is kept and re-posted the same way. The capped
+			// the whole TTL of the entry. An ssh or desktop session's row
+			// carries no endpoint, and until it lands the control plane asks for
+			// no connection; it is kept and re-posted the same way. The capped
 			// expiry timer is what reclaims a session whose row never lands.
 			if err := d.reporter.ReportSessionStarted(reportCtx, s.entry, s.addr); err != nil {
 				// A revoked-or-expired verdict settles the row but never tears
@@ -468,8 +481,17 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 	d.revokedMu.Unlock()
 }
 
-// targetMatchesKind reports whether a tcp or ssh entry carries the target of its
-// kind and no other member.
+// settleUnsupported settles an entry of a kind this node cannot serve.
+func (d *Dispatcher) settleUnsupported(entry api.NodeStateSession) {
+	d.logger.Warn("unsupported session kind; no listener provisioned",
+		"session_id", entry.SessionID,
+		"kind", entry.Kind,
+	)
+	d.known[entry.SessionID] = struct{}{}
+}
+
+// targetMatchesKind reports whether a tcp, ssh or desktop entry carries the
+// target of its kind and no other member.
 func targetMatchesKind(entry api.NodeStateSession) bool {
 	t := entry.Target
 	switch entry.Kind {
@@ -477,6 +499,8 @@ func targetMatchesKind(entry api.NodeStateSession) bool {
 		return t.TCP != nil && t.SSH == nil && t.K8s == nil && t.Desktop == nil
 	case api.SessionKindSSH:
 		return t.SSH != nil && t.TCP == nil && t.K8s == nil && t.Desktop == nil
+	case api.SessionKindDesktop:
+		return t.Desktop != nil && t.TCP == nil && t.SSH == nil && t.K8s == nil
 	default:
 		return false
 	}
