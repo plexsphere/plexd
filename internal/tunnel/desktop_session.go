@@ -21,12 +21,13 @@ var ErrDesktopSessionsUnsupported = errors.New("tunnel: desktop sessions are not
 // ErrDesktopSessionsDisabled is returned by CreateSession for a desktop entry
 // when the node serves none (tunnel.desktop_sessions_enabled or tunnel.enabled
 // is false). It holds for the life of the process, as ErrTunnelingDisabled does,
-// so the dispatcher settles the entry.
+// so the dispatcher settles the entry and tells the control plane.
 var ErrDesktopSessionsDisabled = errors.New("tunnel: desktop sessions are disabled on this node")
 
 // DesktopSessionDeps is what the SessionManager needs to serve desktop
-// sessions. Without an Opener the node has no screen to serve, and a desktop
-// entry is unsupported.
+// sessions. Reporter is needed on a node that refuses them, too: the refusal is
+// a row. Without an Opener the node has no screen to serve, and a desktop entry
+// is unsupported.
 type DesktopSessionDeps struct {
 	// Keys are the keys a viewer's session token verifies against.
 	Keys SigningKeySource

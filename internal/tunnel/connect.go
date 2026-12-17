@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
 )
@@ -41,15 +42,29 @@ var errSessionConnectUnnamed = errors.New("tunnel: session_connect payload names
 // and the SSE stream dispatches its handlers one after another. It logs one
 // line per event with its outcome. Nothing is opened for a session that is not
 // live here, for one this node does not serve, or past the session's
-// connection limit.
+// connection limit. A desktop session this node turned down is the exception:
+// its connection is opened to say so.
 //
-// DECISION: the handler does not judge the payload's expires_at against the
-// node's clock. The verifier admits envelopes up to DefaultStalenessWindow off,
-// while the control plane waits seconds for the connection, so a node clock a
-// few seconds ahead would drop every request. The control plane refuses a late
-// connection with 404 session_connection_not_found, which the failure line
-// carries. A failed open is not retried either: the next attach asks for a new
-// connection.
+// DECISION: the handler does not refuse a request by the payload's expires_at
+// against the node's clock. The verifier admits envelopes up to
+// DefaultStalenessWindow off, while the control plane waits seconds for the
+// connection, so a node clock a few seconds ahead would drop every request.
+// The control plane refuses a late connection with 404
+// session_connection_not_found, which the failure line carries. A failed open
+// is not retried either: the next attach asks for a new connection.
+//
+// DECISION: a request that comes before the first pull's sessions block has
+// been provisioned waits for it, until the payload's expires_at and never
+// longer than sessionConnectTimeout, which also stands in for a missing
+// expires_at. Before that block no session of any kind is live here and none is
+// known as turned off, so the wait changes nothing for a tcp session. It only
+// turns an early ssh or desktop attach from "no live session" into a served
+// one, or into the turned_off decline its viewer is owed. Such attaches happen:
+// after a restart the event stream starts beside the reconciler, a restored
+// state runs no dispatch, and the control plane asks for attaches to a session
+// whose session_started row predates the restart. The node's clock bounds the
+// wait only: a clock ahead of the control plane's ends it early, and the
+// request then ends as it did without the wait.
 //
 // A payload that does not decode, or that names no session or no connection,
 // opens nothing; the handler returns the error, which the event dispatcher
@@ -65,6 +80,7 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 		}
 
 		go func() {
+			d.awaitFirstBlock(req.ExpiresAt)
 			err := d.manager.ConnectSession(req.SessionID, req.ConnectionID, func(ctx context.Context) (net.Conn, error) {
 				return connector.OpenSessionConnection(ctx, req.SessionID, req.ConnectionID)
 			})
@@ -79,7 +95,8 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 				errors.Is(err, ErrSSHSessionsDisabled),
 				errors.Is(err, ErrSSHSessionsUnsupported),
 				errors.Is(err, ErrSessionTakesNoConnection),
-				errors.Is(err, ErrSSHConnectionLimit):
+				errors.Is(err, ErrSSHConnectionLimit),
+				errors.Is(err, errDesktopOptOutLimit):
 				d.logger.Warn("session_connect cannot be served on this node; not connecting", append(attrs, "error", err)...)
 			case errors.Is(err, errSessionClosedWhileConnecting):
 				d.logger.Info("session closed while its connection opened; closed the connection", attrs...)
@@ -91,5 +108,29 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 			}
 		}()
 		return nil
+	}
+}
+
+// awaitFirstBlock waits until Handle has provisioned its first sessions block,
+// at most until expiresAt and never longer than sessionConnectTimeout. A zero
+// expiresAt waits the whole timeout.
+func (d *Dispatcher) awaitFirstBlock(expiresAt time.Time) {
+	select {
+	case <-d.provisioned:
+		return
+	default:
+	}
+	wait := sessionConnectTimeout
+	if !expiresAt.IsZero() {
+		wait = min(wait, time.Until(expiresAt))
+	}
+	if wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-d.provisioned:
+	case <-timer.C:
 	}
 }

@@ -66,10 +66,12 @@ func (j *journal) with(prefix string) []string {
 }
 
 // desktopRows records every row of the sessions, whichever way it goes, as
-// "row <phase> ...". answer, when set, is the post's result.
+// "row <phase> ...". answer, when set, is the result of a desktop row's post,
+// and answerStarted the result of a session_started row's.
 type desktopRows struct {
-	journal *journal
-	answer  func(ctx context.Context, row api.DesktopActivity) error
+	journal       *journal
+	answer        func(ctx context.Context, row api.DesktopActivity) error
+	answerStarted func(ctx context.Context) error
 }
 
 func (r *desktopRows) ReportDesktopActivity(ctx context.Context, sessionID string, row api.DesktopActivity) error {
@@ -93,8 +95,11 @@ func (r *desktopRows) ReportDesktopActivity(ctx context.Context, sessionID strin
 	return nil
 }
 
-func (r *desktopRows) ReportSessionStarted(_ context.Context, entry api.NodeStateSession, endpoint string) error {
+func (r *desktopRows) ReportSessionStarted(ctx context.Context, entry api.NodeStateSession, endpoint string) error {
 	r.journal.add("row session_started %s%s", entry.Kind, endpoint)
+	if r.answerStarted != nil {
+		return r.answerStarted(ctx)
+	}
 	return nil
 }
 
