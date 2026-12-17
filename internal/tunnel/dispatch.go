@@ -474,9 +474,9 @@ func targetMatchesKind(entry api.NodeStateSession) bool {
 	t := entry.Target
 	switch entry.Kind {
 	case api.SessionKindTCP:
-		return t.TCP != nil && t.SSH == nil && t.K8s == nil
+		return t.TCP != nil && t.SSH == nil && t.K8s == nil && t.Desktop == nil
 	case api.SessionKindSSH:
-		return t.SSH != nil && t.TCP == nil && t.K8s == nil
+		return t.SSH != nil && t.TCP == nil && t.K8s == nil && t.Desktop == nil
 	default:
 		return false
 	}

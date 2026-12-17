@@ -388,8 +388,8 @@ func (s *Session) setIdle(timeout time.Duration, onIdle func()) {
 // setActivityReporter arms the session's activity report before Start: its
 // tunnel then posts session_active rows through reporter, at most one per
 // interval.
-func (s *Session) setActivityReporter(reporter TCPActivityReporter, interval time.Duration) {
-	s.report = newActivityReport(reporter, s.SessionID, interval)
+func (s *Session) setActivityReporter(reporter ActivityReporter, interval time.Duration) {
+	s.report = newActivityReport(reporter, s.SessionID, api.SessionKindTCP, interval)
 }
 
 func (s *Session) expiry() time.Time { return s.expiresAt }

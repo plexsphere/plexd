@@ -733,7 +733,7 @@ func runAgent(ctx context.Context) error {
 	// A tcp tunnel posts session_active rows while it forwards bytes. No
 	// control-plane component sees a byte of the tunnel, so the rows are what
 	// keeps the control plane's idle sweeper away from a tunnel in use.
-	meshServer.SessionManager().SetTCPActivityReporter(sessionReporter)
+	meshServer.SessionManager().SetActivityReporter(sessionReporter)
 
 	// Mediated ssh sessions start their processes through the session helper,
 	// which Linux and macOS have. Elsewhere ssh entries stay settled as
@@ -2826,7 +2826,12 @@ func (s *auditForwarderStatus) ForwarderStatus() nodeapi.ForwarderStatus {
 // byte counters and a terminated_by reason on close. An ssh session gets the
 // ssh lifecycle rows, a session_started row when it is ready to serve
 // connections and a session_ended row carrying the terminated_by reason, and
-// one command row before and one after every command it runs.
+// one command row before and one after every command it runs. A desktop session
+// gets desktop rows: session_started, session_active and a session_ended row
+// carrying the terminated_by reason.
+//
+// Each method names every kind it has a row for. A kind it does not name gets
+// no row, rather than the row of another kind.
 type controlPlaneSessionReporter struct {
 	cp     *api.ControlPlane
 	nodeID string
@@ -2835,39 +2840,64 @@ type controlPlaneSessionReporter struct {
 // ReportSessionStarted returns the post's error rather than logging it away: a
 // tcp row carries the listener endpoint the operator connects to, and an ssh
 // row is what the control plane waits for before it asks for a connection, so
-// the dispatcher has to know whether it arrived. An ssh session binds no
-// listener, so its row carries no endpoint.
+// the dispatcher has to know whether it arrived. An ssh or desktop session binds
+// no listener, so its row carries no endpoint.
 func (r *controlPlaneSessionReporter) ReportSessionStarted(ctx context.Context, entry api.NodeStateSession, listenerEndpoint string) error {
 	var req api.SessionActivityRequest
-	if entry.Kind == api.SessionKindSSH {
+	switch entry.Kind {
+	case api.SessionKindSSH:
 		req.SSH = &api.SSHActivity{Phase: api.SSHPhaseSessionStarted}
-	} else {
+	case api.SessionKindDesktop:
+		req.Desktop = &api.DesktopActivity{Phase: api.DesktopPhaseSessionStarted}
+	case api.SessionKindTCP:
 		req.TCP = &api.TCPActivity{
 			Phase:            api.TCPPhaseSessionStarted,
 			TargetHost:       entry.Target.TCP.Host,
 			TargetPort:       entry.Target.TCP.Port,
 			ListenerEndpoint: listenerEndpoint,
 		}
+	default:
+		return fmt.Errorf("plexd up: session kind %q has no session_started row", entry.Kind)
 	}
 	return r.cp.ReportSessionActivity(ctx, r.nodeID, entry.SessionID, req)
 }
 
-// ReportSessionActive posts a tcp session's session_active row. The error is
-// returned unchanged, because its answer decides what the session's report does
-// next: a 409 that the session is no longer live stops it, a 400 is warned about
-// once, and every other failure is retried at the end of the interval.
-func (r *controlPlaneSessionReporter) ReportSessionActive(ctx context.Context, sessionID string) error {
-	return r.cp.ReportSessionActivity(ctx, r.nodeID, sessionID, api.SessionActivityRequest{
-		TCP: &api.TCPActivity{Phase: api.TCPPhaseSessionActive},
-	})
+// ReportSessionActive posts the session_active row of a tcp or desktop session;
+// the control plane counts an ssh session's traffic itself and defines no such
+// row for it. The error is returned unchanged, because its answer decides what
+// the session's report does next: a 409 that the session is no longer live stops
+// it, a 400 is warned about once, and every other failure is retried at the end
+// of the interval.
+func (r *controlPlaneSessionReporter) ReportSessionActive(ctx context.Context, sessionID, kind string) error {
+	var req api.SessionActivityRequest
+	switch kind {
+	case api.SessionKindDesktop:
+		req.Desktop = &api.DesktopActivity{Phase: api.DesktopPhaseSessionActive}
+	case api.SessionKindTCP:
+		req.TCP = &api.TCPActivity{Phase: api.TCPPhaseSessionActive}
+	default:
+		return fmt.Errorf("plexd up: session kind %q has no session_active row", kind)
+	}
+	return r.cp.ReportSessionActivity(ctx, r.nodeID, sessionID, req)
 }
 
+// ReportSessionEnded posts the session_ended row of the closed session's kind,
+// info.Kind. It logs a failure instead of returning it, because the close that
+// caused the row is over and nothing posts the row again.
 func (r *controlPlaneSessionReporter) ReportSessionEnded(ctx context.Context, sessionID string, info *tunnel.ClosedSessionInfo, terminatedBy string) {
 	bytesIn, bytesOut := info.BytesIn, info.BytesOut
 	var req api.SessionActivityRequest
-	if info.Kind == api.SessionKindSSH {
+	// What the line of a refused row says and carries beside the reason.
+	var refusedMsg string
+	var refusedAttrs []any
+	switch info.Kind {
+	case api.SessionKindSSH:
 		req.SSH = &api.SSHActivity{Phase: api.SSHPhaseSessionEnded, TerminatedBy: terminatedBy}
-	} else {
+		refusedMsg = "ssh session ended row refused; its terminating reason is recorded only here"
+	case api.SessionKindDesktop:
+		req.Desktop = &api.DesktopActivity{Phase: api.DesktopPhaseSessionEnded, TerminatedBy: terminatedBy}
+		refusedMsg = "desktop session ended row refused; its terminating reason is recorded only here"
+	case api.SessionKindTCP:
 		req.TCP = &api.TCPActivity{
 			Phase:        api.TCPPhaseSessionEnded,
 			TargetHost:   info.TargetHost,
@@ -2876,6 +2906,11 @@ func (r *controlPlaneSessionReporter) ReportSessionEnded(ctx context.Context, se
 			BytesOut:     &bytesOut,
 			TerminatedBy: terminatedBy,
 		}
+		refusedMsg = "tunnel session ended row refused; its counters are recorded only here"
+		refusedAttrs = []any{"bytes_in", bytesIn, "bytes_out", bytesOut}
+	default:
+		slog.Error("session kind has no ended row; the session's end is not reported", "session_id", sessionID, "kind", info.Kind)
+		return
 	}
 	if err := r.cp.ReportSessionActivity(ctx, r.nodeID, sessionID, req); err != nil {
 		// A close caused by a drain or a session_revoked event posts its row into
@@ -2889,16 +2924,11 @@ func (r *controlPlaneSessionReporter) ReportSessionEnded(ctx context.Context, se
 		// fire-once, nothing re-posts it, and it is the sole carrier of the
 		// terminating reason and, for a tcp session, of the transfer volumes. So
 		// the answer is warned about rather than noted, and the row's payload is
-		// carried into the line, which is the only place it survives. An ssh
-		// session counts no bytes, so its line carries none.
+		// carried into the line, which is the only place it survives. An ssh or
+		// desktop session counts no bytes, so its line carries none.
 		if api.IsSessionRevokedOrExpired(err) {
-			msg := "ssh session ended row refused; its terminating reason is recorded only here"
-			attrs := []any{"session_id", sessionID, "kind", info.Kind}
-			if req.TCP != nil {
-				msg = "tunnel session ended row refused; its counters are recorded only here"
-				attrs = append(attrs, "bytes_in", bytesIn, "bytes_out", bytesOut)
-			}
-			slog.Warn(msg, append(attrs, "terminated_by", terminatedBy, "error", err)...)
+			attrs := append([]any{"session_id", sessionID, "kind", info.Kind}, refusedAttrs...)
+			slog.Warn(refusedMsg, append(attrs, "terminated_by", terminatedBy, "error", err)...)
 			return
 		}
 		slog.Error("tunnel session ended report failed", "session_id", sessionID, "error", err)

@@ -1341,7 +1341,7 @@ else
 fi
 
 # Step 7: a session_connect for the drained root session opens nothing. plexd
-# finds no live ssh session and logs why, so the relay waits out its 10 s for a
+# finds no live session and logs why, so the relay waits out its 10 s for a
 # connection that never comes and closes the client, and ssh, which never saw
 # a server banner, exits 255.
 RESPONSE=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
@@ -1380,11 +1380,11 @@ echo "  PASS: the relay timed out (session_connection_timeout_count +1) and sess
 # A here-string, not a pipe: under pipefail, grep -q leaving early could fail
 # the writer of a long journal and read as no match.
 STEP7_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager --since "${JOURNAL_SINCE}" 2>/dev/null || true)
-if grep -qF "session_connect names no live ssh session; not connecting" <<<"${STEP7_JOURNAL}"; then
-    echo "  PASS: plexd logged that the session_connect names no live ssh session"
+if grep -qF "session_connect names no live session; not connecting" <<<"${STEP7_JOURNAL}"; then
+    echo "  PASS: plexd logged that the session_connect names no live session"
 else
     echo "${STEP7_JOURNAL}"
-    fail "journalctl -u plexd since ${JOURNAL_SINCE} lacks 'session_connect names no live ssh session; not connecting'"
+    fail "journalctl -u plexd since ${JOURNAL_SINCE} lacks 'session_connect names no live session; not connecting'"
 fi
 rm -f "${SSH_ERR}"
 

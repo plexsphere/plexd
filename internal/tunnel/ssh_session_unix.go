@@ -26,7 +26,7 @@ const sshSessionsSupported = true
 
 // DECISION: an ssh session binds no listener. The control plane asks for each
 // connection with a signed session_connect event, and plexd opens it out to the
-// control plane (SessionManager.ConnectSSHSession), so the session needs
+// control plane (SessionManager.ConnectSession), so the session needs
 // neither a mesh address nor an inbound port, and the control plane needs no
 // route into the mesh. The mesh SSHServer (tunnel.ssh_listen_addr) is left as
 // it is: it serves direct-tcpip, which the session contract refuses, and takes

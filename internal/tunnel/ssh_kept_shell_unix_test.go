@@ -276,7 +276,7 @@ func (h *sshHarness) connectRaw(t *testing.T, wrap func(net.Conn) net.Conn) net.
 	t.Helper()
 	var client net.Conn
 	connectionID := fmt.Sprintf("conn-%d", h.conns.Add(1))
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, connectionID, func(context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, connectionID, func(context.Context) (net.Conn, error) {
 		server, c, err := connPair()
 		if err != nil {
 			return nil, err
@@ -291,7 +291,7 @@ func (h *sshHarness) connectRaw(t *testing.T, wrap func(net.Conn) net.Conn) net.
 		if client != nil {
 			client.Close()
 		}
-		t.Fatalf("ConnectSSHSession() error: %v", err)
+		t.Fatalf("ConnectSession() error: %v", err)
 	}
 	return client
 }
@@ -1080,7 +1080,7 @@ func TestSSHSession_KeptShellTakeoverFreesTheSlot(t *testing.T) {
 	h.login(t, nil)
 	h.login(t, nil)
 	c4 := h.login(t, nil)
-	if err := h.mgr.ConnectSSHSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
+	if err := h.mgr.ConnectSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
 		return nil, errors.New("dialed")
 	}); !errors.Is(err, ErrSSHConnectionLimit) {
 		t.Fatalf("a fifth connection before the takeover: error = %v, want ErrSSHConnectionLimit", err)
@@ -1183,7 +1183,7 @@ func TestSSHSession_KeptShellDetachFreesTheSlot(t *testing.T) {
 	for range sshMaxConnsPerSession - 1 {
 		h.login(t, nil)
 	}
-	if err := h.mgr.ConnectSSHSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
+	if err := h.mgr.ConnectSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
 		return nil, errors.New("dialed")
 	}); !errors.Is(err, ErrSSHConnectionLimit) {
 		t.Fatalf("a fifth connection while four are open: error = %v, want ErrSSHConnectionLimit", err)

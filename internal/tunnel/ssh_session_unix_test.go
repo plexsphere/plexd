@@ -119,7 +119,7 @@ func (h *sshHarness) token(t *testing.T, allowed []string) string {
 func (h *sshHarness) dial(user, password string) (*ssh.Client, error) {
 	var client net.Conn
 	connectionID := fmt.Sprintf("conn-%d", h.conns.Add(1))
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, connectionID, func(context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, connectionID, func(context.Context) (net.Conn, error) {
 		server, c, err := connPair()
 		client = c
 		return server, err
@@ -751,7 +751,7 @@ func TestSSHSession_ConnectionAndChannelLimits(t *testing.T) {
 		}
 	}
 	dialed := false
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
 		dialed = true
 		return nil, errors.New("dialed")
 	})
@@ -943,8 +943,8 @@ func TestSessionManager_SSHSessionBindsNoInterface(t *testing.T) {
 	}
 }
 
-// Every refusal of ConnectSSHSession comes before it opens anything.
-func TestSessionManager_ConnectSSHSessionRefusals(t *testing.T) {
+// Every refusal of ConnectSession comes before it opens anything.
+func TestSessionManager_ConnectSessionRefusals(t *testing.T) {
 	echoAddr := startEchoServer(t)
 	off := false
 	for _, tt := range []struct {
@@ -955,8 +955,11 @@ func TestSessionManager_ConnectSSHSessionRefusals(t *testing.T) {
 	}{
 		{"unknown id", Config{}, "sess-unknown", ErrSessionNotLive},
 		{"empty id", Config{}, "", ErrSessionNotLive},
-		{"tcp session", Config{}, "sess-tcp", ErrNotSSHSession},
+		{"tcp session", Config{}, "sess-tcp", ErrSessionTakesNoConnection},
 		{"ssh sessions disabled", Config{Enabled: true, MaxSessions: 10, DefaultTimeout: 5 * time.Minute, SSHSessionsEnabled: &off}, "sess-ssh", ErrSSHSessionsDisabled},
+		// The ssh opt-out says nothing about a live session of another kind, so
+		// the refusal comes from the session.
+		{"tcp session while ssh sessions are disabled", Config{Enabled: true, MaxSessions: 10, DefaultTimeout: 5 * time.Minute, SSHSessionsEnabled: &off}, "sess-tcp", ErrSessionTakesNoConnection},
 		{"tunneling disabled", Config{Enabled: false, MaxSessions: 10, DefaultTimeout: 5 * time.Minute}, "sess-ssh", ErrTunnelingDisabled},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -970,15 +973,15 @@ func TestSessionManager_ConnectSSHSessionRefusals(t *testing.T) {
 			_, _ = mgr.CreateSession(context.Background(), echoSession(t, "sess-tcp", echoAddr))
 
 			dialed := false
-			err := mgr.ConnectSSHSession(tt.sessionID, "conn-1", func(context.Context) (net.Conn, error) {
+			err := mgr.ConnectSession(tt.sessionID, "conn-1", func(context.Context) (net.Conn, error) {
 				dialed = true
 				return nil, errors.New("dialed")
 			})
 			if !errors.Is(err, tt.want) {
-				t.Errorf("ConnectSSHSession() error = %v, want %v", err, tt.want)
+				t.Errorf("ConnectSession() error = %v, want %v", err, tt.want)
 			}
 			if dialed {
-				t.Error("ConnectSSHSession dialed before refusing")
+				t.Error("ConnectSession dialed before refusing")
 			}
 		})
 	}
@@ -1006,7 +1009,7 @@ func TestSSHSession_ConnectionLimitCountsDialsInFlight(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = h.mgr.ConnectSSHSession(h.entry.SessionID, fmt.Sprintf("blocked-%d", i), func(context.Context) (net.Conn, error) {
+			_ = h.mgr.ConnectSession(h.entry.SessionID, fmt.Sprintf("blocked-%d", i), func(context.Context) (net.Conn, error) {
 				<-release
 				return nil, errors.New("control plane unreachable")
 			})
@@ -1015,7 +1018,7 @@ func TestSSHSession_ConnectionLimitCountsDialsInFlight(t *testing.T) {
 	waitForCondition(t, 3*time.Second, func() bool { return pendingDials(h) == sshMaxConnsPerSession })
 
 	dialed := false
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, "fifth", func(context.Context) (net.Conn, error) {
 		dialed = true
 		return nil, errors.New("dialed")
 	})
@@ -1030,11 +1033,11 @@ func TestSSHSession_ConnectionLimitCountsDialsInFlight(t *testing.T) {
 func TestSSHSession_FailedDialFreesItsSlot(t *testing.T) {
 	h := startSSHHarness(t, &fakeLauncher{}, nil)
 
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, "failing", func(context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, "failing", func(context.Context) (net.Conn, error) {
 		return nil, errors.New("control plane unreachable")
 	})
 	if err == nil || err.Error() != "tunnel: open session connection: control plane unreachable" {
-		t.Fatalf("ConnectSSHSession() error = %v, want the dial's error wrapped", err)
+		t.Fatalf("ConnectSession() error = %v, want the dial's error wrapped", err)
 	}
 	for i := 0; i < sshMaxConnsPerSession; i++ {
 		h.login(t, nil)
@@ -1050,7 +1053,7 @@ func TestSSHSession_CloseCancelsDialInFlight(t *testing.T) {
 	dialing := make(chan struct{})
 	returned := make(chan error, 1)
 	go func() {
-		returned <- h.mgr.ConnectSSHSession(h.entry.SessionID, "in-flight", func(ctx context.Context) (net.Conn, error) {
+		returned <- h.mgr.ConnectSession(h.entry.SessionID, "in-flight", func(ctx context.Context) (net.Conn, error) {
 			close(dialing)
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -1062,10 +1065,10 @@ func TestSSHSession_CloseCancelsDialInFlight(t *testing.T) {
 	select {
 	case err := <-returned:
 		if !errors.Is(err, errSessionClosedWhileConnecting) {
-			t.Errorf("ConnectSSHSession() error = %v, want errSessionClosedWhileConnecting", err)
+			t.Errorf("ConnectSession() error = %v, want errSessionClosedWhileConnecting", err)
 		}
 	case <-time.After(drainTimeout + time.Second):
-		t.Fatal("ConnectSSHSession did not return after the session closed")
+		t.Fatal("ConnectSession did not return after the session closed")
 	}
 }
 
@@ -1078,7 +1081,7 @@ func TestSSHSession_ConnectionOpenedAfterCloseIsClosed(t *testing.T) {
 	dialing := make(chan struct{})
 	returned := make(chan error, 1)
 	go func() {
-		returned <- h.mgr.ConnectSSHSession(h.entry.SessionID, "late", func(ctx context.Context) (net.Conn, error) {
+		returned <- h.mgr.ConnectSession(h.entry.SessionID, "late", func(ctx context.Context) (net.Conn, error) {
 			close(dialing)
 			<-ctx.Done()
 			server, c, err := connPair()
@@ -1090,7 +1093,7 @@ func TestSSHSession_ConnectionOpenedAfterCloseIsClosed(t *testing.T) {
 	h.mgr.CloseSession(h.entry.SessionID, reasonDrained)
 
 	if err := <-returned; !errors.Is(err, errSessionClosedWhileConnecting) {
-		t.Fatalf("ConnectSSHSession() error = %v, want errSessionClosedWhileConnecting", err)
+		t.Fatalf("ConnectSession() error = %v, want errSessionClosedWhileConnecting", err)
 	}
 	defer client.Close()
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -1133,11 +1136,11 @@ func wsControlPlane(t *testing.T, serve func(ctx context.Context, c *websocket.C
 
 func connectOverWebSocket(t *testing.T, h *sshHarness, cp *api.ControlPlane, connectionID string) {
 	t.Helper()
-	err := h.mgr.ConnectSSHSession(h.entry.SessionID, connectionID, func(ctx context.Context) (net.Conn, error) {
+	err := h.mgr.ConnectSession(h.entry.SessionID, connectionID, func(ctx context.Context) (net.Conn, error) {
 		return cp.OpenSessionConnection(ctx, "node-1", h.entry.SessionID, connectionID)
 	})
 	if err != nil {
-		t.Fatalf("ConnectSSHSession() error: %v", err)
+		t.Fatalf("ConnectSession() error: %v", err)
 	}
 }
 
