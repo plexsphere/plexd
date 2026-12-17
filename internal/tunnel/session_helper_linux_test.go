@@ -62,7 +62,7 @@ func TestSessionHelper_RefusalsCloseReceivedFDs(t *testing.T) {
 	isDevNull := func(target string) bool { return target == os.DevNull }
 	before := countFDs(t, isDevNull)
 	for _, tc := range wrongFDCountCases {
-		if resp := sendRawRequest(t, wrongFDCountRequest(tc.pty), tc.n); resp.Error != tc.want {
+		if resp := sendRawRequest(t, wrongFDCountRequest(tc.mode, tc.pty), tc.n); resp.Error != tc.want {
 			t.Errorf("%s: answer = %+v, want the refusal %q", tc.name, resp, tc.want)
 		}
 	}

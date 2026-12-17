@@ -23,7 +23,8 @@ var ErrSSHSessionsDisabled = errors.New("tunnel: ssh sessions are disabled on th
 var ErrSSHSessionsUnsupported = errors.New("tunnel: ssh sessions are not supported on this platform")
 
 // DefaultSessionHelperSocket is where plexd-session-helper.socket listens.
-// plexd starts ssh processes through it whenever it exists.
+// plexd starts ssh processes and opens the screen through it whenever it
+// exists.
 const DefaultSessionHelperSocket = "/run/plexd-session-helper.sock"
 
 // SSHCommandReporter posts the command rows of an ssh session: one when an
@@ -66,13 +67,17 @@ const (
 	LaunchModeShell = "shell"
 	// LaunchModeExec runs one command through the user's shell.
 	LaunchModeExec = "exec"
+	// LaunchModeDesktop opens the node's screen for a desktop session. The
+	// request names no user, command or terminal, since the token and the screen
+	// decide what is opened, and no descriptors travel with it.
+	LaunchModeDesktop = "desktop"
 )
 
 // LaunchRequest is what plexd asks the session helper to start. It travels as
 // one JSON line, with the process's file descriptors as SCM_RIGHTS ancillary
-// data. Token is the session token the client logged in with; the helper
-// verifies it again and takes the allowed commands from it, so a request plexd
-// made up is refused.
+// data. Token is the session token the client logged in with, or the viewer of a
+// desktop session attached with. The helper verifies it again and takes from it
+// what the session allows, so a request plexd made up is refused.
 type LaunchRequest struct {
 	Version   int    `json:"v"`
 	SessionID string `json:"session_id"`
