@@ -5,7 +5,7 @@ package: tools/desktop-encoder-lab
 
 # Desktop Video Encoder Decision
 
-plexd serves no desktop session yet. [plexsphere/plexsphere#1226](https://github.com/plexsphere/plexsphere/issues/1226) adds a `desktop` session kind in which plexd streams a Node's screen to a browser over WebRTC, and [#289](https://github.com/plexsphere/plexd/issues/289) builds that stream in plexd. This page records which encoder #289 will use on Linux, macOS and Windows, and which one it falls back to. The candidates were measured by `tools/desktop-encoder-lab`, a Go module of its own inside this repository, on GitHub-hosted runners through the workflow `.github/workflows/desktop-encoder-lab.yml`, and a rule the author fixed before the measurement chose from the figures.
+plexd serves [desktop sessions](desktop-sessions.md) on Linux: the `desktop` session kind of [plexsphere/plexsphere#1226](https://github.com/plexsphere/plexsphere/issues/1226), in which plexd streams a Node's screen to a browser over WebRTC, built in plexd by [#289](https://github.com/plexsphere/plexd/issues/289). This page records the measurement that came before it, [#288](https://github.com/plexsphere/plexd/issues/288): which encoders fit a Node on Linux, macOS and Windows, by a rule the author fixed before anything was measured. The candidates were measured by `tools/desktop-encoder-lab`, a Go module of its own inside this repository, on GitHub-hosted runners through the workflow `.github/workflows/desktop-encoder-lab.yml`. No candidate passed the rule on any operating system. #289 uses `go-vp9` on Linux all the same, by the author's choice; [What #289 uses](#what-289-uses) says what it changes and what it costs.
 
 The tables of the decision and of the measurements are written by the lab's `report` subcommand from the result files under `tools/desktop-encoder-lab/results/`, the artifacts of one workflow run, committed unchanged, so no measured figure on this page is typed by hand. The lab's test `TestReport_PageMatchesResults` fails when a table and the files disagree. It runs in the lab's workflow, which runs on pull requests that change the lab or the workflow, not on a pull request that changes only this page; `report -check` checks the page by hand, as [the last section](#how-to-repeat-the-measurement) shows.
 
@@ -35,11 +35,28 @@ Every candidate that passes the first four gates on an operating system fails ga
 
 ### What adopting it costs
 
-No candidate needs a newer Go than plexd's: the root module says `go 1.27.5`, and its workflows install Go with `go-version: '1.27'`. govpx v0.5.3, the library of the three Go encoders, says `go 1.27.4`, and hwmediacodec v0.6.0, the library of `os-h264`, says `go 1.27.0`. Of the tile encoders, `image/jpeg` and `image/png` are in the standard library, and nativewebp v1.3.0 says `go 1.22.2`. The chosen library and the fallback's library become requirements of the root `go.mod`; how plexd pins or forks them is #289's decision.
+No candidate needs a newer Go than plexd's: the root module says `go 1.27.5`, and its workflows install Go with `go-version: '1.27'`. govpx v0.5.3, the library of the three Go encoders, says `go 1.27.4`, and hwmediacodec v0.6.0, the library of `os-h264`, says `go 1.27.0`. Of the tile encoders, `image/jpeg` and `image/png` are in the standard library, and nativewebp v1.3.0 says `go 1.22.2`. The chosen library and the fallback's library become requirements of the root `go.mod`; #289 pins govpx at v0.5.3 in the root `go.mod` like any other module, and forks nothing.
 
 No build tag is part of the cost. The lab is built with `-tags go264_nohwaccel` only because it imports go.264, whose VA-API and NVENC backends would otherwise make its Linux binary dynamic; go.264 can never be chosen, so plexd never imports it. govpx needs no tag, and since a plain `go build` decides, #289 builds plexd as `.github/workflows/release.yml` does, with `CGO_ENABLED=0` and no `GOEXPERIMENT`.
 
 An import of hwmediacodec has to be confined to files whose names end in `_darwin.go` or `_windows.go`, as the lab confines it to `cand_os_darwin.go` and `cand_os_windows.go`. On Linux the package reaches NVENC, Intel VPL and VA-API through purego, and a `dlopen` without cgo gives the Linux binary a `PT_INTERP` header: such a binary does not start in `gcr.io/distroless/static-debian12`, the base of plexd's image (`deploy/docker/Dockerfile`), and the build for `linux/mipsle` fails in purego v0.11.1. The file name keeps the import out of every Linux target, as it keeps purego out of them today (`internal/metrics/mach_darwin.go`, `internal/tunnel/pty_darwin.go`). A Linux Node therefore has no `os-h264`, and a Node whose VideoToolbox or Media Foundation encoder is missing at run time uses the fallback.
+
+## What #289 uses {#what-289-uses}
+
+The author of [#289](https://github.com/plexsphere/plexd/issues/289) settled the encoder on 2026-12-17: the picture of a desktop session is one VP9 video track, encoded by govpx v0.5.3, the library of `go-vp9`. No candidate passed the cost gate, so this is a choice, not an outcome of the rule. On Linux `go-vp9` passed the first four gates, the browsers included, and failed gate 5 on CPU alone: 1.43 cores on `scroll` and 1.04 on `idle`. `go-vp8` failed the same gate on bitrate as well.
+
+The encoder runs in the screen agent, `plexd desktop-agent`, a process with neither plexd's privileges nor root's, which the session helper starts as the screen's user. It uses the lab's settings: profile 0, 4:2:0, CBR, `DeadlineRealtime`, `CpuUsed` 8, screen content mode, 2 threads, and BT.601 studio range. A key frame comes first and then only when the viewer asks for one.
+
+Two things differ from the lab, and they set the price:
+
+- **A frame only when the screen changed.** The lab offers every scene, `idle` included, 300 frames at 30 per second. The agent encodes a frame only after the screen changed, so a still screen encodes nothing and costs nothing. A blinking cursor still costs about 0.12 core instead of gate 5's 0.05.
+- **A frame rate that fits one core.** A pacer keeps the frame interval between 33 and 200 ms. Every 2 s it reads the agent's CPU time, lengthens the interval when the agent used more than one core, and shortens it below 0.8 core. Fast scrolling at 1080p therefore drops to roughly 15 to 18 frames per second.
+
+govpx divides its bitrate among 30 frames a second, whatever the time between two frames: at 5 frames a second and a target of 2,000 kbit/s it produced 306 kbit/s. The agent therefore tells it the target scaled by the frame interval over 33 ms.
+
+Measured for #289 on a Ryzen 9 6900HX at 1080p, and so outside this page's rule, which admits only GitHub-hosted runners: 0.12 core for a blinking cursor, 0.34 for typing, 1.19 cores at 30 and 0.76 at 15 frames per second for scrolling, about 8.3 Mbit/s, and about 240 MiB while a viewer is attached. See [Cost](desktop-sessions.md#cost).
+
+#289 serves no desktop session on macOS or Windows, so `os-h264` and the fallbacks stay unchosen there.
 
 ## The rules
 
