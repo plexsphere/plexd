@@ -2,6 +2,10 @@
 // of seat0, who it belongs to, and how its display is reached.
 package seat
 
+// NoLogind is the sentence of a node whose logind does not answer. A State
+// carries it, and so does a caller whose Watch failed.
+const NoLogind = "logind does not answer on this Node"
+
 // State is what is on the node's screen. Unavailable is empty for a screen that
 // can be opened; otherwise it is the sentence that says why not, and the other
 // members hold what is known.
