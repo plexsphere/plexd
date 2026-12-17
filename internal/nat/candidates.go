@@ -43,6 +43,15 @@ type CandidateFilter struct {
 // rather than this node.
 var virtualInterfacePrefixes = []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "cali", "cilium", "lxcbr", "lxdbr", "vxlan", "kube-", "podman", "tailscale", "zt"}
 
+// IsVirtualInterface reports whether name starts with one of
+// virtualInterfacePrefixes. The WebRTC peer of a desktop stream gathers its own
+// candidates and leaves the same interfaces out.
+func IsVirtualInterface(name string) bool {
+	return slices.ContainsFunc(virtualInterfacePrefixes, func(prefix string) bool {
+		return strings.HasPrefix(name, prefix)
+	})
+}
+
 // SystemInterfaces reads the host's interfaces and their addresses. An
 // interface whose addresses cannot be read is skipped rather than failing the
 // whole read, and an address that is not an *net.IPNet is ignored.
@@ -178,12 +187,7 @@ func interfaceEligible(iface Interface, f CandidateFilter) bool {
 	if len(f.Interfaces) > 0 {
 		return slices.Contains(f.Interfaces, iface.Name)
 	}
-	for _, prefix := range virtualInterfacePrefixes {
-		if strings.HasPrefix(iface.Name, prefix) {
-			return false
-		}
-	}
-	return true
+	return !IsVirtualInterface(iface.Name)
 }
 
 // addrEligible reports whether a peer could dial addr from another host:

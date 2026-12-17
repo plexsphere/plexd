@@ -114,6 +114,22 @@ func TestSelectCandidates_AllowlistBypassesVirtualPrefixes(t *testing.T) {
 	}
 }
 
+func TestIsVirtualInterface(t *testing.T) {
+	// Every prefix counts, on its own and with a number behind it.
+	for _, prefix := range virtualInterfacePrefixes {
+		for _, name := range []string{prefix, prefix + "0"} {
+			if !IsVirtualInterface(name) {
+				t.Errorf("IsVirtualInterface(%q) = false, want true", name)
+			}
+		}
+	}
+	for _, name := range []string{"", "ens3", "eth0", "enp1s0f0", "wlan0", "br0", "bond0", "plexd0", "utun4", "Ethernet", "mydocker0"} {
+		if IsVirtualInterface(name) {
+			t.Errorf("IsVirtualInterface(%q) = true, want false", name)
+		}
+	}
+}
+
 func TestSelectCandidates_UnmapsIPv4MappedPrefix(t *testing.T) {
 	ifaces := []Interface{ens3("::ffff:10.0.0.5/120")}
 	got, _ := SelectCandidates(ifaces, 51820, CandidateFilter{})
