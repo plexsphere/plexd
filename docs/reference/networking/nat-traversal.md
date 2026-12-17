@@ -157,7 +157,7 @@ func (l *ServerList) Store(servers []string)
 
 A `ServerList` holds the STUN servers that can change while plexd runs, behind an `atomic.Pointer`. `Load` and `Store` both copy, so neither side's slice changes under the other. `Discover` reads the list once at its start and uses that slice for the binding and the classification, so a `Store` during a discovery changes the next one, not this one. Without a list, `Discover` reads `cfg.STUNServers`.
 
-`plexd up` builds one list from `nat.stun_servers` and shares it among the discoverer, the [path MTU probe](#the-probe-in-plexd-up) and the agent settings applier, whose `SetSTUNServers` stores a `stun_servers` list the control plane delivers, or the local list again when none is delivered (see [Agent Settings](../core/agent-settings.md#how-each-value-applies)). A delivered list takes effect at the next discovery, within `RefreshInterval`, and at the probe's next round, within 10 minutes.
+`plexd up` builds one list from `nat.stun_servers` and shares it among the discoverer, the [path MTU probe](#the-probe-in-plexd-up), the [desktop sessions](../desktop/desktop-sessions.md#how-an-attach-runs), which read it at each attach for the `ice_servers` of their `ready` message, and the agent settings applier, whose `SetSTUNServers` stores a `stun_servers` list the control plane delivers, or the local list again when none is delivered (see [Agent Settings](../core/agent-settings.md#how-each-value-applies)). A delivered list takes effect at the next discovery, within `RefreshInterval`, and at the probe's next round, within 10 minutes.
 
 ### DiscoveryResult
 
@@ -297,7 +297,7 @@ An interface is eligible under these rules, in order:
 1. It is up, and it is neither a loopback nor a point-to-point interface. Point-to-point covers kernel WireGuard, tun and utun devices.
 2. Its name is not in `ExcludeInterfaces`. `plexd up` passes the mesh interface under both its names, `wireguard.interface_name` and the name the OS knows it by (`utunN` on macOS).
 3. With a non-empty `Interfaces` (`nat.candidate_interfaces`), its name is in that list. A listed name skips rule 4.
-4. With an empty `Interfaces`, its name does not start with `docker`, `br-`, `veth`, `virbr`, `cni`, `flannel`, `cali`, `cilium`, `lxcbr`, `lxdbr`, `vxlan`, `kube-`, `podman`, `tailscale` or `zt`. These container, bridge, overlay and VPN interfaces exist on many hosts at once (Docker's `172.17.0.1` is on every Docker host), so a peer that dialed one would reach its own host.
+4. With an empty `Interfaces`, its name does not start with `docker`, `br-`, `veth`, `virbr`, `cni`, `flannel`, `cali`, `cilium`, `lxcbr`, `lxdbr`, `vxlan`, `kube-`, `podman`, `tailscale` or `zt`. These container, bridge, overlay and VPN interfaces exist on many hosts at once (Docker's `172.17.0.1` is on every Docker host), so a peer that dialed one would reach its own host. `nat.IsVirtualInterface(name)` answers this rule alone, and the ICE candidates of a [desktop session](../desktop/desktop-sessions.md#ports-and-traffic) leave out the same interfaces through it.
 
 An address on an eligible interface is skipped when it is invalid, unspecified, loopback, link-local unicast, link-local multicast, interface-local multicast or multicast, or when it lies inside `ExcludePrefix`. `plexd up` passes the Domain mesh prefix there ([`Manager.MeshPrefix`](wireguard.md#mesh-prefix)): a peer that dialed a mesh address would route WireGuard's packets into its own tunnel.
 
