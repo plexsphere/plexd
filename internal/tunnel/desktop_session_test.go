@@ -1,0 +1,1580 @@
+//go:build linux && (amd64 || arm64)
+
+package tunnel
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/desktop"
+)
+
+const desktopTestID = "sess-desktop"
+
+// desktopEntry builds a desktop-kind entry of the pull's sessions block.
+func desktopEntry(sessionID string, expiresAt time.Time) api.NodeStateSession {
+	return api.NodeStateSession{
+		SessionID: sessionID,
+		JTI:       sessionID,
+		Kind:      api.SessionKindDesktop,
+		Target:    api.SessionTarget{Desktop: &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}},
+		ExpiresAt: expiresAt,
+	}
+}
+
+// journal records in order what the parts around a desktop session saw: the
+// rows posted, the screens opened and closed, and what each stream was told.
+type journal struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (j *journal) add(format string, args ...any) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.lines = append(j.lines, fmt.Sprintf(format, args...))
+}
+
+// with returns the recorded lines that start with prefix.
+func (j *journal) with(prefix string) []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var lines []string
+	for _, l := range j.lines {
+		if strings.HasPrefix(l, prefix) {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// desktopRows records every row of the sessions, whichever way it goes, as
+// "row <phase> ...". answer, when set, is the post's result.
+type desktopRows struct {
+	journal *journal
+	answer  func(ctx context.Context, row api.DesktopActivity) error
+}
+
+func (r *desktopRows) ReportDesktopActivity(ctx context.Context, sessionID string, row api.DesktopActivity) error {
+	line := "row " + row.Phase
+	switch {
+	case row.Phase == api.DesktopPhaseStreamStarted:
+		line += " " + row.Path
+	case row.DeclineReason != "":
+		line += " " + row.DeclineReason
+		if row.DeclineDetail != "" {
+			line += ": " + row.DeclineDetail
+		}
+	}
+	if sessionID != desktopTestID {
+		line += " of " + sessionID
+	}
+	r.journal.add("%s", line)
+	if r.answer != nil {
+		return r.answer(ctx, row)
+	}
+	return nil
+}
+
+func (r *desktopRows) ReportSessionStarted(_ context.Context, entry api.NodeStateSession, endpoint string) error {
+	r.journal.add("row session_started %s%s", entry.Kind, endpoint)
+	return nil
+}
+
+func (r *desktopRows) ReportSessionActive(_ context.Context, _, kind string) error {
+	r.journal.add("row session_active %s", kind)
+	return nil
+}
+
+// fakeScreen is an Opener whose sources do nothing. open, when set, runs first
+// and decides what Open returns.
+type fakeScreen struct {
+	journal *journal
+	open    func(ctx context.Context, onAwaiting func()) error
+
+	mu    sync.Mutex
+	calls int
+	// opening counts the Opens running, and most the highest it was.
+	opening, most int
+	tokens        []string
+	sources       []*fakeSource
+}
+
+func (f *fakeScreen) Open(ctx context.Context, req desktop.OpenRequest, onAwaiting func()) (desktop.Source, error) {
+	f.mu.Lock()
+	f.calls++
+	f.opening++
+	f.most = max(f.most, f.opening)
+	f.tokens = append(f.tokens, req.SessionID+" "+req.Token)
+	open := f.open
+	f.mu.Unlock()
+
+	var err error
+	if open != nil {
+		err = open(ctx, onAwaiting)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opening--
+	if err != nil {
+		return nil, err
+	}
+	src := &fakeSource{events: make(chan desktop.Event), closed: make(chan struct{})}
+	f.sources = append(f.sources, src)
+	return src, nil
+}
+
+// requireClosed fails the test for every source still open but the last keep.
+func (f *fakeScreen) requireClosed(t *testing.T, keep int) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, src := range f.sources {
+		open := i >= len(f.sources)-keep
+		select {
+		case <-src.closed:
+			if open {
+				t.Errorf("source %d is closed while its stream runs", i+1)
+			}
+		default:
+			if !open {
+				t.Errorf("source %d was never closed", i+1)
+			}
+		}
+	}
+}
+
+type fakeSource struct {
+	events chan desktop.Event
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (s *fakeSource) Events() <-chan desktop.Event { return s.events }
+func (s *fakeSource) Start()                       {}
+func (s *fakeSource) RequestKeyFrame()             {}
+func (s *fakeSource) SetBitrate(int)               {}
+func (s *fakeSource) Input(desktop.InputMessage)   {}
+func (s *fakeSource) SetClipboard(string)          {}
+func (s *fakeSource) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+// fakePeer stands in for desktop.Connect. connect, when set, runs first and
+// decides what Connect returns. endTakes is how long the End of a stream takes.
+type fakePeer struct {
+	journal  *journal
+	connect  func(ctx context.Context, n *desktop.Negotiation) error
+	endTakes time.Duration
+
+	mu      sync.Mutex
+	configs []desktop.StreamConfig
+	streams []*fakeStream
+}
+
+func (p *fakePeer) Connect(ctx context.Context, n *desktop.Negotiation, src desktop.Source, cfg desktop.StreamConfig) (desktop.Stream, error) {
+	p.mu.Lock()
+	p.configs = append(p.configs, cfg)
+	connect := p.connect
+	p.mu.Unlock()
+	if connect != nil {
+		if err := connect(ctx, n); err != nil {
+			return nil, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := &fakeStream{
+		journal: p.journal,
+		name:    fmt.Sprintf("stream %d", len(p.streams)+1),
+		n:       n,
+		src:     src,
+		cfg:     cfg,
+		takes:   p.endTakes,
+		done:    make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	p.streams = append(p.streams, st)
+	return st, nil
+}
+
+// stream returns the i-th stream that connected, counted from 1.
+func (p *fakePeer) stream(t *testing.T, i int) *fakeStream {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.streams) < i {
+		t.Fatalf("%d streams connected, want %d", len(p.streams), i)
+	}
+	return p.streams[i-1]
+}
+
+// fakeStream is a connected stream that reads its source's events once started,
+// as the real one does.
+type fakeStream struct {
+	journal *journal
+	name    string
+	n       *desktop.Negotiation
+	src     desktop.Source
+	cfg     desktop.StreamConfig
+	takes   time.Duration
+
+	mu     sync.Mutex
+	ended  bool
+	detail string
+	done   chan struct{}
+
+	closing atomic.Bool
+	closed  chan struct{}
+}
+
+func (s *fakeStream) Start() {
+	s.journal.add("%s started", s.name)
+	s.src.Start()
+	go func() {
+		for {
+			select {
+			case <-s.src.Events():
+			case <-s.done:
+				return
+			}
+		}
+	}()
+}
+
+// finish ends the stream with detail, once.
+func (s *fakeStream) finish(detail string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return false
+	}
+	s.ended = true
+	s.detail = detail
+	close(s.done)
+	return true
+}
+
+func (s *fakeStream) End(reason string) {
+	if s.finish("plexd ended it: " + reason) {
+		s.journal.add("%s told %s", s.name, reason)
+	}
+	// Not a sync.Once: a second caller would wait for a mutex, which holds the
+	// clock of a synctest bubble.
+	if s.closing.CompareAndSwap(false, true) {
+		time.Sleep(s.takes)
+		s.src.Close()
+		s.n.Close()
+		close(s.closed)
+	}
+	<-s.closed
+}
+
+func (s *fakeStream) Done() <-chan struct{} { return s.done }
+
+func (s *fakeStream) Detail() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.detail
+}
+
+// desktopHarness is a manager and a dispatcher wired for desktop sessions, with
+// everything around them faked. Build it inside a synctest bubble.
+type desktopHarness struct {
+	mgr     *SessionManager
+	d       *Dispatcher
+	journal *journal
+	rows    *desktopRows
+	screen  *fakeScreen
+	peer    *fakePeer
+	stun    []string
+	logs    *syncBuffer
+	priv    ed25519.PrivateKey
+}
+
+func newDesktopHarness(t *testing.T, cfg Config) *desktopHarness {
+	t.Helper()
+	j := &journal{}
+	pub, priv := newSigningKey(t)
+	h := &desktopHarness{
+		journal: j,
+		rows:    &desktopRows{journal: j},
+		screen:  &fakeScreen{journal: j},
+		peer:    &fakePeer{journal: j},
+		logs:    &syncBuffer{},
+		priv:    priv,
+	}
+	logger := slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	h.mgr = NewSessionManager(cfg, "127.0.0.1", "plexd0", logger)
+	h.mgr.SetActivityReporter(h.rows)
+	h.mgr.SetOnClosed(func(_, reason string, info *ClosedSessionInfo) {
+		j.add("row session_ended %s %s", info.Kind, TerminatedByFromReason(reason))
+	})
+	h.mgr.SetDesktopSessionDeps(DesktopSessionDeps{
+		Keys:        staticKeys{pub},
+		Opener:      h.screen,
+		Connect:     h.peer.Connect,
+		STUNServers: func() []string { return h.stun },
+		Reporter:    h.rows,
+	})
+	h.d = NewDispatcher(h.mgr, h.rows, logger)
+	t.Cleanup(h.mgr.Shutdown)
+	return h
+}
+
+// startDesktopHarness provisions one live desktop session, desktopTestID.
+func startDesktopHarness(t *testing.T, setup func(*api.NodeStateSession)) *desktopHarness {
+	t.Helper()
+	h := newDesktopHarness(t, Config{})
+	entry := desktopEntry(desktopTestID, time.Now().Add(20*time.Minute))
+	if setup != nil {
+		setup(&entry)
+	}
+	h.d.Handle(context.Background(), sessionsSnapshot(entry))
+	if h.mgr.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount() = %d, want 1\n%s", h.mgr.ActiveCount(), h.logs)
+	}
+	return h
+}
+
+// session returns the live session.
+func (h *desktopHarness) session(t *testing.T) *desktopSession {
+	t.Helper()
+	h.mgr.mu.Lock()
+	defer h.mgr.mu.Unlock()
+	s, ok := h.mgr.sessions[desktopTestID].(*desktopSession)
+	if !ok {
+		t.Fatalf("no live desktop session")
+	}
+	return s
+}
+
+// token mints a valid token for the session, with target's members in place of
+// the usual ones where it is non-nil.
+func (h *desktopHarness) token(t *testing.T, target map[string]any) string {
+	t.Helper()
+	claims := validDesktopClaims(desktopTestID, time.Now())
+	if target != nil {
+		claims["target"] = target
+	}
+	return mintSessionToken(t, h.priv, sessionTokenHeaderFields(), claims)
+}
+
+// desktopViewer is the viewer's end of one attach.
+type desktopViewer struct {
+	conn  net.Conn
+	lines chan string // what the node sent, closed with the connection
+}
+
+func newDesktopViewer(t *testing.T, conn net.Conn) *desktopViewer {
+	t.Helper()
+	v := &desktopViewer{conn: conn, lines: make(chan string, 16)}
+	go func() {
+		defer close(v.lines)
+		r := bufio.NewReader(conn)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			v.lines <- strings.TrimSuffix(line, "\n")
+		}
+	}()
+	t.Cleanup(func() { conn.Close() })
+	return v
+}
+
+// attach connects a viewer to the session the way a session_connect event does,
+// with a pipe in place of the WebSocket.
+func (h *desktopHarness) attach(t *testing.T, connectionID string) *desktopViewer {
+	t.Helper()
+	node, viewer := net.Pipe()
+	err := h.mgr.ConnectSession(desktopTestID, connectionID, func(context.Context) (net.Conn, error) { return node, nil })
+	if err != nil {
+		t.Fatalf("ConnectSession(%s): %v", connectionID, err)
+	}
+	return newDesktopViewer(t, viewer)
+}
+
+// stream attaches a viewer whose stream comes up.
+func (h *desktopHarness) stream(t *testing.T, connectionID string) *desktopViewer {
+	t.Helper()
+	v := h.attach(t, connectionID)
+	v.hello(t, desktop.ProtocolVersion, h.token(t, nil))
+	synctest.Wait()
+	return v
+}
+
+func (v *desktopViewer) send(t *testing.T, text string) {
+	t.Helper()
+	if _, err := io.WriteString(v.conn, text); err != nil {
+		t.Errorf("the node did not take the viewer's message: %v", err)
+	}
+}
+
+func (v *desktopViewer) hello(t *testing.T, protocol int, token string) {
+	t.Helper()
+	line, err := json.Marshal(map[string]any{"type": "hello", "protocol": protocol, "token": token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.send(t, string(line)+"\n")
+}
+
+// requireRead fails the test unless the node sent want next.
+func (v *desktopViewer) requireRead(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got, ok := <-v.lines:
+		if !ok {
+			t.Errorf("the node closed the connection, want %s", want)
+		} else if got != want {
+			t.Errorf("the viewer read %s, want %s", got, want)
+		}
+	case <-time.After(3 * time.Minute):
+		t.Errorf("the node sent nothing, want %s", want)
+	}
+}
+
+// requireClosed fails the test unless the node closes the connection without
+// another message.
+func (v *desktopViewer) requireClosed(t *testing.T) {
+	t.Helper()
+	select {
+	case got, ok := <-v.lines:
+		if ok {
+			t.Errorf("the viewer read %s, want the connection closed", got)
+		}
+	case <-time.After(3 * time.Minute):
+		t.Error("the node left the connection open")
+	}
+}
+
+// requireQuiet fails the test when the node sent a message or closed.
+func (v *desktopViewer) requireQuiet(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case got, ok := <-v.lines:
+		t.Errorf("the viewer read %q (open %v), want nothing", got, ok)
+	default:
+	}
+}
+
+func declinedMessage(reason, detail string) string {
+	if detail == "" {
+		return fmt.Sprintf(`{"type":"declined","reason":%q}`, reason)
+	}
+	return fmt.Sprintf(`{"type":"declined","reason":%q,"detail":%q}`, reason, detail)
+}
+
+// requireRows fails the test unless the rows since the session_started one are
+// want.
+func (h *desktopHarness) requireRows(t *testing.T, want ...string) {
+	t.Helper()
+	synctest.Wait()
+	if got := h.journal.rows(); !slices.Equal(got, want) {
+		t.Errorf("rows = %q, want %q", got, want)
+	}
+}
+
+// rows returns the rows recorded so far, without their prefix and without the
+// session_started row in front.
+func (j *journal) rows() []string {
+	rows := j.with("row ")
+	for i := range rows {
+		rows[i] = strings.TrimPrefix(rows[i], "row ")
+	}
+	if len(rows) > 0 && rows[0] == "session_started desktop" {
+		rows = rows[1:]
+	}
+	return rows
+}
+
+// logged counts the log lines that carry msg.
+func (h *desktopHarness) logged(msg string) int {
+	return strings.Count(h.logs.String(), fmt.Sprintf("msg=%q", msg))
+}
+
+func TestDesktopSession_Declines(t *testing.T) {
+	expired := func(c map[string]any, now time.Time) { c["exp"] = now.Add(-time.Second).Unix() }
+	tokenFor := func(change func(c map[string]any, now time.Time)) func(*testing.T, *desktopHarness) string {
+		return func(t *testing.T, h *desktopHarness) string {
+			now := time.Now()
+			claims := validDesktopClaims(desktopTestID, now)
+			change(claims, now)
+			return mintSessionToken(t, h.priv, sessionTokenHeaderFields(), claims)
+		}
+	}
+	valid := func(t *testing.T, h *desktopHarness) string { return h.token(t, nil) }
+	dirty := "a\x00b\nc\u0085" + strings.Repeat("é", 300)
+
+	for _, tt := range []struct {
+		name     string
+		protocol int
+		token    func(*testing.T, *desktopHarness) string
+		open     func(context.Context, func()) error
+		reason   string
+		detail   string
+		// opens says that the screen was asked, and after how long it answered.
+		opens bool
+		after time.Duration
+		// logs is what the log line carries beside the reason.
+		logs string
+	}{
+		{name: "protocol 2", protocol: 2, token: valid,
+			reason: api.DesktopDeclineProtocolUnsupported, detail: "this node speaks protocol 1"},
+		{name: "protocol 2 with a token that does not verify", protocol: 2,
+			token:  func(*testing.T, *desktopHarness) string { return "not-a-token" },
+			reason: api.DesktopDeclineProtocolUnsupported, detail: "this node speaks protocol 1"},
+		{name: "no token", protocol: 1, token: func(*testing.T, *desktopHarness) string { return "" },
+			reason: api.DesktopDeclineTokenRefused, detail: "malformed", logs: ErrSessionTokenMalformed.Error()},
+		{name: "a token of another session", protocol: 1,
+			token:  tokenFor(func(c map[string]any, _ time.Time) { c["jti"] = "sess-other" }),
+			reason: api.DesktopDeclineTokenRefused, detail: "issued for another session", logs: ErrSessionTokenSession.Error()},
+		{name: "an ssh token", protocol: 1,
+			token: func(t *testing.T, h *desktopHarness) string {
+				return sessionToken(t, h.priv, desktopTestID, "ops", nil)
+			},
+			reason: api.DesktopDeclineTokenRefused, detail: "issued for another kind of session", logs: ErrSessionTokenKind.Error()},
+		{name: "an expired token", protocol: 1, token: tokenFor(expired),
+			reason: api.DesktopDeclineTokenRefused, detail: "expired", logs: ErrSessionTokenExpired.Error()},
+		{name: "a token signed by another key", protocol: 1,
+			token: func(t *testing.T, h *desktopHarness) string {
+				_, other := newSigningKey(t)
+				return mintSessionToken(t, other, sessionTokenHeaderFields(), validDesktopClaims(desktopTestID, time.Now()))
+			},
+			reason: api.DesktopDeclineTokenRefused, detail: "signature does not verify against a trusted key",
+			logs: ErrSessionTokenSignature.Error()},
+		{name: "a refused token for a new desktop", protocol: 1,
+			token: tokenFor(func(c map[string]any, now time.Time) {
+				c["target"] = map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"}
+				expired(c, now)
+			}),
+			reason: api.DesktopDeclineTokenRefused, detail: "expired"},
+		{name: "a new desktop", protocol: 1,
+			token: func(t *testing.T, h *desktopHarness) string {
+				return h.token(t, map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"})
+			},
+			reason: api.DesktopDeclineNewDesktopUnavailable, detail: "this node serves its current screen only"},
+		{name: "a mode plexd does not know", protocol: 1,
+			token: func(t *testing.T, h *desktopHarness) string {
+				return h.token(t, map[string]any{"kind": "desktop", "mode": "wall"})
+			},
+			reason: api.DesktopDeclineNewDesktopUnavailable, detail: "this node serves its current screen only"},
+		{name: "no screen", protocol: 1, token: valid, opens: true,
+			open: func(context.Context, func()) error {
+				return fmt.Errorf("open: %w", &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: "no session is active on seat0"})
+			},
+			reason: api.DesktopDeclineScreenUnavailable, detail: "no session is active on seat0"},
+		{name: "a detail the contract does not take", protocol: 1, token: valid, opens: true,
+			open: func(context.Context, func()) error {
+				return &desktop.DeclineError{Reason: api.DesktopDeclineTokenRefused, Detail: dirty}
+			},
+			reason: api.DesktopDeclineTokenRefused, detail: "abc" + strings.Repeat("é", 253)},
+		{name: "a failure without a reason", protocol: 1, token: valid, opens: true,
+			open:   func(context.Context, func()) error { return errors.New("dial /run/helper.sock: refused") },
+			reason: api.DesktopDeclineScreenUnavailable, detail: "the session helper could not open the screen",
+			logs: "dial /run/helper.sock: refused"},
+		{name: "a screen that never opens", protocol: 1, token: valid, opens: true, after: 75 * time.Second,
+			open:   func(ctx context.Context, _ func()) error { <-ctx.Done(); return ctx.Err() },
+			reason: api.DesktopDeclineScreenUnavailable, detail: "the session helper could not open the screen",
+			logs: "the screen did not open within 1m15s"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.screen.open = tt.open
+				token := tt.token(t, h)
+				start := time.Now()
+				v := h.attach(t, "conn-1")
+				v.hello(t, tt.protocol, token)
+
+				v.requireRead(t, declinedMessage(tt.reason, tt.detail))
+				if got := time.Since(start); got != tt.after {
+					t.Errorf("declined after %v, want %v", got, tt.after)
+				}
+				v.requireClosed(t)
+				h.requireRows(t, "session_declined "+tt.reason+": "+tt.detail)
+
+				if want := map[bool]int{true: 1}[tt.opens]; h.screen.calls != want {
+					t.Errorf("the screen was asked %d times, want %d", h.screen.calls, want)
+				}
+				if h.mgr.ActiveCount() != 1 {
+					t.Error("the decline ended the session")
+				}
+				logs := h.logs.String()
+				if h.logged("desktop attach declined") != 1 || !strings.Contains(logs, "reason="+tt.reason) || !strings.Contains(logs, tt.logs) {
+					t.Errorf("the log does not tell the decline %q once:\n%s", tt.logs, logs)
+				}
+				if token != "" && strings.Contains(logs, token) {
+					t.Error("the log holds the token")
+				}
+
+				// The session serves the next attach.
+				h.screen.open = nil
+				h.stream(t, "conn-2")
+				h.requireRows(t, "session_declined "+tt.reason+": "+tt.detail, "stream_started direct")
+			})
+		})
+	}
+}
+
+// A viewer that does not speak the contract's hello gets no answer and no row.
+func TestDesktopSession_HelloErrorsPostNoRow(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		sends string
+		after time.Duration
+	}{
+		{"a line over the limit", `{"type":"hello","pad":"` + strings.Repeat("x", desktop.MaxLineBytes), 0},
+		{"invalid JSON", "{\n", 0},
+		{"another first message", `{"type":"answer","sdp":""}` + "\n", 0},
+		{"silence", "", 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				start := time.Now()
+				v := h.attach(t, "conn-1")
+				go func() { _, _ = io.WriteString(v.conn, tt.sends) }()
+				v.requireClosed(t)
+				if got := time.Since(start); got != tt.after {
+					t.Errorf("closed after %v, want %v", got, tt.after)
+				}
+				h.requireRows(t)
+				if h.logged("desktop attach ended without a stream") != 1 || !strings.Contains(h.logs.String(), "step=hello") {
+					t.Errorf("the log does not name the step once:\n%s", h.logs)
+				}
+				if h.screen.calls != 0 {
+					t.Error("the screen was asked")
+				}
+			})
+		})
+	}
+}
+
+// asking returns an open that shows a question and takes its answer from
+// answers. A withdrawn question takes leaves to go.
+func asking(answers <-chan error, leaves time.Duration) func(context.Context, func()) error {
+	return func(ctx context.Context, onAwaiting func()) error {
+		onAwaiting()
+		select {
+		case err := <-answers:
+			return err
+		case <-ctx.Done():
+			time.Sleep(leaves)
+			return ctx.Err()
+		}
+	}
+}
+
+func TestDesktopSession_Approval(t *testing.T) {
+	const awaiting = `{"type":"awaiting_approval"}`
+
+	t.Run("allowed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			answers := make(chan error)
+			h.screen.open = asking(answers, 0)
+			v := h.attach(t, "conn-1")
+			v.hello(t, 1, h.token(t, nil))
+			v.requireRead(t, awaiting)
+
+			time.Sleep(59 * time.Second)
+			v.requireQuiet(t)
+			if len(h.peer.configs) != 0 {
+				t.Error("the connection was set up before the approval")
+			}
+			h.requireRows(t)
+
+			answers <- nil
+			h.requireRows(t, "stream_started direct")
+		})
+	})
+
+	for _, tt := range []struct{ name, reason, detail string }{
+		{"refused", api.DesktopDeclineApprovalRefused, ""},
+		{"not answered", api.DesktopDeclineApprovalTimedOut, "nobody is signed in to approve the session"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				answers := make(chan error, 1)
+				h.screen.open = asking(answers, 0)
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, nil))
+				v.requireRead(t, awaiting)
+				answers <- &desktop.DeclineError{Reason: tt.reason, Detail: tt.detail}
+				v.requireRead(t, declinedMessage(tt.reason, tt.detail))
+				v.requireClosed(t)
+				row := "session_declined " + tt.reason
+				if tt.detail != "" {
+					row += ": " + tt.detail
+				}
+				h.requireRows(t, row)
+			})
+		})
+	}
+
+	t.Run("withdrawn when the viewer leaves", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.screen.open = asking(nil, 0)
+			v := h.attach(t, "conn-1")
+			v.hello(t, 1, h.token(t, nil))
+			v.requireRead(t, awaiting)
+			v.conn.Close()
+			synctest.Wait()
+			if h.screen.opening != 0 {
+				t.Error("the question stands without a viewer")
+			}
+			h.requireRows(t)
+			if h.logged("desktop attach ended without a stream") != 1 || !strings.Contains(h.logs.String(), errDesktopViewerLeft.Error()) {
+				t.Errorf("the log does not say that the viewer left:\n%s", h.logs)
+			}
+		})
+	})
+
+	// A page reloaded twice leaves one question on the screen, though the first
+	// one takes a moment to go.
+	t.Run("withdrawn by a newer attach", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			answers := make(chan error)
+			h.screen.open = asking(answers, time.Second)
+			first := h.attach(t, "conn-1")
+			first.hello(t, 1, h.token(t, nil))
+			first.requireRead(t, awaiting)
+
+			second := h.attach(t, "conn-2")
+			first.requireClosed(t)
+			second.hello(t, 1, h.token(t, nil))
+			second.requireQuiet(t)
+			third := h.attach(t, "conn-3")
+			second.requireClosed(t)
+			third.hello(t, 1, h.token(t, nil))
+			third.requireQuiet(t)
+
+			time.Sleep(time.Second)
+			third.requireRead(t, awaiting)
+			answers <- nil
+			h.requireRows(t, "stream_started direct")
+			if h.screen.most != 1 || h.screen.calls != 2 {
+				t.Errorf("%d questions stood at once and %d in all, want 1 and 2", h.screen.most, h.screen.calls)
+			}
+		})
+	})
+
+	// What the screen answers after the question was withdrawn counts for
+	// nothing, and a source it still opened is closed.
+	t.Run("answered too late", func(t *testing.T) {
+		for _, answer := range []error{nil, &desktop.DeclineError{Reason: api.DesktopDeclineApprovalRefused}} {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.screen.open = func(ctx context.Context, _ func()) error { <-ctx.Done(); return answer }
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, nil))
+				synctest.Wait()
+				v.conn.Close()
+				h.requireRows(t)
+				h.screen.requireClosed(t, 0)
+			})
+		}
+	})
+}
+
+func TestDesktopSession_StreamStartedOnlyWhenConnected(t *testing.T) {
+	t.Run("connects", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.stun = []string{"stun.example.net:3478"}
+			connected := make(chan struct{})
+			h.peer.connect = func(context.Context, *desktop.Negotiation) error { <-connected; return nil }
+			h.stream(t, "conn-1")
+			time.Sleep(29 * time.Second)
+			h.requireRows(t)
+
+			close(connected)
+			h.requireRows(t, "stream_started direct")
+			if got := h.journal.with("stream 1 started"); len(got) != 1 {
+				t.Errorf("the stream was started %d times, want once", len(got))
+			}
+			h.screen.requireClosed(t, 1)
+
+			cfg := h.peer.configs[0]
+			if !slices.Equal(cfg.STUNServers, h.stun) || cfg.MeshInterface != "plexd0" || cfg.OnInput == nil || cfg.Logger == nil {
+				t.Errorf("the stream was built from %+v", cfg)
+			}
+		})
+	})
+
+	// The STUN servers are read at every attach.
+	t.Run("with the servers in force", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.stream(t, "conn-1")
+			h.stun = []string{"stun.example.org:3478"}
+			h.stream(t, "conn-2")
+			if len(h.peer.configs[0].STUNServers) != 0 || !slices.Equal(h.peer.configs[1].STUNServers, h.stun) {
+				t.Errorf("the attaches got %v and %v", h.peer.configs[0].STUNServers, h.peer.configs[1].STUNServers)
+			}
+		})
+	})
+
+	for _, tt := range []struct {
+		name    string
+		connect func(context.Context, *desktop.Negotiation) error
+		leave   bool
+		logs    string
+	}{
+		{"gives up", func(context.Context, *desktop.Negotiation) error {
+			time.Sleep(30 * time.Second)
+			return errors.New("desktop: stream: wait for the answer: no connection within 30s")
+		}, false, "wait for the answer"},
+		{"viewer leaves", func(_ context.Context, n *desktop.Negotiation) error {
+			<-n.Gone()
+			return errors.New("desktop: stream: wait for ICE: the viewer closed the connection")
+		}, true, "wait for ICE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.peer.connect = tt.connect
+				v := h.stream(t, "conn-1")
+				if tt.leave {
+					v.conn.Close()
+				}
+				v.requireClosed(t)
+				h.requireRows(t)
+				h.screen.requireClosed(t, 0)
+				logs := h.logs.String()
+				if h.logged("desktop attach ended without a stream") != 1 || !strings.Contains(logs, "step=stream") || !strings.Contains(logs, tt.logs) {
+					t.Errorf("the log does not name the step once:\n%s", logs)
+				}
+			})
+		})
+	}
+}
+
+// rotatingKeys is a SigningKeySource whose keys change.
+type rotatingKeys struct{ keys staticKeys }
+
+func (k *rotatingKeys) TrustedKeys(now time.Time) []ed25519.PublicKey { return k.keys.TrustedKeys(now) }
+
+// A token is judged by the keys the node trusts when the hello arrives.
+func TestDesktopSession_VerifiesWithTheKeysInForce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newDesktopHarness(t, Config{})
+		deps := h.mgr.desktopDeps
+		keys := &rotatingKeys{keys: deps.Keys.(staticKeys)}
+		deps.Keys = keys
+		h.mgr.SetDesktopSessionDeps(deps)
+		h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(5*time.Minute))))
+		old := h.token(t, nil)
+
+		pub, priv := newSigningKey(t)
+		keys.keys, h.priv = staticKeys{pub}, priv
+		h.attach(t, "conn-1").hello(t, 1, old)
+		refused := "session_declined token_refused: signature does not verify against a trusted key"
+		h.requireRows(t, refused)
+		h.stream(t, "conn-2")
+		h.requireRows(t, refused, "stream_started direct")
+	})
+}
+
+func TestDesktopSession_Takeover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, nil)
+		h.stream(t, "conn-1")
+		h.requireRows(t, "stream_started direct")
+
+		// An attach that fails leaves the running stream alone, at every step.
+		h.attach(t, "conn-2").hello(t, 2, h.token(t, nil))
+		synctest.Wait()
+		h.screen.open = func(context.Context, func()) error { return errors.New("no screen") }
+		h.stream(t, "conn-3")
+		h.screen.open = nil
+		h.peer.connect = func(context.Context, *desktop.Negotiation) error { return errors.New("no connection") }
+		h.stream(t, "conn-4")
+		if told := h.journal.with("stream 1 told"); len(told) != 0 {
+			t.Fatalf("a failed attach ended the running stream: %q", told)
+		}
+
+		// One that connects takes it over, and not a moment earlier.
+		connected := make(chan struct{})
+		h.peer.connect = func(context.Context, *desktop.Negotiation) error { <-connected; return nil }
+		h.stream(t, "conn-5")
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if told := h.journal.with("stream 1 told"); len(told) != 0 {
+			t.Fatalf("the running stream ended before the newer attach connected: %q", told)
+		}
+		close(connected)
+		h.requireRows(t,
+			"stream_started direct",
+			"session_declined protocol_unsupported: this node speaks protocol 1",
+			"session_declined screen_unavailable: the session helper could not open the screen",
+			"stream_started direct",
+		)
+		if got, want := h.journal.with("stream "), []string{"stream 1 started", "stream 1 told taken_over", "stream 2 started"}; !slices.Equal(got, want) {
+			t.Errorf("streams = %q, want %q", got, want)
+		}
+		h.screen.requireClosed(t, 1)
+		if h.session(t).stream != h.peer.stream(t, 2) {
+			t.Error("the session does not run the newer stream")
+		}
+	})
+}
+
+// A stream that ends on its own leaves the session up and without a stream, and
+// the next attach gets one.
+func TestDesktopSession_StreamEndsAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, nil)
+		h.stream(t, "conn-1")
+		h.peer.stream(t, 1).finish("the viewer is gone")
+		h.requireRows(t, "stream_started direct", "stream_ended")
+		h.screen.requireClosed(t, 0)
+		if logs := h.logs.String(); h.logged("desktop stream ended") != 1 || !strings.Contains(logs, "the viewer is gone") {
+			t.Errorf("the log does not say why the stream ended:\n%s", logs)
+		}
+
+		h.stream(t, "conn-2")
+		h.requireRows(t, "stream_started direct", "stream_ended", "stream_started direct")
+		h.screen.requireClosed(t, 1)
+	})
+}
+
+// The viewer reads the same reason the session_ended row carries, for each way a
+// session ends, and no stream_ended row goes out.
+func TestDesktopSession_EndsWithReason(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		setup func(*api.NodeStateSession)
+		end   func(t *testing.T, h *desktopHarness)
+		want  string
+	}{
+		{"idle timeout", func(e *api.NodeStateSession) { e.IdleTimeoutSeconds = 300 },
+			func(*testing.T, *desktopHarness) { time.Sleep(5 * time.Minute) }, api.TerminatedByIdleTimeout},
+		{"hard expiry", nil,
+			func(*testing.T, *desktopHarness) { time.Sleep(20 * time.Minute) }, api.TerminatedByTTLExpired},
+		{"session_revoked event", nil,
+			func(t *testing.T, h *desktopHarness) {
+				payload := revocationPayload(t, desktopTestID, api.RevokeReasonOperatorRequest)
+				if err := h.d.SessionRevokedHandler(newFakeTrigger())(t.Context(), revokedEnvelope(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}, api.TerminatedByOperatorRevoke},
+		{"drained entry", nil,
+			func(_ *testing.T, h *desktopHarness) { h.d.Handle(context.Background(), sessionsSnapshot()) }, api.TerminatedByPlexdClose},
+		{"shutdown", nil,
+			func(_ *testing.T, h *desktopHarness) { h.mgr.Shutdown() }, api.TerminatedByPlexdClose},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newDesktopHarness(t, Config{})
+				entry := desktopEntry(desktopTestID, time.Now().Add(20*time.Minute))
+				if tt.setup != nil {
+					tt.setup(&entry)
+				}
+				// A shutdown cancels the reconciler's context before it closes the
+				// sessions. The stream has to outlive that.
+				ctx, cancel := context.WithCancel(context.Background())
+				h.d.Handle(ctx, sessionsSnapshot(entry))
+				h.stream(t, "conn-1")
+				cancel()
+				synctest.Wait()
+				if told := h.journal.with("stream 1 told"); len(told) != 0 {
+					t.Fatalf("the stream ended with the reconciler's context: %q", told)
+				}
+
+				tt.end(t, h)
+				synctest.Wait()
+				if h.mgr.ActiveCount() != 0 {
+					t.Fatal("the session is still live")
+				}
+				if got, want := h.journal.with(""), []string{
+					"row session_started desktop",
+					"stream 1 started",
+					"row stream_started direct",
+					"stream 1 told " + tt.want,
+					"row session_ended desktop " + tt.want,
+				}; !equalButForTheRow(got, want) {
+					t.Errorf("journal = %q, want %q", got, want)
+				}
+				h.screen.requireClosed(t, 0)
+			})
+		})
+	}
+}
+
+// equalButForTheRow compares two journals. The second and the third line come
+// from two goroutines, so they may have changed places.
+func equalButForTheRow(got, want []string) bool {
+	if len(got) == len(want) && len(got) > 2 && got[1] == want[2] {
+		got[1], got[2] = got[2], got[1]
+	}
+	return slices.Equal(got, want)
+}
+
+func TestDesktopSession_RowFailuresKeepTheStream(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		answer func(ctx context.Context) error
+		after  time.Duration
+	}{
+		{"500", func(context.Context) error { return &api.APIError{StatusCode: 500, Code: "internal"} }, 0},
+		{"409", func(context.Context) error { return &api.APIError{StatusCode: 409, Code: "session_already_revoked"} }, 0},
+		{"no answer", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, 15 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.rows.answer = func(ctx context.Context, row api.DesktopActivity) error {
+					if row.Phase == api.DesktopPhaseStreamStarted {
+						return tt.answer(ctx)
+					}
+					return nil
+				}
+				h.stream(t, "conn-1")
+				// The row in trouble holds up the next one, not the stream.
+				h.attach(t, "conn-2").hello(t, 2, "")
+				if tt.after > 0 {
+					// The journal takes a row when its post begins, so until the
+					// post in trouble gives up it holds that row alone.
+					time.Sleep(tt.after - time.Second)
+					h.requireRows(t, "stream_started direct")
+					time.Sleep(time.Second)
+				}
+
+				h.requireRows(t, "stream_started direct", "session_declined protocol_unsupported: this node speaks protocol 1")
+				if got := h.journal.with("stream 1"); !slices.Equal(got, []string{"stream 1 started"}) {
+					t.Errorf("stream = %q, want it running", got)
+				}
+				const failed = "desktop session row failed; it is not posted again"
+				if n := h.logged(failed); n != 1 || !strings.Contains(h.logs.String(), "phase=stream_started") {
+					t.Errorf("the failure was logged %d times, want once:\n%s", n, h.logs)
+				}
+			})
+		})
+	}
+}
+
+// session_active rows follow the viewer's messages: one at the first after a
+// quiet interval, then one per interval with input.
+func TestDesktopSession_ActivityFollowsViewerInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, func(e *api.NodeStateSession) { e.IdleTimeoutSeconds = 240 })
+		h.stream(t, "conn-1")
+		st := h.peer.stream(t, 1)
+		active := func() int { return len(h.journal.with("row session_active desktop")) }
+
+		// Neither the attach nor the picture is activity.
+		for range 90 {
+			st.src.(*fakeSource).events <- desktop.FrameEvent{}
+			time.Sleep(time.Second)
+		}
+		synctest.Wait()
+		if n := active(); n != 0 {
+			t.Fatalf("%d session_active rows before any input", n)
+		}
+
+		st.cfg.OnInput()
+		synctest.Wait()
+		if n := active(); n != 1 {
+			t.Fatalf("%d session_active rows after the first input, want 1", n)
+		}
+		// Input all through three intervals, then none.
+		for range 179 {
+			time.Sleep(time.Second)
+			st.cfg.OnInput()
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := active(); n != 4 {
+			t.Errorf("%d session_active rows after three intervals of input, want 4", n)
+		}
+		time.Sleep(200 * time.Second)
+		synctest.Wait()
+		if n := active(); n != 4 {
+			t.Errorf("%d session_active rows after the input ended, want 4", n)
+		}
+		if h.mgr.ActiveCount() != 1 {
+			t.Error("the session idled out before its window passed")
+		}
+	})
+}
+
+// A picture that keeps changing does not hold a session open that nobody works
+// in.
+func TestDesktopSession_IdlesWhilePictureChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, func(e *api.NodeStateSession) { e.IdleTimeoutSeconds = 60 })
+		h.stream(t, "conn-1")
+		st := h.peer.stream(t, 1)
+		var picture sync.WaitGroup
+		defer picture.Wait()
+		picture.Go(func() {
+			for {
+				select {
+				case st.src.(*fakeSource).events <- desktop.FrameEvent{}:
+					time.Sleep(100 * time.Millisecond)
+				case <-st.done:
+					return
+				}
+			}
+		})
+		start := time.Now()
+		time.Sleep(30 * time.Second)
+		st.cfg.OnInput()
+		<-st.done
+		if got := time.Since(start); got != 90*time.Second {
+			t.Errorf("the session idled out after %v, want 90s: the window runs from the last input", got)
+		}
+		h.requireRows(t, "stream_started direct", "session_active desktop", "session_ended desktop idle_timeout")
+	})
+}
+
+// A session that closes ends an attach at whatever step it is, within the
+// manager's bound, and no row follows the session_ended one.
+func TestDesktopSession_ClosesDuringEachStep(t *testing.T) {
+	block := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	for _, tt := range []struct {
+		name  string
+		setup func(h *desktopHarness)
+		hello bool
+		rows  []string
+	}{
+		{name: "hello", setup: func(*desktopHarness) {}},
+		{name: "screen", hello: true, setup: func(h *desktopHarness) {
+			h.screen.open = func(ctx context.Context, onAwaiting func()) error { onAwaiting(); return block(ctx) }
+		}},
+		{name: "a screen that opens all the same", hello: true, setup: func(h *desktopHarness) {
+			h.screen.open = func(ctx context.Context, _ func()) error { _ = block(ctx); return nil }
+		}},
+		{name: "stream", hello: true, setup: func(h *desktopHarness) {
+			h.peer.connect = func(ctx context.Context, _ *desktop.Negotiation) error { return block(ctx) }
+		}},
+		{name: "a stream that connects all the same", hello: true, setup: func(h *desktopHarness) {
+			h.peer.connect = func(ctx context.Context, _ *desktop.Negotiation) error { _ = block(ctx); return nil }
+		}},
+		{name: "decline", hello: true, setup: func(h *desktopHarness) {
+			h.screen.open = func(context.Context, func()) error { return errors.New("no screen") }
+		}, rows: []string{"session_declined screen_unavailable: the session helper could not open the screen"}},
+		{name: "the row of a stream", hello: true, setup: func(h *desktopHarness) {
+			h.rows.answer = func(ctx context.Context, _ api.DesktopActivity) error { return block(ctx) }
+		}, rows: []string{"stream_started direct"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				tt.setup(h)
+				v := h.attach(t, "conn-1")
+				if tt.hello {
+					v.hello(t, 1, h.token(t, nil))
+				}
+				synctest.Wait()
+				sess := h.session(t)
+				h.mgr.CloseSession(desktopTestID, reasonRevoked)
+				h.requireRows(t, append(tt.rows, "session_ended desktop operator_revoke")...)
+				h.screen.requireClosed(t, 0)
+				for range v.lines { // ends once the node closed the connection
+				}
+				if h.logged("timed out waiting for the desktop session to drain") != 0 || h.logged("desktop session row failed; it is not posted again") != 0 {
+					t.Errorf("the close is logged as a failure:\n%s", h.logs)
+				}
+				for i := range h.peer.streams {
+					st := h.peer.stream(t, i+1)
+					if want := fmt.Sprintf("%s told operator_revoke", st.name); !slices.Contains(h.journal.with(st.name), want) {
+						t.Errorf("%s = %q, want %q", st.name, h.journal.with(st.name), want)
+					}
+				}
+
+				// The session is gone for good: from the map, and for a caller that
+				// still holds it.
+				dial := func(context.Context) (net.Conn, error) {
+					t.Error("a late attach dialed")
+					return nil, errors.New("dialed")
+				}
+				if err := h.mgr.ConnectSession(desktopTestID, "late", dial); !errors.Is(err, ErrSessionNotLive) {
+					t.Errorf("ConnectSession after the close = %v, want %v", err, ErrSessionNotLive)
+				}
+				if err := sess.connect("late", dial); !errors.Is(err, ErrSessionNotLive) {
+					t.Errorf("connect after the close = %v, want %v", err, ErrSessionNotLive)
+				}
+			})
+		})
+	}
+
+	t.Run("dial", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			node, viewer := net.Pipe()
+			returned := make(chan error, 1)
+			go func() {
+				returned <- h.mgr.ConnectSession(desktopTestID, "conn-1", func(ctx context.Context) (net.Conn, error) {
+					<-ctx.Done()
+					return node, nil
+				})
+			}()
+			synctest.Wait()
+			h.mgr.CloseSession(desktopTestID, reasonDrained)
+			if err := <-returned; !errors.Is(err, errSessionClosedWhileConnecting) {
+				t.Errorf("ConnectSession = %v, want %v", err, errSessionClosedWhileConnecting)
+			}
+			if _, err := viewer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Errorf("read from the late connection = %v, want io.EOF", err)
+			}
+		})
+	})
+
+	// A takeover in progress is past the step that could fail, so the stream it
+	// brings in is told why the session ends.
+	t.Run("takeover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.peer.endTakes = time.Second
+			h.stream(t, "conn-1")
+			h.stream(t, "conn-2")
+			h.mgr.CloseSession(desktopTestID, reasonExpired)
+			h.requireRows(t, "stream_started direct", "session_ended desktop ttl_expired")
+			if got, want := h.journal.with("stream "), []string{
+				"stream 1 started", "stream 1 told taken_over", "stream 2 told ttl_expired",
+			}; !slices.Equal(got, want) {
+				t.Errorf("streams = %q, want %q", got, want)
+			}
+			h.screen.requireClosed(t, 0)
+		})
+	})
+}
+
+// A dial the control plane refuses, and one a newer attach replaced.
+func TestDesktopSession_DialFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, nil)
+		refusal := errors.New("404 session_connection_not_found")
+		err := h.mgr.ConnectSession(desktopTestID, "conn-1", func(context.Context) (net.Conn, error) { return nil, refusal })
+		if !errors.Is(err, refusal) {
+			t.Errorf("ConnectSession = %v, want it to wrap %v", err, refusal)
+		}
+
+		replaced := make(chan error, 1)
+		go func() {
+			replaced <- h.mgr.ConnectSession(desktopTestID, "conn-2", func(ctx context.Context) (net.Conn, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+		}()
+		synctest.Wait()
+		h.stream(t, "conn-3")
+		if err := <-replaced; !errors.Is(err, errDesktopAttachReplaced) {
+			t.Errorf("the replaced attach = %v, want %v", err, errDesktopAttachReplaced)
+		}
+		h.requireRows(t, "stream_started direct")
+
+		start := time.Now()
+		err = h.mgr.ConnectSession(desktopTestID, "conn-4", func(ctx context.Context) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if got := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || got != sessionConnectTimeout {
+			t.Errorf("a silent control plane = %v after %v, want %v after %v", err, got, context.DeadlineExceeded, sessionConnectTimeout)
+		}
+	})
+}
+
+// Sessions close beside each other, so their streams' goodbyes do not add up.
+func TestDesktopSession_ShutdownClosesTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newDesktopHarness(t, Config{})
+		h.peer.endTakes = time.Second
+		const sessions = 5
+		var entries []api.NodeStateSession
+		for i := range sessions {
+			entries = append(entries, desktopEntry(fmt.Sprintf("sess-%d", i), time.Now().Add(20*time.Minute)))
+		}
+		h.d.Handle(context.Background(), sessionsSnapshot(entries...))
+		for _, e := range entries {
+			node, viewer := net.Pipe()
+			if err := h.mgr.ConnectSession(e.SessionID, "conn", func(context.Context) (net.Conn, error) { return node, nil }); err != nil {
+				t.Fatal(err)
+			}
+			claims := validDesktopClaims(e.SessionID, time.Now())
+			newDesktopViewer(t, viewer).hello(t, 1, mintSessionToken(t, h.priv, sessionTokenHeaderFields(), claims))
+		}
+		synctest.Wait()
+		h.peer.stream(t, sessions)
+
+		start := time.Now()
+		h.mgr.Shutdown()
+		if got := time.Since(start); got != time.Second {
+			t.Errorf("Shutdown took %v, want the second one stream takes", got)
+		}
+		if n := len(h.journal.with("row session_ended desktop plexd_close")); n != sessions {
+			t.Errorf("%d session_ended rows, want %d", n, sessions)
+		}
+	})
+}
+
+// A screen that ignores the cancel costs a close drainTimeout and no more.
+func TestDesktopSession_CloseIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startDesktopHarness(t, nil)
+		h.screen.open = func(ctx context.Context, _ func()) error { <-ctx.Done(); time.Sleep(time.Minute); return ctx.Err() }
+		h.stream(t, "conn-1")
+		start := time.Now()
+		h.mgr.CloseSession(desktopTestID, reasonIdle)
+		if got := time.Since(start); got != drainTimeout {
+			t.Errorf("CloseSession took %v, want %v", got, drainTimeout)
+		}
+		if h.logged("timed out waiting for the desktop session to drain") != 1 {
+			t.Error("the timeout is not logged")
+		}
+		time.Sleep(time.Minute) // until the screen returns
+	})
+}
+
+// The node's choice about ssh sessions says nothing about desktop ones.
+func TestDesktopSession_ServedWithoutSSHSessions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		off := false
+		h := newDesktopHarness(t, Config{SSHSessionsEnabled: &off})
+		h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(5*time.Minute))))
+		h.stream(t, "conn-1")
+		h.requireRows(t, "stream_started direct")
+	})
+}
+
+func TestSessionManager_DesktopRefusals(t *testing.T) {
+	off := false
+	live := func() api.NodeStateSession { return desktopEntry(desktopTestID, time.Now().Add(5*time.Minute)) }
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tt := range []struct {
+		name  string
+		cfg   Config
+		ctx   context.Context
+		deps  func(*DesktopSessionDeps)
+		entry func(*api.NodeStateSession)
+		is    error
+		text  string
+	}{
+		{name: "no target", entry: func(e *api.NodeStateSession) { e.Target = api.SessionTarget{} }, text: "session kind is not provisionable"},
+		{name: "no id", entry: func(e *api.NodeStateSession) { e.SessionID = "" }, text: "session_id is required"},
+		{name: "no opener", deps: func(d *DesktopSessionDeps) { d.Opener = nil }, is: ErrDesktopSessionsUnsupported},
+		{name: "nothing wired", deps: func(d *DesktopSessionDeps) { *d = DesktopSessionDeps{} }, is: ErrDesktopSessionsUnsupported},
+		{name: "no connect", deps: func(d *DesktopSessionDeps) { d.Connect = nil }, text: "desktop sessions are not wired"},
+		{name: "turned off", cfg: Config{DesktopSessionsEnabled: &off}, is: ErrDesktopSessionsDisabled},
+		{name: "turned off without an opener", cfg: Config{DesktopSessionsEnabled: &off},
+			deps: func(d *DesktopSessionDeps) { d.Opener = nil }, is: ErrDesktopSessionsDisabled},
+		{name: "tunneling off", cfg: Config{Enabled: false, MaxSessions: 10}, is: ErrDesktopSessionsDisabled},
+		{name: "expired", entry: func(e *api.NodeStateSession) { e.ExpiresAt = time.Now().Add(-time.Second) }, text: "already expired"},
+		// The reconciler may run one more cycle after the shutdown.
+		{name: "a context that is done", ctx: canceled, is: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newDesktopHarness(t, tt.cfg)
+			if tt.deps != nil {
+				deps := h.mgr.desktopDeps
+				tt.deps(&deps)
+				h.mgr.SetDesktopSessionDeps(deps)
+			}
+			entry := live()
+			if tt.entry != nil {
+				tt.entry(&entry)
+			}
+			ctx := tt.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			_, err := h.mgr.CreateSession(ctx, entry)
+			if err == nil || (tt.is != nil && !errors.Is(err, tt.is)) || !strings.Contains(err.Error(), tt.text) {
+				t.Errorf("CreateSession = %v, want %v %q", err, tt.is, tt.text)
+			}
+			if h.mgr.ActiveCount() != 0 {
+				t.Error("a refused session is live")
+			}
+		})
+	}
+}
+
+// Desktop sessions count against MaxSessions with the others, end at the node's
+// own cap, and free their slot when they close.
+func TestSessionManager_DesktopSessionsCountAndExpire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newDesktopHarness(t, Config{Enabled: true, MaxSessions: 2, DefaultTimeout: 10 * time.Minute})
+		far := time.Now().Add(time.Hour)
+		snapshot := sessionsSnapshot(desktopEntry("sess-1", far), desktopEntry("sess-2", far), desktopEntry("sess-3", far))
+		h.d.Handle(context.Background(), snapshot)
+		if h.mgr.ActiveCount() != 2 {
+			t.Fatalf("ActiveCount() = %d, want MaxSessions", h.mgr.ActiveCount())
+		}
+		if _, err := h.mgr.CreateSession(context.Background(), desktopEntry("sess-1", far)); err == nil || !strings.Contains(err.Error(), "duplicate session ID") {
+			t.Errorf("a second session of one id = %v", err)
+		}
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if n := len(h.journal.with("row session_ended desktop ttl_expired")); n != 2 || h.mgr.ActiveCount() != 0 {
+			t.Errorf("%d sessions expired and %d are live, want 2 and 0", n, h.mgr.ActiveCount())
+		}
+		h.d.Handle(context.Background(), snapshot)
+		if active := h.mgr.ActiveSessions(); len(active) != 1 || active["sess-3"].IsZero() {
+			t.Errorf("live sessions = %v, want sess-3 in the freed slot", active)
+		}
+	})
+}
+
+// The negotiation over the connection plexd opens to the control plane: the
+// viewer's hello arrives in three WebSocket messages, the node's messages one by
+// one, and the socket closes with the stream.
+func TestDesktopSession_OverWebSocket(t *testing.T) {
+	h := newDesktopHarness(t, Config{})
+	h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(5*time.Minute))))
+	answers := make(chan error)
+	h.screen.open = asking(answers, 0)
+
+	attach := func(connectionID string, parts ...string) <-chan string {
+		read := make(chan string, 8)
+		cp := wsControlPlane(t, func(ctx context.Context, c *websocket.Conn) {
+			defer close(read)
+			for _, part := range parts {
+				if err := c.Write(ctx, websocket.MessageBinary, []byte(part)); err != nil {
+					t.Errorf("write %q: %v", part, err)
+					return
+				}
+			}
+			for {
+				kind, data, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				read <- fmt.Sprintf("%v %s", kind, data)
+			}
+		})
+		err := h.mgr.ConnectSession(desktopTestID, connectionID, func(ctx context.Context) (net.Conn, error) {
+			return cp.OpenSessionConnection(ctx, "node-1", desktopTestID, connectionID)
+		})
+		if err != nil {
+			t.Fatalf("ConnectSession(%s): %v", connectionID, err)
+		}
+		return read
+	}
+	next := func(read <-chan string) string {
+		t.Helper()
+		select {
+		case msg, ok := <-read:
+			if !ok {
+				return "closed"
+			}
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("the viewer read nothing for 5s")
+			return ""
+		}
+	}
+
+	hello := fmt.Sprintf(`{"type":"hello","protocol":1,"token":%q}`, h.token(t, nil)) + "\n"
+	viewer := attach("conn-1", `{"type":"later"}`+"\n"+hello[:9], hello[9:60], hello[60:])
+	if got, want := next(viewer), `MessageBinary {"type":"awaiting_approval"}`+"\n"; got != want {
+		t.Fatalf("the viewer read %q, want %q", got, want)
+	}
+	answers <- nil
+	waitForCondition(t, 5*time.Second, func() bool { return slices.Equal(h.journal.rows(), []string{"stream_started direct"}) })
+
+	refused := attach("conn-2", `{"type":"hello","protocol":2,"token":""}`+"\n")
+	want := "MessageBinary " + declinedMessage(api.DesktopDeclineProtocolUnsupported, "this node speaks protocol 1") + "\n"
+	if got := next(refused); got != want {
+		t.Errorf("the second viewer read %q, want %q", got, want)
+	}
+	if got := next(refused); got != "closed" {
+		t.Errorf("after the decline the viewer read %q, want the socket closed", got)
+	}
+
+	h.mgr.CloseSession(desktopTestID, reasonRevoked)
+	if got := next(viewer); got != "closed" {
+		t.Errorf("after the session the viewer read %q, want the socket closed", got)
+	}
+	if got := h.journal.with("stream 1 told"); !slices.Equal(got, []string{"stream 1 told operator_revoke"}) {
+		t.Errorf("stream = %q, want it told operator_revoke", got)
+	}
+	if strings.Contains(h.logs.String(), hello[40:80]) {
+		t.Error("the log holds a part of the token")
+	}
+}
+
+func TestDispatcher_DesktopTargetMismatch(t *testing.T) {
+	expires := time.Now().Add(5 * time.Minute)
+	entry := func(target api.SessionTarget) api.NodeStateSession {
+		e := desktopEntry(desktopTestID, expires)
+		e.Target = target
+		return e
+	}
+	screen := &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}
+
+	for _, tt := range []struct {
+		name  string
+		entry api.NodeStateSession
+	}{
+		{"no target", entry(api.SessionTarget{})},
+		{"a tcp target alone", entry(api.SessionTarget{TCP: &api.SessionTargetTCP{Host: "127.0.0.1", Port: 22}})},
+		{"a tcp target beside it", entry(api.SessionTarget{Desktop: screen, TCP: &api.SessionTargetTCP{Host: "127.0.0.1", Port: 22}})},
+		{"an ssh target beside it", entry(api.SessionTarget{Desktop: screen, SSH: &api.SessionTargetSSH{User: "ops"}})},
+		{"a k8s target beside it", entry(api.SessionTarget{Desktop: screen, K8s: &api.SessionTargetK8s{User: "ops"}})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newDesktopHarness(t, Config{})
+			snapshot := sessionsSnapshot(tt.entry)
+			h.d.Handle(context.Background(), snapshot)
+			h.d.Handle(context.Background(), snapshot)
+			if h.mgr.ActiveCount() != 0 {
+				t.Error("a session was started")
+			}
+			if n := h.logged("session target does not match kind"); n != 1 {
+				t.Errorf("mismatch warned %d times across two pulls, want 1", n)
+			}
+			if rows := h.journal.rows(); len(rows) != 0 {
+				t.Errorf("rows = %q, want none", rows)
+			}
+		})
+	}
+}
+
+// A node whose build could serve a screen but has nothing to open one settles
+// the entry as a build that cannot.
+func TestDispatcher_DesktopWithoutAnOpener(t *testing.T) {
+	h := newDesktopHarness(t, Config{})
+	h.mgr.SetDesktopSessionDeps(DesktopSessionDeps{Reporter: h.rows})
+	snapshot := sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(5*time.Minute)))
+	h.d.Handle(context.Background(), snapshot)
+	h.d.Handle(context.Background(), snapshot)
+	if h.mgr.ActiveCount() != 0 {
+		t.Error("a session was started")
+	}
+	if n := h.logged("unsupported session kind; no listener provisioned"); n != 1 {
+		t.Errorf("unsupported kind warned %d times across two pulls, want 1", n)
+	}
+	if rows := h.journal.rows(); len(rows) != 0 {
+		t.Errorf("rows = %q, want none", rows)
+	}
+}

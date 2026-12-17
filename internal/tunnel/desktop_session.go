@@ -1,0 +1,618 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/desktop"
+)
+
+// ErrDesktopSessionsUnsupported is returned by CreateSession for a desktop entry
+// on a platform without a screen plexd can serve, and while no Opener is wired.
+var ErrDesktopSessionsUnsupported = errors.New("tunnel: desktop sessions are not supported on this platform")
+
+// ErrDesktopSessionsDisabled is returned by CreateSession for a desktop entry
+// when the node serves none (tunnel.desktop_sessions_enabled or tunnel.enabled
+// is false). It holds for the life of the process, as ErrTunnelingDisabled does,
+// so the dispatcher settles the entry.
+var ErrDesktopSessionsDisabled = errors.New("tunnel: desktop sessions are disabled on this node")
+
+// DesktopSessionDeps is what the SessionManager needs to serve desktop
+// sessions. Without an Opener the node has no screen to serve, and a desktop
+// entry is unsupported.
+type DesktopSessionDeps struct {
+	// Keys are the keys a viewer's session token verifies against.
+	Keys SigningKeySource
+	// Opener opens the screen.
+	Opener desktop.Opener
+	// Connect sets up the stream to a viewer; desktop.Connect is the production
+	// implementation. Its context bounds the call and not the stream.
+	Connect func(context.Context, *desktop.Negotiation, desktop.Source, desktop.StreamConfig) (desktop.Stream, error)
+	// STUNServers returns the STUN servers in force as host:port. It is read at
+	// every attach, because an agent setting can change them.
+	STUNServers func() []string
+	// Reporter posts the stream and decline rows.
+	Reporter DesktopReporter
+}
+
+// complete reports whether every member is set.
+func (d DesktopSessionDeps) complete() bool {
+	return d.Keys != nil && d.Opener != nil && d.Connect != nil && d.STUNServers != nil && d.Reporter != nil
+}
+
+const (
+	// desktopOpenTimeout bounds opening the screen as a whole: the 60 s the
+	// question stands on the screen, and what finding the screen and starting its
+	// agent takes around it.
+	desktopOpenTimeout = 75 * time.Second
+	// maxWaitingDesktopRows is how many rows of a session may wait for the one
+	// being posted. An attach makes two at most, so only a control plane that
+	// keeps asking for attaches and answers no row gets here.
+	maxWaitingDesktopRows = 64
+)
+
+// desktopOpenFailedDetail is the decline detail of a failure to open the screen
+// that the contract has no reason for. The error itself is logged only.
+const desktopOpenFailedDetail = "the session helper could not open the screen"
+
+// The reasons an attach ends early, as the causes of its context.
+var (
+	errDesktopSessionClosed  = errors.New("tunnel: the desktop session closed")
+	errDesktopAttachReplaced = errors.New("tunnel: a newer attach took the place of this one")
+	errDesktopViewerLeft     = errors.New("tunnel: the viewer closed the connection")
+	errDesktopOpenTimeout    = fmt.Errorf("tunnel: the screen did not open within %v", desktopOpenTimeout)
+)
+
+// errDesktopReporterUnwired stands in for the post's error while no
+// DesktopReporter is wired.
+var errDesktopReporterUnwired = errors.New("tunnel: no desktop reporter is wired")
+
+// desktopDecline is the error of an attach the node answers with declined and
+// a session_declined row.
+type desktopDecline struct {
+	// reason is one of the api.DesktopDecline* values.
+	reason string
+	// detail is the free text for the operator. It never holds token content.
+	detail string
+	// cause is what the log says beside it. Nil for a refusal that is no fault.
+	cause error
+}
+
+func (d *desktopDecline) Error() string { return "tunnel: desktop attach declined: " + d.reason }
+
+// desktopSession serves one desktop session. It binds no listener: it waits for
+// the attaches the control plane asks for, negotiates each one with its viewer,
+// and runs the stream of the last one that connected.
+//
+// DECISION: the session does not end with the reconciler's context, as a tcp or
+// ssh session does. A shutdown cancels that context before it closes the
+// sessions, and the viewer would never read why its stream ended. Close is the
+// only end, and every path to it passes the reason.
+type desktopSession struct {
+	sessionID string
+	expiresAt time.Time
+	startTime time.Time
+	deps      DesktopSessionDeps
+	// meshIface is the name of the mesh interface, whose addresses the stream
+	// does not offer.
+	meshIface string
+	logger    *slog.Logger
+
+	// idleTimeout and onIdle are set by the manager before start.
+	idleTimeout time.Duration
+	onIdle      func()
+	// report posts the session_active rows, set by the manager before Start. Nil
+	// unless a reporter is wired.
+	report *activityReport
+	// activityClock holds the start, then the last message of a viewer on the
+	// input and clipboard channels. The picture and the negotiation never stamp
+	// it.
+	activityClock
+
+	// ctx is the session's own context, set by Start and canceled by Close.
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	// screen holds one token while an attach opens the screen and connects. It
+	// keeps a newer attach from opening it before the one it replaced has let
+	// go, so there are never two questions on the screen.
+	screen chan struct{}
+	// rows are the stream and decline rows to post, in order.
+	rows chan api.DesktopActivity
+
+	mu     sync.Mutex
+	closed bool
+	// endReason is the terminated_by value of the close, set with closed.
+	endReason string
+	// negotiating is the attach in progress, nil while there is none.
+	negotiating *desktopAttach
+	// stream is the stream the session runs, nil while there is none.
+	stream desktop.Stream
+	// wg tracks every goroutine of the session but the idle monitor, which
+	// closes the session itself. An Add happens under mu while the session is
+	// open, or on a goroutine that holds a count, so it never races Close's
+	// Wait.
+	wg sync.WaitGroup
+}
+
+// desktopAttach is an attach from its session_connect event to its stream.
+type desktopAttach struct {
+	connectionID string
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+}
+
+var (
+	_ managedSession   = (*desktopSession)(nil)
+	_ sessionConnector = (*desktopSession)(nil)
+)
+
+func newDesktopSession(sessionID string, expiresAt time.Time, deps DesktopSessionDeps, meshIface string, logger *slog.Logger) *desktopSession {
+	return &desktopSession{
+		sessionID: sessionID,
+		expiresAt: expiresAt,
+		startTime: time.Now(),
+		deps:      deps,
+		meshIface: meshIface,
+		logger:    logger.With("session_id", sessionID),
+		screen:    make(chan struct{}, 1),
+		rows:      make(chan api.DesktopActivity, maxWaitingDesktopRows),
+	}
+}
+
+func (s *desktopSession) setIdle(timeout time.Duration, onIdle func()) {
+	s.idleTimeout = timeout
+	s.onIdle = onIdle
+}
+
+// setActivityReporter arms the session's activity report before Start: viewer
+// input then posts session_active rows through reporter, at most one per
+// interval.
+func (s *desktopSession) setActivityReporter(reporter ActivityReporter, interval time.Duration) {
+	s.report = newActivityReport(reporter, s.sessionID, api.SessionKindDesktop, interval)
+}
+
+func (s *desktopSession) expiry() time.Time { return s.expiresAt }
+
+func (s *desktopSession) started() time.Time { return s.startTime }
+
+func (s *desktopSession) closedInfo() ClosedSessionInfo {
+	return ClosedSessionInfo{Kind: api.SessionKindDesktop}
+}
+
+// Start makes the session ready to serve attaches. It binds nothing and returns
+// an empty address. A ctx that is done already refuses the start: the reconciler
+// can run one more cycle after the shutdown closed every session, and nothing
+// would close the one it creates then.
+func (s *desktopSession) Start(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.ctx, s.cancel = context.WithCancelCause(context.WithoutCancel(ctx))
+	// Readiness is the first activity, as a tcp session's bind is.
+	s.stamp()
+
+	s.logger.Info("desktop session ready")
+
+	s.wg.Go(s.postRows)
+	if s.report != nil {
+		s.wg.Go(func() { s.report.run(s.ctx, s.logger) })
+	}
+	// The monitor is not tracked in wg: it calls onIdle, which closes the
+	// session and waits for wg.
+	if s.idleTimeout > 0 {
+		go runIdleMonitor(s.ctx, s.idleTimeout, s.idleFor, s.onIdle)
+	}
+	return "", nil
+}
+
+// connect opens the connection of one attach with dial and serves the attach on
+// it. It takes the place of an attach still in progress at once, so a viewer
+// that reloads its page does not leave a question behind. A running stream is
+// not touched before the new attach connected.
+func (s *desktopSession) connect(connectionID string, dial func(context.Context) (net.Conn, error)) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrSessionNotLive
+	}
+	if s.negotiating != nil {
+		s.negotiating.cancel(errDesktopAttachReplaced)
+	}
+	a := &desktopAttach{connectionID: connectionID}
+	a.ctx, a.cancel = context.WithCancelCause(s.ctx)
+	s.negotiating = a
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	raw, err := openSessionConnection(a.ctx, dial)
+	if cause := context.Cause(a.ctx); cause != nil {
+		// The cancel aborted the dial, or came right after it.
+		if raw != nil {
+			raw.Close()
+		}
+		if err = cause; errors.Is(cause, errDesktopSessionClosed) {
+			err = errSessionClosedWhileConnecting
+		}
+	}
+	if err != nil {
+		s.finish(a)
+		s.wg.Done()
+		return err
+	}
+	go s.serve(a, raw)
+	return nil
+}
+
+// openSessionConnection runs dial within sessionConnectTimeout.
+func openSessionConnection(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, sessionConnectTimeout)
+	defer cancel()
+	raw, err := dial(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: open session connection: %w", err)
+	}
+	return raw, nil
+}
+
+// finish forgets an attach that is no longer in progress.
+func (s *desktopSession) finish(a *desktopAttach) {
+	a.cancel(nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.negotiating == a {
+		s.negotiating = nil
+	}
+}
+
+// serve runs one attach to its end: a stream, a decline, or neither, when the
+// viewer left, when a newer attach took its place or when the session closed.
+// The contract has no reason for the last three, so they post no row.
+func (s *desktopSession) serve(a *desktopAttach, raw net.Conn) {
+	defer s.wg.Done()
+	defer s.finish(a)
+
+	n := desktop.NewNegotiation(raw)
+	// Whatever the attach waits for or writes to, the cancel ends it.
+	stop := context.AfterFunc(a.ctx, n.Close)
+	defer stop()
+
+	stream, step, err := s.negotiate(a, n)
+	if err == nil {
+		// The negotiation belongs to the stream from here on.
+		stop()
+		s.take(a, stream)
+		<-s.screen
+		return
+	}
+
+	var decline *desktopDecline
+	if errors.As(err, &decline) {
+		s.decline(a, n, decline)
+		return
+	}
+	n.Close()
+	if cause := context.Cause(a.ctx); cause != nil {
+		err = cause
+	}
+	s.logger.Info("desktop attach ended without a stream",
+		"connection_id", a.connectionID,
+		"step", step,
+		"error", err,
+	)
+}
+
+// negotiate takes an attach from the viewer's hello to its connected stream. On
+// success the attach still holds the screen's token, which serve gives back once
+// the stream runs. On an error step names where it ended.
+func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (stream desktop.Stream, step string, err error) {
+	hello, err := n.Hello(a.ctx)
+	if err != nil {
+		return nil, "hello", err
+	}
+	if err := s.admit(hello); err != nil {
+		return nil, "hello", err
+	}
+
+	select {
+	case s.screen <- struct{}{}:
+	case <-a.ctx.Done():
+		return nil, "screen", context.Cause(a.ctx)
+	case <-n.Gone():
+		return nil, "screen", errDesktopViewerLeft
+	}
+	defer func() {
+		if err != nil {
+			<-s.screen
+		}
+	}()
+	// The token may have come free in the same moment as the cancel.
+	if cause := context.Cause(a.ctx); cause != nil {
+		return nil, "screen", cause
+	}
+
+	src, err := s.openScreen(a.ctx, n, hello.Token)
+	if err != nil {
+		return nil, "screen", err
+	}
+	stream, err = s.deps.Connect(a.ctx, n, src, desktop.StreamConfig{
+		STUNServers:   s.deps.STUNServers(),
+		MeshInterface: s.meshIface,
+		OnInput:       s.viewerInput,
+		Logger:        s.logger.With("connection_id", a.connectionID),
+	})
+	if err != nil {
+		src.Close()
+		return nil, "stream", err
+	}
+	return stream, "", nil
+}
+
+// admit judges the viewer's hello: the protocol before the token, because
+// another version may put another kind of token there, and the token before
+// anything it says.
+func (s *desktopSession) admit(hello desktop.Hello) error {
+	if hello.Protocol != desktop.ProtocolVersion {
+		return &desktopDecline{
+			reason: api.DesktopDeclineProtocolUnsupported,
+			detail: fmt.Sprintf("this node speaks protocol %d", desktop.ProtocolVersion),
+		}
+	}
+	now := time.Now()
+	claims, err := VerifyDesktopSessionToken(hello.Token, s.deps.Keys.TrustedKeys(now), s.sessionID, now)
+	if err != nil {
+		// The error is one of the ErrSessionToken* sentinels, which say nothing
+		// of the token but the check it failed.
+		return &desktopDecline{
+			reason: api.DesktopDeclineTokenRefused,
+			detail: strings.TrimPrefix(err.Error(), "tunnel: session token: "),
+			cause:  err,
+		}
+	}
+	if claims.Mode != api.DesktopModeCurrentScreen {
+		return &desktopDecline{
+			reason: api.DesktopDeclineNewDesktopUnavailable,
+			detail: "this node serves its current screen only",
+		}
+	}
+	return nil
+}
+
+// openScreen opens the screen while it watches the viewer: one that leaves
+// withdraws the question on the screen, as the attach's own cancel does.
+func (s *desktopSession) openScreen(ctx context.Context, n *desktop.Negotiation, token string) (desktop.Source, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, desktopOpenTimeout, errDesktopOpenTimeout)
+	defer cancel()
+	ctx, withdraw := context.WithCancelCause(ctx)
+	defer withdraw(nil)
+	s.wg.Go(func() {
+		select {
+		case <-n.Gone():
+			withdraw(errDesktopViewerLeft)
+		case <-ctx.Done():
+		}
+	})
+
+	src, err := s.deps.Opener.Open(ctx, desktop.OpenRequest{SessionID: s.sessionID, Token: token}, func() {
+		// A viewer that does not take the message has left, or will.
+		_ = n.AwaitingApproval()
+	})
+
+	cause := context.Cause(ctx)
+	timedOut := errors.Is(cause, errDesktopOpenTimeout)
+	var refused *desktop.DeclineError
+	switch {
+	case cause != nil && !timedOut:
+		// Withdrawn. Nobody is left to hear what the screen still answered.
+		if err == nil {
+			src.Close()
+		}
+		return nil, cause
+	case err == nil:
+		return src, nil
+	case errors.As(err, &refused):
+		return nil, &desktopDecline{reason: refused.Reason, detail: refused.Detail}
+	case timedOut:
+		err = cause
+	}
+	return nil, &desktopDecline{
+		reason: api.DesktopDeclineScreenUnavailable,
+		detail: desktopOpenFailedDetail,
+		cause:  err,
+	}
+}
+
+// decline tells the viewer and the control plane the same: that this attach gets
+// no stream, and why.
+func (s *desktopSession) decline(a *desktopAttach, n *desktop.Negotiation, d *desktopDecline) {
+	row := declinedRow(d.reason, d.detail)
+	s.mu.Lock()
+	s.queueRow(row)
+	s.mu.Unlock()
+
+	attrs := []any{"connection_id", a.connectionID, "reason", row.DeclineReason, "detail", row.DeclineDetail}
+	if d.cause != nil {
+		s.logger.Warn("desktop attach declined", append(attrs, "error", d.cause)...)
+	} else {
+		s.logger.Info("desktop attach declined", attrs...)
+	}
+	// A viewer that left misses nothing it still waits for.
+	_ = n.Decline(row.DeclineReason, row.DeclineDetail)
+}
+
+// declinedRow is the session_declined row of one decline.
+func declinedRow(reason, detail string) api.DesktopActivity {
+	return api.DesktopActivity{
+		Phase:         api.DesktopPhaseSessionDeclined,
+		DeclineReason: reason,
+		DeclineDetail: desktop.CleanDetail(detail),
+	}
+}
+
+// take makes stream, which just connected, the session's stream, in place of
+// the one that runs. The viewer of that one reads that it was taken over, and no
+// stream_ended row goes out: the session is not left without a stream.
+func (s *desktopSession) take(a *desktopAttach, stream desktop.Stream) {
+	s.mu.Lock()
+	// The attach is over, so a newer one waits for its turn and cancels nothing.
+	if s.negotiating == a {
+		s.negotiating = nil
+	}
+	closed, reason, old := s.closed, s.endReason, s.stream
+	if !closed {
+		s.stream = stream
+	}
+	s.mu.Unlock()
+	if closed {
+		stream.End(reason)
+		return
+	}
+	if old != nil {
+		old.End(desktop.EndedTakenOver)
+	}
+
+	s.mu.Lock()
+	closed = s.closed
+	s.queueRow(api.DesktopActivity{Phase: api.DesktopPhaseStreamStarted, Path: api.DesktopPathDirect})
+	s.mu.Unlock()
+	if closed {
+		return // Close ended the stream.
+	}
+	s.logger.Info("desktop stream started", "connection_id", a.connectionID)
+	stream.Start()
+	s.wg.Go(func() { s.watch(a, stream) })
+}
+
+// watch waits for a stream to end and cleans up after it. A stream that ended
+// on its own leaves the session without one, and the session waits for the next
+// attach.
+func (s *desktopSession) watch(a *desktopAttach, stream desktop.Stream) {
+	<-stream.Done()
+	s.mu.Lock()
+	// It is another one after a takeover, and none after a close.
+	if s.stream == stream {
+		s.stream = nil
+		s.queueRow(api.DesktopActivity{Phase: api.DesktopPhaseStreamEnded})
+	}
+	s.mu.Unlock()
+	s.logger.Info("desktop stream ended", "connection_id", a.connectionID, "detail", stream.Detail())
+	stream.End(api.TerminatedByPlexdClose)
+}
+
+// viewerInput notes one message of the viewer, the only activity of a desktop
+// session.
+func (s *desktopSession) viewerInput() {
+	s.stamp()
+	if s.report != nil {
+		s.report.observe()
+	}
+}
+
+// queueRow hands a row to postRows. The caller holds mu, so the rows have the
+// order of what they report, and a closed session queues none: the session_ended
+// row that follows the close says all there is.
+func (s *desktopSession) queueRow(row api.DesktopActivity) {
+	if s.closed {
+		return
+	}
+	select {
+	case s.rows <- row:
+	default:
+		s.logger.Warn("desktop session row dropped; too many are waiting", "phase", row.Phase)
+	}
+}
+
+// postRows posts the session's stream and decline rows one after the other until
+// the session closes. Close cancels the post in flight and waits for it, so no
+// row lands after the session_ended row.
+func (s *desktopSession) postRows() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case row := <-s.rows:
+			if s.ctx.Err() != nil {
+				return
+			}
+			postDesktopRow(s.ctx, s.deps.Reporter, s.sessionID, row, s.logger)
+		}
+	}
+}
+
+// postDesktopRow posts one row, once. A failure is logged and changes nothing
+// else: not even the answer that the session is no longer live ends a stream,
+// because the session_revoked event or the drain does.
+func postDesktopRow(ctx context.Context, reporter DesktopReporter, sessionID string, row api.DesktopActivity, logger *slog.Logger) {
+	err := errDesktopReporterUnwired
+	if reporter != nil {
+		postCtx, cancel := context.WithTimeout(ctx, sessionStartedReportTimeout)
+		err = reporter.ReportDesktopActivity(postCtx, sessionID, row)
+		cancel()
+	}
+	// A post the session's close cut off says nothing about the row.
+	if err != nil && ctx.Err() == nil {
+		logger.Warn("desktop session row failed; it is not posted again", "phase", row.Phase, "error", err)
+	}
+}
+
+// Close ends the session as a close of plexd's own.
+func (s *desktopSession) Close() error {
+	s.closeFor("")
+	return nil
+}
+
+// closeFor ends the session idempotently for reason, one of the close reasons
+// CloseSession takes. The viewer of a running stream reads the terminated_by
+// value the session_ended row will carry. The close takes as long as the stream
+// takes to end and then at most drainTimeout.
+func (s *desktopSession) closeFor(reason string) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.endReason = TerminatedByFromReason(reason)
+	// The expiry timer keeps the session until its TTL, and the stream holds an
+	// encoder's frames.
+	stream := s.stream
+	s.stream = nil
+	s.mu.Unlock()
+
+	// First, so a question on the screen goes away while the stream ends.
+	if s.cancel != nil {
+		s.cancel(errDesktopSessionClosed)
+	}
+	if stream != nil {
+		stream.End(s.endReason)
+	}
+
+	if !waitWithin(&s.wg, drainTimeout) {
+		s.logger.Warn("timed out waiting for the desktop session to drain")
+	}
+	s.logger.Info("desktop session closed", "duration", time.Since(s.startTime).String())
+}
+
+// waitWithin waits for wg, at most for timeout, and reports whether wg was done.
+func waitWithin(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}

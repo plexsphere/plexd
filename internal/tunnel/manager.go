@@ -58,8 +58,9 @@ const maxIdleTimeoutSeconds = 24 * 60 * 60
 // cap count them together.
 type managedSession interface {
 	// Start starts the session and returns its listener's address: a tcp
-	// session binds one, an ssh session binds none and returns "". Everything
-	// the session runs hangs off a child of ctx that Close cancels.
+	// session binds one, an ssh or desktop session binds none and returns "".
+	// Everything the session runs hangs off a context that Close cancels. For a
+	// tcp or ssh session it is a child of ctx, too.
 	Start(ctx context.Context) (string, error)
 	Close() error
 	// setIdle arms the idle window before start; zero means none. onIdle is
@@ -90,8 +91,10 @@ type SessionManager struct {
 	sessions map[string]managedSession
 	onClosed func(sessionID, reason string, info *ClosedSessionInfo)
 	sshDeps  SSHSessionDeps
-	// activity posts the session_active rows of tcp sessions created after it
-	// was set. Nil means they post none.
+	// desktopDeps are the zero value until SetDesktopSessionDeps wires them.
+	desktopDeps DesktopSessionDeps
+	// activity posts the session_active rows of tcp and desktop sessions
+	// created after it was set. Nil means they post none.
 	activity ActivityReporter
 }
 
@@ -115,9 +118,17 @@ func (m *SessionManager) SetSSHSessionDeps(deps SSHSessionDeps) {
 	m.sshDeps = deps
 }
 
-// SetActivityReporter wires the reporter tcp sessions post their
-// session_active rows through. Until it is called, tcp sessions post none, and
-// a session keeps the reporter it was created with.
+// SetDesktopSessionDeps wires what desktop sessions need. Until it is called
+// with an Opener, CreateSession refuses desktop entries as unsupported.
+func (m *SessionManager) SetDesktopSessionDeps(deps DesktopSessionDeps) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.desktopDeps = deps
+}
+
+// SetActivityReporter wires the reporter tcp and desktop sessions post their
+// session_active rows through. Until it is called they post none, and a session
+// keeps the reporter it was created with.
 func (m *SessionManager) SetActivityReporter(r ActivityReporter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -131,16 +142,24 @@ func (m *SessionManager) SetActivityReporter(r ActivityReporter) {
 // request (see ConnectSession), so they bind nothing and return an empty
 // address, on Linux and macOS and once SetSSHSessionDeps wired it; they are
 // refused with ErrSSHSessionsUnsupported elsewhere and with
-// ErrSSHSessionsDisabled when the node refuses ssh sessions. Any other kind is
-// not provisionable: the session dispatcher filters the block before calling
-// in, and the kind guard here keeps the manager safe to call on its own.
-// Sessions of both kinds count against MaxSessions together.
+// ErrSSHSessionsDisabled when the node refuses ssh sessions. desktop entries
+// become a session that streams the node's screen to the viewers the control
+// plane asks for the same way. They are refused with
+// ErrDesktopSessionsUnsupported where plexd can serve no screen or no Opener is
+// wired, and with ErrDesktopSessionsDisabled when the node refuses them, with
+// tunneling switched off included. Any other kind is not provisionable: the
+// session dispatcher filters the block before calling in, and the kind guard
+// here keeps the manager safe to call on its own. Sessions of every kind count
+// against MaxSessions together.
 func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSession) (string, error) {
-	if !m.cfg.Enabled {
+	// A node with tunneling switched off reports its desktop sessions as opted
+	// out, so a desktop entry is refused as that, below.
+	if !m.cfg.Enabled && sess.Kind != api.SessionKindDesktop {
 		return "", ErrTunnelingDisabled
 	}
 
 	var sshDeps SSHSessionDeps
+	var desktopDeps DesktopSessionDeps
 	switch sess.Kind {
 	case api.SessionKindTCP:
 		if sess.Target.TCP == nil {
@@ -167,6 +186,30 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 		m.mu.Unlock()
 		if !sshDeps.complete() {
 			return "", fmt.Errorf("tunnel: ssh sessions are not wired: host key, signing keys, command reporter and session launcher are required")
+		}
+		if sess.SessionID == "" {
+			return "", fmt.Errorf("tunnel: invalid session setup: session_id is required")
+		}
+	case api.SessionKindDesktop:
+		if sess.Target.Desktop == nil {
+			return "", fmt.Errorf("tunnel: session kind is not provisionable")
+		}
+		if !desktopSessionsSupported {
+			return "", ErrDesktopSessionsUnsupported
+		}
+		// Before the Opener: a node that refuses desktop sessions need not have
+		// one, and says why it serves none.
+		if !m.cfg.DesktopSessionsAllowed() {
+			return "", ErrDesktopSessionsDisabled
+		}
+		m.mu.Lock()
+		desktopDeps = m.desktopDeps
+		m.mu.Unlock()
+		if desktopDeps.Opener == nil {
+			return "", ErrDesktopSessionsUnsupported
+		}
+		if !desktopDeps.complete() {
+			return "", fmt.Errorf("tunnel: desktop sessions are not wired: signing keys, connect, STUN servers and reporter are required")
 		}
 		if sess.SessionID == "" {
 			return "", fmt.Errorf("tunnel: invalid session setup: session_id is required")
@@ -219,9 +262,9 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 	// ::) would each have net.Listen bind every unicast address on the host and
 	// publish an unauthenticated forward to an internal service on the node's
 	// public and LAN interfaces. A multicast one binds a group address instead
-	// of the node's own, which is not a reachability boundary either. An ssh
-	// session binds nothing, so it never reads the mesh address, and a node
-	// without a usable one still serves it.
+	// of the node's own, which is not a reachability boundary either. An ssh or
+	// desktop session binds nothing, so it never reads the mesh address, and a
+	// node without a usable one still serves it.
 	//
 	// The guard runs on the address net.Listen would actually bind, not on the
 	// parsed one: netip.Addr.IsUnspecified matches exactly 0.0.0.0 and ::, while
@@ -265,13 +308,26 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 	case api.SessionKindTCP:
 		tcp := NewSession(sess.SessionID, sess.Target.TCP.Host, sess.Target.TCP.Port, meshIP, expiresAt, m.logger)
 		tcp.MeshInterface = m.meshIface
-		// Only a tcp tunnel reports its traffic: the control plane counts an
-		// ssh session's at its attach gateway. Like the idle window, the report
-		// is armed before start, which launches it.
+		// A tcp tunnel reports its traffic, and a desktop session its viewer's
+		// input: the control plane sees neither. It counts an ssh session's
+		// traffic at its attach gateway. Like the idle window, the report is
+		// armed before start, which launches it.
 		if m.activity != nil {
 			tcp.setActivityReporter(m.activity, activityReportInterval(sess.IdleTimeoutSeconds))
 		}
 		session = tcp
+	case api.SessionKindDesktop:
+		// Refused at the top already. Tested again here, where the constant lets
+		// the compiler drop the only reference to the session.
+		if !desktopSessionsSupported {
+			m.mu.Unlock()
+			return "", ErrDesktopSessionsUnsupported
+		}
+		desktop := newDesktopSession(sess.SessionID, expiresAt, desktopDeps, m.meshIface, m.logger)
+		if m.activity != nil {
+			desktop.setActivityReporter(m.activity, activityReportInterval(sess.IdleTimeoutSeconds))
+		}
+		session = desktop
 	default:
 		// The kind guard at the top let only the kinds above through.
 		m.mu.Unlock()
@@ -322,13 +378,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 // ConnectSession serves one connection of the live session sessionID, the one
 // a session_connect event named connectionID: dial opens it to the control
 // plane, and the session is served on it under its own limits and lifetime. An
-// ssh session runs its SSH login on it. Every refusal comes before dial runs:
-// tunneling switched off (ErrTunnelingDisabled), an id no live session carries
-// (ErrSessionNotLive, or ErrSSHSessionsUnsupported or ErrSSHSessionsDisabled on
-// a node that serves no ssh sessions), a session of a kind that takes no
-// connection (ErrSessionTakesNoConnection), or one already holding its
-// connection limit (ErrSSHConnectionLimit). A failed dial is returned wrapped.
-// Closing the session cancels a dial in flight.
+// ssh session runs its SSH login on it, a desktop session the negotiation of one
+// attach, which replaces an attach still in progress. Every refusal comes before
+// dial runs: tunneling switched off (ErrTunnelingDisabled), an id no live
+// session carries (ErrSessionNotLive, or ErrSSHSessionsUnsupported or
+// ErrSSHSessionsDisabled on a node that serves no ssh sessions), a session of a
+// kind that takes no connection (ErrSessionTakesNoConnection), or one already
+// holding its connection limit (ErrSSHConnectionLimit). A failed dial is
+// returned wrapped. Closing the session cancels a dial in flight.
 func (m *SessionManager) ConnectSession(sessionID, connectionID string, dial func(context.Context) (net.Conn, error)) error {
 	if !m.cfg.Enabled {
 		return ErrTunnelingDisabled
@@ -402,7 +459,13 @@ func (m *SessionManager) closeSession(sessionID, reason string, want managedSess
 		return nil
 	}
 
-	session.Close()
+	// A desktop session tells its viewer why it ends, with the reason its
+	// session_ended row is made from.
+	if desktop, ok := session.(*desktopSession); ok {
+		desktop.closeFor(reason)
+	} else {
+		session.Close()
+	}
 	info := session.closedInfo()
 	info.Duration = time.Since(session.started())
 	m.logger.Info("session closed",
@@ -465,7 +528,7 @@ func (m *SessionManager) Shutdown() {
 // reported listener against the node's address, and the dispatcher never
 // provisions a settled session twice. A session whose started row is still
 // outstanding is not settled, so the next pull binds it on the new address.
-// An ssh session binds nothing and stays.
+// An ssh or desktop session binds nothing and stays.
 func (m *SessionManager) SetMeshIP(meshIP string) {
 	m.mu.Lock()
 	if meshIP == m.meshIP {
