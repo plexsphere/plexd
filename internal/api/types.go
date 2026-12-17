@@ -833,8 +833,8 @@ type SessionRevocation struct {
 	RevokeReason string    `json:"revoke_reason"`
 }
 
-// SessionConnectRequest is the payload of the session_connect event: the ssh
-// session a client attached to, the one-time id of the connection the node is
+// SessionConnectRequest is the payload of the session_connect event: the ssh or
+// desktop session a client attached to, the one-time id of the connection the node is
 // asked to open for it, and the instant after which the control plane no
 // longer accepts that connection. Its shape is the control plane's
 // access.SessionConnectRequested event, whose event_id and occurred_at header
@@ -1118,11 +1118,12 @@ type NodeStateSession struct {
 }
 
 // SessionTarget is the target of a NodeStateSession. Exactly one member is set,
-// selecting the session kind: SSH, K8s, or TCP.
+// selecting the session kind: SSH, K8s, TCP, or Desktop.
 type SessionTarget struct {
-	SSH *SessionTargetSSH `json:"ssh,omitempty"`
-	K8s *SessionTargetK8s `json:"k8s,omitempty"`
-	TCP *SessionTargetTCP `json:"tcp,omitempty"`
+	SSH     *SessionTargetSSH     `json:"ssh,omitempty"`
+	K8s     *SessionTargetK8s     `json:"k8s,omitempty"`
+	TCP     *SessionTargetTCP     `json:"tcp,omitempty"`
+	Desktop *SessionTargetDesktop `json:"desktop,omitempty"`
 }
 
 // SessionTargetSSH is the target of an ssh session. User is the local account
@@ -1147,7 +1148,18 @@ type SessionTargetTCP struct {
 	Port int    `json:"port"`
 }
 
-// The three legal values of a NodeStateSession.Kind.
+// SessionTargetDesktop is the target of a desktop session. Mode is one of the
+// DesktopMode* values. User is set for DesktopModeNewDesktop only: the
+// operating system user the new desktop is started for. ApprovalRequired means
+// the person at the node approves the session before the node streams its
+// screen; the control plane sends the member only when it is true.
+type SessionTargetDesktop struct {
+	Mode             string `json:"mode"`
+	User             string `json:"user,omitempty"`
+	ApprovalRequired bool   `json:"approval_required,omitempty"`
+}
+
+// The four legal values of a NodeStateSession.Kind.
 const (
 	// SessionKindSSH mediates an SSH session; Target.SSH is set.
 	SessionKindSSH = "ssh"
@@ -1155,6 +1167,16 @@ const (
 	SessionKindK8s = "k8s"
 	// SessionKindTCP mediates a plain TCP forward; Target.TCP is set.
 	SessionKindTCP = "tcp"
+	// SessionKindDesktop serves a remote desktop; Target.Desktop is set.
+	SessionKindDesktop = "desktop"
+)
+
+// The modes of a SessionTargetDesktop, and of a DesktopStatusRequest.
+const (
+	// DesktopModeCurrentScreen shares the screen of whoever sits at the node.
+	DesktopModeCurrentScreen = "current_screen"
+	// DesktopModeNewDesktop starts a desktop of its own for the target's user.
+	DesktopModeNewDesktop = "new_desktop"
 )
 
 // ---------------------------------------------------------------------------
@@ -2262,6 +2284,47 @@ type PolicyStatusResponse struct {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop Status  PUT /v1/nodes/{node_id}/desktop-status
+// ---------------------------------------------------------------------------
+
+// Desktop states of a DesktopStatusRequest.
+const (
+	// DesktopStateEnabled marks a node that serves desktop sessions in the
+	// modes the report lists.
+	DesktopStateEnabled = "enabled"
+	// DesktopStateOptedOut marks a node whose operator turned desktop sessions
+	// off in the agent's configuration.
+	DesktopStateOptedOut = "opted_out"
+)
+
+// DesktopStatusRequest is the body of PUT /v1/nodes/{node_id}/desktop-status,
+// the control plane's DesktopStatusReport: whether the node serves desktop
+// sessions, and in which modes. The control plane keeps the latest report per
+// node and never ages it, and refuses to issue a desktop session for a node
+// that never reported, that reported opted_out, or that does not list the
+// session's mode.
+//
+// An empty body, an unknown member, a member of the wrong type and data after
+// the report answer 400 malformed_desktop_status_request. A missing or unknown
+// state, an unknown or repeated mode, an enabled report without a mode and an
+// opted-out report with one answer 400 invalid_desktop_status. A body over
+// 4 KiB answers 413 desktop_status_body_too_large.
+type DesktopStatusRequest struct {
+	// State is one of the DesktopState* constants.
+	State string `json:"state"`
+	// Modes lists each served mode once, one of the DesktopMode* constants;
+	// nil, for an opted-out report, omits the member.
+	Modes []string `json:"modes,omitempty"`
+}
+
+// DesktopStatusResponse is the 200 body of
+// PUT /v1/nodes/{node_id}/desktop-status.
+type DesktopStatusResponse struct {
+	// AcceptedAt is the server receive time of the report.
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// ---------------------------------------------------------------------------
 // Key Rotation  POST /v1/keys/rotate
 // ---------------------------------------------------------------------------
 
@@ -2281,11 +2344,12 @@ type KeyRotateResponse struct {
 
 // SessionActivityRequest is the one-of activity record a node posts to
 // POST /v1/nodes/{node_id}/sessions/{session_id}. Exactly one member is set,
-// selecting the session kind: SSH, K8s, or TCP.
+// selecting the session kind: SSH, K8s, TCP, or Desktop.
 type SessionActivityRequest struct {
-	SSH *SSHActivity `json:"ssh,omitempty"`
-	K8s *K8sActivity `json:"k8s,omitempty"`
-	TCP *TCPActivity `json:"tcp,omitempty"`
+	SSH     *SSHActivity     `json:"ssh,omitempty"`
+	K8s     *K8sActivity     `json:"k8s,omitempty"`
+	TCP     *TCPActivity     `json:"tcp,omitempty"`
+	Desktop *DesktopActivity `json:"desktop,omitempty"`
 }
 
 // SSHActivity records one row of an SSH session. It takes one of two shapes.
@@ -2362,8 +2426,86 @@ const (
 	SSHPhaseSessionEnded = "session_ended"
 )
 
-// Reasons a TCP or SSH session was terminated, reported on a session_ended
-// TCPActivity or SSHActivity.
+// DesktopActivity records one row of a desktop session, the control plane's
+// SessionActivityDesktop. Phase is one of the DesktopPhase* values. Every other
+// member belongs to one phase, and the control plane refuses it on any other:
+// Path, always DesktopPathDirect, is required on stream_started; DeclineReason,
+// one of the DesktopDecline* values, is required on session_declined, where
+// DeclineDetail may add at most MaxDesktopDeclineDetailChars characters without
+// control characters; TerminatedBy, one of the TerminatedBy* values, belongs to
+// session_ended. A row never carries the picture or the input.
+type DesktopActivity struct {
+	Phase         string `json:"phase"`
+	Path          string `json:"path,omitempty"`
+	DeclineReason string `json:"decline_reason,omitempty"`
+	DeclineDetail string `json:"decline_detail,omitempty"`
+	TerminatedBy  string `json:"terminated_by,omitempty"`
+}
+
+// Desktop session phases reported on a DesktopActivity.
+const (
+	// DesktopPhaseSessionStarted marks a desktop session ready to serve the
+	// attaches the control plane asks for.
+	DesktopPhaseSessionStarted = "session_started"
+	// DesktopPhaseSessionActive reports that viewer input arrived since the
+	// session's previous session_active row. The row carries Phase alone.
+	DesktopPhaseSessionActive = "session_active"
+	// DesktopPhaseStreamStarted marks a stream that came up over Path, a
+	// stream that took over an earlier one included.
+	DesktopPhaseStreamStarted = "stream_started"
+	// DesktopPhaseStreamEnded marks a session left without a stream.
+	DesktopPhaseStreamEnded = "stream_ended"
+	// DesktopPhaseSessionDeclined marks an attach the node serves no stream
+	// for.
+	DesktopPhaseSessionDeclined = "session_declined"
+	// DesktopPhaseSessionEnded marks the close of a desktop session.
+	DesktopPhaseSessionEnded = "session_ended"
+)
+
+// DesktopPathDirect is the only path of a stream the contract defines: a
+// peer-to-peer WebRTC connection between the viewer and the node.
+const DesktopPathDirect = "direct"
+
+// Reasons the node serves no stream for an attach, reported on a
+// session_declined DesktopActivity and in the declined message of the
+// negotiation.
+const (
+	// DesktopDeclineTurnedOff means the node's operator turned desktop
+	// sessions off in the agent's configuration.
+	DesktopDeclineTurnedOff = "turned_off"
+	// DesktopDeclineTokenRefused means the node refused the session token of
+	// the viewer's hello.
+	DesktopDeclineTokenRefused = "token_refused"
+	// DesktopDeclineProtocolUnsupported means the node does not speak the
+	// protocol version the viewer's hello named.
+	DesktopDeclineProtocolUnsupported = "protocol_unsupported"
+	// DesktopDeclineApprovalRefused means the person at the node refused.
+	DesktopDeclineApprovalRefused = "approval_refused"
+	// DesktopDeclineApprovalTimedOut means the person at the node did not
+	// answer in time.
+	DesktopDeclineApprovalTimedOut = "approval_timed_out"
+	// DesktopDeclineScreenCaptureNotGranted means the operating system does
+	// not let the agent capture the screen.
+	DesktopDeclineScreenCaptureNotGranted = "screen_capture_not_granted"
+	// DesktopDeclineInputControlNotGranted means the operating system does not
+	// let the agent inject input.
+	DesktopDeclineInputControlNotGranted = "input_control_not_granted"
+	// DesktopDeclineScreenUnavailable means the node has no screen to share.
+	DesktopDeclineScreenUnavailable = "screen_unavailable"
+	// DesktopDeclineUserUnknown means the target's user is no operating system
+	// user of the node.
+	DesktopDeclineUserUnknown = "user_unknown"
+	// DesktopDeclineNewDesktopUnavailable means the node cannot start a new
+	// desktop for the target's user.
+	DesktopDeclineNewDesktopUnavailable = "new_desktop_unavailable"
+)
+
+// MaxDesktopDeclineDetailChars is the contract's limit on the detail of a
+// decline, in characters.
+const MaxDesktopDeclineDetailChars = 256
+
+// Reasons a session was terminated, reported on a session_ended TCPActivity,
+// SSHActivity or DesktopActivity.
 const (
 	// TerminatedByTTLExpired means the session reached its time-to-live.
 	TerminatedByTTLExpired = "ttl_expired"

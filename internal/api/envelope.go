@@ -64,12 +64,13 @@ const (
 	// never arrives.
 	EventSessionRevoked = "session_revoked"
 
-	// EventSessionConnect asks the node to open one connection for an ssh
-	// session it serves, in a SessionConnectRequest payload. The control plane
-	// sends it when a client attaches to the session, and
+	// EventSessionConnect asks the node to open one connection for an ssh or
+	// desktop session it serves, in a SessionConnectRequest payload. The control
+	// plane sends it when a client attaches to the session, and
 	// tunnel.Dispatcher.SessionConnectHandler opens the connection with
-	// ControlPlane.OpenSessionConnection and serves the session's SSH login on
-	// it. It carries no desired state, so it triggers no reconcile.
+	// ControlPlane.OpenSessionConnection and serves the session's SSH login, or
+	// negotiates the desktop stream, on it. It carries no desired state, so it
+	// triggers no reconcile.
 	EventSessionConnect = "session_connect"
 )
 
