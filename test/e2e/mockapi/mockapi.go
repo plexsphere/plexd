@@ -40,6 +40,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -74,9 +75,9 @@ type AssertionCounters struct {
 	// RegisterRateLimitedCount counts the registrations an armed token rate
 	// limit refused (POST /test/configure-register).
 	RegisterRateLimitedCount int64 `json:"registration_rate_limited_count"`
-	// SessionActiveCount counts the accepted tcp session_active rows. They count
-	// on no other counter, because the control plane records them only as a
-	// last-active touch.
+	// SessionActiveCount counts the accepted tcp and desktop session_active
+	// rows. They count on no other counter, because the control plane records
+	// them only as a last-active touch.
 	SessionActiveCount int64 `json:"session_active_count"`
 	// SessionConnectionCount counts the connections the session connection
 	// route handed to a waiting relay.
@@ -97,6 +98,7 @@ type AssertionCounters struct {
 	UplinkStatusCount             int64 `json:"uplink_status_count"`
 	UplinkAccessKeyCount          int64 `json:"uplink_access_key_count"`
 	AgentSettingsStatusCount      int64 `json:"agent_settings_status_count"`
+	DesktopStatusCount            int64 `json:"desktop_status_count"`
 	ProxyPasswordCount            int64 `json:"proxy_password_count"`
 	HookFetchCount                int64 `json:"hook_fetch_count"`
 	InjectEventCount              int64 `json:"inject_event_count"`
@@ -182,6 +184,7 @@ type Server struct {
 	uplinkStatusCount              atomic.Int64
 	uplinkAccessKeyCount           atomic.Int64
 	agentSettingsStatusCount       atomic.Int64
+	desktopStatusCount             atomic.Int64
 	proxyPasswordCount             atomic.Int64
 	hookFetchCount                 atomic.Int64
 	plexdDownloadCount             atomic.Int64
@@ -217,12 +220,24 @@ type Server struct {
 	sessionRegistry map[string]string
 
 	// sessionLifecycle maps a session_id to the phase of the newest lifecycle
-	// row (a tcp session_started or session_ended row, or an ssh row with a
-	// phase) the mock accepted for it, the mock's stand-in for the control
-	// plane's activity log. A revoked or expired session records its ending row
-	// only while this is not session_ended.
+	// row (a tcp or desktop session_started or session_ended row, or an ssh row
+	// with a phase) the mock accepted for it, the mock's stand-in for the
+	// control plane's activity log. A revoked or expired session records its
+	// ending row only while this is not session_ended.
 	sessionLifecycleMu sync.Mutex
 	sessionLifecycle   map[string]string
+
+	// sessionRows holds the newest maxSessionRows rows of the session activity
+	// route, of every session and in the order the mock judged them, for
+	// GET /test/session-rows/{sid}. sessionRowsMu is held while a row is judged
+	// and stored, so a suite that saw a row move a counter finds it here.
+	sessionRowsMu sync.Mutex
+	sessionRows   []sessionRow
+
+	// desktopRowAnswer is what POST /test/configure-session-activity makes the
+	// session activity route answer to the desktop rows of one phase, nil while
+	// every row is judged as usual.
+	desktopRowAnswer atomic.Pointer[desktopRowAnswer]
 
 	// pendingSessionConns maps the connection_id of every relay that has
 	// published session_connect and still waits for the node to the connection
@@ -458,6 +473,7 @@ func (s *Server) Assertions() AssertionCounters {
 		UplinkStatusCount:              s.uplinkStatusCount.Load(),
 		UplinkAccessKeyCount:           s.uplinkAccessKeyCount.Load(),
 		AgentSettingsStatusCount:       s.agentSettingsStatusCount.Load(),
+		DesktopStatusCount:             s.desktopStatusCount.Load(),
 		ProxyPasswordCount:             s.proxyPasswordCount.Load(),
 		HookFetchCount:                 s.hookFetchCount.Load(),
 		InjectEventCount:               s.injectEventCount.Load(),
@@ -875,6 +891,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", s.handleUplinkAccessKey)
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/agent-settings-status", s.handleAgentSettingsStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/proxy-passwords/{password_id}", s.handleProxyPassword)
+	s.mux.HandleFunc("PUT /v1/nodes/{id}/desktop-status", s.handleDesktopStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/hooks/{name}/versions/{version}", s.handleHookVersion)
 
 	// Release channel fixture (outside /v1: this plays the GitHub release host,
@@ -910,6 +927,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /test/mdns-browse", handleMDNSBrowse)
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
+	s.mux.HandleFunc("GET /test/session-rows/{sid}", s.handleSessionRows)
+	s.mux.HandleFunc("POST /test/configure-session-activity", s.handleConfigureSessionActivity)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
 	s.mux.HandleFunc("POST /test/configure-pull-signature", s.handleConfigurePullSignature)
 	s.mux.HandleFunc("POST /test/readdress", s.handleReaddress)
@@ -942,6 +961,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/agent-settings-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/proxy-passwords/{password_id}", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/desktop-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/downloads/plexd/{asset}", methodNotAllowed)
@@ -959,6 +979,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/inject-event", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-token", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-connect", methodNotAllowed)
+	s.mux.HandleFunc("/test/session-rows/{sid}", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-session-activity", methodNotAllowed)
 	s.mux.HandleFunc("/test/uplink-standins/{name}", methodNotAllowed)
 	s.mux.HandleFunc("/test/dnssd/{domain}", methodNotAllowed)
 	s.mux.HandleFunc("/test/dnssd", methodNotAllowed)
@@ -4089,8 +4111,116 @@ func writeReleaseFixture(w http.ResponseWriter, name, contentType string) {
 	}
 }
 
-// validTerminatedBy reports whether v is a recognized TCP or SSH termination
-// reason.
+// maxDesktopStatusBody is the contract's 4 KiB cap on a desktop status report,
+// the mock's own copy of the number.
+const maxDesktopStatusBody = 4096
+
+// handleDesktopStatus handles PUT /v1/nodes/{id}/desktop-status, the node's
+// report of whether it serves desktop sessions, and in which modes. It enforces
+// the control plane's gates in its order: the path id (403 node_id_mismatch),
+// the 4 KiB body cap (413 desktop_status_body_too_large), the strict decode of
+// decodeDesktopStatus (400 malformed_desktop_status_request) and the rules of
+// checkDesktopStatus (400 invalid_desktop_status). The 200 answer carries
+// accepted_at, and every answer Cache-Control: no-store. The body is captured
+// under desktop-status before it is judged, and the counter increments only on
+// the 200. The mock keeps no report, so it issues no session from one.
+func (s *Server) handleDesktopStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDesktopStatusBody)
+	data, err := s.captureBody("desktop-status", r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeProblem(w, r, http.StatusRequestEntityTooLarge, "desktop_status_body_too_large",
+				fmt.Sprintf("request body exceeds the %d-byte desktop status cap", maxDesktopStatusBody))
+			return
+		}
+		writeProblem(w, r, http.StatusBadRequest, "malformed_desktop_status_request", "invalid request body")
+		return
+	}
+	req, err := decodeDesktopStatus(data)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_desktop_status_request",
+			"request body is not a valid desktop status report; it is one JSON object that carries only state and modes")
+		return
+	}
+	if detail := checkDesktopStatus(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_desktop_status", detail)
+		return
+	}
+	s.desktopStatusCount.Add(1)
+	writeJSON(w, http.StatusOK, api.DesktopStatusResponse{AcceptedAt: time.Now().UTC()})
+}
+
+// desktopStatusBody is the mock's reading of a desktop status report. Both
+// members are plain, as in the control plane's decode target: a missing or null
+// state reads as the empty one, which checkDesktopStatus refuses, and a missing
+// or null modes as no mode. So a report that leaves state out is invalid rather
+// than malformed, unlike in the sibling reports.
+type desktopStatusBody struct {
+	State string   `json:"state"`
+	Modes []string `json:"modes"`
+}
+
+// decodeDesktopStatus strict-decodes the body as exactly one desktop status
+// report: a JSON object without unknown members, with nothing after it and no
+// value of another JSON type.
+func decodeDesktopStatus(data []byte) (*desktopStatusBody, error) {
+	var req *desktopStatusBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return nil, err
+	}
+	if req == nil {
+		return nil, errors.New("the body is null, not a JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the body carries data after the report")
+	}
+	return req, nil
+}
+
+// checkDesktopStatus applies the contract's rules to a decoded report and
+// returns the detail of its refusal, which names the member at fault and never
+// repeats a value, or "" when the report is valid. An enabled report lists at
+// least one of the two modes, each at most once, and an opted-out one lists
+// none.
+func checkDesktopStatus(req *desktopStatusBody) string {
+	switch req.State {
+	case api.DesktopStateEnabled:
+		const detail = "modes must list current_screen, new_desktop or both, each once: an enabled Node offers at least one desktop mode"
+		if len(req.Modes) == 0 {
+			return detail
+		}
+		for i, mode := range req.Modes {
+			if !validDesktopMode(mode) || slices.Contains(req.Modes[:i], mode) {
+				return detail
+			}
+		}
+		return ""
+	case api.DesktopStateOptedOut:
+		if len(req.Modes) > 0 {
+			return "modes must be empty or absent: an opted-out Node offers no desktop mode"
+		}
+		return ""
+	default:
+		return "state must be enabled or opted_out"
+	}
+}
+
+// validDesktopMode reports whether mode is one of the two modes the contract
+// defines for a desktop session.
+func validDesktopMode(mode string) bool {
+	return mode == api.DesktopModeCurrentScreen || mode == api.DesktopModeNewDesktop
+}
+
+// validTerminatedBy reports whether v is a recognized reason a tcp, ssh or
+// desktop session ended for.
 func validTerminatedBy(v string) bool {
 	switch v {
 	case api.TerminatedByTTLExpired, api.TerminatedByIdleTimeout,
@@ -4101,9 +4231,31 @@ func validTerminatedBy(v string) bool {
 	}
 }
 
-// validSessionActivity reports whether req carries exactly one of ssh/k8s/tcp
-// and that member satisfies its per-kind rules.
-func validSessionActivity(req api.SessionActivityRequest) bool {
+// sessionActivityBody is the mock's reading of one session activity row. The
+// ssh, k8s and tcp members decode into the agent's own types. The desktop member
+// is mock-local, because the control plane refuses one of its members on the
+// wrong phase even when it is empty, which the agent's type cannot tell from one
+// left out.
+type sessionActivityBody struct {
+	SSH     *api.SSHActivity     `json:"ssh"`
+	K8s     *api.K8sActivity     `json:"k8s"`
+	TCP     *api.TCPActivity     `json:"tcp"`
+	Desktop *desktopActivityBody `json:"desktop"`
+}
+
+// desktopActivityBody is the desktop member of a sessionActivityBody. Every
+// member beside the phase is a pointer, nil for one that is missing or null.
+type desktopActivityBody struct {
+	Phase         string  `json:"phase"`
+	Path          *string `json:"path"`
+	DeclineReason *string `json:"decline_reason"`
+	DeclineDetail *string `json:"decline_detail"`
+	TerminatedBy  *string `json:"terminated_by"`
+}
+
+// validSessionActivity reports whether req carries exactly one of ssh, k8s, tcp
+// and desktop and that member satisfies its per-kind rules.
+func validSessionActivity(req sessionActivityBody) bool {
 	set := 0
 	if req.SSH != nil {
 		set++
@@ -4112,6 +4264,9 @@ func validSessionActivity(req api.SessionActivityRequest) bool {
 		set++
 	}
 	if req.TCP != nil {
+		set++
+	}
+	if req.Desktop != nil {
 		set++
 	}
 	if set != 1 {
@@ -4123,6 +4278,8 @@ func validSessionActivity(req api.SessionActivityRequest) bool {
 		return validSSHActivity(req.SSH)
 	case req.K8s != nil:
 		return req.K8s.Verb != ""
+	case req.Desktop != nil:
+		return validDesktopActivity(req.Desktop)
 	default:
 		switch req.TCP.Phase {
 		case api.TCPPhaseSessionStarted, api.TCPPhaseSessionEnded:
@@ -4164,15 +4321,71 @@ func validSSHActivity(a *api.SSHActivity) bool {
 	return a.Command != "" && len(a.Command) <= 1024 && a.TerminatedBy == "" && a.ListenerEndpoint == ""
 }
 
+// validDesktopActivity applies the contract's table of desktop rows. Every
+// member beside the phase belongs to one phase and refuses the row on any
+// other: path, always direct, is required on stream_started; decline_reason is
+// required on session_declined, where an optional decline_detail holds at most
+// api.MaxDesktopDeclineDetailChars characters and no control character, newline
+// and tab included; and terminated_by is optional on session_ended.
+func validDesktopActivity(a *desktopActivityBody) bool {
+	// rest keeps what the phase does not admit, so it must end up empty.
+	rest := *a
+	rest.Phase = ""
+	switch a.Phase {
+	case api.DesktopPhaseSessionStarted, api.DesktopPhaseSessionActive, api.DesktopPhaseStreamEnded:
+	case api.DesktopPhaseStreamStarted:
+		if a.Path == nil || *a.Path != api.DesktopPathDirect {
+			return false
+		}
+		rest.Path = nil
+	case api.DesktopPhaseSessionDeclined:
+		if a.DeclineReason == nil || !validDesktopDeclineReason(*a.DeclineReason) {
+			return false
+		}
+		if a.DeclineDetail != nil &&
+			(utf8.RuneCountInString(*a.DeclineDetail) > api.MaxDesktopDeclineDetailChars ||
+				strings.ContainsFunc(*a.DeclineDetail, unicode.IsControl)) {
+			return false
+		}
+		rest.DeclineReason, rest.DeclineDetail = nil, nil
+	case api.DesktopPhaseSessionEnded:
+		if a.TerminatedBy != nil && !validTerminatedBy(*a.TerminatedBy) {
+			return false
+		}
+		rest.TerminatedBy = nil
+	default:
+		return false
+	}
+	return rest == desktopActivityBody{}
+}
+
+// validDesktopDeclineReason reports whether v is one of the ten reasons the
+// contract gives a node for serving no stream.
+func validDesktopDeclineReason(v string) bool {
+	switch v {
+	case api.DesktopDeclineTurnedOff, api.DesktopDeclineTokenRefused,
+		api.DesktopDeclineProtocolUnsupported,
+		api.DesktopDeclineApprovalRefused, api.DesktopDeclineApprovalTimedOut,
+		api.DesktopDeclineScreenCaptureNotGranted, api.DesktopDeclineInputControlNotGranted,
+		api.DesktopDeclineScreenUnavailable,
+		api.DesktopDeclineUserUnknown, api.DesktopDeclineNewDesktopUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // activityMatchesKind reports whether the row's populated member is the one the
 // session's kind calls for. validSessionActivity has already established the
-// one-of contract, so neither ssh nor k8s set means tcp.
-func activityMatchesKind(req api.SessionActivityRequest, kind string) bool {
+// one-of contract, so none of ssh, k8s and desktop set means tcp.
+func activityMatchesKind(req sessionActivityBody, kind string) bool {
 	switch {
 	case req.SSH != nil:
 		return kind == api.SessionKindSSH
 	case req.K8s != nil:
 		return kind == api.SessionKindK8s
+	case req.Desktop != nil:
+		return kind == api.SessionKindDesktop
 	default:
 		return kind == api.SessionKindTCP
 	}
@@ -4201,11 +4414,19 @@ func (s *Server) resolveSession(sessionID string) (entry api.NodeStateSession, c
 	return entry, configured, registered, registeredKind
 }
 
-// lifecyclePhase returns the phase of a lifecycle row: a tcp session_started
-// or session_ended row, and an ssh row that carries a phase. It is empty for a
-// tcp session_active row, an ssh command row and a k8s row, which are not
-// lifecycle rows.
-func lifecyclePhase(req api.SessionActivityRequest) string {
+// sessionActiveRow reports whether req is a session_active row, which the
+// node of a tcp or a desktop session posts while the session is in use.
+func sessionActiveRow(req sessionActivityBody) bool {
+	return req.TCP != nil && req.TCP.Phase == api.TCPPhaseSessionActive ||
+		req.Desktop != nil && req.Desktop.Phase == api.DesktopPhaseSessionActive
+}
+
+// lifecyclePhase returns the phase of a lifecycle row: a tcp or desktop
+// session_started or session_ended row, and an ssh row that carries a phase. It
+// is empty for a session_active row, the stream_started, stream_ended and
+// session_declined rows of a desktop session, an ssh command row and a k8s row,
+// which are not lifecycle rows.
+func lifecyclePhase(req sessionActivityBody) string {
 	switch {
 	case req.TCP != nil:
 		if req.TCP.Phase == api.TCPPhaseSessionActive {
@@ -4214,6 +4435,12 @@ func lifecyclePhase(req api.SessionActivityRequest) string {
 		return req.TCP.Phase
 	case req.SSH != nil:
 		return req.SSH.Phase
+	case req.Desktop != nil:
+		switch req.Desktop.Phase {
+		case api.DesktopPhaseSessionStarted, api.DesktopPhaseSessionEnded:
+			return req.Desktop.Phase
+		}
+		return ""
 	default:
 		return ""
 	}
@@ -4221,17 +4448,17 @@ func lifecyclePhase(req api.SessionActivityRequest) string {
 
 // admitsEndOfDeadSession mirrors the control plane's rule of the same name: a
 // revoked or expired session admits only the session_ended row of an ssh or
-// tcp listener, reported in the member its kind calls for. A mislabelled row is
-// refused like every other row on such a session.
-func admitsEndOfDeadSession(req api.SessionActivityRequest, kind string) bool {
+// tcp listener or of a desktop session, reported in the member its kind calls
+// for. A mislabelled row is refused like every other row on such a session.
+func admitsEndOfDeadSession(req sessionActivityBody, kind string) bool {
 	return lifecyclePhase(req) == api.TCPPhaseSessionEnded &&
-		(kind == api.SessionKindSSH || kind == api.SessionKindTCP) &&
+		(kind == api.SessionKindSSH || kind == api.SessionKindTCP || kind == api.SessionKindDesktop) &&
 		activityMatchesKind(req, kind)
 }
 
 // recordLifecycle stores the phase of an accepted lifecycle row as the
 // session's newest; a row that is not a lifecycle row changes nothing.
-func (s *Server) recordLifecycle(sessionID string, req api.SessionActivityRequest) {
+func (s *Server) recordLifecycle(sessionID string, req sessionActivityBody) {
 	phase := lifecyclePhase(req)
 	if phase == "" {
 		return
@@ -4256,35 +4483,31 @@ func (s *Server) recordEndOfDeadSession(sessionID string) bool {
 	return true
 }
 
+// maxSessionRows bounds the history GET /test/session-rows/{sid} reads: the
+// mock keeps that many rows over all sessions, and drops the oldest beyond it.
+const maxSessionRows = 1024
+
+// sessionRow is one row of that history: the session it was posted for, the
+// status and problem code the mock answered, and the body. The code is empty
+// for an accepted row.
+type sessionRow struct {
+	sessionID string
+	Status    int             `json:"status"`
+	Code      string          `json:"code,omitempty"`
+	Body      json.RawMessage `json:"body"`
+}
+
+// sessionActivityAnswer is the answer to one session activity row: the status,
+// and the problem code and detail of a refusal.
+type sessionActivityAnswer struct {
+	status       int
+	code, detail string
+}
+
 // handleSessionActivity handles POST /v1/nodes/{id}/sessions/{sid}, the v1
-// session activity record. It enforces the node-id guard, a 16 KiB body cap,
-// strict decoding, and the one-of ssh/k8s/tcp contract with per-kind
-// validation. Success is 204 No Content.
-//
-// The structural gates run first, so a malformed row is a 400 whatever session
-// it names. Liveness resolves next, against the configured fixture and the
-// session registry: a configured entry whose expires_at has lapsed is expired,
-// an id configured earlier and drained since is revoked, and an id never
-// configured is a 404 session_not_found whatever member the row populates. Only
-// a live session reaches the kind cross-check, where a row whose member
-// disagrees with the entry's kind is a 400 (the spec folds that mismatch into
-// the structural code).
-//
-// A revoked or expired session, like the control plane since
-// plexsphere/plexsphere#931, records exactly one row: the session_ended row of
-// an ssh or tcp listener in the member its kind calls for, accepted with 204
-// unless the session's newest lifecycle row is already a session_ended. Every
-// other row on it is a 409, session_expired or session_already_revoked.
-//
-// A tcp session_active row is a touch only: the control plane advances the
-// session's last_active_at for it and writes no activity-log row. On a live
-// session the mock answers it 204, counts it on sessionActiveCount alone and
-// leaves the session's newest lifecycle row as it was. On a revoked or expired
-// session it draws the 409 like any other row but the ending one.
-//
-// The liveness refusals count on sessionActivityRejectedCount, the accepted
-// session_active rows on sessionActiveCount, the other accepted rows on
-// sessionActivityCount, and a 400 on none of them.
+// session activity record. It enforces the node-id guard and a 16 KiB body cap,
+// and answers every row it read whole as takeSessionRow decides. Success is 204
+// No Content.
 func (s *Server) handleSessionActivity(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("id") != mockNodeID {
 		writeProblem(w, r, http.StatusForbidden, "nsk_node_mismatch", "node id does not match this node's identity")
@@ -4298,52 +4521,184 @@ func (s *Server) handleSessionActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req api.SessionActivityRequest
+	answer := s.takeSessionRow(r.PathValue("sid"), data)
+	if answer.status != http.StatusNoContent {
+		writeProblem(w, r, answer.status, answer.code, answer.detail)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// takeSessionRow judges one session activity row, stores it with its answer for
+// GET /test/session-rows/{sid}, and returns the answer. It drops the oldest row
+// beyond maxSessionRows, and stores a body that is no JSON as a JSON string of
+// it, so the history always encodes.
+func (s *Server) takeSessionRow(sessionID string, data []byte) sessionActivityAnswer {
+	s.sessionRowsMu.Lock()
+	defer s.sessionRowsMu.Unlock()
+	answer := s.judgeSessionActivity(sessionID, data)
+	body := json.RawMessage(data)
+	if !json.Valid(data) {
+		// A string always marshals.
+		body, _ = json.Marshal(string(data))
+	}
+	if len(s.sessionRows) == maxSessionRows {
+		s.sessionRows = slices.Delete(s.sessionRows, 0, 1)
+	}
+	s.sessionRows = append(s.sessionRows, sessionRow{sessionID, answer.status, answer.code, body})
+	return answer
+}
+
+// judgeSessionActivity decides the answer to one session activity row and
+// counts it. It enforces strict decoding and the one-of ssh/k8s/tcp/desktop
+// contract with per-kind validation.
+//
+// The structural gates run first, so a malformed row is a 400 whatever session
+// it names. Liveness resolves next, against the configured fixture and the
+// session registry: a configured entry whose expires_at has lapsed is expired,
+// an id configured earlier and drained since is revoked, and an id never
+// configured is a 404 session_not_found whatever member the row populates. Only
+// a live session reaches the kind cross-check, where a row whose member
+// disagrees with the entry's kind is a 400 (the spec folds that mismatch into
+// the structural code).
+//
+// A revoked or expired session, like the control plane since
+// plexsphere/plexsphere#931, records exactly one row: the session_ended row of
+// an ssh or tcp listener or of a desktop session in the member its kind calls
+// for, accepted with 204 unless the session's newest lifecycle row is already a
+// session_ended. Every other row on it is a 409, session_expired or
+// session_already_revoked.
+//
+// A tcp or desktop session_active row is a touch only: the control plane
+// advances the session's last_active_at for it and writes no activity-log row.
+// On a live session the mock answers it 204, counts it on sessionActiveCount
+// alone and leaves the session's newest lifecycle row as it was. On a revoked
+// or expired session it draws the 409 like any other row but the ending one.
+//
+// A desktop row of the phase POST /test/configure-session-activity names draws
+// the answer configured there once it has cleared the structural gates. The
+// mock then records nothing of the row, as a control plane that failed on it
+// would.
+//
+// The liveness refusals count on sessionActivityRejectedCount, the accepted
+// session_active rows on sessionActiveCount, the other accepted rows on
+// sessionActivityCount, and a 400 and a configured answer on none of them.
+func (s *Server) judgeSessionActivity(sessionID string, data []byte) sessionActivityAnswer {
+	malformed := func(detail string) sessionActivityAnswer {
+		return sessionActivityAnswer{http.StatusBadRequest, "malformed_session_activity", detail}
+	}
+	accepted := sessionActivityAnswer{status: http.StatusNoContent}
+
+	var req sessionActivityBody
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeProblem(w, r, http.StatusBadRequest, "malformed_session_activity", "session activity body is malformed")
-		return
+		return malformed("session activity body is malformed")
 	}
 	if !validSessionActivity(req) {
-		writeProblem(w, r, http.StatusBadRequest, "malformed_session_activity", "session activity violates the one-of contract")
-		return
+		return malformed("session activity violates the one-of contract")
+	}
+	if configured := s.desktopRowAnswer.Load(); configured != nil &&
+		req.Desktop != nil && req.Desktop.Phase == configured.Phase {
+		return sessionActivityAnswer{configured.Status, configured.Code,
+			"POST /test/configure-session-activity configured this answer"}
 	}
 
-	sessionID := r.PathValue("sid")
 	entry, configured, registered, registeredKind := s.resolveSession(sessionID)
 	switch {
 	case configured && entry.ExpiresAt.After(time.Now()):
 		if !activityMatchesKind(req, entry.Kind) {
-			writeProblem(w, r, http.StatusBadRequest, "malformed_session_activity",
-				"activity variant does not match the session's kind")
-			return
+			return malformed("activity variant does not match the session's kind")
 		}
-		if req.TCP != nil && req.TCP.Phase == api.TCPPhaseSessionActive {
+		if sessionActiveRow(req) {
 			s.sessionActiveCount.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-			return
+			return accepted
 		}
 		s.recordLifecycle(sessionID, req)
 	case configured:
 		if !admitsEndOfDeadSession(req, entry.Kind) || !s.recordEndOfDeadSession(sessionID) {
 			s.sessionActivityRejectedCount.Add(1)
-			writeProblem(w, r, http.StatusConflict, "session_expired", "session has expired")
-			return
+			return sessionActivityAnswer{http.StatusConflict, "session_expired", "session has expired"}
 		}
 	case registered:
 		if !admitsEndOfDeadSession(req, registeredKind) || !s.recordEndOfDeadSession(sessionID) {
 			s.sessionActivityRejectedCount.Add(1)
-			writeProblem(w, r, http.StatusConflict, "session_already_revoked", "session has been revoked")
-			return
+			return sessionActivityAnswer{http.StatusConflict, "session_already_revoked", "session has been revoked"}
 		}
 	default:
 		s.sessionActivityRejectedCount.Add(1)
-		writeProblem(w, r, http.StatusNotFound, "session_not_found", "no session resolves for this node and session id")
-		return
+		return sessionActivityAnswer{http.StatusNotFound, "session_not_found", "no session resolves for this node and session id"}
 	}
 
 	s.sessionActivityCount.Add(1)
+	return accepted
+}
+
+// handleSessionRows handles GET /test/session-rows/{sid}. It answers the
+// session's rows of the activity route, oldest first, as a JSON array, [] for a
+// session without one. GET /test/last-request keeps one body and the counters
+// no order, so this is where a suite reads that a stream was taken over: two
+// stream_started rows without a stream_ended between them.
+func (s *Server) handleSessionRows(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("sid")
+	rows := []sessionRow{}
+	s.sessionRowsMu.Lock()
+	for _, row := range s.sessionRows {
+		if row.sessionID == sessionID {
+			rows = append(rows, row)
+		}
+	}
+	s.sessionRowsMu.Unlock()
+	writeJSON(w, http.StatusOK, rows)
+}
+
+// desktopRowAnswer is the body of POST /test/configure-session-activity: the
+// phase of the desktop rows it is about, and the status and problem code they
+// are answered with.
+type desktopRowAnswer struct {
+	Phase  string `json:"phase"`
+	Status int    `json:"status"`
+	Code   string `json:"code"`
+}
+
+// handleConfigureSessionActivity handles POST /test/configure-session-activity.
+// From {"phase","status","code"} it makes the session activity route answer
+// every later desktop row of that phase with that status and problem code,
+// until the next POST replaces the answer or {} ends it. A suite proves with it
+// that a refused row ends no stream. Decoding is strict. A phase the contract
+// does not name, a status outside 400 to 599, and a status or code without a
+// phase are a 400 and change nothing.
+func (s *Server) handleConfigureSessionActivity(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("configure_session_activity", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	var body desktopRowAnswer
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if body == (desktopRowAnswer{}) {
+		s.desktopRowAnswer.Store(nil)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	switch body.Phase {
+	case api.DesktopPhaseSessionStarted, api.DesktopPhaseSessionActive,
+		api.DesktopPhaseStreamStarted, api.DesktopPhaseStreamEnded,
+		api.DesktopPhaseSessionDeclined, api.DesktopPhaseSessionEnded:
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "phase must be a phase of a desktop row"})
+		return
+	}
+	if body.Status < 400 || body.Status > 599 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be between 400 and 599"})
+		return
+	}
+	s.desktopRowAnswer.Store(&body)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -6379,47 +6734,105 @@ func (s *Server) handleConfigureHeartbeat(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleSessionToken handles POST /test/session-token. It mints the token a
-// mediated ssh session logs in with: a compact JWS signed with the mock's
-// current signing key, the way the control plane signs one with the Domain key,
-// so plexd and its session helper accept it against the key registration or the
-// last pull handed out. The
-// body is {"session_id","user","allowed_commands"?,"ttl_seconds"}; the answer is
-// 200 {"token":"..."}. An empty session_id or user, or a ttl_seconds outside 1
-// to 3600, is a 400.
-func (s *Server) handleSessionToken(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		SessionID       string   `json:"session_id"`
-		User            string   `json:"user"`
-		AllowedCommands []string `json:"allowed_commands"`
-		TTLSeconds      int      `json:"ttl_seconds"`
+// sessionTokenBody is the body of POST /test/session-token. Kind is ssh or
+// desktop, and ssh when the body leaves it out.
+type sessionTokenBody struct {
+	SessionID        string   `json:"session_id"`
+	Kind             string   `json:"kind"`
+	User             string   `json:"user"`
+	AllowedCommands  []string `json:"allowed_commands"`
+	Mode             string   `json:"mode"`
+	ApprovalRequired bool     `json:"approval_required"`
+	TTLSeconds       int      `json:"ttl_seconds"`
+}
+
+// sessionTokenTarget returns the target claim of the token body asks for, or
+// the reason the control plane would sign no such target. An ssh target carries
+// a user and may carry allowed_commands. A desktop target carries a mode, a
+// user for new_desktop and for no other mode, and approval_required only when
+// it is true.
+func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal string) {
+	target = map[string]any{"kind": body.Kind}
+	if body.User != "" {
+		target["user"] = body.User
 	}
-	if !s.decodeBody(w, r, "session_token", &body) {
+	switch body.Kind {
+	case api.SessionKindSSH:
+		switch {
+		case body.User == "":
+			return nil, "user is required for an ssh token"
+		case body.Mode != "" || body.ApprovalRequired:
+			return nil, "mode and approval_required belong to a desktop token"
+		}
+		if len(body.AllowedCommands) > 0 {
+			target["allowed_commands"] = body.AllowedCommands
+		}
+	case api.SessionKindDesktop:
+		switch {
+		case !validDesktopMode(body.Mode):
+			return nil, "mode must be current_screen or new_desktop for a desktop token"
+		case (body.Mode == api.DesktopModeNewDesktop) != (body.User != ""):
+			return nil, "user is required for new_desktop and belongs to no other mode"
+		case len(body.AllowedCommands) > 0:
+			return nil, "allowed_commands belongs to an ssh token"
+		}
+		target["mode"] = body.Mode
+		if body.ApprovalRequired {
+			target["approval_required"] = true
+		}
+	default:
+		return nil, "kind must be ssh or desktop"
+	}
+	return target, ""
+}
+
+// handleSessionToken handles POST /test/session-token. It mints the token a
+// mediated ssh session logs in with, or the one the viewer of a desktop session
+// sends in its hello: a compact JWS signed with the mock's current signing key,
+// the way the control plane signs one with the Domain key, so plexd and its
+// session helper accept it against the key registration or the last pull handed
+// out. The body is
+// {"session_id","kind"?,"user"?,"allowed_commands"?,"mode"?,"approval_required"?,"ttl_seconds"},
+// strict-decoded; the answer is 200 {"token":"..."}. An empty session_id, a
+// target sessionTokenTarget refuses, and a ttl_seconds outside 1 to 3600 are a
+// 400.
+func (s *Server) handleSessionToken(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("session_token", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	if body.SessionID == "" || body.User == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and user are required"})
+	body := sessionTokenBody{Kind: api.SessionKindSSH}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if body.SessionID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id is required"})
 		return
 	}
 	if body.TTLSeconds < 1 || body.TTLSeconds > 3600 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ttl_seconds must be between 1 and 3600"})
 		return
 	}
-
-	target := map[string]any{"kind": api.SessionKindSSH, "user": body.User}
-	if len(body.AllowedCommands) > 0 {
-		target["allowed_commands"] = body.AllowedCommands
+	target, refusal := sessionTokenTarget(body)
+	if refusal != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": refusal})
+		return
 	}
+
 	signingKeyID, signingKey, _ := s.currentSigningKey()
 	now := time.Now().Unix()
-	// Maps of strings, string slices and integers always marshal.
+	// Maps of strings, string slices, booleans and integers always marshal.
 	header, _ := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": signingKeyID})
 	claims, _ := json.Marshal(map[string]any{
 		"iss":    "plexsphere://domain/e2e",
 		"aud":    "resource://e2e",
 		"sub":    "identity://e2e",
 		"jti":    body.SessionID,
-		"kind":   api.SessionKindSSH,
+		"kind":   body.Kind,
 		"target": target,
 		"iat":    now,
 		"nbf":    now,
@@ -6435,13 +6848,15 @@ func (s *Server) handleSessionToken(w http.ResponseWriter, r *http.Request) {
 const sessionConnectAcceptWindow = 60 * time.Second
 
 // handleSessionConnect handles POST /test/session-connect, the mock's stand-in
-// for a browser terminal or plexctl ssh attaching to an ssh session. The body
-// is {"session_id"}, and an empty session_id is a 400. It mints a connection_id,
-// binds a TCP listener on an ephemeral port of every interface, and answers
-// 200 {"connection_id","port"}. relaySessionConnection then plays the control
+// for a browser terminal or plexctl ssh attaching to an ssh session, and for a
+// viewer attaching to a desktop session. The body is {"session_id"}, and an
+// empty session_id is a 400. It mints a connection_id, binds a TCP listener on
+// an ephemeral port of every interface, and answers 200
+// {"connection_id","port"}. relaySessionConnection then plays the control
 // plane's side of the attach for the one client that connects to the port, so
 // a script that runs ssh against the port logs in over a WebSocket plexd
-// opened.
+// opened, and a viewer exchanges the lines of its negotiation over one. The
+// relay reads neither, and it enforces no budget on a negotiation.
 //
 // DECISION: the fixture publishes session_connect for any session_id, live or
 // not, where the control plane publishes it only for a session whose newest
