@@ -43,8 +43,11 @@ type Injector interface {
 	Wheel(dx, dy int) error
 }
 
-// Backend is one screen. The loop calls its methods from one goroutine, except
-// for Close, which may come from another and more than once.
+// Backend is one screen. The loop calls its methods from one goroutine, with two
+// exceptions. Close may come from another, more than once, and while a call
+// hangs; that call should return then. And when a call hangs at the end of a
+// stream, another goroutine calls Key and PointerButton to release what the
+// viewer still holds down, before it calls Close.
 type Backend interface {
 	Injector
 
@@ -55,7 +58,8 @@ type Backend interface {
 	Ask(ctx context.Context, shown func()) (allowed bool, err error)
 	// Open begins the capture. Nothing is read from the screen before.
 	Open(ctx context.Context) error
-	// ShowNotice shows the person that the screen is shared, until Close.
+	// ShowNotice shows the person that the screen is shared, until Close. An
+	// error ends the stream before anything is captured.
 	ShowNotice() error
 
 	// Changed holds a value when the picture, the cursor in it included,
