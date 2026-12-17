@@ -28,7 +28,7 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 16 | `POST` | `/v1/nodes/{node_id}/handshakes` | Per-peer WireGuard handshake report |
 | 17 | `GET` | `/v1/nodes/{node_id}/peers/{peer_node_id}/psk` | Pairwise edge PSK (NSK-encrypted octet-stream) |
 | 18 | `PUT` | `/v1/nodes/{node_id}/endpoint-candidates` | Local endpoint candidate reporting |
-| 19 | `GET` | `/v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id}` | ssh session connection (WebSocket upgrade) |
+| 19 | `GET` | `/v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id}` | Connection of an ssh or desktop session (WebSocket upgrade) |
 | 20 | `PUT` | `/v1/nodes/{node_id}/relay-status` | Relay status report (bridges) |
 | 21 | `GET` | `/v1/nodes/{node_id}/hooks/{name}/versions/{version}` | Published hook version fetch (signed envelope and script) |
 | 22 | `PUT` | `/v1/nodes/{node_id}/policy-status` | Policy status report |
@@ -38,6 +38,7 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 26 | `GET` | `/v1/nodes/{node_id}/uplinks/{uplink_node_id}/access-keys/{key_id}` | Uplink access key (NSK-encrypted octet-stream) |
 | 27 | `PUT` | `/v1/nodes/{node_id}/agent-settings-status` | Agent settings report, with the state of each setting key |
 | 28 | `GET` | `/v1/nodes/{node_id}/proxy-passwords/{password_id}` | Password of a delivered proxy (NSK-encrypted octet-stream) |
+| 29 | `PUT` | `/v1/nodes/{node_id}/desktop-status` | Desktop status report: whether the node serves `desktop` sessions, and in which modes |
 
 ## Registration & Identity
 
@@ -133,7 +134,7 @@ Long-lived SSE connection. Supports `Last-Event-ID` header for replay after reco
 | `action_request` | Opaque; triggers a reconcile — the dispatch itself rides the `executions` block of the state pull |
 | `session_setup` | Opaque; triggers a reconcile — the session itself rides the `sessions` block of the state pull |
 | `session_revoked` | The revoked session's `session_id`, `jti` (equal to `session_id`), `revoked_at`, and `revoke_reason`. plexd closes the named session when it is live, reports the `terminated_by` its `revoke_reason` maps to, then triggers a reconcile. A payload that does not decode, or whose `session_id` is empty or differs from its `jti`, closes nothing and only triggers the reconcile. The session leaving the `sessions` block stays the teardown for a revocation whose event never arrives |
-| `session_connect` | The ssh session a client attached to (`session_id`), the one-time `connection_id` of the connection the node is asked to open for it, and `expires_at`, after which the control plane no longer accepts that connection; `event_id` and `occurred_at` ride along and plexd ignores them. plexd opens the connection with [`GET /v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id}`](#get-v1-nodes-node-id-sessions-session-id-connections-connection-id) when the session is a live ssh session, and triggers no reconcile. A payload that does not decode, or whose `session_id` or `connection_id` is empty, opens nothing |
+| `session_connect` | The ssh or desktop session a client attached to (`session_id`), the one-time `connection_id` of the connection the node is asked to open for it, and `expires_at`, after which the control plane no longer accepts that connection; `event_id` and `occurred_at` ride along and plexd ignores them. plexd opens the connection with [`GET /v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id}`](#get-v1-nodes-node-id-sessions-session-id-connections-connection-id) when the session is live, and also to decline the attach of a desktop session the node opted out of; it triggers no reconcile. A payload that does not decode, or whose `session_id` or `connection_id` is empty, opens nothing |
 | `rotate_keys` | Key rotation trigger |
 | `signing_key_rotated` | New signing key (`key_id`, `public_key`), `previous_key_id`, `transition_expires`. The state pull's `signing_key` block also carries the key (see [`GET /v1/nodes/{node_id}/state`](#get-v1-nodes-node-id-state)) |
 | `node_state_updated` | Updated metadata and data entries |
@@ -1440,6 +1441,103 @@ restarts, as the contract asks.
 `policy_status_not_provisioned`, which does not stop it. A `501` with any other
 code is an ordinary failure and logged at Warn.
 
+## Desktop Status
+
+### PUT /v1/nodes/{node_id}/desktop-status
+
+Reports whether the node serves `desktop` sessions, and in which modes, so the
+control plane issues no session the node would not serve. Before it issues one,
+the control plane reads the report of the node behind the targeted Resource and
+refuses the request for the session in three cases:
+
+| Report | Answer to the request for a `desktop` session |
+|---|---|
+| none, because the node never reported | `409 desktop_not_served` |
+| `state` is `opted_out` | `409 desktop_opted_out` |
+| `modes` does not list the session's mode | `409 desktop_mode_not_offered` |
+
+A report changes nothing about the sessions already issued: the control plane
+revokes none, and a node that opted out afterwards declines their attaches with
+`turned_off` (see [Session Activity](#session-activity)). plexsphere's agent
+contract (`docs/reference/api/plexd-agent-contract.md` in
+plexsphere/plexsphere) describes the report in "Desktop status", a part of its
+section "Desktop sessions".
+
+**Request body** (`DesktopStatusRequest`, at most 4 KiB). plexd sends one of two:
+
+```json
+{ "state": "enabled", "modes": ["current_screen"] }
+```
+
+```json
+{ "state": "opted_out" }
+```
+
+- `state`: required, one of `enabled` and `opted_out`. `opted_out` means the
+  node's operator turned desktop sessions off: plexd reads `tunnel.enabled` or
+  `tunnel.desktop_sessions_enabled` as `false` from its
+  [configuration](configuration.md#tunnel). Otherwise it reports `enabled`.
+- `modes`: the modes the node serves, each at most once. An `enabled` report
+  lists at least one, and an `opted_out` report lists none; plexd leaves the
+  member out there. `current_screen` shares the screen of whoever sits at the
+  node, and is the one mode plexd offers. `new_desktop` starts a desktop of its
+  own for the operating system user the session's target names.
+
+plexd serves desktop sessions on Linux on amd64 and arm64. On every other target
+it sends no report, so the control plane answers `409 desktop_not_served` there.
+A node without a screen reports `enabled` too, because the contract has no third
+state, and declines its attaches with `screen_unavailable`.
+
+`ReportDesktopStatus` validates nothing and sends the request as passed.
+
+**Response** (`200 OK`, `DesktopStatusResponse`):
+
+```json
+{
+  "accepted_at": "2026-12-17T10:15:30.123Z"
+}
+```
+
+`accepted_at` is the server receive time of the report.
+
+**Cadence.** plexd sends the report once after each start. It reads its
+configuration at start only, so a start is the only moment the report changes.
+After a `5xx` answer or a transport error it sends the report again after 1 s,
+and doubles the wait after each further failure up to 5 min, with up to 20 %
+taken off each wait at random. A `200` and any `4xx` end the report until the
+next start. Unlike the reports of a bridge, it is not repeated once per
+`heartbeat.interval`, and the control plane never asks for it again.
+
+**Sticky state.** The control plane keeps the latest report per node, bound to
+the node's Resource, and every report replaces the one before it. It never ages
+the `state`, so a node that reported `opted_out` and went offline stays opted
+out until it reports `enabled`.
+
+**Errors** are RFC 9457 `application/problem+json` bodies with a machine-readable
+`code`. A `400` names the member in its `detail` and never repeats a value of the
+body:
+
+| Status | Problem `code` | Meaning | plexd behavior |
+|---|---|---|---|
+| `200 OK` | none | The report is stored; body is a `DesktopStatusResponse` | Sends the next report with the next start |
+| `400 Bad Request` | `malformed_desktop_status_request` | The body is empty, is not one JSON object of the declared member types, carries a member other than `state` and `modes`, or carries data after the report | Logged once at Warn; plexd stops sending the report |
+| `400 Bad Request` | `invalid_desktop_status` | `state` is missing or names neither state, `modes` names a mode outside the two or repeats one, an `enabled` report lists no mode, or an `opted_out` report lists one | Logged once at Warn; plexd stops sending the report |
+| `401 Unauthorized` | `unauthorized`, `nsk_invalid`, `nsk_revoked` | NSK bearer credential missing, invalid, or revoked | Logged once at Warn; plexd stops sending the report |
+| `403 Forbidden` | `node_id_mismatch` | The NSK belongs to a different node than the path | Logged once at Warn; plexd stops sending the report |
+| `404 Not Found` | `desktop_status_node_gone` | The node was removed while the report was in flight | Logged once at Warn; plexd stops sending the report |
+| `404 Not Found` | any other, or none | A control plane that predates the report, and so issues no `desktop` session | Logged once at Info; plexd stops sending the report |
+| `413 Payload Too Large` | `desktop_status_body_too_large` | Body exceeds 4 KiB | Logged once at Warn; plexd stops sending the report |
+| `500 Internal Server Error` | `internal` | The report is not stored, and the stored status stays as it was | Sends the report again with backoff |
+| `501 Not Implemented` | `desktop_status_not_provisioned` | The deployment has not wired the desktop status | Sends the report again with backoff |
+
+A `4xx` the table does not list, such as a `429`, ends the report too, and a
+`5xx` it does not list is followed by another attempt.
+
+`api.IsDesktopStatusNotServed` classifies the `404` of a control plane without
+the route: any code but `desktop_status_node_gone`. Unlike the classifiers of
+the bridge reports, it is false for the `501` of a deployment that has not wired
+the report, because that answer does not end it.
+
 ## Edge PSK
 
 ### GET /v1/nodes/{node_id}/peers/{peer_node_id}/psk
@@ -2226,12 +2324,34 @@ disappearance — on revocation or hard expiry — is the teardown signal, so th
 no revocation callback to answer and no terminal status to report. A revocation
 the control plane announces in a signed `session_revoked` event is normally closed by that
 event first (see [SSE Event Stream](#sse-event-stream)). It is always an
-array (`[]` when empty, never `null`). `kind` is one of `ssh`, `k8s`, or `tcp` and
-selects the single member of `target`; `jti` equals `session_id` and is carried
-opaquely; `expires_at` is an absolute UTC timestamp; `idle_timeout_seconds` absent
-or `0` means the session has no idle window. See
+array (`[]` when empty, never `null`). `kind` is one of `ssh`, `k8s`, `tcp`, or
+`desktop` and selects the single member of `target`; `jti` equals `session_id` and
+is carried opaquely; `expires_at` is an absolute UTC timestamp;
+`idle_timeout_seconds` absent or `0` means the session has no idle window. See
 [Secure Access Tunneling](/reference/networking/secure-access-tunneling) for how
 plexd consumes it.
+
+A `desktop` entry names the mode the node serves the session's attaches in:
+
+```json
+{
+  "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+  "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
+  "kind": "desktop",
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true } },
+  "expires_at": "2026-12-14T14:00:00Z",
+  "idle_timeout_seconds": 900
+}
+```
+
+`mode` is `current_screen` or `new_desktop` (see [Desktop Status](#desktop-status)).
+A `new_desktop` target always carries `user`, the operating system user the new
+desktop is started for, and a `current_screen` target never does. plexd declines
+the attaches of a `new_desktop` session with `new_desktop_unavailable`.
+`approval_required` is present only when it is `true`: the person at the node
+must approve the session before the node streams the screen. The control plane
+sets it when it issues the session, from the Domain's `desktop_approval_required`
+setting, and signs it into the session token.
 
 `signing_key` is the key the node's Domain signs event envelopes, session
 tokens and state pulls with, as the "Domain signing key" section of plexsphere's agent contract
@@ -2253,9 +2373,9 @@ not reach its Signing Service. plexd then keeps the key it holds, as it does whe
 a control plane older than the block leaves the key out; `null` never means
 "drop the key". plexd reads the block on every successful pull, drift or
 not. A key that differs from the one it holds goes into the verifier that checks
-both [event envelopes](event-verification.md) and ssh session tokens, replaces
-the current key and ends any rotation grace window, since a node trusts exactly
-one key of its Domain. plexd logs it at Info as
+both [event envelopes](event-verification.md) and the tokens of ssh and desktop
+sessions, replaces the current key and ends any rotation grace window, since a
+node trusts exactly one key of its Domain. plexd logs it at Info as
 `installed signing key from state pull` with `key_id` and `public_key`. A pulled
 key that differs from the pair plexd persisted is written into the
 `signing_public_key` file and `identity.json` (see
@@ -2902,13 +3022,15 @@ on the terminal callback.
 
 ### POST /v1/nodes/{node_id}/sessions/{session_id}
 
-A one-of activity record carrying exactly one of `ssh`, `k8s`, or `tcp`. plexd
-emits `tcp` rows for a tcp session: a `session_started` row when the listener
-comes up, `session_active` rows while the tunnel forwards bytes, and a
-`session_ended` row on close. It emits `ssh` rows for an ssh
-session, served on Linux and macOS: the two lifecycle rows, `session_started` and
-`session_ended`, with no `session_active` row, plus two command rows
-around every `exec`. It emits no `k8s` rows.
+A one-of activity record carrying exactly one of `ssh`, `k8s`, `tcp`, or
+`desktop`. plexd emits `tcp` rows for a tcp session: a `session_started` row when
+the listener comes up, `session_active` rows while the tunnel forwards bytes, and
+a `session_ended` row on close. It emits `ssh` rows for an ssh session, served on
+Linux and macOS: the two lifecycle rows, `session_started` and `session_ended`,
+with no `session_active` row, plus two command rows around every `exec`. It emits `desktop` rows for a desktop session, served on
+Linux on amd64 and arm64: the two lifecycle rows, `session_active` rows while
+viewer input arrives, and a row for each stream that comes up or ends and for
+each attach it declines. It emits no `k8s` rows.
 
 **Request body** (tcp `session_started`). `listener_endpoint` is the address the node
 actually bound, so the control plane has somewhere to send the operator; it is
@@ -3001,29 +3123,71 @@ the second once the command exited. Times are UTC:
 }
 ```
 
+**Request body** (desktop rows). A row never carries the picture or the input,
+and no `listener_endpoint`, because a desktop session binds no listener. The six
+phases:
+
+| Phase | Row | plexd posts it |
+|---|---|---|
+| `session_started` | `{"desktop":{"phase":"session_started"}}` | once the session is ready to serve the attaches the control plane asks for |
+| `session_active` | `{"desktop":{"phase":"session_active"}}` | while viewer input arrives, at the interval of the tcp row above |
+| `stream_started` | `{"desktop":{"phase":"stream_started","path":"direct"}}` | when a stream comes up, with the `path` it runs over |
+| `stream_ended` | `{"desktop":{"phase":"stream_ended"}}` | when the session is left without a stream |
+| `session_declined` | `{"desktop":{"phase":"session_declined","decline_reason":"approval_refused"}}` | when it serves no stream for an attach |
+| `session_ended` | `{"desktop":{"phase":"session_ended","terminated_by":"idle_timeout"}}` | when it stops serving the session |
+
+- `path` is required on `stream_started` and refused on every other phase.
+  `direct` is its only value: a peer-to-peer WebRTC connection between the
+  viewer and the node.
+- `decline_reason` is required on `session_declined`, and `decline_detail` may
+  add free text for the operator: at most 256 characters of UTF-8 without control
+  characters, newline and tab included. Both are refused on every other phase.
+  [API Types](api-types.md#sessions) lists the ten reasons under
+  **DesktopDecline constants**.
+- `terminated_by` belongs to `session_ended` alone and takes the four values of
+  the tcp row, chosen by the same rules.
+
+Only viewer input counts as activity: a message on the stream's `input` channel
+or a clipboard text from the viewer. A picture that changes does not, so a
+session with an idle window whose viewer does nothing ends with `idle_timeout`.
+
+A later attach takes a running stream over. plexd then posts `stream_started` for
+the new stream and no `stream_ended` for the old one, and the control plane
+overwrites the stream it records. When a session closes while its stream runs,
+plexd posts `session_ended` alone, which clears the recorded stream as
+`stream_ended` does. plexd posts each stream and decline row once and in order;
+it logs a row the control plane does not accept, and the stream keeps running.
+
+On a node that opted out of desktop sessions plexd starts no session for a
+`desktop` entry and posts no `session_started` row. It posts one
+`session_declined` row with `turned_off` for the entry, however many pulls carry
+it, and one more for each later attach.
+
 | Response | Meaning |
 |---|---|
 | `204 No Content` | Activity record accepted |
 | `400 Bad Request` (`malformed_session_activity`) | Body is unreadable, fails strict decoding, violates the one-of contract, mixes the ssh lifecycle and command shapes, or populates a member other than the session's kind |
+| `400 Bad Request` (`invalid_session_activity`) | A desktop row breaks a rule of its phase: an unknown phase, a member missing from its phase or sent on another, or a value outside the ones above |
+| `400 Bad Request` (`malformed_session_activity_request`) | The body of a desktop row passes 8 KiB |
 | `403 Forbidden` (`nsk_node_mismatch`) | Record targets a node other than the caller's identity |
 | `404 Not Found` (`session_not_found`) | No session resolves for this node and session id |
 | `409 Conflict` (`session_already_revoked`) | The session has been revoked, and the row is not the one `session_ended` row such a session still records (see below) |
 | `409 Conflict` (`session_expired`) | The session's `expires_at` has lapsed, and the row is not the one `session_ended` row such a session still records (see below) |
 
 The two `409` answers are terminal states of the session: neither goes back to
-live. A revoked or expired ssh or tcp session still records one row: the first
-`session_ended` row of its current listener, reported in the member its kind
-calls for, is accepted with `204`. Every other row on such a session, a second
-`session_ended` row included, is a `409`. plexd classifies them with
-`api.IsSessionRevokedOrExpired` and reads them as the drain signal rather than as
-a retryable error — a `session_started` row answered this way is settled instead
+live. A revoked or expired ssh, tcp or desktop session still records one row: the
+`session_ended` row that closes its current `session_started` row, reported in
+the member its kind calls for, is accepted with `204`. Every other row on such a
+session, a second `session_ended` row included, is a `409`. plexd classifies them
+with `api.IsSessionRevokedOrExpired` and reads them as the drain signal rather
+than as a retryable error — a `session_started` row answered this way is settled instead
 of re-posted, and a `session_ended` row answered this way is logged at Warn
 carrying its `terminated_by` and, for a `tcp` row, the byte counters it failed to
 deliver. A close caused by a drain or by a
 `session_revoked` event posts its `session_ended` row into a session the control
 plane already holds as revoked or expired, so that row is normally accepted. A
-`409` to it means the end of that listener is already recorded, or that the
-control plane predates
+`409` to it means that end is already recorded, or that the control plane
+predates
 [plexsphere/plexsphere#931](https://github.com/plexsphere/plexsphere/issues/931)
 and refuses every row on a revoked or expired session. The answer never closes a
 session: the teardown stays with the `sessions` block drain (or a verified
@@ -3040,26 +3204,39 @@ session. It therefore keeps the ordinary handling, as every other answer does: a
 started row is re-posted on the next pull and an ended row is logged at Error and
 dropped.
 
-A tcp `session_active` row is posted by the tunnel's own reporter, not by the
-pull, and plexd reads each answer to it this way: `204` means the row is
-recorded; a `409` `session_already_revoked` or `session_expired` stops the
+A tcp or desktop `session_active` row is posted by the session's own reporter,
+not by the pull, and plexd reads each answer to it this way: `204` means the row
+is recorded; a `409` `session_already_revoked` or `session_expired` stops the
 session's reports; a `400`, which a control plane that predates the row answers
 as `400 invalid_session_activity`, is warned about once per session and not
-retried, though later bytes still post; every other answer, a `401 nsk_invalid`,
-the `404`, a `5xx`, a transport error or a timeout among them, is retried at the
-end of the interval. None of them closes the tunnel.
+retried, though later bytes or viewer input still post; every other answer, a
+`401 nsk_invalid`, the `404`, a `5xx`, a transport error or a timeout among them,
+is retried at the end of the interval. None of them closes the session.
 
 ### GET /v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id} {#get-v1-nodes-node-id-sessions-session-id-connections-connection-id}
 
 The connection a verified `session_connect` event asks the node to open for one
-of its ssh sessions, as plexsphere/plexsphere#928 defines it. `{session_id}` and
-`{connection_id}` are the event payload's members, path-escaped. The request is
-a WebSocket upgrade (RFC 6455) with no body, sent over HTTP/1.1 through the same
-client, TLS settings and base URL as every other call, with
+of its ssh or desktop sessions, as plexsphere/plexsphere#928 defines it.
+`{session_id}` and `{connection_id}` are the event payload's members,
+path-escaped. The request is a WebSocket upgrade (RFC 6455) with no body, sent
+over HTTP/1.1 through the same client, TLS settings and base URL as every other
+call, with
 `Authorization: Bearer <NSK bearer>` and `User-Agent: plexd/<version>`.
 Compression is off. The control plane splices the client that attached to the
-session onto the socket, and each binary message carries raw SSH bytes in either
-direction, so SSH runs end to end between the client and plexd.
+session onto the socket. For an ssh session each binary message carries raw SSH
+bytes in either direction, so SSH runs end to end between the client and plexd.
+
+For a desktop session the connection carries the negotiation that sets up the
+stream, and never the stream itself, which runs between the viewer and the node
+without the control plane. Each negotiation message is one UTF-8 JSON object on
+one line, at most 65,536 bytes including its newline. The line is the unit, not
+the WebSocket message: a line may span several binary messages, and plexd reads
+it across them. The viewer's first line, `hello`, carries the session token, so
+the control plane logs none of the lines and plexd never logs the token. The
+control plane relays at most 262,144 bytes in each direction and closes the
+connection past that. Either side may close it once the stream is up, and the
+stream goes on. On a node that opted out of desktop sessions plexd still opens
+the connection, reads `hello` and declines the attach with `turned_off`.
 
 The control plane pings the connection every 30 s. plexd answers the pings and
 does not count them as session activity, so they cannot hold an idle session
@@ -3079,7 +3256,7 @@ Warn (`session connection to the control plane failed`).
 
 | Response | Meaning |
 |---|---|
-| `101 Switching Protocols` | Connection accepted; the WebSocket carries the session's SSH bytes until either side closes it |
+| `101 Switching Protocols` | Connection accepted; the WebSocket carries the SSH bytes of an ssh session, or the negotiation of a desktop session, until either side closes it |
 | `401 Unauthorized` | Invalid node identity |
 | `403 Forbidden` (`nsk_node_mismatch`) | The path names a node other than the caller's identity |
 | `404 Not Found` (`session_connection_not_found`) | No pending connection with this id for this node's session: unknown, minted for another session, already opened, or past its `expires_at` |

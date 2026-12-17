@@ -690,10 +690,11 @@ signing key" section of plexsphere's agent contract
 (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere)
 describes it, in the encodings `POST /v1/register` uses for `signing_key_id` and
 `signing_public_key`. plexd installs the key every successful pull carries into
-the verifier that checks event envelopes and ssh session tokens (a key whose id
-or bytes differ from the current pair replaces it and drops any rotation grace
-entry), and writes a key that differs from the persisted pair to the
-`signing_public_key` file and `identity.json`, so a restart starts from it.
+the verifier that checks event envelopes and the tokens of ssh and desktop
+sessions (a key whose id or bytes differ from the current pair replaces it and
+drops any rotation grace entry), and writes a key that differs from the
+persisted pair to the `signing_public_key` file and `identity.json`, so a
+restart starts from it.
 Under `SetPullVerification`, which `plexd up` calls, a pull with a signature is
 successful only once `FetchState` walked its
 `KeyChanges` from the key the verifier holds and verified the pull under the
@@ -1143,7 +1144,7 @@ which plexd does not read.
 
 | Field          | Type        | JSON Tag          | Description                                        |
 |----------------|-------------|-------------------|----------------------------------------------------|
-| `SessionID`    | `string`    | `"session_id"`    | Id of the ssh session a client attached to         |
+| `SessionID`    | `string`    | `"session_id"`    | Id of the ssh or desktop session a client attached to |
 | `ConnectionID` | `string`    | `"connection_id"` | One-time id of the connection the node is asked to open; the last segment of [`GET /v1/nodes/{node_id}/sessions/{session_id}/connections/{connection_id}`](api-endpoints.md#get-v1-nodes-node-id-sessions-session-id-connections-connection-id). plexd opens nothing when it or `session_id` is empty |
 | `ExpiresAt`    | `time.Time` | `"expires_at"`    | When the control plane stops accepting the connection. plexd does not judge it against its own clock; the control plane refuses a late connection with `404 session_connection_not_found` |
 
@@ -2354,6 +2355,58 @@ in `uint64` and caps each counter at `math.MaxInt64` before it sends.
 | `PolicyEnforcementDisabled`    | `"disabled"`    | The node's local configuration turned enforcement off (`policy.enabled: false`) |
 | `PolicyEnforcementUnavailable` | `"unavailable"` | Enforcement is on, but the node has no firewall backend that can program rules |
 
+## Desktop Status
+
+### `PUT /v1/nodes/{node_id}/desktop-status`
+
+Whether the node serves `desktop` sessions, and in which modes. The control
+plane reads the report before it issues such a session, and refuses one for a
+node that never reported, that reported `opted_out`, or that does not list the
+session's mode. It keeps the latest report per node and never ages it. Its side
+is the "Desktop sessions" section of plexsphere's agent contract
+(`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere). See
+[Control Plane API Endpoints](api-endpoints.md#desktop-status) for the wire
+examples, when plexd sends the report, and the error taxonomy.
+
+**DesktopStatusRequest**, the control plane's `DesktopStatusReport`
+
+| Field   | Type       | JSON Tag            | Description                              |
+|---------|------------|---------------------|------------------------------------------|
+| `State` | `string`   | `"state"`           | One of the `DesktopState*` constants     |
+| `Modes` | `[]string` | `"modes,omitempty"` | Each mode the node serves, once, one of the `DesktopMode*` constants; nil, for an opted-out report, omits the member |
+
+An empty body, an unknown member, a member of the wrong JSON type and data after
+the report answer `400 malformed_desktop_status_request`. A missing or unknown
+state, an unknown or repeated mode, an enabled report without a mode and an
+opted-out report with one answer `400 invalid_desktop_status`. A body over 4 KiB
+answers `413 desktop_status_body_too_large`. `ReportDesktopStatus` checks none
+of this and sends the request as passed.
+
+**DesktopStatusResponse** (`200 OK`)
+
+| Field        | Type        | JSON Tag        | Description                    |
+|--------------|-------------|-----------------|--------------------------------|
+| `AcceptedAt` | `time.Time` | `"accepted_at"` | Server receive time of the report |
+
+**Constants**
+
+| Constant                   | Value              | Description                                    |
+|----------------------------|--------------------|------------------------------------------------|
+| `DesktopStateEnabled`      | `"enabled"`        | The node serves desktop sessions in the modes the report lists |
+| `DesktopStateOptedOut`     | `"opted_out"`      | The node's operator turned desktop sessions off: `tunnel.enabled` or `tunnel.desktop_sessions_enabled` is `false` |
+| `DesktopModeCurrentScreen` | `"current_screen"` | The session shares the screen of whoever sits at the node. The only mode plexd reports |
+| `DesktopModeNewDesktop`    | `"new_desktop"`    | The session starts a desktop of its own for the operating system user its target names |
+
+The mode constants are also the values of `SessionTargetDesktop.Mode` (see
+[Sessions](#sessions)).
+
+**Client and classifier**
+
+| Function | Description |
+|---|---|
+| `(*ControlPlane).ReportDesktopStatus(ctx, nodeID string, req DesktopStatusRequest) (*DesktopStatusResponse, error)` | Sends `PUT /v1/nodes/{node_id}/desktop-status` with the request as JSON and returns the receipt. It path-escapes the node ID and validates nothing |
+| `IsDesktopStatusNotServed(err error) bool` | True for an `*APIError` with status `404` and any code but `desktop_status_node_gone`: the control plane has no route for the report. False for everything else, a `404 desktop_status_node_gone` and a `501 desktop_status_not_provisioned` included |
+
 ## Key Rotation
 
 ### `POST /v1/keys/rotate`
@@ -2412,11 +2465,12 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 
 **SessionTarget**
 
-| Field | Type                | JSON Tag          | Description                        |
-|-------|---------------------|-------------------|------------------------------------|
-| `SSH` | `*SessionTargetSSH` | `"ssh,omitempty"` | Target of an `ssh` session         |
-| `K8s` | `*SessionTargetK8s` | `"k8s,omitempty"` | Target of a `k8s` session          |
-| `TCP` | `*SessionTargetTCP` | `"tcp,omitempty"` | Target of a `tcp` session          |
+| Field     | Type                    | JSON Tag              | Description                        |
+|-----------|-------------------------|-----------------------|------------------------------------|
+| `SSH`     | `*SessionTargetSSH`     | `"ssh,omitempty"`     | Target of an `ssh` session         |
+| `K8s`     | `*SessionTargetK8s`     | `"k8s,omitempty"`     | Target of a `k8s` session          |
+| `TCP`     | `*SessionTargetTCP`     | `"tcp,omitempty"`     | Target of a `tcp` session          |
+| `Desktop` | `*SessionTargetDesktop` | `"desktop,omitempty"` | Target of a `desktop` session      |
 
 **SessionTargetSSH**
 
@@ -2439,34 +2493,50 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 | `Host` | `string` | `"host"` | Host the node forwards the session's connections to |
 | `Port` | `int`    | `"port"` | Port on that host                                 |
 
+**SessionTargetDesktop**
+
+| Field              | Type     | JSON Tag                        | Description                              |
+|--------------------|----------|---------------------------------|------------------------------------------|
+| `Mode`             | `string` | `"mode"`                        | One of the `DesktopMode*` values (see [Desktop Status](#desktop-status)) |
+| `User`             | `string` | `"user,omitempty"`              | The operating system user the new desktop is started for; always present for `new_desktop`, never for `current_screen` |
+| `ApprovalRequired` | `bool`   | `"approval_required,omitempty"` | The person at the node approves the session before the node streams its screen. The control plane sends the member only when it is `true` |
+
+The session token carries the same target, signed, and plexd reads the mode, the
+user and the need for approval from the token it verified.
+
 **SessionKind constants**
 
-| Constant          | Value | Description                                        |
-|-------------------|-------|----------------------------------------------------|
-| `SessionKindSSH`  | `ssh` | Mediates an SSH session; `Target.SSH` is set       |
-| `SessionKindK8s`  | `k8s` | Mediates a Kubernetes API session; `Target.K8s` is set |
-| `SessionKindTCP`  | `tcp` | Mediates a plain TCP forward; `Target.TCP` is set  |
+| Constant             | Value     | Description                                        |
+|----------------------|-----------|----------------------------------------------------|
+| `SessionKindSSH`     | `ssh`     | Mediates an SSH session; `Target.SSH` is set       |
+| `SessionKindK8s`     | `k8s`     | Mediates a Kubernetes API session; `Target.K8s` is set |
+| `SessionKindTCP`     | `tcp`     | Mediates a plain TCP forward; `Target.TCP` is set  |
+| `SessionKindDesktop` | `desktop` | Serves a remote desktop; `Target.Desktop` is set   |
 
-This agent provisions `tcp` entries, and `ssh` entries on Linux and macOS; `k8s`
-entries, and `ssh` entries on Windows, are decoded and settled as unsupported.
+This agent provisions `tcp` entries, `ssh` entries on Linux and macOS, and
+`desktop` entries on Linux on amd64 and arm64. `k8s` entries, `ssh` entries on
+Windows, and `desktop` entries on every other target are decoded and settled as
+unsupported.
 See
 [Secure Access Tunneling](../networking/secure-access-tunneling.md) for how plexd
 consumes the block.
 
 ### `POST /v1/nodes/{node_id}/sessions/{session_id}`
 
-A one-of session activity record: exactly one of `ssh`, `k8s`, or `tcp` is set,
-selecting the session kind. plexd emits `tcp` rows for tcp sessions and `ssh` rows
-for ssh sessions; the `k8s` variant is carried by the type and accepted by the
-server but not emitted. Success is `204 No Content`.
+A one-of session activity record: exactly one of `ssh`, `k8s`, `tcp`, or
+`desktop` is set, selecting the session kind. plexd emits `tcp` rows for tcp
+sessions, `ssh` rows for ssh sessions and `desktop` rows for desktop sessions;
+the `k8s` variant is carried by the type and accepted by the server but not
+emitted. Success is `204 No Content`.
 
 **SessionActivityRequest**
 
-| Field | Type           | JSON Tag          | Description                     |
-|-------|----------------|-------------------|---------------------------------|
-| `SSH` | `*SSHActivity` | `"ssh,omitempty"` | SSH session lifecycle or command row |
-| `K8s` | `*K8sActivity` | `"k8s,omitempty"` | Per-request Kubernetes API row   |
-| `TCP` | `*TCPActivity` | `"tcp,omitempty"` | TCP session lifecycle or `session_active` row |
+| Field     | Type               | JSON Tag              | Description                     |
+|-----------|--------------------|-----------------------|---------------------------------|
+| `SSH`     | `*SSHActivity`     | `"ssh,omitempty"`     | SSH session lifecycle or command row |
+| `K8s`     | `*K8sActivity`     | `"k8s,omitempty"`     | Per-request Kubernetes API row   |
+| `TCP`     | `*TCPActivity`     | `"tcp,omitempty"`     | TCP session lifecycle or `session_active` row |
+| `Desktop` | `*DesktopActivity` | `"desktop,omitempty"` | Desktop session lifecycle, `session_active`, stream or decline row |
 
 **SSHActivity**
 
@@ -2526,14 +2596,64 @@ mixes the shapes.
 | `TCPPhaseSessionActive`  | `session_active`  | The TCP session forwarded bytes since its previous `session_active` row |
 | `TCPPhaseSessionEnded`   | `session_ended`   | Close of a TCP session       |
 
+**DesktopActivity**, the control plane's `SessionActivityDesktop`
+
+Every member but `Phase` belongs to one phase, and the control plane refuses it
+on any other, so a caller leaves it empty there and `omitempty` drops it. A row
+never carries the picture or the input. A desktop session binds no listener, so
+the type has no `listener_endpoint`.
+
+| Field           | Type     | JSON Tag                     | Description                                             |
+|-----------------|----------|------------------------------|---------------------------------------------------------|
+| `Phase`         | `string` | `"phase"`                    | One of the `DesktopPhase*` values                       |
+| `Path`          | `string` | `"path,omitempty"`           | The path the stream runs over, always `DesktopPathDirect`; required on `stream_started` |
+| `DeclineReason` | `string` | `"decline_reason,omitempty"` | One of the `DesktopDecline*` values; required on `session_declined` |
+| `DeclineDetail` | `string` | `"decline_detail,omitempty"` | Free text for the operator on a `session_declined` row: at most `MaxDesktopDeclineDetailChars` characters of UTF-8 without control characters, newline and tab included |
+| `TerminatedBy`  | `string` | `"terminated_by,omitempty"`  | One of the `TerminatedBy*` values; `session_ended` rows only |
+
+**DesktopPhase constants**
+
+| Constant                      | Value              | Description                  |
+|-------------------------------|--------------------|------------------------------|
+| `DesktopPhaseSessionStarted`  | `session_started`  | A desktop session is ready to serve the attaches the control plane asks for |
+| `DesktopPhaseSessionActive`   | `session_active`   | Viewer input arrived since the session's previous `session_active` row; the row carries the phase alone |
+| `DesktopPhaseStreamStarted`   | `stream_started`   | A stream came up over `Path`, one that took over an earlier stream included |
+| `DesktopPhaseStreamEnded`     | `stream_ended`     | The session is left without a stream |
+| `DesktopPhaseSessionDeclined` | `session_declined` | The node serves no stream for an attach; `DeclineReason` says why |
+| `DesktopPhaseSessionEnded`    | `session_ended`    | Close of a desktop session   |
+
+`DesktopPathDirect` (`direct`) is the only path the contract defines: a
+peer-to-peer WebRTC connection between the viewer and the node.
+
+**DesktopDecline constants**
+
+The reasons of a `session_declined` row, and of the `declined` message the node
+sends the viewer during the negotiation.
+
+| Constant                                | Value                        | The node serves no stream because |
+|-----------------------------------------|------------------------------|-----------------------------------|
+| `DesktopDeclineTurnedOff`               | `turned_off`                 | its operator turned desktop sessions off in the agent's configuration |
+| `DesktopDeclineTokenRefused`            | `token_refused`              | it refused the session token the viewer sent |
+| `DesktopDeclineProtocolUnsupported`     | `protocol_unsupported`       | it does not speak the protocol version the viewer named |
+| `DesktopDeclineApprovalRefused`         | `approval_refused`           | the person at the node refused the session |
+| `DesktopDeclineApprovalTimedOut`        | `approval_timed_out`         | the person at the node did not answer in time |
+| `DesktopDeclineScreenCaptureNotGranted` | `screen_capture_not_granted` | the operating system does not let the agent capture the screen |
+| `DesktopDeclineInputControlNotGranted`  | `input_control_not_granted`  | the operating system does not let the agent inject input |
+| `DesktopDeclineScreenUnavailable`       | `screen_unavailable`         | it has no screen to share |
+| `DesktopDeclineUserUnknown`             | `user_unknown`               | the target's `user` is no operating system user of the node |
+| `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`; plexd answers every `new_desktop` target with it |
+
+`MaxDesktopDeclineDetailChars` (`256`) is the contract's limit on the detail of a
+decline, counted in characters and not in bytes.
+
 **TerminatedBy constants**
 
-Shared by the `session_ended` rows of both kinds.
+Shared by the `session_ended` rows of `ssh`, `tcp` and `desktop` sessions.
 
 | Constant                     | Value            | Description                                   |
 |------------------------------|------------------|-----------------------------------------------|
 | `TerminatedByTTLExpired`     | `ttl_expired`    | Session reached its time-to-live              |
-| `TerminatedByIdleTimeout`    | `idle_timeout`   | Idle window elapsed with no byte flow          |
+| `TerminatedByIdleTimeout`    | `idle_timeout`   | Idle window elapsed with no byte flow, or on a `desktop` session with no viewer input |
 | `TerminatedByPlexdClose`     | `plexd_close`    | plexd closed the session locally              |
 | `TerminatedByOperatorRevoke` | `operator_revoke`| Operator's access was revoked. Reported only for a close caused by a verified `session_revoked` event; a drained entry without the event is reported as `plexd_close`, because plexd cannot tell a revocation from a block the control plane failed to serve |
 
@@ -2679,12 +2799,15 @@ the handler triggers the reconcile and returns the error. A session leaving the
 
 `session_connect` is a contract type whose payload plexd decodes, as a
 `SessionConnectRequest` (see [Supporting types](#supporting-types)) naming one
-connection of an ssh session a client attached to.
+connection of an ssh or desktop session a client attached to.
 `tunnel.Dispatcher.SessionConnectHandler` opens that connection with
-`ControlPlane.OpenSessionConnection` when the session is a live ssh session,
-and serves the session's SSH login on it. It triggers no reconcile, because the
-event carries no desired state. A payload that does not decode, or whose
-`session_id` or `connection_id` is empty, opens nothing and returns the error.
+`ControlPlane.OpenSessionConnection` when the session is live, and serves the
+SSH login of an ssh session, or negotiates the stream of a desktop session, on
+it. On a node whose operator turned desktop sessions off it opens the connection
+of a desktop session too, to decline the attach with `turned_off`. It triggers
+no reconcile, because the event carries no desired state. A payload that does
+not decode, or whose `session_id` or `connection_id` is empty, opens nothing and
+returns the error.
 
 `node_secrets_updated` is a contract type whose payload carries the node's full
 secret inventory. plexd treats the payload as opaque and only triggers a
