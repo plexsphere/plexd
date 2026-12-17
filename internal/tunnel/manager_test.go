@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -865,7 +866,7 @@ func TestSessionManager_InvalidIdleTimeoutRejected(t *testing.T) {
 		seconds int
 	}{
 		{"negative", -1},
-		{"overflows the duration multiplication", 1 << 62},
+		{"overflows the duration multiplication", math.MaxInt},
 		{"above the bound", maxIdleTimeoutSeconds + 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

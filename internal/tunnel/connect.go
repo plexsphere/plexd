@@ -10,6 +10,12 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 )
 
+// sessionConnectTimeout bounds opening one connection to the control plane, for
+// the same reason sessionStartedReportTimeout bounds a post: it covers the TCP
+// connect, the TLS handshake and the WebSocket upgrade, and must clear the API
+// client's own connect timeout.
+const sessionConnectTimeout = sessionStartedReportTimeout
+
 // SessionConnector opens the connection a session_connect event asked for, to
 // the control plane, and returns it carrying the session's SSH bytes.
 // api.ControlPlane.OpenSessionConnection, bound to the node's id, is the

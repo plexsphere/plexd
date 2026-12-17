@@ -14,7 +14,7 @@ import (
 // The lines an activity report logs above Debug.
 const (
 	activityStoppedMsg = "session no longer live server-side; stopping its activity reports"
-	activityRefusedMsg = "control plane refused the session_active row; it revokes the tunnel one idle timeout after it started"
+	activityRefusedMsg = "control plane refused the session_active row; it revokes the session one idle timeout after it started"
 	activityRetryMsg   = "session activity report failed; retrying at the end of the interval"
 )
 
