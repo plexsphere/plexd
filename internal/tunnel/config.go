@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // DefaultMaxSessions is the default maximum number of concurrent tunnel sessions.
@@ -18,6 +20,10 @@ type Config struct {
 	// Enabled controls whether tunneling is active.
 	// Default: true (set by ApplyDefaults).
 	Enabled bool `yaml:"enabled"`
+
+	// disabledInFile records that the config file says enabled: false, which
+	// ApplyDefaults cannot tell from an absent key by Enabled alone.
+	disabledInFile bool
 
 	// MaxSessions is the maximum number of concurrent tunnel sessions.
 	// Default: 10
@@ -52,15 +58,32 @@ func (c *Config) SSHSessionsAllowed() bool {
 	return c.SSHSessionsEnabled == nil || *c.SSHSessionsEnabled
 }
 
+// UnmarshalYAML decodes the tunnel block and records an explicit
+// enabled: false, so that ApplyDefaults keeps it.
+func (c *Config) UnmarshalYAML(node *yaml.Node) error {
+	type plain Config
+	if err := node.Decode((*plain)(c)); err != nil {
+		return err
+	}
+	var set struct {
+		Enabled *bool `yaml:"enabled"`
+	}
+	if err := node.Decode(&set); err != nil {
+		return err
+	}
+	c.disabledInFile = set.Enabled != nil && !*set.Enabled
+	return nil
+}
+
 // ApplyDefaults sets default values for zero-valued fields.
-// On a zero-valued Config, Enabled defaults to true.
-// To disable tunneling, set Enabled=false before or after calling ApplyDefaults.
+// On a zero-valued Config, Enabled defaults to true. A config file that says
+// enabled: false keeps tunneling off whatever other keys it sets.
 func (c *Config) ApplyDefaults() {
 	// On a zero-valued Config (MaxSessions == 0), the caller wants defaults
 	// including Enabled=true. If MaxSessions was set explicitly, the caller
 	// constructed the config intentionally and we respect Enabled as-is.
 	if c.MaxSessions == 0 {
-		c.Enabled = true
+		c.Enabled = !c.disabledInFile
 		c.MaxSessions = DefaultMaxSessions
 		c.DefaultTimeout = DefaultTimeout
 	}

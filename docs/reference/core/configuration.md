@@ -763,7 +763,7 @@ Secure tunnel access for services. See [Secure Access Tunneling](../networking/s
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable secure access tunneling |
+| `enabled` | bool | `true` | Enable secure access tunneling. `false` switches it off whatever other keys the block sets. Set `true` beside `max_sessions`: a block that sets `max_sessions` without `enabled` is read as `false` |
 | `max_sessions` | int | `10` | Maximum concurrent tunnel sessions |
 | `default_timeout` | duration | `30m` | Default session timeout |
 | `ssh_listen_addr` | string | — | SSH server listen address. If empty, the SSH server is not started. |

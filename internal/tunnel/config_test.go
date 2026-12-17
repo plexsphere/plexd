@@ -37,6 +37,47 @@ func TestConfig_DefaultsPreserveExplicitDisabled(t *testing.T) {
 	}
 }
 
+// TestConfig_ExplicitDisabledWithoutMaxSessions pins that a file that switches
+// tunneling off is obeyed whatever other key it sets: an operator who writes
+// enabled: false and nothing else must not serve sessions.
+func TestConfig_ExplicitDisabledWithoutMaxSessions(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"no tunnel block", "{}", true},
+		{"empty tunnel block", "tunnel: {}", true},
+		{"enabled false alone", "tunnel: {enabled: false}", false},
+		{"enabled false with another key", "tunnel: {enabled: false, default_timeout: 1h}", false},
+		{"enabled false with max_sessions 0", "tunnel: {enabled: false, max_sessions: 0}", false},
+		{"enabled false with max_sessions", "tunnel: {enabled: false, max_sessions: 5}", false},
+		{"enabled true alone", "tunnel: {enabled: true}", true},
+		{"another key alone", "tunnel: {ssh_sessions_enabled: false}", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var file struct {
+				Tunnel Config `yaml:"tunnel"`
+			}
+			if err := yaml.Unmarshal([]byte(tt.yaml), &file); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			cfg := file.Tunnel
+			cfg.ApplyDefaults()
+			if cfg.Enabled != tt.want {
+				t.Errorf("Enabled = %v, want %v", cfg.Enabled, tt.want)
+			}
+			if cfg.MaxSessions == 0 || cfg.DefaultTimeout == 0 {
+				t.Errorf("MaxSessions = %d, DefaultTimeout = %v, want the defaults filled in", cfg.MaxSessions, cfg.DefaultTimeout)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+		})
+	}
+}
+
 func TestConfig_DefaultsPreserveExisting(t *testing.T) {
 	cfg := Config{
 		MaxSessions: 20,

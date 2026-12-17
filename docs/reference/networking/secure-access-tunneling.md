@@ -51,7 +51,9 @@ if err := cfg.Validate(); err != nil {
 
 ### Default Heuristic
 
-`ApplyDefaults` uses zero-value detection: on a fully zero-valued `Config`, `MaxSessions == 0` triggers all defaults including `Enabled = true`. If `MaxSessions` is already set (indicating explicit construction), `Enabled` is left as-is. This allows `Config{Enabled: false}` to disable tunneling after `ApplyDefaults`.
+`ApplyDefaults` uses zero-value detection: on a fully zero-valued `Config`, `MaxSessions == 0` triggers all defaults including `Enabled = true`. If `MaxSessions` is already set (indicating explicit construction), `Enabled` is left as-is. In Go code, tunneling is therefore switched off with `Config{Enabled: false, MaxSessions: n}`, or by setting `Enabled` after `ApplyDefaults`.
+
+In the config file, `tunnel.enabled: false` switches tunneling off whatever other keys the block sets: `Config.UnmarshalYAML` records the explicit value, and `ApplyDefaults` keeps it. A block that sets `max_sessions` without `enabled` is read as `enabled: false`.
 
 ### Validation Rules
 
