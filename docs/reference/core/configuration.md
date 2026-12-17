@@ -763,13 +763,14 @@ Secure tunnel access for services. See [Secure Access Tunneling](../networking/s
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable secure access tunneling. `false` switches it off whatever other keys the block sets. Set `true` beside `max_sessions`: a block that sets `max_sessions` without `enabled` is read as `false` |
+| `enabled` | bool | `true` | Enable secure access tunneling. `false` switches it off whatever other keys the block sets, desktop sessions included: the node then reports them `opted_out` and declines their attaches with `turned_off`. Set `true` beside `max_sessions`: a block that sets `max_sessions` without `enabled` is read as `false` |
 | `max_sessions` | int | `10` | Maximum concurrent tunnel sessions |
 | `default_timeout` | duration | `30m` | Default session timeout |
 | `ssh_listen_addr` | string | — | SSH server listen address. If empty, the SSH server is not started. |
 | `host_key_dir` | string | — | Directory for the host key (defaults to `data_dir`) |
 | `ssh_sessions_enabled` | bool | `true` | Serve mediated `ssh` sessions (Linux and macOS). `false` settles `ssh` entries with a warning while `tcp` sessions keep working. A Mac upgraded to this release serves ssh sessions unless it sets `ssh_sessions_enabled: false`. See [SSH Sessions](../networking/secure-access-tunneling.md#ssh-sessions) |
-| `session_signing_public_key` | string | — | Standard-base64 Ed25519 key the session helper verifies ssh session tokens against. It wins over the key the helper pins from `identity.json` into `/etc/plexd/session-signing-key` on its first run; set it after a Domain signing-key rotation. Read only by Linux's socket-activated session helper; unused on macOS. A malformed value fails validation even with `enabled: false`. See [Trust anchor](../networking/secure-access-tunneling.md#trust-anchor) |
+| `desktop_sessions_enabled` | bool | `true` | Serve desktop sessions (Linux on amd64 and arm64). `false` makes the node report `opted_out` in its [desktop status](api-endpoints.md#desktop-status), so the control plane issues no new desktop session for it, and declines the attaches of those issued before with `turned_off`, while `ssh` and `tcp` sessions keep working. `enabled: false` has the same effect on desktop sessions. The root session helper reads the key from the file too. Read at start. A node without a screen may set it, so that no attach is declined with `screen_unavailable`. See [Desktop Sessions](../desktop/desktop-sessions.md#configuration) |
+| `session_signing_public_key` | string | — | Standard-base64 Ed25519 key the session helper verifies the tokens of ssh and desktop sessions against. It wins over the key the helper pins from `identity.json` into `/etc/plexd/session-signing-key` on its first run; set it after a Domain signing-key rotation. Read only by Linux's socket-activated session helper; unused on macOS. A malformed value fails validation even with `enabled: false`. See [Trust anchor](../networking/secure-access-tunneling.md#trust-anchor) |
 
 Source: `internal/tunnel/config.go`
 
@@ -1071,6 +1072,7 @@ tunnel:
   # ssh_listen_addr: ""       # empty = SSH server not started
   # host_key_dir: ""         # defaults to data_dir
   # ssh_sessions_enabled: true         # false refuses mediated ssh sessions (Linux, macOS)
+  # desktop_sessions_enabled: true     # false refuses desktop sessions and reports opted_out (Linux amd64, arm64)
   # session_signing_public_key: ""     # empty = the session helper pins identity.json's key (Linux socket-activated helper only; unused on macOS)
 
 dns:
