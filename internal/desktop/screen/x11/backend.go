@@ -2,7 +2,8 @@
 
 // Package x11 is the screen.Backend of an X server. DAMAGE says when the
 // picture changed and MIT-SHM reads it, XFIXES gives the cursor, RandR the
-// primary monitor, and XTEST takes the input.
+// primary monitor, XTEST takes the input, and the CLIPBOARD selection carries
+// the text.
 package x11
 
 import (
@@ -69,11 +70,13 @@ type backend struct {
 	setup  *xproto.SetupInfo
 	root   xproto.Window
 	format pixelFormat
+	atoms  map[string]xproto.Atom
 	// hasMonitors says that the server lists its monitors, which RandR does
 	// from version 1.5 on.
 	hasMonitors bool
 
 	changed   chan struct{}
+	copied    chan string
 	intervals chan time.Duration
 
 	quit      chan struct{}
@@ -92,6 +95,9 @@ type backend struct {
 	hasSHM  bool
 	picture picture
 
+	// clipboard is the state of the run goroutine's transfers.
+	clipboard clipboardReader
+
 	// mu guards everything below.
 	mu      sync.Mutex
 	monitor area
@@ -102,6 +108,7 @@ type backend struct {
 	drawnPointer pointer
 	interval     time.Duration
 	opened       bool
+	selection    selection
 }
 
 // connect connects to the X server setup names.
@@ -116,6 +123,7 @@ func connect(ctx context.Context, setup frame.SetupMessage, logger *slog.Logger)
 		logger:    logger.With("component", "desktop"),
 		display:   setup.XDisplay,
 		changed:   make(chan struct{}, 1),
+		copied:    make(chan string, copiedBacklog),
 		intervals: make(chan time.Duration, 1),
 		quit:      make(chan struct{}),
 		done:      make(chan struct{}),
@@ -269,8 +277,40 @@ func (b *backend) handshake() error {
 		}
 		b.hasMonitors = v.MajorVersion > 1 || v.MinorVersion >= 5
 	}
+	if b.atoms, err = internAtoms(b.conn); err != nil {
+		return err
+	}
 	b.monitor, err = b.readMonitor()
 	return err
+}
+
+// The atoms the backend uses.
+const (
+	atomClipboard = "CLIPBOARD"
+	atomUTF8      = "UTF8_STRING"
+	atomIncr      = "INCR"
+	atomTargets   = "TARGETS"
+	atomTimestamp = "TIMESTAMP"
+	atomTransfer  = "PLEXD_CLIPBOARD"
+)
+
+func internAtoms(conn *xgb.Conn) (map[string]xproto.Atom, error) {
+	names := []string{
+		atomClipboard, atomUTF8, atomIncr, atomTargets, atomTimestamp, atomTransfer,
+	}
+	cookies := make([]xproto.InternAtomCookie, len(names))
+	for i, name := range names {
+		cookies[i] = xproto.InternAtom(conn, false, uint16(len(name)), name)
+	}
+	atoms := make(map[string]xproto.Atom, len(names))
+	for i, name := range names {
+		reply, err := cookies[i].Reply()
+		if err != nil {
+			return nil, fmt.Errorf("desktop: x11: intern %s: %w", name, err)
+		}
+		atoms[name] = reply.Atom
+	}
+	return atoms, nil
 }
 
 // isXError says whether the server refused a request. Every other error means
@@ -291,7 +331,8 @@ func (b *backend) pump(events chan<- xgb.Event) {
 			break
 		}
 		if xerr != nil {
-			// The answer to a request nobody waits for.
+			// The answer to a request nobody waits for, such as a property on a
+			// window that has gone in the meantime.
 			b.logger.Debug("X server refused a request", "display", b.display, "error", xerr)
 			continue
 		}
@@ -326,8 +367,9 @@ func (b *backend) run(events <-chan xgb.Event) {
 			b.handle(ev)
 		case d := <-b.intervals:
 			ticker.Reset(d)
-		case <-ticker.C:
+		case now := <-ticker.C:
 			b.pollPointer()
+			b.expireTransfer(now)
 		}
 	}
 }
@@ -345,6 +387,14 @@ func (b *backend) handle(ev xgb.Event) {
 		if ev.Window == b.root {
 			b.monitorChanged()
 		}
+	case xfixes.SelectionNotifyEvent:
+		b.ownerChanged(ev)
+	case xproto.SelectionNotifyEvent:
+		b.transferAnswered(ev)
+	case xproto.PropertyNotifyEvent:
+		b.transferContinued(ev)
+	case xproto.SelectionRequestEvent:
+		b.serveSelection(ev)
 	}
 }
 
@@ -385,6 +435,9 @@ func (b *backend) Open(ctx context.Context) error {
 	}
 	if err := xfixes.SelectCursorInputChecked(b.conn, b.root, xfixes.CursorNotifyMaskDisplayCursor).Check(); err != nil {
 		return fmt.Errorf("desktop: x11: watch the cursor: %w", err)
+	}
+	if err := b.openClipboard(); err != nil {
+		return err
 	}
 	// Without this a program that grabs the server, as window managers do while
 	// a window is moved, would stop the very input that lets it go again.
