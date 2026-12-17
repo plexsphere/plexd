@@ -186,6 +186,32 @@ func TestConfig_SSHSessionsAllowed(t *testing.T) {
 	}
 }
 
+func TestConfig_DesktopSessionsAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"empty block", "{}", true},
+		{"explicit true", "desktop_sessions_enabled: true\n", true},
+		{"explicit false", "desktop_sessions_enabled: false\n", false},
+		{"tunneling off", "enabled: false\n", false},
+		{"tunneling off and desktop on", "enabled: false\ndesktop_sessions_enabled: true\n", false},
+		{"ssh sessions off", "ssh_sessions_enabled: false\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			if err := yaml.Unmarshal([]byte(tc.yaml), &cfg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			cfg.ApplyDefaults()
+			if got := cfg.DesktopSessionsAllowed(); got != tc.want {
+				t.Errorf("DesktopSessionsAllowed() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConfig_ValidateSessionSigningPublicKey(t *testing.T) {
 	valid := base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))
 	const prefix = "tunnel: config: session_signing_public_key: "

@@ -46,8 +46,14 @@ type Config struct {
 	// SSHSessionsAllowed.
 	SSHSessionsEnabled *bool `yaml:"ssh_sessions_enabled"`
 
+	// DesktopSessionsEnabled lets the node refuse desktop sessions while it
+	// keeps serving the others. nil means allowed; read it through
+	// DesktopSessionsAllowed. The session helper reads it too, so plexd alone
+	// cannot open a screen against it.
+	DesktopSessionsEnabled *bool `yaml:"desktop_sessions_enabled"`
+
 	// SessionSigningPublicKey is the standard-base64 Ed25519 key the session
-	// helper verifies ssh session tokens against. When set it wins over the
+	// helper verifies session tokens against. When set it wins over the
 	// key the helper pins from identity.json on its first run.
 	SessionSigningPublicKey string `yaml:"session_signing_public_key"`
 }
@@ -56,6 +62,12 @@ type Config struct {
 // true unless ssh_sessions_enabled is explicitly false.
 func (c *Config) SSHSessionsAllowed() bool {
 	return c.SSHSessionsEnabled == nil || *c.SSHSessionsEnabled
+}
+
+// DesktopSessionsAllowed reports whether the node serves desktop sessions: true
+// unless desktop_sessions_enabled or enabled is false.
+func (c *Config) DesktopSessionsAllowed() bool {
+	return c.Enabled && (c.DesktopSessionsEnabled == nil || *c.DesktopSessionsEnabled)
 }
 
 // UnmarshalYAML decodes the tunnel block and records an explicit
