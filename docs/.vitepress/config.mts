@@ -133,6 +133,7 @@ export default defineConfig({
             text: 'Desktop Sessions',
             collapsed: true,
             items: [
+              { text: 'Desktop Sessions', link: '/reference/desktop/desktop-sessions' },
               { text: 'Video Encoder Decision', link: '/reference/desktop/video-encoder-decision' },
             ],
           },
@@ -160,6 +161,7 @@ export default defineConfig({
               { text: 'Docker E2E Test', link: '/reference/development/docker-e2e-test' },
               { text: 'Kubernetes E2E Test', link: '/reference/development/kubernetes-e2e-test' },
               { text: 'Systemd E2E Test', link: '/reference/development/systemd-e2e-test' },
+              { text: 'Desktop E2E Test', link: '/reference/development/desktop-e2e-test' },
               { text: 'Mock API Server', link: '/reference/development/mock-api-server' },
               { text: 'File System Utilities', link: '/reference/development/fsutil' },
               { text: 'Local Endpoint Integration Tests', link: '/reference/development/local-endpoint-integration-tests' },
