@@ -1,0 +1,14 @@
+.git/
+.github/
+.planwerk/
+.claude/
+.serena/
+docs/
+node_modules/
+test/e2e/docker/
+test/e2e/kubernetes/
+test/e2e/systemd/
+test/e2e/desktop/test.sh
+test/e2e/desktop/Dockerfile*
+tools/
+*.md
