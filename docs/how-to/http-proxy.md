@@ -311,6 +311,10 @@ the upload URLs the control plane hands out. These connections do not use them:
   reporters** follow `HTTPS_PROXY` and `NO_PROXY` from plexd's environment.
 - **STUN and WireGuard** use UDP, which an HTTP proxy does not carry. See
   [Network Requirements](../guide/security.md#network-requirements).
+- **The stream of a desktop session** runs over UDP between the node and the
+  viewer. Only its negotiation goes to the control plane, through the proxy, on a
+  connection plexd closes 5 s after the stream is up. See
+  [Ports and traffic](../reference/desktop/desktop-sessions.md#ports-and-traffic).
 
 With a proxy set, plexd never connects to the control plane directly, not even
 when the proxy is down. A proxy the control plane delivers takes the place of
