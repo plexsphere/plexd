@@ -2925,6 +2925,8 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	resp.Body.Close()
 	resp = doRequest(t, http.MethodPut, ts.URL+"/v1/nodes/n1/site-to-site-status", siteToSiteStatusContractExample)
 	resp.Body.Close()
+	resp = doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, desktopStatusContractExample)
+	resp.Body.Close()
 	// The hook version fetch serves only a version the hooks block lists.
 	publishHookVersions(t, ts.URL, hookVersionEntry("backup-db", 1, testHookScript, nil))
 	resp = doRequest(t, http.MethodGet, hookVersionURL(ts.URL, testMockNodeID, "backup-db", 1), "")
@@ -3006,6 +3008,9 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	if a.SiteToSiteStatusCount != 1 {
 		t.Errorf("site_to_site_status_count = %d, want 1", a.SiteToSiteStatusCount)
 	}
+	if a.DesktopStatusCount != 1 {
+		t.Errorf("desktop_status_count = %d, want 1", a.DesktopStatusCount)
+	}
 	if a.HookFetchCount != 1 {
 		t.Errorf("hook_fetch_count = %d, want 1", a.HookFetchCount)
 	}
@@ -3072,6 +3077,7 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodPut, uplinkStatusPath, `{"state":"stopped"}`},
 		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
 		{http.MethodPut, agentSettingsStatusPath, agentSettingsStartReport},
+		{http.MethodPut, desktopStatusPath, desktopStatusContractExample},
 		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
 		{http.MethodGet, "/downloads/plexd/linux-amd64", ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
@@ -3201,6 +3207,10 @@ func TestConcurrentCounters(t *testing.T) {
 	// liveness refusal was drawn.
 	if a.SessionActivityRejectedCount != 0 {
 		t.Errorf("session_activity_rejected_count = %d, want 0", a.SessionActivityRejectedCount)
+	}
+	// The history holds every one of those rows, n of each of the two bodies.
+	if rows := sessionRows(t, ts.URL, "sess-conc"); len(rows) != 2*n {
+		t.Errorf("session rows = %d, want %d", len(rows), 2*n)
 	}
 	// No relay was opened, so no session connection was delivered, refused or
 	// waited out.
@@ -9936,7 +9946,8 @@ func stateSession(sid string, port int) api.NodeStateSession {
 
 // sessionOfKind builds one configured sessions entry of the given kind with a
 // future deadline. The mock accepts a session of any kind, so k8s rows are
-// testable against it even though plexd produces none.
+// testable against it even though plexd produces none. A desktop entry asks for
+// the current screen without an approval.
 func sessionOfKind(sid, kind string) api.NodeStateSession {
 	session := stateSession(sid, 22)
 	switch kind {
@@ -9946,6 +9957,9 @@ func sessionOfKind(sid, kind string) api.NodeStateSession {
 	case api.SessionKindK8s:
 		session.Kind = api.SessionKindK8s
 		session.Target = api.SessionTarget{K8s: &api.SessionTargetK8s{User: "ops"}}
+	case api.SessionKindDesktop:
+		session.Kind = api.SessionKindDesktop
+		session.Target = api.SessionTarget{Desktop: &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}}
 	}
 	return session
 }
@@ -10223,6 +10237,34 @@ func TestSessionActivity_Denials(t *testing.T) {
 		{"bad_tcp_phase", api.SessionKindTCP, `{"tcp":{"phase":"session_paused"}}`},
 		{"bad_terminated_by", api.SessionKindTCP, `{"tcp":{"phase":"session_ended","terminated_by":"who_knows"}}`},
 		{"unknown_field", api.SessionKindTCP, `{"tcp":{"phase":"session_started"},"surprise":true}`},
+		{"desktop_and_tcp", api.SessionKindDesktop, `{"desktop":{"phase":"session_started"},"tcp":{"phase":"session_started"}}`},
+		{"desktop_null", api.SessionKindDesktop, `{"desktop":null}`},
+		{"desktop_empty", api.SessionKindDesktop, `{"desktop":{}}`},
+		{"desktop_bad_phase", api.SessionKindDesktop, `{"desktop":{"phase":"paused"}}`},
+		{"desktop_unknown_field", api.SessionKindDesktop, `{"desktop":{"phase":"session_started","listener_endpoint":"10.99.0.1:1"}}`},
+		{"desktop_stream_started_without_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started"}}`},
+		{"desktop_stream_started_null_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":null}}`},
+		{"desktop_stream_started_empty_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":""}}`},
+		{"desktop_stream_started_unknown_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relayed"}}`},
+		{"desktop_stream_started_with_reason", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"direct","decline_reason":"turned_off"}}`},
+		{"desktop_session_started_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"session_started","path":"direct"}}`},
+		{"desktop_session_active_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"session_active","path":"direct"}}`},
+		{"desktop_stream_ended_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_ended","path":"direct"}}`},
+		{"desktop_stream_ended_with_empty_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_ended","path":""}}`},
+		{"desktop_stream_ended_with_terminated_by", api.SessionKindDesktop, `{"desktop":{"phase":"stream_ended","terminated_by":"plexd_close"}}`},
+		{"desktop_declined_without_reason", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_detail":"x"}}`},
+		{"desktop_declined_unknown_reason", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"busy"}}`},
+		{"desktop_declined_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off","path":"direct"}}`},
+		{"desktop_declined_with_terminated_by", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off","terminated_by":"plexd_close"}}`},
+		{"desktop_declined_detail_too_long", api.SessionKindDesktop,
+			`{"desktop":{"phase":"session_declined","decline_reason":"turned_off","decline_detail":"` + strings.Repeat("\u00e4", 257) + `"}}`},
+		{"desktop_declined_detail_with_newline", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off","decline_detail":"a\nb"}}`},
+		{"desktop_declined_detail_with_tab", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off","decline_detail":"a\tb"}}`},
+		{"desktop_declined_detail_with_c1", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off","decline_detail":"a\u009bb"}}`},
+		{"desktop_ended_with_detail", api.SessionKindDesktop, `{"desktop":{"phase":"session_ended","decline_detail":"x"}}`},
+		{"desktop_ended_bad_terminated_by", api.SessionKindDesktop, `{"desktop":{"phase":"session_ended","terminated_by":"taken_over"}}`},
+		{"desktop_ended_empty_terminated_by", api.SessionKindDesktop, `{"desktop":{"phase":"session_ended","terminated_by":""}}`},
+		{"desktop_started_with_terminated_by", api.SessionKindDesktop, `{"desktop":{"phase":"session_started","terminated_by":"plexd_close"}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10390,12 +10432,14 @@ func postActivity(t *testing.T, baseURL, sid, body string) (int, string) {
 }
 
 // TestSessionActivity_DeadSessionRecordsOneEndingRow covers the control plane's
-// admission since plexsphere/plexsphere#931: a revoked or expired ssh or tcp
-// session records the session_ended row of its listener once, and answers the
-// usual 409 to the same row posted again.
+// admission since plexsphere/plexsphere#931: a revoked or expired ssh, tcp or
+// desktop session records its session_ended row once, and answers the usual 409
+// to the same row posted again.
 func TestSessionActivity_DeadSessionRecordsOneEndingRow(t *testing.T) {
 	expired := stateSession("sess-dead", 22)
 	expired.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+	expiredDesktop := sessionOfKind("sess-dead", api.SessionKindDesktop)
+	expiredDesktop.ExpiresAt = expired.ExpiresAt
 
 	tests := []struct {
 		name     string
@@ -10406,7 +10450,9 @@ func TestSessionActivity_DeadSessionRecordsOneEndingRow(t *testing.T) {
 	}{
 		{"revoked_tcp", stateSession("sess-dead", 22), true, `{"tcp":{"phase":"session_ended","bytes_in":10,"bytes_out":20,"terminated_by":"operator_revoke"}}`, "session_already_revoked"},
 		{"revoked_ssh", sessionOfKind("sess-dead", api.SessionKindSSH), true, `{"ssh":{"phase":"session_ended","terminated_by":"operator_revoke"}}`, "session_already_revoked"},
+		{"revoked_desktop", sessionOfKind("sess-dead", api.SessionKindDesktop), true, `{"desktop":{"phase":"session_ended","terminated_by":"operator_revoke"}}`, "session_already_revoked"},
 		{"expired_tcp", expired, false, `{"tcp":{"phase":"session_ended","bytes_in":0,"bytes_out":0,"terminated_by":"ttl_expired"}}`, "session_expired"},
+		{"expired_desktop", expiredDesktop, false, `{"desktop":{"phase":"session_ended","terminated_by":"ttl_expired"}}`, "session_expired"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10442,6 +10488,13 @@ func TestSessionActivity_DeadSessionRefusesOtherRows(t *testing.T) {
 		{"tcp_started", api.SessionKindTCP, `{"tcp":{"phase":"session_started"}}`},
 		{"tcp_active", api.SessionKindTCP, `{"tcp":{"phase":"session_active"}}`},
 		{"k8s_row", api.SessionKindK8s, `{"k8s":{"verb":"get"}}`},
+		{"desktop_ended_on_tcp_session", api.SessionKindTCP, `{"desktop":{"phase":"session_ended","terminated_by":"plexd_close"}}`},
+		{"tcp_ended_on_desktop_session", api.SessionKindDesktop, `{"tcp":{"phase":"session_ended","bytes_in":0,"bytes_out":0,"terminated_by":"plexd_close"}}`},
+		{"desktop_started", api.SessionKindDesktop, `{"desktop":{"phase":"session_started"}}`},
+		{"desktop_active", api.SessionKindDesktop, `{"desktop":{"phase":"session_active"}}`},
+		{"desktop_stream_started", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"direct"}}`},
+		{"desktop_stream_ended", api.SessionKindDesktop, `{"desktop":{"phase":"stream_ended"}}`},
+		{"desktop_declined", api.SessionKindDesktop, `{"desktop":{"phase":"session_declined","decline_reason":"turned_off"}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10529,8 +10582,8 @@ func TestSessionActivity_SessionActiveTouchesOnly(t *testing.T) {
 	}
 }
 
-// Only a tcp tunnel posts session_active rows. On a live session of another
-// kind the row's tcp member is the kind mismatch the control plane refuses, and
+// A session_active row in the tcp member belongs to a tcp session. On a live
+// session of another kind it is the kind mismatch the control plane refuses, and
 // on an id no session carries it is the 404 every row draws.
 func TestSessionActivity_SessionActiveOutsideALiveTCPSession(t *testing.T) {
 	tests := []struct {
@@ -10542,6 +10595,7 @@ func TestSessionActivity_SessionActiveOutsideALiveTCPSession(t *testing.T) {
 	}{
 		{"ssh_session", api.SessionKindSSH, http.StatusBadRequest, "malformed_session_activity", 0},
 		{"k8s_session", api.SessionKindK8s, http.StatusBadRequest, "malformed_session_activity", 0},
+		{"desktop_session", api.SessionKindDesktop, http.StatusBadRequest, "malformed_session_activity", 0},
 		{"unknown_session", "", http.StatusNotFound, "session_not_found", 1},
 	}
 	for _, tt := range tests {
@@ -14124,6 +14178,18 @@ func TestSessionToken_Refusals(t *testing.T) {
 		{"empty user", `{"session_id":"sess","user":"","ttl_seconds":60}`},
 		{"zero ttl", `{"session_id":"sess","user":"root","ttl_seconds":0}`},
 		{"ttl above an hour", `{"session_id":"sess","user":"root","ttl_seconds":3601}`},
+		{"unknown kind", `{"session_id":"sess","kind":"tcp","user":"root","ttl_seconds":60}`},
+		{"empty kind", `{"session_id":"sess","kind":"","user":"root","ttl_seconds":60}`},
+		{"ssh with a mode", `{"session_id":"sess","user":"root","mode":"current_screen","ttl_seconds":60}`},
+		{"ssh with approval_required", `{"session_id":"sess","user":"root","approval_required":true,"ttl_seconds":60}`},
+		{"desktop without a mode", `{"session_id":"sess","kind":"desktop","ttl_seconds":60}`},
+		{"desktop with an unknown mode", `{"session_id":"sess","kind":"desktop","mode":"second_screen","ttl_seconds":60}`},
+		{"current_screen with a user", `{"session_id":"sess","kind":"desktop","mode":"current_screen","user":"root","ttl_seconds":60}`},
+		{"new_desktop without a user", `{"session_id":"sess","kind":"desktop","mode":"new_desktop","ttl_seconds":60}`},
+		{"desktop with allowed_commands", `{"session_id":"sess","kind":"desktop","mode":"current_screen","allowed_commands":["uptime"],"ttl_seconds":60}`},
+		{"desktop with an empty session_id", `{"session_id":"","kind":"desktop","mode":"current_screen","ttl_seconds":60}`},
+		{"desktop with a zero ttl", `{"session_id":"sess","kind":"desktop","mode":"current_screen","ttl_seconds":0}`},
+		{"unknown member", `{"session_id":"sess","user":"root","ttl_seconds":60,"approval":true}`},
 		{"not json", `not json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -16423,4 +16489,689 @@ func TestConfigureProxyPasswords(t *testing.T) {
 			t.Errorf("captured body = %s, want %s", got, body)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Desktop sessions (issue #289)
+// ---------------------------------------------------------------------------
+
+const (
+	desktopStatusPath = "/v1/nodes/" + testMockNodeID + "/desktop-status"
+	// desktopStatusContractExample is the report the agent contract shows.
+	desktopStatusContractExample = `{"state":"enabled","modes":["current_screen"]}`
+)
+
+func TestDesktopStatus_Accepts(t *testing.T) {
+	for _, body := range []string{
+		desktopStatusContractExample,
+		`{"state":"enabled","modes":["new_desktop"]}`,
+		`{"state":"enabled","modes":["new_desktop","current_screen"]}`,
+		`{"state":"opted_out"}`,
+		`{"state":"opted_out","modes":[]}`,
+		`{"state":"opted_out","modes":null}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, body)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			var receipt api.DesktopStatusResponse
+			if err := json.NewDecoder(resp.Body).Decode(&receipt); err != nil {
+				t.Fatalf("decode receipt: %v", err)
+			}
+			if age := time.Since(receipt.AcceptedAt); receipt.AcceptedAt.IsZero() || age < 0 || age > time.Minute {
+				t.Errorf("accepted_at = %v, want now", receipt.AcceptedAt)
+			}
+			if a := getAssertions(t, ts.URL); a.DesktopStatusCount != 1 {
+				t.Errorf("desktop_status_count = %d, want 1", a.DesktopStatusCount)
+			}
+			if got := string(getCapturedBody(t, ts.URL, "desktop-status")); got != body {
+				t.Errorf("captured body = %s, want %s", got, body)
+			}
+		})
+	}
+}
+
+func TestDesktopStatus_Refusals(t *testing.T) {
+	const (
+		malformed = "malformed_desktop_status_request"
+		invalid   = "invalid_desktop_status"
+	)
+	tests := []struct {
+		name, path, body string
+		wantStatus       int
+		wantCode         string
+	}{
+		{"an empty body", desktopStatusPath, ``, http.StatusBadRequest, malformed},
+		{"not json", desktopStatusPath, `enabled`, http.StatusBadRequest, malformed},
+		{"a null body", desktopStatusPath, `null`, http.StatusBadRequest, malformed},
+		{"an array", desktopStatusPath, `[]`, http.StatusBadRequest, malformed},
+		{"an unknown member", desktopStatusPath, `{"state":"opted_out","reason":"x"}`, http.StatusBadRequest, malformed},
+		{"a state of another type", desktopStatusPath, `{"state":true}`, http.StatusBadRequest, malformed},
+		{"modes of another type", desktopStatusPath, `{"state":"enabled","modes":"current_screen"}`, http.StatusBadRequest, malformed},
+		{"a mode of another type", desktopStatusPath, `{"state":"enabled","modes":[1]}`, http.StatusBadRequest, malformed},
+		{"data after the report", desktopStatusPath, `{"state":"opted_out"} {}`, http.StatusBadRequest, malformed},
+		{"no state", desktopStatusPath, `{"modes":["current_screen"]}`, http.StatusBadRequest, invalid},
+		{"a null state", desktopStatusPath, `{"state":null}`, http.StatusBadRequest, invalid},
+		{"an unknown state", desktopStatusPath, `{"state":"disabled"}`, http.StatusBadRequest, invalid},
+		{"enabled without modes", desktopStatusPath, `{"state":"enabled"}`, http.StatusBadRequest, invalid},
+		{"enabled with no mode", desktopStatusPath, `{"state":"enabled","modes":[]}`, http.StatusBadRequest, invalid},
+		{"an unknown mode", desktopStatusPath, `{"state":"enabled","modes":["current_screen","second_screen"]}`, http.StatusBadRequest, invalid},
+		{"a repeated mode", desktopStatusPath, `{"state":"enabled","modes":["current_screen","current_screen"]}`, http.StatusBadRequest, invalid},
+		{"opted_out with a mode", desktopStatusPath, `{"state":"opted_out","modes":["current_screen"]}`, http.StatusBadRequest, invalid},
+		{"4097 bytes", desktopStatusPath, `{"state":"opted_out"}` + strings.Repeat(" ", 4097-len(`{"state":"opted_out"}`)),
+			http.StatusRequestEntityTooLarge, "desktop_status_body_too_large"},
+		{"another node's path", "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/desktop-status", desktopStatusContractExample,
+			http.StatusForbidden, "node_id_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+tt.path, tt.body)
+			defer resp.Body.Close()
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if a := getAssertions(t, ts.URL); a.DesktopStatusCount != 0 {
+				t.Errorf("desktop_status_count = %d after a refusal, want 0", a.DesktopStatusCount)
+			}
+		})
+	}
+}
+
+// A refusal names the member at fault and never repeats a value of the report.
+func TestDesktopStatus_DetailNamesTheMember(t *testing.T) {
+	for _, tt := range []struct{ name, body, want string }{
+		{"state", `{"state":"secret-value"}`, "state "},
+		{"modes of an enabled report", `{"state":"enabled","modes":["secret-value"]}`, "modes "},
+		{"modes of an opted-out report", `{"state":"opted_out","modes":["secret-value"]}`, "modes "},
+		{"a malformed report", `{"state":"enabled","modes":["current_screen"],"secret-value":1}`, "request body "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, tt.body)
+			defer resp.Body.Close()
+			var problem struct {
+				Detail string `json:"detail"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+				t.Fatalf("decode problem: %v", err)
+			}
+			if !strings.HasPrefix(problem.Detail, tt.want) || strings.Contains(problem.Detail, "secret-value") {
+				t.Errorf("detail = %q, want it to start with %q and to leave the value out", problem.Detail, tt.want)
+			}
+		})
+	}
+}
+
+// The 4 KiB cap is inclusive.
+func TestDesktopStatus_BodyAtTheCap(t *testing.T) {
+	_, ts := newTestServer(t)
+	body := `{"state":"opted_out"}` + strings.Repeat(" ", 4096-len(`{"state":"opted_out"}`))
+	resp := doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+
+// The mock takes the two reports plexd sends as its own client writes them, and
+// an opted-out report leaves modes out.
+func TestDesktopStatus_ServesTheAgentsClient(t *testing.T) {
+	srv := mockapi.New()
+	gated := httptest.NewServer(srv.Handler())
+	t.Cleanup(gated.Close)
+	cp, err := api.NewControlPlane(api.Config{BaseURL: gated.URL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+
+	for _, tt := range []struct {
+		report api.DesktopStatusRequest
+		want   string
+	}{
+		{api.DesktopStatusRequest{State: api.DesktopStateEnabled, Modes: []string{api.DesktopModeCurrentScreen}}, desktopStatusContractExample},
+		{api.DesktopStatusRequest{State: api.DesktopStateOptedOut}, `{"state":"opted_out"}`},
+	} {
+		receipt, err := cp.ReportDesktopStatus(t.Context(), testMockNodeID, tt.report)
+		if err != nil {
+			t.Fatalf("ReportDesktopStatus(%+v): %v", tt.report, err)
+		}
+		if receipt.AcceptedAt.IsZero() {
+			t.Errorf("ReportDesktopStatus(%+v): accepted_at is zero", tt.report)
+		}
+		if got := string(bytes.TrimSpace(getCapturedBody(t, gated.URL, "desktop-status"))); got != tt.want {
+			t.Errorf("captured body = %s, want %s", got, tt.want)
+		}
+	}
+	if a := srv.Assertions(); a.DesktopStatusCount != 2 || a.UnauthorizedCount != 0 {
+		t.Errorf("desktop_status_count = %d, unauthorized_count = %d, want 2 and 0", a.DesktopStatusCount, a.UnauthorizedCount)
+	}
+}
+
+func TestDesktopStatus_RequiresBearer(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, desktopStatusContractExample)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+	if a := srv.Assertions(); a.DesktopStatusCount != 0 {
+		t.Errorf("desktop_status_count = %d without the bearer envelope, want 0", a.DesktopStatusCount)
+	}
+}
+
+func TestDesktopRoutes_WrongMethod_Returns405(t *testing.T) {
+	_, ts := newTestServer(t)
+	for _, tt := range []struct{ method, path string }{
+		{http.MethodGet, desktopStatusPath},
+		{http.MethodPost, desktopStatusPath},
+		{http.MethodDelete, desktopStatusPath},
+		{http.MethodPost, "/test/session-rows/sess-desktop"},
+		{http.MethodGet, "/test/configure-session-activity"},
+	} {
+		resp := doRequest(t, tt.method, ts.URL+tt.path, "")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s status = %d, want %d", tt.method, tt.path, resp.StatusCode, http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+// The pull carries a desktop entry as the contract writes it: user only for
+// new_desktop, and approval_required only when it is true.
+func TestState_ServesDesktopTargets(t *testing.T) {
+	for _, target := range []string{
+		`{"desktop":{"mode":"current_screen"}}`,
+		`{"desktop":{"mode":"current_screen","approval_required":true}}`,
+		`{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true}}`,
+	} {
+		t.Run(target, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			body := fmt.Sprintf(`{"sessions":[{"session_id":"sess-desktop","jti":"sess-desktop","kind":"desktop","target":%s,"expires_at":%q,"idle_timeout_seconds":900}]}`,
+				target, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+			resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-state", body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("configure-state status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+			}
+			var sessions []struct {
+				Kind   string          `json:"kind"`
+				Target json.RawMessage `json:"target"`
+			}
+			if err := json.Unmarshal(stateEnvelope(t, ts.URL)["sessions"], &sessions); err != nil {
+				t.Fatalf("decode the sessions block: %v", err)
+			}
+			if len(sessions) != 1 || sessions[0].Kind != "desktop" || string(sessions[0].Target) != target {
+				t.Errorf("served sessions = %+v, want one desktop entry with the target %s", sessions, target)
+			}
+		})
+	}
+}
+
+// TestSessionActivity_DesktopRows covers every row of the contract's table, with
+// each of the reasons a row may name.
+func TestSessionActivity_DesktopRows(t *testing.T) {
+	bodies := []string{
+		`{"desktop":{"phase":"session_started"}}`,
+		`{"desktop":{"phase":"stream_started","path":"direct"}}`,
+		`{"desktop":{"phase":"stream_ended"}}`,
+		`{"desktop":{"phase":"stream_ended","path":null}}`,
+		`{"desktop":{"phase":"session_ended"}}`,
+		// 256 characters of two bytes each: the bound counts characters.
+		`{"desktop":{"phase":"session_declined","decline_reason":"screen_unavailable","decline_detail":"` + strings.Repeat("\u00e4", 256) + `"}}`,
+		`{"desktop":{"phase":"session_declined","decline_reason":"turned_off","decline_detail":""}}`,
+	}
+	for _, reason := range []string{
+		"turned_off", "token_refused", "protocol_unsupported", "approval_refused", "approval_timed_out",
+		"screen_capture_not_granted", "input_control_not_granted", "screen_unavailable", "user_unknown", "new_desktop_unavailable",
+	} {
+		bodies = append(bodies, `{"desktop":{"phase":"session_declined","decline_reason":"`+reason+`"}}`)
+	}
+	for _, reason := range []string{"ttl_expired", "idle_timeout", "plexd_close", "operator_revoke"} {
+		bodies = append(bodies, `{"desktop":{"phase":"session_ended","terminated_by":"`+reason+`"}}`)
+	}
+
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop))
+	for _, body := range bodies {
+		if status, code := postActivity(t, ts.URL, "sess-desktop", body); status != http.StatusNoContent {
+			t.Errorf("row %s = %d %q, want 204", body, status, code)
+		}
+	}
+	assertActivityCounters(t, ts.URL, int64(len(bodies)), 0)
+	assertSessionActiveCount(t, ts.URL, 0)
+}
+
+// A desktop session_active row is a touch like the one of a tcp tunnel.
+func TestSessionActivity_DesktopSessionActiveTouchesOnly(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop))
+
+	for i := 1; i <= 2; i++ {
+		if status, code := postActivity(t, ts.URL, "sess-desktop", `{"desktop":{"phase":"session_active"}}`); status != http.StatusNoContent {
+			t.Fatalf("session_active row #%d = %d %q, want 204", i, status, code)
+		}
+	}
+	assertSessionActiveCount(t, ts.URL, 2)
+	assertActivityCounters(t, ts.URL, 0, 0)
+}
+
+// On a live session a desktop row belongs to a desktop session and to no other.
+func TestSessionActivity_DesktopKindMismatch(t *testing.T) {
+	const desktopRow, desktopActive = `{"desktop":{"phase":"session_started"}}`, `{"desktop":{"phase":"session_active"}}`
+	for _, tt := range []struct{ name, kind, body string }{
+		{"desktop row on an ssh session", api.SessionKindSSH, desktopRow},
+		{"desktop row on a k8s session", api.SessionKindK8s, desktopRow},
+		{"desktop row on a tcp session", api.SessionKindTCP, desktopRow},
+		{"desktop session_active on a tcp session", api.SessionKindTCP, desktopActive},
+		{"ssh row on a desktop session", api.SessionKindDesktop, `{"ssh":{"phase":"session_started"}}`},
+		{"k8s row on a desktop session", api.SessionKindDesktop, `{"k8s":{"verb":"get"}}`},
+		{"tcp row on a desktop session", api.SessionKindDesktop, `{"tcp":{"phase":"session_started"}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureSessions(t, ts.URL, sessionOfKind("sess-kind", tt.kind))
+			status, code := postActivity(t, ts.URL, "sess-kind", tt.body)
+			if status != http.StatusBadRequest || code != "malformed_session_activity" {
+				t.Errorf("status = %d %q, want 400 %q", status, code, "malformed_session_activity")
+			}
+			assertActivityCounters(t, ts.URL, 0, 0)
+			assertSessionActiveCount(t, ts.URL, 0)
+		})
+	}
+}
+
+// Only the started and the ended row of a desktop session are lifecycle rows.
+// Were one of the others recorded as one, it would hide the session_ended row
+// before it, and the revoked session would record a second end.
+func TestSessionActivity_DesktopStreamRowsAreNoLifecycleRows(t *testing.T) {
+	const ended = `{"desktop":{"phase":"session_ended","terminated_by":"plexd_close"}}`
+	for _, between := range []string{
+		`{"desktop":{"phase":"session_active"}}`,
+		`{"desktop":{"phase":"stream_started","path":"direct"}}`,
+		`{"desktop":{"phase":"stream_ended"}}`,
+		`{"desktop":{"phase":"session_declined","decline_reason":"turned_off"}}`,
+	} {
+		t.Run(between, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop))
+			for _, body := range []string{`{"desktop":{"phase":"session_started"}}`, ended, between} {
+				if status, code := postActivity(t, ts.URL, "sess-desktop", body); status != http.StatusNoContent {
+					t.Fatalf("live row %s = %d %q, want 204", body, status, code)
+				}
+			}
+			configureSessions(t, ts.URL)
+
+			status, code := postActivity(t, ts.URL, "sess-desktop", ended)
+			if status != http.StatusConflict || code != "session_already_revoked" {
+				t.Errorf("ending row after the revocation = %d %q, want 409 %q", status, code, "session_already_revoked")
+			}
+		})
+	}
+}
+
+// postedRow is one row GET /test/session-rows/{sid} answers.
+type postedRow struct {
+	Status int             `json:"status"`
+	Code   string          `json:"code"`
+	Body   json.RawMessage `json:"body"`
+}
+
+// sessionRows reads the rows the mock holds for a session.
+func sessionRows(t *testing.T, baseURL, sid string) []postedRow {
+	t.Helper()
+	resp := doRequest(t, http.MethodGet, baseURL+"/test/session-rows/"+sid, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("session-rows status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var rows []postedRow
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		t.Fatalf("decode session-rows: %v", err)
+	}
+	if rows == nil {
+		t.Fatal("session-rows answered null, want an array")
+	}
+	return rows
+}
+
+// assertSessionRows compares a session's rows with want, each written as the
+// status, the problem code when there is one, and the body.
+func assertSessionRows(t *testing.T, baseURL, sid string, want ...string) {
+	t.Helper()
+	got := []string{}
+	for _, row := range sessionRows(t, baseURL, sid) {
+		got = append(got, strings.Join(strings.Fields(fmt.Sprintf("%d %s %s", row.Status, row.Code, row.Body)), " "))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("rows of %s =\n%s\nwant\n%s", sid, strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestSessionRows_KeepsTheOrderOfATakeover covers what the history is for: a
+// takeover shows as two stream_started rows with no stream_ended between them.
+// A row of another session does not show.
+func TestSessionRows_KeepsTheOrderOfATakeover(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop), stateSession("sess-tcp", 22))
+	assertSessionRows(t, ts.URL, "sess-desktop")
+
+	const streamStarted = `{"desktop":{"phase":"stream_started","path":"direct"}}`
+	rows := []string{
+		`{"desktop":{"phase":"session_started"}}`,
+		streamStarted,
+		`{"desktop":{"phase":"session_active"}}`,
+		streamStarted,
+		`{"desktop":{"phase":"stream_ended"}}`,
+	}
+	var want []string
+	for _, body := range rows {
+		if status, code := postActivity(t, ts.URL, "sess-desktop", body); status != http.StatusNoContent {
+			t.Fatalf("row %s = %d %q, want 204", body, status, code)
+		}
+		if status, code := postActivity(t, ts.URL, "sess-tcp", `{"tcp":{"phase":"session_active"}}`); status != http.StatusNoContent {
+			t.Fatalf("tcp row = %d %q, want 204", status, code)
+		}
+		want = append(want, "204 "+body)
+	}
+	assertSessionRows(t, ts.URL, "sess-desktop", want...)
+}
+
+// TestSessionRows_HoldsRefusedRows covers a row the mock refused, with the code
+// it answered, and a body that is no JSON, which shows as a string. A row for
+// another node's path is nobody's row.
+func TestSessionRows_HoldsRefusedRows(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop))
+	postActivity(t, ts.URL, "sess-desktop", `{"desktop":{"phase":"stream_started"}}`)
+	postActivity(t, ts.URL, "sess-desktop", `not json`)
+	resp := doRequest(t, http.MethodPost, ts.URL+"/v1/nodes/foreign-node/sessions/sess-desktop", `{"desktop":{"phase":"session_started"}}`)
+	resp.Body.Close()
+	configureSessions(t, ts.URL)
+	postActivity(t, ts.URL, "sess-desktop", `{"desktop":{"phase":"stream_ended"}}`)
+	postActivity(t, ts.URL, "sess-desktop", `{"desktop":{"phase":"session_ended","terminated_by":"operator_revoke"}}`)
+	postActivity(t, ts.URL, "sess-never", `{"desktop":{"phase":"session_started"}}`)
+
+	assertSessionRows(t, ts.URL, "sess-desktop",
+		`400 malformed_session_activity {"desktop":{"phase":"stream_started"}}`,
+		`400 malformed_session_activity "not json"`,
+		`409 session_already_revoked {"desktop":{"phase":"stream_ended"}}`,
+		`204 {"desktop":{"phase":"session_ended","terminated_by":"operator_revoke"}}`,
+	)
+	assertSessionRows(t, ts.URL, "sess-never", `404 session_not_found {"desktop":{"phase":"session_started"}}`)
+}
+
+// The history keeps 1024 rows over all sessions and drops the oldest first.
+func TestSessionRows_IsBounded(t *testing.T) {
+	_, ts := newTestServer(t)
+	const maxRows = 1024
+	postActivity(t, ts.URL, "sess-first", `{"tcp":{"phase":"session_started"}}`)
+	for i := range maxRows {
+		postActivity(t, ts.URL, "sess-rest", fmt.Sprintf(`{"n":%d}`, i))
+	}
+	if rows := sessionRows(t, ts.URL, "sess-first"); len(rows) != 0 {
+		t.Errorf("the oldest row is still there: %+v", rows)
+	}
+	rows := sessionRows(t, ts.URL, "sess-rest")
+	if len(rows) != maxRows {
+		t.Fatalf("rows = %d, want %d", len(rows), maxRows)
+	}
+	if first, last := string(rows[0].Body), string(rows[maxRows-1].Body); first != `{"n":0}` || last != `{"n":1023}` {
+		t.Errorf("first and last row = %s and %s, want {\"n\":0} and {\"n\":1023}", first, last)
+	}
+}
+
+// configureSessionActivity posts body to POST /test/configure-session-activity
+// and returns the status.
+func configureSessionActivity(t *testing.T, baseURL, body string) int {
+	t.Helper()
+	resp := doRequest(t, http.MethodPost, baseURL+"/test/configure-session-activity", body)
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestConfigureSessionActivity_AnswersOnePhase covers the configured answer: it
+// reaches the desktop rows of its phase alone, records nothing of them, spares
+// a malformed row its 400, and ends with {}.
+func TestConfigureSessionActivity_AnswersOnePhase(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop), stateSession("sess-tcp", 22))
+	const (
+		started       = `{"desktop":{"phase":"session_started"}}`
+		streamStarted = `{"desktop":{"phase":"stream_started","path":"direct"}}`
+		streamEnded   = `{"desktop":{"phase":"stream_ended"}}`
+	)
+
+	post := func(sid, body string, wantStatus int, wantCode string) {
+		t.Helper()
+		if status, code := postActivity(t, ts.URL, sid, body); status != wantStatus || code != wantCode {
+			t.Errorf("row %s = %d %q, want %d %q", body, status, code, wantStatus, wantCode)
+		}
+	}
+	configure := func(body string) {
+		t.Helper()
+		if status := configureSessionActivity(t, ts.URL, body); status != http.StatusNoContent {
+			t.Fatalf("configure-session-activity %s = %d, want %d", body, status, http.StatusNoContent)
+		}
+	}
+
+	configure(`{"phase":"stream_started","status":500,"code":"internal"}`)
+	post("sess-desktop", started, http.StatusNoContent, "")
+	post("sess-desktop", streamStarted, http.StatusInternalServerError, "internal")
+	post("sess-desktop", streamStarted, http.StatusInternalServerError, "internal")
+	post("sess-desktop", `{"desktop":{"phase":"stream_started"}}`, http.StatusBadRequest, "malformed_session_activity")
+	post("sess-desktop", streamEnded, http.StatusNoContent, "")
+	// started and stream_ended, and neither the 500s nor the 400.
+	assertActivityCounters(t, ts.URL, 2, 0)
+
+	configure(`{"phase":"session_started","status":409,"code":"session_already_revoked"}`)
+	post("sess-desktop", streamStarted, http.StatusNoContent, "")
+	post("sess-desktop", started, http.StatusConflict, "session_already_revoked")
+	// A tcp row of the same phase name is judged as usual.
+	post("sess-tcp", `{"tcp":{"phase":"session_started"}}`, http.StatusNoContent, "")
+
+	configure(`{}`)
+	post("sess-desktop", started, http.StatusNoContent, "")
+	assertActivityCounters(t, ts.URL, 5, 0)
+
+	assertSessionRows(t, ts.URL, "sess-desktop",
+		"204 "+started,
+		"500 internal "+streamStarted,
+		"500 internal "+streamStarted,
+		`400 malformed_session_activity {"desktop":{"phase":"stream_started"}}`,
+		"204 "+streamEnded,
+		"204 "+streamStarted,
+		"409 session_already_revoked "+started,
+		"204 "+started,
+	)
+}
+
+func TestConfigureSessionActivity_Refusals(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind("sess-desktop", api.SessionKindDesktop))
+	if status := configureSessionActivity(t, ts.URL, `{"phase":"stream_ended","status":503}`); status != http.StatusNoContent {
+		t.Fatalf("configure-session-activity = %d, want %d", status, http.StatusNoContent)
+	}
+	for _, body := range []string{
+		``,
+		`not json`,
+		`{"phase":"stream_ended","status":500,"surprise":true}`,
+		`{"phase":"paused","status":500}`,
+		`{"status":500}`,
+		`{"code":"internal"}`,
+		`{"phase":"stream_ended"}`,
+		`{"phase":"stream_ended","status":204}`,
+		`{"phase":"stream_ended","status":600}`,
+	} {
+		if status := configureSessionActivity(t, ts.URL, body); status != http.StatusBadRequest {
+			t.Errorf("configure-session-activity %s = %d, want %d", body, status, http.StatusBadRequest)
+		}
+	}
+	// None of them changed the configured answer.
+	resp := doRequest(t, http.MethodPost, sessionURL(ts.URL, "sess-desktop"), `{"desktop":{"phase":"stream_ended"}}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("stream_ended row = %d after the refusals, want the configured %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+}
+
+// mintDesktopToken mints a token through POST /test/session-token.
+func mintDesktopToken(t *testing.T, baseURL, body string) string {
+	t.Helper()
+	resp := mintMockSessionToken(t, baseURL, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("session-token status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var answer struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return answer.Token
+}
+
+// TestSessionToken_Desktop reads the claims of a desktop token, whose target
+// carries user and approval_required only where the contract has them, and shows
+// that the mock's key signed it and that it opens no ssh session: plexd's ssh
+// check verifies the signature before it refuses the kind.
+func TestSessionToken_Desktop(t *testing.T) {
+	for _, tt := range []struct {
+		name, body, wantTarget string
+		want                   tunnel.DesktopTokenClaims
+	}{
+		{"current_screen", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"current_screen"}`, tunnel.DesktopTokenClaims{Mode: "current_screen"}},
+		{"approval_required false", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","approval_required":false,"ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"current_screen"}`, tunnel.DesktopTokenClaims{Mode: "current_screen"}},
+		{"approval_required", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","approval_required":true,"ttl_seconds":600}`,
+			`{"approval_required":true,"kind":"desktop","mode":"current_screen"}`,
+			tunnel.DesktopTokenClaims{Mode: "current_screen", ApprovalRequired: true}},
+		{"new_desktop", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"new_desktop","user":"alice"}`,
+			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			verifier := mockVerifier(t, ts.URL)
+			minted := time.Now().Truncate(time.Second)
+			token := mintDesktopToken(t, ts.URL, tt.body)
+
+			now := time.Now()
+			if _, err := tunnel.VerifySessionToken(token, verifier.TrustedKeys(now), "sess-token", "alice", now); !errors.Is(err, tunnel.ErrSessionTokenKind) {
+				t.Errorf("VerifySessionToken() error = %v, want %v", err, tunnel.ErrSessionTokenKind)
+			}
+			got, err := tunnel.VerifyDesktopSessionToken(token, verifier.TrustedKeys(now), "sess-token", now)
+			// The mock counts ttl_seconds from its own clock, in whole seconds.
+			if exp := got.Expiry; exp.Before(minted.Add(600*time.Second)) || exp.After(now.Add(600*time.Second)) {
+				t.Errorf("Expiry = %v, want 600 s after %v", exp, minted)
+			}
+			got.Expiry = time.Time{}
+			if err != nil || got != tt.want {
+				t.Errorf("VerifyDesktopSessionToken() = %+v, %v, want %+v", got, err, tt.want)
+			}
+			segments := strings.Split(token, ".")
+			if len(segments) != 3 {
+				t.Fatalf("token has %d segments, want 3", len(segments))
+			}
+			raw, err := base64.RawURLEncoding.DecodeString(segments[1])
+			if err != nil {
+				t.Fatalf("decode claims: %v", err)
+			}
+			var claims struct {
+				JTI    string          `json:"jti"`
+				Kind   string          `json:"kind"`
+				Target json.RawMessage `json:"target"`
+				Expiry int64           `json:"exp"`
+			}
+			if err := json.Unmarshal(raw, &claims); err != nil {
+				t.Fatalf("decode claims: %v", err)
+			}
+			if claims.JTI != "sess-token" || claims.Kind != "desktop" || string(claims.Target) != tt.wantTarget {
+				t.Errorf("claims = %s, want jti sess-token, kind desktop and the target %s", raw, tt.wantTarget)
+			}
+			if left := time.Until(time.Unix(claims.Expiry, 0)); left < 590*time.Second || left > 601*time.Second {
+				t.Errorf("token expires in %v, want about ttl_seconds", left)
+			}
+		})
+	}
+}
+
+// A kind of ssh mints the token a body without a kind does.
+func TestSessionToken_ExplicitSSHKind(t *testing.T) {
+	_, ts := newTestServer(t)
+	verifier := mockVerifier(t, ts.URL)
+	token := mintDesktopToken(t, ts.URL, `{"session_id":"sess-token","kind":"ssh","user":"root","ttl_seconds":600}`)
+	now := time.Now()
+	if _, err := tunnel.VerifySessionToken(token, verifier.TrustedKeys(now), "sess-token", "root", now); err != nil {
+		t.Errorf("VerifySessionToken() error: %v", err)
+	}
+}
+
+// TestSessionConnect_CarriesADesktopNegotiation drives an attach to a desktop
+// session with the agent's own client. The relay treats it as any other: the
+// lines of the negotiation, the hello with its token among them, reach the
+// other end unchanged.
+func TestSessionConnect_CarriesADesktopNegotiation(t *testing.T) {
+	verifyNoGoroutineLeak(t)
+	srv, ts := newTestServer(t)
+	session := sessionOfKind("sess-conn-desktop", api.SessionKindDesktop)
+	configureSessions(t, ts.URL, session)
+	token := mintDesktopToken(t, ts.URL, `{"session_id":"sess-conn-desktop","kind":"desktop","mode":"current_screen","ttl_seconds":600}`)
+
+	resp := connectSSE(t, ts.URL, testMockNodeID, 30*time.Second)
+	defer resp.Body.Close()
+	frames := startSSEFrames(resp.Body)
+
+	cp, err := api.NewControlPlane(api.Config{BaseURL: ts.URL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+
+	cid, port := openRelay(t, ts.URL, session.SessionID)
+	viewer, env := attachClient(t, port, frames)
+	var req api.SessionConnectRequest
+	if err := json.Unmarshal(env.Payload, &req); err != nil {
+		t.Fatalf("decode the session_connect payload: %v", err)
+	}
+	if req.SessionID != session.SessionID || req.ConnectionID != cid {
+		t.Errorf("session_connect names session %q and connection %q, want %q and %q", req.SessionID, req.ConnectionID, session.SessionID, cid)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	node, err := cp.OpenSessionConnection(ctx, testMockNodeID, session.SessionID, cid)
+	if err != nil {
+		t.Fatalf("OpenSessionConnection: %v", err)
+	}
+	t.Cleanup(func() { node.Close() })
+
+	assertCarries(t, viewer, node, []byte(`{"type":"hello","protocol":1,"token":"`+token+`"}`+"\n"))
+	assertCarries(t, node, viewer, []byte(`{"type":"ready","protocol":1,"ice_servers":[],"paths":["direct"]}`+"\n"))
+	// The longest line the contract admits: 65,536 bytes with its newline.
+	offer := `{"type":"offer","sdp":"` + strings.Repeat("v", 65536-len(`{"type":"offer","sdp":""}`)-1) + `"}` + "\n"
+	assertCarries(t, node, viewer, []byte(offer))
+	assertCarries(t, viewer, node, []byte(`{"type":"candidate","candidate":"","sdp_mid":"0","sdp_mline_index":0}`+"\n"))
+	if a := srv.Assertions(); a.SessionConnectionCount != 1 {
+		t.Errorf("session_connection_count = %d, want 1", a.SessionConnectionCount)
+	}
+
+	// The node may close the connection once the stream is up, and the viewer
+	// sees the end of it.
+	node.Close()
+	if _, err := awaitHangUp(t, viewer, "the viewer after the node closed the negotiation"); err != nil {
+		t.Errorf("the viewer's read ended with %v, want EOF", err)
+	}
 }
