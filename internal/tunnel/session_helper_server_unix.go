@@ -36,13 +36,26 @@ const (
 // sessionHelperPath is the PATH every process the helper starts gets.
 const sessionHelperPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// HelperDesktopConfig is what RunSessionHelper needs beyond the keys to open the
+// screen for a desktop session. The zero value refuses every such request.
+type HelperDesktopConfig struct {
+	// Allowed says that the node's configuration lets desktop sessions in. The
+	// helper asks the configuration itself, because a compromised plexd would
+	// not.
+	Allowed bool
+	// AgentCommand returns the command line of the screen agent, or of the card
+	// that stands in for a screen nobody can read. The helper adds the user it
+	// runs as, its environment and its connection on fd 3.
+	AgentCommand func(card bool) *exec.Cmd
+}
+
 // RunSessionHelper serves one request of the session helper protocol on conn
 // (see SessionHelperClient) and verifies it against keys: the session token,
 // the mode against the token's allowed commands, and the login user against
 // the node's local accounts (loginUserLookup). It then starts the shell or
 // command as that user, in its own session and process group, with the
 // received descriptors as its standard streams, and answers with its exit
-// status.
+// status. runDesktopHelper serves a request for the screen.
 //
 // It returns nil once it wrote a response, a refusal included, and an error
 // when it could not read a request or write the response. Every received
@@ -52,7 +65,7 @@ const sessionHelperPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 // process exited, so a command cannot leave a process behind that outlives the
 // session. Under socket activation systemd also kills the instance's cgroup
 // (KillMode=control-group).
-func RunSessionHelper(conn *net.UnixConn, keys []ed25519.PublicKey, logger *slog.Logger) error {
+func RunSessionHelper(conn *net.UnixConn, keys []ed25519.PublicKey, cfg HelperDesktopConfig, logger *slog.Logger) error {
 	req, files, err := readLaunchRequest(conn)
 	if err != nil {
 		closeFiles(files)
@@ -71,10 +84,15 @@ func RunSessionHelper(conn *net.UnixConn, keys []ed25519.PublicKey, logger *slog
 	if want := req.fileCount(); len(files) != want {
 		return refuse(fmt.Sprintf("expected %d file descriptors, got %d", want, len(files)))
 	}
+	// The two kinds of token are checked differently, so the mode decides which
+	// check runs. A token of the other kind fails either one.
+	if req.Mode == LaunchModeDesktop {
+		return runDesktopHelper(conn, req, keys, cfg, refuse, logger)
+	}
 
 	claims, err := VerifySessionToken(req.Token, keys, req.SessionID, req.User, time.Now())
 	if err != nil {
-		return refuse("token refused: " + err.Error())
+		return refuse(refusalTokenPrefix + err.Error())
 	}
 
 	// The token's list is enforced here whatever plexd checked before.
@@ -181,6 +199,9 @@ func RunSessionHelper(conn *net.UnixConn, keys []ed25519.PublicKey, logger *slog
 type decodedLaunchRequest struct {
 	LaunchRequest
 	malformed string
+	// rest is what arrived behind the request line: messages of a desktop
+	// request. No other request has anything there.
+	rest []byte
 }
 
 // readLaunchRequest reads one request line and the descriptors sent with it.
@@ -216,6 +237,7 @@ func readLaunchRequest(conn *net.UnixConn) (decodedLaunchRequest, []*os.File, er
 		return req, files, nil
 	}
 	req.LaunchRequest, req.malformed = parseLaunchRequestLine(line)
+	_, req.rest, _ = bytes.Cut(line, []byte("\n"))
 	return req, files, nil
 }
 

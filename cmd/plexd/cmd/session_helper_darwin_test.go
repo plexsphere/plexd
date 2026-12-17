@@ -13,23 +13,23 @@ import (
 // plexd starts the child helper with exactly sessionHelperChildArgs, so the
 // command must accept that line and return every key it carries. Anything but
 // a child with keys is refused: macOS has no helper socket.
-func TestSessionHelperKeys_Darwin(t *testing.T) {
+func TestSessionHelperTrust_Darwin(t *testing.T) {
 	prevChild, prevKeys := sessionHelperChild, sessionHelperTrustedKeys
 	t.Cleanup(func() { sessionHelperChild, sessionHelperTrustedKeys = prevChild, prevKeys })
 
 	t.Run("not a child", func(t *testing.T) {
 		sessionHelperChild, sessionHelperTrustedKeys = false, nil
 		const want = "plexd session-helper: plexd starts it as its own child (--child); macOS has no helper socket"
-		if _, err := sessionHelperKeys(discardLogger()); err == nil || err.Error() != want {
-			t.Errorf("sessionHelperKeys() error = %v, want %q", err, want)
+		if _, _, err := sessionHelperTrust(discardLogger()); err == nil || err.Error() != want {
+			t.Errorf("sessionHelperTrust() error = %v, want %q", err, want)
 		}
 	})
 
 	t.Run("a child without keys", func(t *testing.T) {
 		sessionHelperChild, sessionHelperTrustedKeys = true, nil
 		const want = "--child needs at least one --trusted-key"
-		if _, err := sessionHelperKeys(discardLogger()); err == nil || err.Error() != want {
-			t.Errorf("sessionHelperKeys() error = %v, want %q", err, want)
+		if _, _, err := sessionHelperTrust(discardLogger()); err == nil || err.Error() != want {
+			t.Errorf("sessionHelperTrust() error = %v, want %q", err, want)
 		}
 	})
 
@@ -50,9 +50,9 @@ func TestSessionHelperKeys_Darwin(t *testing.T) {
 		if err := sessionHelperCmd.ParseFlags(args[1:]); err != nil {
 			t.Fatalf("ParseFlags(%q) error: %v", args[1:], err)
 		}
-		got, err := sessionHelperKeys(discardLogger())
+		got, _, err := sessionHelperTrust(discardLogger())
 		if err != nil {
-			t.Fatalf("sessionHelperKeys() error: %v", err)
+			t.Fatalf("sessionHelperTrust() error: %v", err)
 		}
 		if len(got) != len(keys) {
 			t.Fatalf("got %d keys, want %d", len(got), len(keys))
