@@ -263,13 +263,16 @@ func (n *Negotiation) offer(sdp string) error {
 	}{messageOffer, sdp})
 }
 
-// candidate sends one trickled candidate; an empty one ends the node's side.
-func (n *Negotiation) candidate(candidate, sdpMid string, sdpMLineIndex uint16) error {
+// candidate sends one trickled candidate. An empty one ends the node's side and
+// comes without a media section, which the contract's schema leaves optional: a
+// browser refuses a sdp_mid that names no section of the offer, the empty one
+// included, and takes a candidate without both members as the end of all.
+func (n *Negotiation) candidate(candidate string, sdpMid *string, sdpMLineIndex *uint16) error {
 	return n.send(struct {
-		Type          string `json:"type"`
-		Candidate     string `json:"candidate"`
-		SDPMid        string `json:"sdp_mid"`
-		SDPMLineIndex uint16 `json:"sdp_mline_index"`
+		Type          string  `json:"type"`
+		Candidate     string  `json:"candidate"`
+		SDPMid        *string `json:"sdp_mid,omitempty"`
+		SDPMLineIndex *uint16 `json:"sdp_mline_index,omitempty"`
 	}{messageCandidate, candidate, sdpMid, sdpMLineIndex})
 }
 

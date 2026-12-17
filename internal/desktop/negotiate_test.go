@@ -146,10 +146,10 @@ func TestNegotiation_Messages(t *testing.T) {
 		{"ready without servers", func(n *Negotiation) error { return n.ready(nil) },
 			`{"type":"ready","protocol":1,"ice_servers":[],"paths":["direct"]}`},
 		{"offer", func(n *Negotiation) error { return n.offer("v=0\r\n") }, `{"type":"offer","sdp":"v=0\r\n"}`},
-		{"candidate", func(n *Negotiation) error { return n.candidate("candidate:1", "0", 1) },
-			`{"type":"candidate","candidate":"candidate:1","sdp_mid":"0","sdp_mline_index":1}`},
-		{"last candidate", func(n *Negotiation) error { return n.candidate("", "", 0) },
-			`{"type":"candidate","candidate":"","sdp_mid":"","sdp_mline_index":0}`},
+		{"candidate", func(n *Negotiation) error { return n.candidate("candidate:1", new("0"), new(uint16(0))) },
+			`{"type":"candidate","candidate":"candidate:1","sdp_mid":"0","sdp_mline_index":0}`},
+		{"last candidate", func(n *Negotiation) error { return n.candidate("", nil, nil) },
+			`{"type":"candidate","candidate":""}`},
 		{"connected", (*Negotiation).connected, `{"type":"connected","path":"direct"}`},
 	}
 	for _, tt := range tests {
