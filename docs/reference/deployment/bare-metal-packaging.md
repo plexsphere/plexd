@@ -134,8 +134,9 @@ func GenerateSessionHelperSocketUnit() string
 func GenerateSessionHelperServiceUnit(cfg InstallConfig) string
 ```
 
-The session helper starts the processes of mediated ssh sessions outside plexd's
-sandbox (see [SSH Sessions](../networking/secure-access-tunneling.md#session-helper)).
+The session helper starts the processes of mediated ssh sessions, and the screen
+agents of [desktop sessions](../desktop/desktop-sessions.md), outside plexd's
+sandbox (see [Session helper](../networking/secure-access-tunneling.md#session-helper)).
 The socket unit, `plexd-session-helper.socket`, is root-only, and `Accept=yes`
 starts one helper instance per connection:
 
@@ -161,14 +162,17 @@ ssh sessions for the whole node. `MaxConnections=64` is below the 400 processes
 plexd's defaults allow (10 sessions of 4 connections of 10 channels), and more
 than 200 connections in 2 s would put the socket in a failed state until an
 operator restarts it. The unit raises `MaxConnections` above plexd's own bound,
-which is what limits the helpers, and turns the trigger limit off.
+which is what limits the helpers, and turns the trigger limit off. A desktop
+session holds one connection for as long as its stream runs, and two while a
+later attach takes the stream over; it counts against the same 10 sessions, so
+512 still covers every helper plexd may run.
 
 The template each connection instantiates, `plexd-session-helper@.service`, calls
 `cfg.ApplyDefaults()` for `{BinaryPath}` and `{ConfigDir}`:
 
 ```ini
 [Unit]
-Description=plexd session helper (one mediated ssh process)
+Description=plexd session helper (one mediated session process)
 CollectMode=inactive-or-failed
 
 [Service]
@@ -181,9 +185,13 @@ KillMode=control-group
 ```
 
 It carries no sandbox directives on purpose: it exists to run outside plexd's
-sandbox, where a shell can become the login user, and its guard is the helper's
-own check of the session token against a key plexd cannot write.
-`KillMode=control-group` takes down whatever a session left behind.
+sandbox, where a shell can become the login user and a screen agent the screen's
+user, and its guard is the helper's own check of the session token against a key
+plexd cannot write. `KillMode=control-group` takes down whatever a session left
+behind, a screen agent and its children included. A stop of the unit sends
+`SIGTERM` to the helper and its screen agents at once; a desktop helper takes
+it, and `SIGINT` and `SIGHUP` too, as plexd hanging up, so the agent gets 1.5 s
+to release the keys and buttons the viewer holds before the helper kills it.
 `deploy/systemd/` ships all four units, the [upgrade helper
 unit](#upgrade-helper-unit) included, byte-identical to the generators' output
 for the Linux defaults, which a unit test keeps true.
@@ -191,7 +199,10 @@ for the Linux defaults, which a unit test keeps true.
 ### plexd session-helper
 
 A hidden command that serves one request of the helper protocol on fd 3 and
-exits 0, or 1 on an error. It is not run by hand, and runs in one of two modes:
+exits 0, or 1 on an error. The request is an ssh process or, on Linux on amd64
+and arm64, the screen of a desktop session (see
+[Desktop mode](../networking/secure-access-tunneling.md#desktop-mode)). It is not
+run by hand, and runs in one of two modes:
 
 | Mode | When | Signing key |
 |------|------|-------------|
@@ -208,7 +219,38 @@ Resolving the key fails on a malformed pin
 no pin exists yet (`session helper: node is not registered; no signing key to
 pin`), and on any other error reading the pin
 (`session helper: read pinned key <path>`); the helper then answers nothing and
-the client's login gets a launch error.
+the client's login gets a launch error, and a desktop attach is declined with
+`screen_unavailable` and `the session helper could not open the screen`.
+
+In socket mode the helper also reads `tunnel.enabled` and
+`tunnel.desktop_sessions_enabled` from `--config`, and refuses a desktop request
+with `turned_off` when either is `false`. A child helper serves desktop requests
+without reading them, because plexd has checked them before it starts one.
+
+### plexd desktop-agent
+
+A hidden command on Linux on amd64 and arm64, the screen agent of a desktop
+session. The session helper starts it as `/proc/self/exe desktop-agent`, so the
+agent is always the binary the helper runs, even when an upgrade replaced the
+file on disk, as the screen's user, or as `desktop-agent --card` under uid and
+gid 65534 for the card of a screen plexd cannot read. It reads its setup from
+fd 3, a socketpair to the helper, and serves one screen: it asks for approval
+when the token requires it, captures and encodes the screen, puts the viewer's
+input on it, keeps the clipboard in step and shows the notice. It is not run by
+hand.
+
+The agent takes nothing from its command line but `--card`. From its environment
+it reads `DBUS_SESSION_BUS_ADDRESS`, on GNOME also `XDG_RUNTIME_DIR` to find
+PipeWire's socket, and, through the Go runtime, `GOMAXPROCS`. What to open, the X
+cookie included, comes on fd 3, so that neither `/proc` nor `ps` shows it. It refuses a setup
+that names the card without `--card`, and `--card` with a setup that names a
+screen. For a screen it connects to the notification service on that bus; when
+it reaches none, it logs `no notification service on the session bus` at Info,
+asks in a window of its own on X11, and on GNOME cannot ask and shows only
+GNOME's own indicator. The helper half-closing fd 3 stops it, and so do
+`SIGTERM` and `SIGINT`; on every way out it releases the keys and buttons the
+viewer still holds. It logs text to its standard error, which the helper passes
+on to its journal.
 
 ## Upgrade helper unit
 
@@ -505,7 +547,7 @@ Linux:
 | `/etc/systemd/system/plexd-upgrade-helper.service` | 0644 | Install | Upgrade helper unit |
 | `/var/lib/plexd/upgrade/`                 | 0700       | plexd      | Holds a staged release only during an upgrade |
 | `/run/plexd-session-helper.sock`          | 0600       | systemd    | Session helper socket, root only |
-| `/etc/plexd/session-signing-key`          | 0644       | Session helper | The pinned signing key ssh session tokens verify against; written on the helper's first run when `tunnel.session_signing_public_key` is unset |
+| `/etc/plexd/session-signing-key`          | 0644       | Session helper | The pinned signing key the tokens of ssh and desktop sessions verify against; written on the helper's first run when `tunnel.session_signing_public_key` is unset |
 
 The daemon's own output goes to journald.
 
