@@ -1705,6 +1705,237 @@ func TestReportIngressStatus_PathParametersEscaped(t *testing.T) {
 	}
 }
 
+// testDesktopStatusAccepted is a 200 body of PUT /v1/nodes/{node_id}/desktop-status.
+const testDesktopStatusAccepted = `{"accepted_at":"2026-12-17T10:15:30.123Z"}`
+
+// The two reports are the only ones plexd sends: the example of the contract's
+// "Desktop status" (plexsphere/plexsphere@47ea9214), and an opted-out report,
+// which lists no mode and leaves modes out.
+func TestReportDesktopStatus_Success(t *testing.T) {
+	tests := []struct {
+		name     string
+		req      DesktopStatusRequest
+		wantBody string
+	}{
+		{
+			name:     DesktopStateEnabled,
+			req:      DesktopStatusRequest{State: DesktopStateEnabled, Modes: []string{DesktopModeCurrentScreen}},
+			wantBody: `{"state":"enabled","modes":["current_screen"]}`,
+		},
+		{
+			name:     DesktopStateOptedOut,
+			req:      DesktopStatusRequest{State: DesktopStateOptedOut},
+			wantBody: `{"state":"opted_out"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath, gotContentType, gotAuth string
+			var gotBody []byte
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				gotContentType = r.Header.Get("Content-Type")
+				gotAuth = r.Header.Get("Authorization")
+				var err error
+				if gotBody, err = io.ReadAll(r.Body); err != nil {
+					t.Errorf("read request: %v", err)
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, testDesktopStatusAccepted)
+			})
+
+			resp, err := client.ReportDesktopStatus(context.Background(), "node-1", tt.req)
+			if err != nil {
+				t.Fatalf("ReportDesktopStatus: %v", err)
+			}
+
+			if gotMethod != http.MethodPut {
+				t.Errorf("method = %s, want PUT", gotMethod)
+			}
+			if gotPath != "/v1/nodes/node-1/desktop-status" {
+				t.Errorf("path = %s, want /v1/nodes/node-1/desktop-status", gotPath)
+			}
+			if gotContentType != "application/json" {
+				t.Errorf("Content-Type = %q, want %q", gotContentType, "application/json")
+			}
+			if gotAuth != "Bearer test-token" {
+				t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer test-token")
+			}
+
+			if got := strings.TrimSpace(string(gotBody)); got != tt.wantBody {
+				t.Errorf("request body = %s, want %s", got, tt.wantBody)
+			}
+
+			wantAcceptedAt := time.Date(2026, 12, 17, 10, 15, 30, 123_000_000, time.UTC)
+			if !resp.AcceptedAt.Equal(wantAcceptedAt) {
+				t.Errorf("AcceptedAt = %v, want %v", resp.AcceptedAt, wantAcceptedAt)
+			}
+		})
+	}
+}
+
+// The error answers of the contract's table. The reporter reads three things
+// off each: the status and the problem code, whether it is a 5xx, after which
+// it resends the report, and whether the control plane has no such route.
+func TestReportDesktopStatus_ErrorAnswers(t *testing.T) {
+	const problem = "application/problem+json"
+	tests := []struct {
+		name          string
+		status        int
+		contentType   string
+		body          string
+		wantCode      string
+		wantServerErr bool
+		wantNotServed bool
+	}{
+		{
+			name:   "400 malformed_desktop_status_request",
+			status: http.StatusBadRequest, contentType: problem,
+			body:     `{"title":"Bad Request","status":400,"code":"malformed_desktop_status_request"}`,
+			wantCode: "malformed_desktop_status_request",
+		},
+		{
+			name:   "400 invalid_desktop_status",
+			status: http.StatusBadRequest, contentType: problem,
+			body:     `{"title":"Bad Request","status":400,"detail":"modes names a mode twice.","code":"invalid_desktop_status"}`,
+			wantCode: "invalid_desktop_status",
+		},
+		{
+			name:   "401 nsk_revoked",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"nsk_revoked"}`,
+			wantCode: "nsk_revoked",
+		},
+		{
+			name:   "403 node_id_mismatch",
+			status: http.StatusForbidden, contentType: problem,
+			body:     `{"title":"Forbidden","status":403,"code":"node_id_mismatch"}`,
+			wantCode: "node_id_mismatch",
+		},
+		{
+			name:   "404 desktop_status_node_gone",
+			status: http.StatusNotFound, contentType: problem,
+			body:     `{"title":"Not Found","status":404,"code":"desktop_status_node_gone"}`,
+			wantCode: "desktop_status_node_gone",
+		},
+		{
+			name:          "404 with an empty body",
+			status:        http.StatusNotFound,
+			wantNotServed: true,
+		},
+		{
+			name:   "413 desktop_status_body_too_large",
+			status: http.StatusRequestEntityTooLarge, contentType: problem,
+			body:     `{"title":"Payload Too Large","status":413,"code":"desktop_status_body_too_large"}`,
+			wantCode: "desktop_status_body_too_large",
+		},
+		{
+			name:   "500 internal",
+			status: http.StatusInternalServerError, contentType: problem,
+			body:          `{"title":"Internal Server Error","status":500,"code":"internal"}`,
+			wantCode:      "internal",
+			wantServerErr: true,
+		},
+		{
+			name:   "501 desktop_status_not_provisioned",
+			status: http.StatusNotImplemented, contentType: problem,
+			body:          `{"title":"Not Implemented","status":501,"code":"desktop_status_not_provisioned"}`,
+			wantCode:      "desktop_status_not_provisioned",
+			wantServerErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			})
+
+			resp, err := client.ReportDesktopStatus(context.Background(), "node-1", DesktopStatusRequest{State: DesktopStateOptedOut})
+			if resp != nil {
+				t.Errorf("response = %+v, want nil", resp)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("errors.As failed to extract *APIError: %v", err)
+			}
+			if apiErr.StatusCode != tt.status {
+				t.Errorf("StatusCode = %d, want %d", apiErr.StatusCode, tt.status)
+			}
+			if apiErr.Code != tt.wantCode {
+				t.Errorf("Code = %q, want %q", apiErr.Code, tt.wantCode)
+			}
+			if got := errors.Is(err, ErrServer); got != tt.wantServerErr {
+				t.Errorf("errors.Is(%v, ErrServer) = %v, want %v", err, got, tt.wantServerErr)
+			}
+			if got := IsDesktopStatusNotServed(err); got != tt.wantNotServed {
+				t.Errorf("IsDesktopStatusNotServed(%v) = %v, want %v", err, got, tt.wantNotServed)
+			}
+		})
+	}
+}
+
+// The reporter's context ends at shutdown, possibly while a report waits on a
+// slow control plane. The call must end with it and say why.
+func TestReportDesktopStatus_ContextCanceled(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	client, _ := newEndpointTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		// Read the body first, so the server notices the client hanging up;
+		// see TestReportRelayStatus_ContextCanceled.
+		_, _ = io.Copy(io.Discard, r.Body)
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithCancel(backstopContext(t))
+	defer cancel()
+	go func() {
+		select {
+		case <-entered:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	resp, err := client.ReportDesktopStatus(ctx, "node-1", DesktopStatusRequest{State: DesktopStateOptedOut})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want %v", err, context.Canceled)
+	}
+	if resp != nil {
+		t.Errorf("response = %+v, want nil", resp)
+	}
+}
+
+func TestReportDesktopStatus_PathParametersEscaped(t *testing.T) {
+	// Verify the nodeID is escaped, so it cannot climb out of its segment.
+	var gotPath string
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RawPath
+		if gotPath == "" {
+			gotPath = r.URL.Path
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, testDesktopStatusAccepted)
+	})
+
+	_, err := client.ReportDesktopStatus(context.Background(), "../../../etc/passwd", DesktopStatusRequest{State: DesktopStateOptedOut})
+	if err != nil {
+		t.Fatalf("ReportDesktopStatus: %v", err)
+	}
+
+	const want = "/v1/nodes/..%2F..%2F..%2Fetc%2Fpasswd/desktop-status"
+	if gotPath != want {
+		t.Errorf("path = %s, want %s", gotPath, want)
+	}
+}
+
 // testUserAccessStatusAccepted is a 200 body of
 // PUT /v1/nodes/{node_id}/user-access-status.
 const testUserAccessStatusAccepted = `{"accepted_at":"2026-11-18T10:15:30.123Z"}`
