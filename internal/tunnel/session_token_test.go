@@ -263,6 +263,99 @@ func unixSeconds(t time.Time) float64 {
 	return float64(t.Unix()) + float64(t.Nanosecond())/1e9
 }
 
+// validDesktopClaims are the claims of the contract's desktop session token
+// (plexsphere/plexsphere@47ea9214, "The negotiation"), valid at now.
+func validDesktopClaims(sessionID string, now time.Time) map[string]any {
+	c := validSSHClaims(sessionID, "", now)
+	c["kind"] = "desktop"
+	c["target"] = map[string]any{"kind": "desktop", "mode": "current_screen"}
+	return c
+}
+
+func TestVerifyDesktopSessionToken(t *testing.T) {
+	pub, priv := newSigningKey(t)
+	_, otherPriv := newSigningKey(t)
+	now := time.Now()
+	keys := []ed25519.PublicKey{pub}
+
+	for _, tc := range []struct {
+		name   string
+		target map[string]any
+		want   DesktopTokenClaims
+	}{
+		{"current screen", map[string]any{"kind": "desktop", "mode": "current_screen"},
+			DesktopTokenClaims{Mode: "current_screen"}},
+		{"approval required", map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": true},
+			DesktopTokenClaims{Mode: "current_screen", ApprovalRequired: true}},
+		{"new desktop", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"},
+			DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"later mode", map[string]any{"kind": "desktop", "mode": "wall"}, DesktopTokenClaims{Mode: "wall"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validDesktopClaims("sess-1", now)
+			c["target"] = tc.target
+			tc.want.Expiry = time.Unix(now.Add(10*time.Minute).Unix(), 0)
+			got, err := VerifyDesktopSessionToken(mintSessionToken(t, priv, sessionTokenHeaderFields(), c), keys, "sess-1", now)
+			if err != nil || got != tc.want {
+				t.Errorf("VerifyDesktopSessionToken = %+v, %v, want %+v", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("expiry with a fraction", func(t *testing.T) {
+		exp := time.Unix(now.Add(time.Minute).Unix(), 250_000_000)
+		c := validDesktopClaims("sess-1", now)
+		c["exp"] = float64(exp.Unix()) + 0.25
+		got, err := VerifyDesktopSessionToken(mintSessionToken(t, priv, sessionTokenHeaderFields(), c), keys, "sess-1", now)
+		if err != nil || !got.Expiry.Equal(exp) {
+			t.Errorf("VerifyDesktopSessionToken = %+v, %v, want the expiry %v", got, err, exp)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		signer ed25519.PrivateKey
+		mutate func(h, c map[string]any)
+		want   error
+	}{
+		{"alg none", priv, func(h, _ map[string]any) { h["alg"] = "none" }, ErrSessionTokenAlgorithm},
+		{"signed by another key", otherPriv, func(_, _ map[string]any) {}, ErrSessionTokenSignature},
+		{"ssh token", priv, func(_, c map[string]any) {
+			c["kind"], c["target"] = "ssh", map[string]any{"kind": "ssh", "user": "ubuntu"}
+		}, ErrSessionTokenKind},
+		{"ssh target", priv, func(_, c map[string]any) { c["target"] = map[string]any{"kind": "ssh", "mode": "current_screen"} }, ErrSessionTokenKind},
+		{"no target", priv, func(_, c map[string]any) { delete(c, "target") }, ErrSessionTokenKind},
+		{"approval as a string", priv, func(_, c map[string]any) {
+			c["target"] = map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": "true"}
+		}, ErrSessionTokenMalformed},
+		{"another session", priv, func(_, c map[string]any) { c["jti"] = "sess-2" }, ErrSessionTokenSession},
+		{"not yet valid", priv, func(_, c map[string]any) { c["nbf"] = now.Add(time.Minute).Unix() }, ErrSessionTokenNotYetValid},
+		{"expired", priv, func(_, c map[string]any) { c["exp"] = now.Unix() }, ErrSessionTokenExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, c := sessionTokenHeaderFields(), validDesktopClaims("sess-1", now)
+			tc.mutate(h, c)
+			token := mintSessionToken(t, tc.signer, h, c)
+			got, err := VerifyDesktopSessionToken(token, keys, "sess-1", now)
+			if err != tc.want || got != (DesktopTokenClaims{}) {
+				t.Errorf("VerifyDesktopSessionToken = %+v, %v, want no claims and %v", got, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("empty token", func(t *testing.T) {
+		if _, err := VerifyDesktopSessionToken("", keys, "sess-1", now); err != ErrSessionTokenMalformed {
+			t.Errorf("error = %v, want %v", err, ErrSessionTokenMalformed)
+		}
+	})
+	// The other way round: a desktop token opens no shell.
+	t.Run("desktop token for an ssh session", func(t *testing.T) {
+		token := mintSessionToken(t, priv, sessionTokenHeaderFields(), validDesktopClaims("sess-1", now))
+		if _, err := VerifySessionToken(token, keys, "sess-1", "", now); err != ErrSessionTokenKind {
+			t.Errorf("VerifySessionToken = %v, want %v", err, ErrSessionTokenKind)
+		}
+	})
+}
+
 func TestParseSessionSigningPublicKey(t *testing.T) {
 	pub, _ := newSigningKey(t)
 

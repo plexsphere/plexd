@@ -34,14 +34,29 @@ type SessionTokenClaims struct {
 	Expiry          time.Time
 }
 
-// The reasons VerifySessionToken refuses a token. They are returned bare,
-// never wrapped, so no decoder message and no byte of the token reaches an
-// error text or a log line.
+// DesktopTokenClaims is the signed target of a desktop session token that
+// VerifyDesktopSessionToken accepted. It decides how the session is served,
+// whatever the pull's entry says.
+type DesktopTokenClaims struct {
+	// Mode is the token's mode, unchecked: api.DesktopModeCurrentScreen,
+	// api.DesktopModeNewDesktop or one a later control plane adds.
+	Mode string
+	// User is the operating system user of a new desktop, else empty.
+	User string
+	// ApprovalRequired means that the person at the node has to agree first.
+	ApprovalRequired bool
+	// Expiry is the token's exp. A stream it opened ends there.
+	Expiry time.Time
+}
+
+// The reasons VerifySessionToken and VerifyDesktopSessionToken refuse a token.
+// They are returned bare, never wrapped, so no decoder message and no byte of
+// the token reaches an error text or a log line.
 var (
 	ErrSessionTokenMalformed   = errors.New("tunnel: session token: malformed")
 	ErrSessionTokenAlgorithm   = errors.New("tunnel: session token: algorithm is not EdDSA")
 	ErrSessionTokenSignature   = errors.New("tunnel: session token: signature does not verify against a trusted key")
-	ErrSessionTokenKind        = errors.New("tunnel: session token: not an ssh session token")
+	ErrSessionTokenKind        = errors.New("tunnel: session token: issued for another kind of session")
 	ErrSessionTokenSession     = errors.New("tunnel: session token: issued for another session")
 	ErrSessionTokenNotYetValid = errors.New("tunnel: session token: not yet valid")
 	ErrSessionTokenExpired     = errors.New("tunnel: session token: expired")
@@ -71,6 +86,9 @@ type sessionTokenPayload struct {
 		Kind            string   `json:"kind"`
 		User            string   `json:"user"`
 		AllowedCommands []string `json:"allowed_commands"`
+		// Mode and ApprovalRequired are members of a desktop target.
+		Mode             string `json:"mode"`
+		ApprovalRequired bool   `json:"approval_required"`
 	} `json:"target"`
 	// nbf and exp are RFC 7519 NumericDates: JSON numbers of seconds, which
 	// may carry a fraction.
@@ -97,30 +115,71 @@ type sessionTokenPayload struct {
 //
 // There is no clock-skew leeway: the contract states none.
 func VerifySessionToken(token string, keys []ed25519.PublicKey, sessionID, user string, now time.Time) (SessionTokenClaims, error) {
+	payload, err := verifyTokenOfKind(api.SessionKindSSH, token, keys, sessionID, now)
+	if err != nil {
+		return SessionTokenClaims{}, err
+	}
+	if payload.Target.User != user {
+		return SessionTokenClaims{}, ErrSessionTokenUser
+	}
+	// verifyTokenOfKind refused every date that does not convert.
+	nbf, _ := numericDate(payload.NotBefore)
+	exp, _ := numericDate(payload.Expiry)
+	return SessionTokenClaims{
+		SessionID:       payload.JTI,
+		User:            payload.Target.User,
+		AllowedCommands: payload.Target.AllowedCommands,
+		NotBefore:       nbf,
+		Expiry:          exp,
+	}, nil
+}
+
+// VerifyDesktopSessionToken checks a desktop session token, which the viewer
+// sends in its hello, and returns its signed target. The checks are 1 to 6 of
+// VerifySessionToken, with "desktop" as the kind. There is no seventh: the pull's
+// entry is unsigned, so the token is not compared with it.
+func VerifyDesktopSessionToken(token string, keys []ed25519.PublicKey, sessionID string, now time.Time) (DesktopTokenClaims, error) {
+	payload, err := verifyTokenOfKind(api.SessionKindDesktop, token, keys, sessionID, now)
+	if err != nil {
+		return DesktopTokenClaims{}, err
+	}
+	// verifyTokenOfKind refused every date that does not convert.
+	exp, _ := numericDate(payload.Expiry)
+	return DesktopTokenClaims{
+		Mode:             payload.Target.Mode,
+		User:             payload.Target.User,
+		ApprovalRequired: payload.Target.ApprovalRequired,
+		Expiry:           exp,
+	}, nil
+}
+
+// verifyTokenOfKind runs checks 1 to 6 of VerifySessionToken, with kind in
+// place of "ssh".
+func verifyTokenOfKind(kind, token string, keys []ed25519.PublicKey, sessionID string, now time.Time) (sessionTokenPayload, error) {
 	if len(token) > maxSessionTokenBytes {
-		return SessionTokenClaims{}, ErrSessionTokenMalformed
+		return sessionTokenPayload{}, ErrSessionTokenMalformed
 	}
 	segments := strings.Split(token, ".")
 	if len(segments) != 3 {
-		return SessionTokenClaims{}, ErrSessionTokenMalformed
+		return sessionTokenPayload{}, ErrSessionTokenMalformed
 	}
 	var header sessionTokenHeader
 	var payload sessionTokenPayload
 	if !decodeTokenObject(segments[0], &header) || !decodeTokenObject(segments[1], &payload) {
-		return SessionTokenClaims{}, ErrSessionTokenMalformed
+		return sessionTokenPayload{}, ErrSessionTokenMalformed
 	}
 	nbf, nbfOK := numericDate(payload.NotBefore)
 	exp, expOK := numericDate(payload.Expiry)
 	if !nbfOK || !expOK {
-		return SessionTokenClaims{}, ErrSessionTokenMalformed
+		return sessionTokenPayload{}, ErrSessionTokenMalformed
 	}
 	sig, ok := decodeTokenSegment(segments[2])
 	if !ok {
-		return SessionTokenClaims{}, ErrSessionTokenMalformed
+		return sessionTokenPayload{}, ErrSessionTokenMalformed
 	}
 
 	if header.Alg != "EdDSA" {
-		return SessionTokenClaims{}, ErrSessionTokenAlgorithm
+		return sessionTokenPayload{}, ErrSessionTokenAlgorithm
 	}
 
 	signingInput := []byte(segments[0] + "." + segments[1])
@@ -133,32 +192,22 @@ func VerifySessionToken(token string, keys []ed25519.PublicKey, sessionID, user 
 		}
 	}
 	if !verified {
-		return SessionTokenClaims{}, ErrSessionTokenSignature
+		return sessionTokenPayload{}, ErrSessionTokenSignature
 	}
 
-	if payload.Kind != api.SessionKindSSH || payload.Target.Kind != api.SessionKindSSH {
-		return SessionTokenClaims{}, ErrSessionTokenKind
+	if payload.Kind != kind || payload.Target.Kind != kind {
+		return sessionTokenPayload{}, ErrSessionTokenKind
 	}
 	if payload.JTI != sessionID {
-		return SessionTokenClaims{}, ErrSessionTokenSession
+		return sessionTokenPayload{}, ErrSessionTokenSession
 	}
 	if now.Before(nbf) {
-		return SessionTokenClaims{}, ErrSessionTokenNotYetValid
+		return sessionTokenPayload{}, ErrSessionTokenNotYetValid
 	}
 	if !now.Before(exp) {
-		return SessionTokenClaims{}, ErrSessionTokenExpired
+		return sessionTokenPayload{}, ErrSessionTokenExpired
 	}
-	if payload.Target.User != user {
-		return SessionTokenClaims{}, ErrSessionTokenUser
-	}
-
-	return SessionTokenClaims{
-		SessionID:       payload.JTI,
-		User:            payload.Target.User,
-		AllowedCommands: payload.Target.AllowedCommands,
-		NotBefore:       nbf,
-		Expiry:          exp,
-	}, nil
+	return payload, nil
 }
 
 // maxNumericDate bounds a NumericDate to where a float64 holds whole seconds
