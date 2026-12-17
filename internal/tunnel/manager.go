@@ -20,7 +20,8 @@ import (
 var ErrTunnelingDisabled = errors.New("tunnel: tunneling is disabled")
 
 // The refusals of ConnectSession that come before it opens anything, beside
-// ErrTunnelingDisabled, ErrSSHSessionsUnsupported and ErrSSHSessionsDisabled.
+// ErrTunnelingDisabled, ErrSSHSessionsUnsupported, ErrSSHSessionsDisabled and
+// errDesktopOptOutLimit.
 var (
 	// ErrSessionNotLive is returned for an id no live session carries: one that
 	// was never provisioned here, or one that already closed.
@@ -96,17 +97,23 @@ type SessionManager struct {
 	// activity posts the session_active rows of tcp and desktop sessions
 	// created after it was set. Nil means they post none.
 	activity ActivityReporter
+
+	// optedOut answers the attaches of desktop sessions this node turned down.
+	// It locks for itself.
+	optedOut *desktopOptOut
 }
 
 // NewSessionManager creates a new SessionManager with default config applied.
 func NewSessionManager(cfg Config, meshIP, meshIface string, logger *slog.Logger) *SessionManager {
 	cfg.ApplyDefaults()
+	logger = logger.With("component", "tunnel")
 	return &SessionManager{
 		cfg:       cfg,
 		meshIP:    meshIP,
 		meshIface: meshIface,
-		logger:    logger.With("component", "tunnel"),
+		logger:    logger,
 		sessions:  make(map[string]managedSession),
+		optedOut:  newDesktopOptOut(logger),
 	}
 }
 
@@ -119,11 +126,19 @@ func (m *SessionManager) SetSSHSessionDeps(deps SSHSessionDeps) {
 }
 
 // SetDesktopSessionDeps wires what desktop sessions need. Until it is called
-// with an Opener, CreateSession refuses desktop entries as unsupported.
+// with an Opener, CreateSession refuses desktop entries as unsupported. A node
+// that refuses desktop sessions needs the Reporter alone.
 func (m *SessionManager) SetDesktopSessionDeps(deps DesktopSessionDeps) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.desktopDeps = deps
+}
+
+// desktopReporter returns the reporter of desktop rows, nil while none is wired.
+func (m *SessionManager) desktopReporter() DesktopReporter {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.desktopDeps.Reporter
 }
 
 // SetActivityReporter wires the reporter tcp and desktop sessions post their
@@ -386,7 +401,16 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 // kind that takes no connection (ErrSessionTakesNoConnection), or one already
 // holding its connection limit (ErrSSHConnectionLimit). A failed dial is
 // returned wrapped. Closing the session cancels a dial in flight.
+//
+// A desktop session this node turned down because its operator switched them off
+// is no live session, but its attach is answered all the same: the connection is
+// opened, and the viewer reads turned_off on it.
 func (m *SessionManager) ConnectSession(sessionID, connectionID string, dial func(context.Context) (net.Conn, error)) error {
+	// Before the check of Enabled, which is one of the two switches that turn
+	// desktop sessions off.
+	if m.optedOut.holds(sessionID) {
+		return m.optedOut.connect(sessionID, connectionID, dial, m.desktopReporter())
+	}
 	if !m.cfg.Enabled {
 		return ErrTunnelingDisabled
 	}
@@ -496,7 +520,8 @@ func (m *SessionManager) closeSession(sessionID, reason string, want managedSess
 // are closed concurrently: total shutdown latency is then the single slowest
 // report rather than their sum. Closing serially instead would let a slow or
 // unreachable control plane stretch teardown to MaxSessions times the per-report
-// bound, overrunning a typical orchestrator termination grace period.
+// bound, overrunning a typical orchestrator termination grace period. The
+// attaches to turned-off desktop sessions end beside them.
 func (m *SessionManager) Shutdown() {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
@@ -513,6 +538,7 @@ func (m *SessionManager) Shutdown() {
 			m.CloseSession(id, reasonShutdown)
 		}(id)
 	}
+	wg.Go(m.optedOut.close)
 	wg.Wait()
 
 	m.logger.Info("all tunnel sessions closed")

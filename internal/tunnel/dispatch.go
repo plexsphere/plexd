@@ -36,13 +36,15 @@ const sessionStartedReportTimeout = 15 * time.Second
 // tcp sessions are provisioned everywhere, ssh sessions on Linux and macOS, and
 // desktop sessions on linux/amd64 and linux/arm64. A k8s entry, and an ssh or
 // desktop entry elsewhere, is decoded and settled as unsupported: one warning,
-// no listener, no activity row.
+// no listener, no activity row. A desktop entry on a node whose operator turned
+// desktop sessions off is settled with one session_declined row.
 //
 // Handle is not safe for concurrent use. It is invoked only from the reconcile
 // goroutine, one cycle at a time, so the maps only it touches need no mutex. The
 // handlers SessionRevokedHandler and SessionConnectHandler return run beside
-// Handle. They touch only the SessionManager, which locks for itself, and the
-// revoked set, which revokedMu guards.
+// Handle. They touch only the SessionManager, which locks for itself, with the
+// set of turned-off desktop sessions it holds, the revoked set, which revokedMu
+// guards, and the provisioned channel, which Handle closes once.
 //
 // The pass carries no dispatch budget, unlike the executions block's: it is
 // bounded by the live sessions the manager caps at MaxSessions plus the length
@@ -94,6 +96,12 @@ type Dispatcher struct {
 	// goroutine, so unlike them it is guarded by revokedMu.
 	revokedMu sync.Mutex
 	revoked   map[string]string
+
+	// provisioned is closed once Handle has provisioned a sessions block for
+	// the first time. Before that no session is live here and none is known as
+	// turned off, so the session_connect handler holds its attaches until then.
+	provisioned     chan struct{}
+	provisionedOnce sync.Once
 }
 
 // NewDispatcher creates a Dispatcher that provisions the pull's sessions block
@@ -107,6 +115,7 @@ func NewDispatcher(manager *SessionManager, reporter SessionActivityReporter, lo
 		unreported:   make(map[string]string),
 		goneStanding: make(map[string]struct{}),
 		revoked:      make(map[string]string),
+		provisioned:  make(chan struct{}),
 	}
 }
 
@@ -210,6 +219,9 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 	// capacity the manager caps at MaxSessions is handed out in the order the
 	// block lists. Only the reports that follow it go out concurrently.
 	var started []startedSession
+	// turnedOff are the desktop sessions this pass turned down because the
+	// operator switched them off. The report pass tells the control plane.
+	var turnedOff []string
 
 	for _, entry := range entries {
 		// Already dropped, with its error logged, in the collection pass above.
@@ -365,10 +377,14 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			d.known[entry.SessionID] = struct{}{}
 
 		case errors.Is(err, ErrDesktopSessionsDisabled):
-			// The node owner's choice as well.
-			d.logger.Warn("desktop sessions are disabled on this node; no session provisioned",
+			// The node owner's choice as well, and the one the control plane
+			// hears of: the contract has a decline for it. From here on an
+			// attach to the session is answered with the same decline.
+			d.logger.Warn("desktop sessions are disabled on this node; declining the session",
 				"session_id", entry.SessionID,
 			)
+			d.manager.optedOut.add(entry.SessionID)
+			turnedOff = append(turnedOff, entry.SessionID)
 			d.known[entry.SessionID] = struct{}{}
 
 		case errors.Is(err, ErrDesktopSessionsUnsupported):
@@ -386,6 +402,11 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			)
 		}
 	}
+
+	// Every session of the block this node serves is live by now, and every
+	// one it turned off is known as such, so the attaches the session_connect
+	// handler holds can go on. They need not wait for the rows below.
+	d.provisionedOnce.Do(func() { close(d.provisioned) })
 
 	// The started rows go out concurrently and under an explicit bound, for the
 	// same reason the teardown pass closes concurrently: each post blocks on the
@@ -438,6 +459,16 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 			s.reported = true
 		}(&started[i])
 	}
+	// A turned_off row goes out once. A failed one is logged and not repeated:
+	// the entry is settled, and the node's desktop status says the same.
+	if len(turnedOff) > 0 {
+		reporter := d.manager.desktopReporter()
+		for _, id := range turnedOff {
+			reportWg.Go(func() {
+				postDesktopRow(ctx, reporter, id, declinedRow(api.DesktopDeclineTurnedOff, ""), d.logger.With("session_id", id))
+			})
+		}
+	}
 	reportWg.Wait()
 
 	// Settling happens back on this goroutine, once every report has returned,
@@ -479,6 +510,7 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 		}
 	}
 	d.revokedMu.Unlock()
+	d.manager.optedOut.keepOnly(present)
 }
 
 // settleUnsupported settles an entry of a kind this node cannot serve.
