@@ -3,7 +3,7 @@
 // Package x11 is the screen.Backend of an X server. DAMAGE says when the
 // picture changed and MIT-SHM reads it, XFIXES gives the cursor, RandR the
 // primary monitor, XTEST takes the input, and the CLIPBOARD selection carries
-// the text.
+// the text. The notice and the approval dialog are windows of its own.
 package x11
 
 import (
@@ -30,10 +30,11 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/desktop"
 	"github.com/plexsphere/plexd/internal/desktop/frame"
+	"github.com/plexsphere/plexd/internal/desktop/screen"
 )
 
 const (
-	// connectTimeout bounds connect as a whole. The server is on this machine
+	// connectTimeout bounds Connect as a whole. The server is on this machine
 	// and answers in milliseconds, so only one that hangs reaches it.
 	connectTimeout = 10 * time.Second
 	// closeTimeout bounds the goodbye to the server in Close. It is short,
@@ -56,19 +57,28 @@ func init() {
 	xgb.Logger = log.New(io.Discard, "", 0)
 }
 
+// errClosed is returned by a call that Close ended.
+var errClosed = errors.New("desktop: x11: the screen is closed")
+
 // backend is a connection to one X server.
 //
 // Two goroutines serve it: pump takes the events off xgb's queue, and run
-// handles them and polls the pointer. The methods of screen.Backend run on the
-// caller's goroutine. xgb allows requests from all of them.
+// handles them, polls the pointer and watches over the notice. The methods of
+// screen.Backend run on the caller's goroutine. xgb allows requests from all of
+// them.
 type backend struct {
-	logger  *slog.Logger
-	display int
+	logger   *slog.Logger
+	notifier *screen.Notifier
+	display  int
+	// cookie is the one the connection was opened with. A dialog whose
+	// connection ended uses it to ask whether the server is still there.
+	cookie []byte
 
 	raw    net.Conn
 	conn   *xgb.Conn
 	setup  *xproto.SetupInfo
 	root   xproto.Window
+	depth  byte
 	format pixelFormat
 	atoms  map[string]xproto.Atom
 	// hasMonitors says that the server lists its monitors, which RandR does
@@ -108,20 +118,33 @@ type backend struct {
 	drawnPointer pointer
 	interval     time.Duration
 	opened       bool
+	notice       *notice
+	dialog       *dialogWindow
 	selection    selection
 }
 
-// connect connects to the X server setup names.
+// Connect connects to the X server setup names. notifier may be nil; approval
+// is asked for through it when it can ask, and in a window otherwise.
 //
 // A server that does not let plexd in, or lacks what the capture needs, is a
-// *desktop.DeclineError. ctx bounds connect only.
-func connect(ctx context.Context, setup frame.SetupMessage, logger *slog.Logger) (*backend, error) {
+// *desktop.DeclineError. ctx bounds Connect only.
+func Connect(ctx context.Context, setup frame.SetupMessage, notifier *screen.Notifier, logger *slog.Logger) (screen.Backend, error) {
+	b, err := connect(ctx, setup, notifier, logger)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func connect(ctx context.Context, setup frame.SetupMessage, notifier *screen.Notifier, logger *slog.Logger) (*backend, error) {
 	if n := len(setup.XCookie); n != 0 && n != cookieBytes {
 		return nil, fmt.Errorf("desktop: x11: a cookie of %d bytes, want %d", n, cookieBytes)
 	}
 	b := &backend{
 		logger:    logger.With("component", "desktop"),
+		notifier:  notifier,
 		display:   setup.XDisplay,
+		cookie:    setup.XCookie,
 		changed:   make(chan struct{}, 1),
 		copied:    make(chan string, copiedBacklog),
 		intervals: make(chan time.Duration, 1),
@@ -239,7 +262,7 @@ func (b *backend) unavailable(format string, args ...any) error {
 func (b *backend) handshake() error {
 	b.setup = xproto.Setup(b.conn)
 	root := b.setup.DefaultScreen(b.conn)
-	b.root = root.Root
+	b.root, b.depth = root.Root, root.RootDepth
 	var err error
 	if b.format, err = formatOf(b.setup, root); err != nil {
 		return b.unavailable("the X server of display :%d has %s", b.display, err)
@@ -286,17 +309,27 @@ func (b *backend) handshake() error {
 
 // The atoms the backend uses.
 const (
-	atomClipboard = "CLIPBOARD"
-	atomUTF8      = "UTF8_STRING"
-	atomIncr      = "INCR"
-	atomTargets   = "TARGETS"
-	atomTimestamp = "TIMESTAMP"
-	atomTransfer  = "PLEXD_CLIPBOARD"
+	atomClipboard     = "CLIPBOARD"
+	atomUTF8          = "UTF8_STRING"
+	atomIncr          = "INCR"
+	atomTargets       = "TARGETS"
+	atomTimestamp     = "TIMESTAMP"
+	atomTransfer      = "PLEXD_CLIPBOARD"
+	atomProtocols     = "WM_PROTOCOLS"
+	atomDeleteWindow  = "WM_DELETE_WINDOW"
+	atomNetName       = "_NET_WM_NAME"
+	atomNetType       = "_NET_WM_WINDOW_TYPE"
+	atomNetTypeDialog = "_NET_WM_WINDOW_TYPE_DIALOG"
+	atomNetTypeNotice = "_NET_WM_WINDOW_TYPE_NOTIFICATION"
+	atomNetState      = "_NET_WM_STATE"
+	atomNetStateAbove = "_NET_WM_STATE_ABOVE"
 )
 
 func internAtoms(conn *xgb.Conn) (map[string]xproto.Atom, error) {
 	names := []string{
 		atomClipboard, atomUTF8, atomIncr, atomTargets, atomTimestamp, atomTransfer,
+		atomProtocols, atomDeleteWindow, atomNetName, atomNetType, atomNetTypeDialog,
+		atomNetTypeNotice, atomNetState, atomNetStateAbove,
 	}
 	cookies := make([]xproto.InternAtomCookie, len(names))
 	for i, name := range names {
@@ -369,6 +402,7 @@ func (b *backend) run(events <-chan xgb.Event) {
 			ticker.Reset(d)
 		case now := <-ticker.C:
 			b.pollPointer()
+			b.keepNoticeOnTop(now)
 			b.expireTransfer(now)
 		}
 	}
@@ -386,7 +420,9 @@ func (b *backend) handle(ev xgb.Event) {
 		// The root window reports a monitor that was defined by hand.
 		if ev.Window == b.root {
 			b.monitorChanged()
+			return
 		}
+		b.toDialog(ev.Window, ev)
 	case xfixes.SelectionNotifyEvent:
 		b.ownerChanged(ev)
 	case xproto.SelectionNotifyEvent:
@@ -395,6 +431,18 @@ func (b *backend) handle(ev xgb.Event) {
 		b.transferContinued(ev)
 	case xproto.SelectionRequestEvent:
 		b.serveSelection(ev)
+	case xproto.MapNotifyEvent:
+		b.toDialog(ev.Window, ev)
+	case xproto.DestroyNotifyEvent:
+		b.toDialog(ev.Window, ev)
+	case xproto.KeyPressEvent:
+		b.toDialog(ev.Event, ev)
+	case xproto.ButtonPressEvent:
+		b.toDialog(ev.Event, ev)
+	case xproto.ButtonReleaseEvent:
+		b.toDialog(ev.Event, ev)
+	case xproto.ClientMessageEvent:
+		b.toDialog(ev.Window, ev)
 	}
 }
 
@@ -538,8 +586,8 @@ func (b *backend) Err() error {
 func (b *backend) Close() error {
 	b.closeOnce.Do(func() {
 		close(b.quit)
-		// The server lets the memory go by itself once the connection ends, but
-		// a moment later. One answered request
+		// The server takes the windows down and lets the memory go by itself
+		// once the connection ends, but a moment later. One answered request
 		// means that this one and all before it are done. The deadline ends
 		// every call that waits for a server that hangs, a Grab among them.
 		_ = b.raw.SetDeadline(time.Now().Add(closeTimeout))
@@ -547,6 +595,7 @@ func (b *backend) Close() error {
 		defer b.grabMu.Unlock()
 		b.releasePicture()
 		b.damage = 0
+		b.dropNotice()
 		_, _ = xproto.GetInputFocus(b.conn).Reply()
 		_ = b.raw.Close()
 		b.wg.Wait()

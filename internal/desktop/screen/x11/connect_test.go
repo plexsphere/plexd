@@ -88,7 +88,7 @@ func accepted(setup *xproto.SetupInfo) []byte {
 func connectToFake(t *testing.T, ctx context.Context, cookie []byte) (log string, err error) {
 	t.Helper()
 	var buf bytes.Buffer
-	b, err := connect(ctx, frame.SetupMessage{Display: frame.DisplayX11, XDisplay: testDisplay, XCookie: cookie},
+	b, err := Connect(ctx, frame.SetupMessage{Display: frame.DisplayX11, XDisplay: testDisplay, XCookie: cookie}, nil,
 		slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if b != nil {
 		_ = b.Close()

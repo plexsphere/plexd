@@ -101,7 +101,7 @@ func (s *realServer) kill() {
 
 func connectReal(t *testing.T, s *realServer, cookie []byte) (*backend, error) {
 	t.Helper()
-	b, err := connect(t.Context(), frame.SetupMessage{Display: frame.DisplayX11, XDisplay: s.display, XCookie: cookie},
+	b, err := connect(t.Context(), frame.SetupMessage{Display: frame.DisplayX11, XDisplay: s.display, XCookie: cookie}, nil,
 		slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if err == nil {
 		t.Cleanup(func() { _ = b.Close() })

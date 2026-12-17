@@ -76,7 +76,8 @@ func (b *backend) monitorNow() area {
 }
 
 // followMonitor takes over a change of the monitor and reports whether there
-// was one.
+// was one. The notice moves along, also when a Grab saw the change before the
+// event that tells run.
 func (b *backend) followMonitor() (changed bool, err error) {
 	now, err := b.readMonitor()
 	if err != nil {
@@ -86,5 +87,6 @@ func (b *backend) followMonitor() (changed bool, err error) {
 	defer b.mu.Unlock()
 	changed = now != b.monitor
 	b.monitor = now
+	b.placeNotice()
 	return changed, nil
 }
