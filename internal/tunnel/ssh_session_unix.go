@@ -57,11 +57,6 @@ const (
 // timeout.
 const sshCommandReportTimeout = sessionStartedReportTimeout
 
-// sessionConnectTimeout bounds opening one connection to the control plane, for
-// the same reason: it covers the TCP connect, the TLS handshake and the
-// WebSocket upgrade, and must clear the API client's own connect timeout.
-const sessionConnectTimeout = sessionStartedReportTimeout
-
 // launchRequestVersion is the only version of LaunchRequest there is.
 const launchRequestVersion = 1
 
