@@ -27,7 +27,7 @@ var errSessionConnectUnnamed = errors.New("tunnel: session_connect payload names
 // handler runs, and the payload names the ssh session a client attached to and
 // the connection the control plane waits for, so the handler opens that
 // connection with connector and serves the session's SSH login on it
-// (SessionManager.ConnectSSHSession).
+// (SessionManager.ConnectSession).
 //
 // The open runs on its own goroutine, because it blocks on the control plane
 // and the SSE stream dispatches its handlers one after another. It logs one
@@ -57,7 +57,7 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 		}
 
 		go func() {
-			err := d.manager.ConnectSSHSession(req.SessionID, req.ConnectionID, func(ctx context.Context) (net.Conn, error) {
+			err := d.manager.ConnectSession(req.SessionID, req.ConnectionID, func(ctx context.Context) (net.Conn, error) {
 				return connector.OpenSessionConnection(ctx, req.SessionID, req.ConnectionID)
 			})
 			attrs := []any{"session_id", req.SessionID, "connection_id", req.ConnectionID}
@@ -66,11 +66,11 @@ func (d *Dispatcher) SessionConnectHandler(connector SessionConnector) api.Event
 				d.logger.Info("session connection opened", attrs...)
 			case errors.Is(err, ErrSessionNotLive):
 				// A session that closed, or drained, while its client attached.
-				d.logger.Info("session_connect names no live ssh session; not connecting", attrs...)
+				d.logger.Info("session_connect names no live session; not connecting", attrs...)
 			case errors.Is(err, ErrTunnelingDisabled),
 				errors.Is(err, ErrSSHSessionsDisabled),
 				errors.Is(err, ErrSSHSessionsUnsupported),
-				errors.Is(err, ErrNotSSHSession),
+				errors.Is(err, ErrSessionTakesNoConnection),
 				errors.Is(err, ErrSSHConnectionLimit):
 				d.logger.Warn("session_connect cannot be served on this node; not connecting", append(attrs, "error", err)...)
 			case errors.Is(err, errSessionClosedWhileConnecting):

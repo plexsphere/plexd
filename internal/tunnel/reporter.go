@@ -20,12 +20,13 @@ type SessionActivityReporter interface {
 	ReportSessionStarted(ctx context.Context, entry api.NodeStateSession, listenerEndpoint string) error
 }
 
-// TCPActivityReporter posts a tcp session's session_active row: the tunnel
-// forwarded bytes since its previous one. It returns the post's error, which
-// decides whether the session stops reporting, warns, or retries the row at the
-// end of its interval.
-type TCPActivityReporter interface {
-	ReportSessionActive(ctx context.Context, sessionID string) error
+// ActivityReporter posts a session's session_active row: the session was used
+// since its previous one, which for a tcp session means its tunnel forwarded
+// bytes. kind is the session's api.SessionKind* value and selects the row. It
+// returns the post's error, which decides whether the session stops reporting,
+// warns, or retries the row at the end of its interval.
+type ActivityReporter interface {
+	ReportSessionActive(ctx context.Context, sessionID, kind string) error
 }
 
 // The close reasons handed to CloseSession. They are the sole input to

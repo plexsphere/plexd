@@ -20,7 +20,7 @@ import (
 // The lines the session_connect handler logs.
 const (
 	connectOpenedMsg  = "session connection opened"
-	connectNoLiveMsg  = "session_connect names no live ssh session; not connecting"
+	connectNoLiveMsg  = "session_connect names no live session; not connecting"
 	connectRefusedMsg = "session_connect cannot be served on this node; not connecting"
 	connectFailedMsg  = "session connection to the control plane failed"
 )
@@ -188,7 +188,7 @@ func TestSessionConnectHandler_RefusesUnusablePayloads(t *testing.T) {
 	}
 }
 
-// A session that is not live here, or is not an ssh session, opens nothing.
+// A session that is not live here, or takes no connection, opens nothing.
 func TestSessionConnectHandler_OpensNothingForSessionsItCannotServe(t *testing.T) {
 	d, _, logs, _ := newConnectTestDispatcher(t)
 	connector := &fakeConnector{open: func(context.Context) (net.Conn, error) {
@@ -208,8 +208,8 @@ func TestSessionConnectHandler_OpensNothingForSessionsItCannotServe(t *testing.T
 		t.Fatalf("handler error: %v", err)
 	}
 	waitForLog(t, logs, connectRefusedMsg)
-	if logs.level(connectRefusedMsg) != slog.LevelWarn || !strings.Contains(logs.attr(connectRefusedMsg, "error"), ErrNotSSHSession.Error()) {
-		t.Errorf("%q = %v %q, want a Warn carrying ErrNotSSHSession", connectRefusedMsg, logs.level(connectRefusedMsg), logs.attr(connectRefusedMsg, "error"))
+	if logs.level(connectRefusedMsg) != slog.LevelWarn || !strings.Contains(logs.attr(connectRefusedMsg, "error"), ErrSessionTakesNoConnection.Error()) {
+		t.Errorf("%q = %v %q, want a Warn carrying ErrSessionTakesNoConnection", connectRefusedMsg, logs.level(connectRefusedMsg), logs.attr(connectRefusedMsg, "error"))
 	}
 
 	if got := connector.opened(); len(got) != 0 {
@@ -235,7 +235,7 @@ func TestSessionConnectHandler_LogsAFailedOpen(t *testing.T) {
 	}
 
 	for i := 0; i < sshMaxConnsPerSession; i++ {
-		err := mgr.ConnectSSHSession("sess-ssh", "after", func(context.Context) (net.Conn, error) {
+		err := mgr.ConnectSession("sess-ssh", "after", func(context.Context) (net.Conn, error) {
 			server, client, err := connPair()
 			if err == nil {
 				t.Cleanup(func() { client.Close() })

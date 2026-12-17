@@ -372,7 +372,7 @@ func TestSessionManager_TCPSessionReportsActivity(t *testing.T) {
 	echoAddr := startEchoServer(t)
 	mgr := newTestManager(t, Config{})
 	rec := newActivityRecorder(nil)
-	mgr.SetTCPActivityReporter(rec)
+	mgr.SetActivityReporter(rec)
 
 	setup := echoSession(t, "activity-tcp", echoAddr)
 	setup.IdleTimeoutSeconds = 4
@@ -407,7 +407,7 @@ func TestSessionManager_TCPSessionWithoutIdleWindowReportsActivity(t *testing.T)
 	echoAddr := startEchoServer(t)
 	mgr := newTestManager(t, Config{})
 	rec := newActivityRecorder(nil)
-	mgr.SetTCPActivityReporter(rec)
+	mgr.SetActivityReporter(rec)
 
 	addr, err := mgr.CreateSession(context.Background(), echoSession(t, "activity-no-idle", echoAddr))
 	if err != nil {

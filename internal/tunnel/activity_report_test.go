@@ -24,10 +24,11 @@ const activitySessionID = "sess-active"
 // activityCall is one ReportSessionActive call, stamped when it started.
 type activityCall struct {
 	sessionID string
+	kind      string
 	at        time.Time
 }
 
-// activityRecorder is a TCPActivityReporter that sends every call on calls as
+// activityRecorder is an ActivityReporter that sends every call on calls as
 // it starts and answers it with answer, or with nil when answer is unset. call
 // counts from 1.
 type activityRecorder struct {
@@ -40,11 +41,11 @@ func newActivityRecorder(answer func(ctx context.Context, call int) error) *acti
 	return &activityRecorder{calls: make(chan activityCall, 16), answer: answer}
 }
 
-func (r *activityRecorder) ReportSessionActive(ctx context.Context, sessionID string) error {
+func (r *activityRecorder) ReportSessionActive(ctx context.Context, sessionID, kind string) error {
 	call := int(r.n.Add(1))
 	// A report the test no longer drains must still end with its session.
 	select {
-	case r.calls <- activityCall{sessionID: sessionID, at: time.Now()}:
+	case r.calls <- activityCall{sessionID: sessionID, kind: kind, at: time.Now()}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -55,13 +56,16 @@ func (r *activityRecorder) ReportSessionActive(ctx context.Context, sessionID st
 }
 
 // next waits up to within for the recorder's next call and requires it to be
-// for wantID.
+// for the tcp session wantID.
 func (r *activityRecorder) next(t *testing.T, wantID string, within time.Duration) activityCall {
 	t.Helper()
 	select {
 	case c := <-r.calls:
 		if c.sessionID != wantID {
 			t.Errorf("ReportSessionActive session id = %q, want %q", c.sessionID, wantID)
+		}
+		if c.kind != api.SessionKindTCP {
+			t.Errorf("ReportSessionActive kind = %q, want %q", c.kind, api.SessionKindTCP)
 		}
 		return c
 	case <-time.After(within):
@@ -80,13 +84,13 @@ func (r *activityRecorder) none(t *testing.T, d time.Duration) {
 	}
 }
 
-// startActivityReport runs a report for activitySessionID on its own
-// goroutine. done is closed once run returned; cancel ends the report's
+// startActivityReport runs a report for the tcp session activitySessionID on its
+// own goroutine. done is closed once run returned; cancel ends the report's
 // context, which the test's cleanup also does before it waits for run, so no
 // report outlives its test.
 func startActivityReport(t *testing.T, rec *activityRecorder, interval time.Duration, logger *slog.Logger) (a *activityReport, done <-chan struct{}, cancel context.CancelFunc) {
 	t.Helper()
-	a = newActivityReport(rec, activitySessionID, interval)
+	a = newActivityReport(rec, activitySessionID, api.SessionKindTCP, interval)
 	ctx, cancel := context.WithCancel(context.Background())
 	finished := make(chan struct{})
 	go func() {
@@ -145,6 +149,33 @@ func TestActivityReport_FirstByteReportsAtOnce(t *testing.T) {
 	a.observe()
 	rec.next(t, activitySessionID, time.Second)
 	rec.none(t, 500*time.Millisecond)
+}
+
+// The reporter picks the row by the session's kind, so a report hands on the
+// kind it was created with.
+func TestActivityReport_HandsOnTheSessionsKind(t *testing.T) {
+	rec := newActivityRecorder(nil)
+	a := newActivityReport(rec, activitySessionID, api.SessionKindDesktop, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		a.run(ctx, slog.New(newCountingHandler()))
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
+
+	a.observe()
+	select {
+	case c := <-rec.calls:
+		if c.kind != api.SessionKindDesktop {
+			t.Errorf("ReportSessionActive kind = %q, want %q", c.kind, api.SessionKindDesktop)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no ReportSessionActive call within 1s")
+	}
 }
 
 func TestActivityReport_NoBytesNoRow(t *testing.T) {
@@ -271,7 +302,7 @@ func TestActivityReport_PostIsBounded(t *testing.T) {
 // observe runs on the forwarding path, so it never blocks, not even with no run
 // reading its kicks.
 func TestActivityReport_ObserveNeverBlocks(t *testing.T) {
-	a := newActivityReport(newActivityRecorder(nil), activitySessionID, time.Hour)
+	a := newActivityReport(newActivityRecorder(nil), activitySessionID, api.SessionKindTCP, time.Hour)
 
 	done := make(chan struct{})
 	go func() {

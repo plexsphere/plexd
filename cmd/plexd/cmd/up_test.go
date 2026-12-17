@@ -6378,9 +6378,11 @@ func (h *recordingHandler) messagesContaining(sub string) []string {
 }
 
 const (
-	endedRefusedMsg    = "tunnel session ended row refused; its counters are recorded only here"
-	sshEndedRefusedMsg = "ssh session ended row refused; its terminating reason is recorded only here"
-	endedFailedMsg     = "tunnel session ended report failed"
+	endedRefusedMsg        = "tunnel session ended row refused; its counters are recorded only here"
+	sshEndedRefusedMsg     = "ssh session ended row refused; its terminating reason is recorded only here"
+	desktopEndedRefusedMsg = "desktop session ended row refused; its terminating reason is recorded only here"
+	endedFailedMsg         = "tunnel session ended report failed"
+	endedNoRowMsg          = "session kind has no ended row; the session's end is not reported"
 )
 
 // The ended row of a teardown caused by a drain or a session_revoked event
@@ -6456,24 +6458,29 @@ func TestControlPlaneSessionReporter_RefusedEndedRowKeepsCounters(t *testing.T) 
 		}
 	})
 
-	// An ssh session counts no bytes, so its line must not suggest it moved
-	// none.
-	t.Run("ssh session revoked", func(t *testing.T) {
-		logs := reportEnded(t, http.StatusConflict, `{"code":"session_already_revoked"}`, &tunnel.ClosedSessionInfo{Kind: api.SessionKindSSH})
+	// An ssh or desktop session counts no bytes, so its line must not suggest it
+	// moved none.
+	for _, tt := range []struct{ kind, msg string }{
+		{api.SessionKindSSH, sshEndedRefusedMsg},
+		{api.SessionKindDesktop, desktopEndedRefusedMsg},
+	} {
+		t.Run(tt.kind+" session revoked", func(t *testing.T) {
+			logs := reportEnded(t, http.StatusConflict, `{"code":"session_already_revoked"}`, &tunnel.ClosedSessionInfo{Kind: tt.kind})
 
-		if n := logs.count(slog.LevelWarn, sshEndedRefusedMsg); n != 1 {
-			t.Errorf("the refused row was warned about %d times, want 1", n)
-		}
-		attrs := logs.attrsOf(slog.LevelWarn, sshEndedRefusedMsg)
-		if attrs["kind"] != api.SessionKindSSH || attrs["terminated_by"] != api.TerminatedByPlexdClose {
-			t.Errorf("attrs = %v, want kind ssh and terminated_by %s", attrs, api.TerminatedByPlexdClose)
-		}
-		for _, key := range []string{"bytes_in", "bytes_out"} {
-			if _, ok := attrs[key]; ok {
-				t.Errorf("the ssh line carries %s", key)
+			if n := logs.count(slog.LevelWarn, tt.msg); n != 1 {
+				t.Errorf("the refused row was warned about %d times, want 1", n)
 			}
-		}
-	})
+			attrs := logs.attrsOf(slog.LevelWarn, tt.msg)
+			if attrs["kind"] != tt.kind || attrs["terminated_by"] != api.TerminatedByPlexdClose {
+				t.Errorf("attrs = %v, want kind %s and terminated_by %s", attrs, tt.kind, api.TerminatedByPlexdClose)
+			}
+			for _, key := range []string{"bytes_in", "bytes_out"} {
+				if _, ok := attrs[key]; ok {
+					t.Errorf("the %s line carries %s", tt.kind, key)
+				}
+			}
+		})
+	}
 
 	t.Run("other error", func(t *testing.T) {
 		logs := reportEnded(t, http.StatusInternalServerError, `{"title":"boom"}`, tcpInfo)
@@ -6570,9 +6577,14 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 		Kind:      api.SessionKindTCP,
 		Target:    api.SessionTarget{TCP: &api.SessionTargetTCP{Host: "10.0.0.5", Port: 22}},
 	}
+	desktopEntry := api.NodeStateSession{
+		SessionID: "sess-desktop",
+		Kind:      api.SessionKindDesktop,
+		Target:    api.SessionTarget{Desktop: &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}},
+	}
 
-	// An ssh session binds no listener; an endpoint handed in anyway is not
-	// reported.
+	// An ssh or desktop session binds no listener; an endpoint handed in anyway
+	// is not reported.
 	if err := reporter.ReportSessionStarted(ctx, sshEntry, "10.99.0.1:40000"); err != nil {
 		t.Fatalf("ReportSessionStarted(ssh) error: %v", err)
 	}
@@ -6586,12 +6598,19 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 	if err := reporter.ReportSessionStarted(ctx, tcpEntry, "10.99.0.1:40001"); err != nil {
 		t.Fatalf("ReportSessionStarted(tcp) error: %v", err)
 	}
-	if err := reporter.ReportSessionActive(ctx, "sess-tcp"); err != nil {
-		t.Fatalf("ReportSessionActive() error: %v", err)
+	if err := reporter.ReportSessionActive(ctx, "sess-tcp", api.SessionKindTCP); err != nil {
+		t.Fatalf("ReportSessionActive(tcp) error: %v", err)
 	}
 	reporter.ReportSessionEnded(ctx, "sess-tcp", &tunnel.ClosedSessionInfo{
 		Kind: api.SessionKindTCP, TargetHost: "10.0.0.5", TargetPort: 22, BytesIn: 4096, BytesOut: 8192,
 	}, api.TerminatedByPlexdClose)
+	if err := reporter.ReportSessionStarted(ctx, desktopEntry, "10.99.0.1:40002"); err != nil {
+		t.Fatalf("ReportSessionStarted(desktop) error: %v", err)
+	}
+	if err := reporter.ReportSessionActive(ctx, "sess-desktop", api.SessionKindDesktop); err != nil {
+		t.Fatalf("ReportSessionActive(desktop) error: %v", err)
+	}
+	reporter.ReportSessionEnded(ctx, "sess-desktop", &tunnel.ClosedSessionInfo{Kind: api.SessionKindDesktop}, api.TerminatedByTTLExpired)
 
 	want := []string{
 		`{"ssh":{"phase":"session_started"}}`,
@@ -6601,6 +6620,9 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 		`{"tcp":{"phase":"session_started","target_host":"10.0.0.5","target_port":22,"listener_endpoint":"10.99.0.1:40001"}}`,
 		`{"tcp":{"phase":"session_active"}}`,
 		`{"tcp":{"phase":"session_ended","target_host":"10.0.0.5","target_port":22,"bytes_in":4096,"bytes_out":8192,"terminated_by":"plexd_close"}}`,
+		`{"desktop":{"phase":"session_started"}}`,
+		`{"desktop":{"phase":"session_active"}}`,
+		`{"desktop":{"phase":"session_ended","terminated_by":"ttl_expired"}}`,
 	}
 	got := rows()
 	if len(got) != len(want) {
@@ -6610,6 +6632,38 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("row %d = %s, want %s", i, got[i], want[i])
 		}
+	}
+}
+
+// A kind a method has no row for is refused on the node: nothing is posted, so
+// no session is ever reported under the row of another kind.
+//
+// The test swaps the process-global default logger, so it must not run in
+// parallel.
+func TestControlPlaneSessionReporter_KindWithoutARowPostsNothing(t *testing.T) {
+	reporter, rows := captureSessionRows(t, http.StatusNoContent, "")
+	ctx := context.Background()
+
+	logs := newRecordingHandler()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs))
+	defer slog.SetDefault(prev)
+
+	if err := reporter.ReportSessionStarted(ctx, api.NodeStateSession{SessionID: "sess-k8s", Kind: api.SessionKindK8s}, ""); err == nil {
+		t.Error("ReportSessionStarted(k8s) returned no error")
+	}
+	for _, kind := range []string{api.SessionKindK8s, api.SessionKindSSH} {
+		if err := reporter.ReportSessionActive(ctx, "sess-"+kind, kind); err == nil {
+			t.Errorf("ReportSessionActive(%s) returned no error", kind)
+		}
+	}
+	reporter.ReportSessionEnded(ctx, "sess-k8s", &tunnel.ClosedSessionInfo{Kind: api.SessionKindK8s}, api.TerminatedByPlexdClose)
+	if n := logs.count(slog.LevelError, endedNoRowMsg); n != 1 {
+		t.Errorf("the missing ended row was logged %d times, want 1", n)
+	}
+
+	if got := rows(); len(got) != 0 {
+		t.Errorf("posted %q, want nothing", got)
 	}
 }
 
@@ -6633,7 +6687,7 @@ func TestControlPlaneSessionReporter_SSHCommandStartedReturnsConflict(t *testing
 func TestControlPlaneSessionReporter_SessionActiveReturnsConflict(t *testing.T) {
 	reporter, _ := captureSessionRows(t, http.StatusConflict, `{"code":"session_already_revoked"}`)
 
-	err := reporter.ReportSessionActive(context.Background(), "sess-tcp")
+	err := reporter.ReportSessionActive(context.Background(), "sess-tcp", api.SessionKindTCP)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
 		t.Fatalf("error = %v, want the 409 APIError", err)

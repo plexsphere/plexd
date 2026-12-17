@@ -89,7 +89,7 @@ Drives a mediated ssh session through the sessions block, the socket-activated s
 4. Records `session_activity_count`, adds an entry for `e2e`, waits for the counter to rise, and checks that the last body is an ssh `session_started` row, because started rows no longer differ by endpoint. It then expects `id -un` to print `e2e`, which proves the helper switched uid.
 5. Expects `exit 3` to exit `3`, and a token minted for another session id to end with `255` and `Permission denied`.
 6. Drains the block, waits up to 60 s for `session_activity_count` to rise by 2, and requires `session_activity_rejected_count` unchanged: both `session_ended` rows post for sessions the mock already holds as revoked, and the mock, like the control plane, records the ending row of such a session once, so both are accepted, as the tcp drain is in the docker suite. The last body is an ssh `session_ended` row with `terminated_by` `plexd_close`.
-7. Opens a connection for the drained `sess-e2e-ssh-root`. plexd finds no live session and opens nothing, so the `ssh` attempt exits `255`, `session_connection_timeout_count` rises by 1, `session_connection_count` does not move, and `journalctl -u plexd` contains `session_connect names no live ssh session; not connecting`.
+7. Opens a connection for the drained `sess-e2e-ssh-root`. plexd finds no live session and opens nothing, so the `ssh` attempt exits `255`, `session_connection_timeout_count` rises by 1, `session_connection_count` does not move, and `journalctl -u plexd` contains `session_connect names no live session; not connecting`.
 
 ### 13. Mesh DNS through systemd-resolved
 

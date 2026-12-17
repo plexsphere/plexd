@@ -39,10 +39,12 @@ func activityReportInterval(idleTimeoutSeconds int) time.Duration {
 	return min(maxActivityReportInterval, time.Duration(idleTimeoutSeconds)*time.Second/4)
 }
 
-// activityReport posts a tcp session's session_active rows.
+// activityReport posts one session's session_active rows. kind is the session's
+// api.SessionKind* value, by which the reporter picks the row.
 type activityReport struct {
-	reporter  TCPActivityReporter
+	reporter  ActivityReporter
 	sessionID string
+	kind      string
 	interval  time.Duration
 	crossed   atomic.Bool   // bytes crossed that no delivered row covers yet
 	quiet     atomic.Bool   // no row is due at an interval's end; the next byte posts at once
@@ -51,10 +53,11 @@ type activityReport struct {
 
 // newActivityReport returns a quiet report: no row is due yet, so the first
 // byte that crosses posts one at once.
-func newActivityReport(reporter TCPActivityReporter, sessionID string, interval time.Duration) *activityReport {
+func newActivityReport(reporter ActivityReporter, sessionID, kind string, interval time.Duration) *activityReport {
 	a := &activityReport{
 		reporter:  reporter,
 		sessionID: sessionID,
+		kind:      kind,
 		interval:  interval,
 		kick:      make(chan struct{}, 1),
 	}
@@ -116,7 +119,7 @@ func (a *activityReport) run(ctx context.Context, logger *slog.Logger) {
 		a.crossed.Store(false)
 		due = time.After(a.interval) // measured from the post's start
 		postCtx, cancel := context.WithTimeout(ctx, sessionActiveReportTimeout)
-		err := a.reporter.ReportSessionActive(postCtx, a.sessionID)
+		err := a.reporter.ReportSessionActive(postCtx, a.sessionID, a.kind)
 		cancel()
 
 		switch {

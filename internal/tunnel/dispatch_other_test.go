@@ -46,14 +46,14 @@ func TestSessionManager_SSHUnsupportedPlatform(t *testing.T) {
 }
 
 // Off Linux and macOS there is no ssh session to serve a connection.
-func TestSessionManager_ConnectSSHSessionUnsupportedPlatform(t *testing.T) {
+func TestSessionManager_ConnectSessionUnsupportedPlatform(t *testing.T) {
 	mgr := newTestManager(t, Config{})
 	dialed := false
-	err := mgr.ConnectSSHSession("sess-ssh", "conn-1", func(context.Context) (net.Conn, error) {
+	err := mgr.ConnectSession("sess-ssh", "conn-1", func(context.Context) (net.Conn, error) {
 		dialed = true
 		return nil, errors.New("dialed")
 	})
 	if !errors.Is(err, ErrSSHSessionsUnsupported) || dialed {
-		t.Errorf("ConnectSSHSession() error = %v, dialed = %v, want ErrSSHSessionsUnsupported before any dial", err, dialed)
+		t.Errorf("ConnectSession() error = %v, dialed = %v, want ErrSSHSessionsUnsupported before any dial", err, dialed)
 	}
 }

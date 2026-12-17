@@ -398,12 +398,16 @@ func TestDispatcher_TargetMismatchSettled(t *testing.T) {
 	twoTargets := tcpSession("sess-two-targets", host, port, expires)
 	twoTargets.Target.SSH = &api.SessionTargetSSH{User: "ops"}
 
+	desktopBeside := tcpSession("sess-desktop-beside", host, port, expires)
+	desktopBeside.Target.Desktop = &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}
+
 	for _, tt := range []struct {
 		name  string
 		entry api.NodeStateSession
 	}{
 		{"tcp kind without tcp target", noTarget},
 		{"tcp kind with a second target member", twoTargets},
+		{"tcp kind with a desktop target beside it", desktopBeside},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, mgr, reporter, logs := newTestDispatcher(t, Config{})
@@ -1384,12 +1388,16 @@ func TestDispatcher_SSHTargetMismatchSettled(t *testing.T) {
 	twoTargets := sshEntry("sess-ssh-two-targets", "ops", expires)
 	twoTargets.Target.TCP = &api.SessionTargetTCP{Host: "127.0.0.1", Port: 22}
 
+	desktopBeside := sshEntry("sess-ssh-desktop-beside", "ops", expires)
+	desktopBeside.Target.Desktop = &api.SessionTargetDesktop{Mode: api.DesktopModeCurrentScreen}
+
 	for _, tt := range []struct {
 		name  string
 		entry api.NodeStateSession
 	}{
 		{"ssh kind without ssh target", noTarget},
 		{"ssh kind with a tcp target beside it", twoTargets},
+		{"ssh kind with a desktop target beside it", desktopBeside},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, mgr, reporter, logs := newSSHTestDispatcher(t, Config{})

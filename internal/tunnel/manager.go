@@ -19,27 +19,30 @@ import (
 // errors.Is can settle the session instead of retrying it on every pull.
 var ErrTunnelingDisabled = errors.New("tunnel: tunneling is disabled")
 
-// The refusals of ConnectSSHSession that come before it opens anything, beside
+// The refusals of ConnectSession that come before it opens anything, beside
 // ErrTunnelingDisabled, ErrSSHSessionsUnsupported and ErrSSHSessionsDisabled.
 var (
 	// ErrSessionNotLive is returned for an id no live session carries: one that
 	// was never provisioned here, or one that already closed.
 	ErrSessionNotLive = errors.New("tunnel: no live session with this id")
-	// ErrNotSSHSession is returned for a live session of another kind.
-	ErrNotSSHSession = errors.New("tunnel: the session is not an ssh session")
+	// ErrSessionTakesNoConnection is returned for a live session that is not
+	// served over connections to the control plane: a tcp session, whose
+	// clients dial its listener.
+	ErrSessionTakesNoConnection = errors.New("tunnel: the session takes no connection from the control plane")
 	// ErrSSHConnectionLimit is returned while the session holds as many
 	// connections, open or still opening, as it may.
 	ErrSSHConnectionLimit = errors.New("tunnel: the ssh session is at its connection limit")
 )
 
-// errSessionClosedWhileConnecting is returned by ConnectSSHSession when the
+// errSessionClosedWhileConnecting is returned by ConnectSession when the
 // session closed while its connection was being opened; the connection is
 // closed again.
 var errSessionClosedWhileConnecting = errors.New("tunnel: the session closed while its connection opened")
 
-// sshConnector is a session that serves connections the control plane asks
-// for. connect opens one with dial and serves the session's SSH login on it.
-type sshConnector interface {
+// sessionConnector is a session that serves connections the control plane asks
+// for. connect opens one with dial, which a SessionConnector backs, and serves
+// the session on it.
+type sessionConnector interface {
 	connect(connectionID string, dial func(context.Context) (net.Conn, error)) error
 }
 
@@ -87,9 +90,9 @@ type SessionManager struct {
 	sessions map[string]managedSession
 	onClosed func(sessionID, reason string, info *ClosedSessionInfo)
 	sshDeps  SSHSessionDeps
-	// tcpActivity posts the session_active rows of tcp sessions created after
-	// it was set. Nil means they post none.
-	tcpActivity TCPActivityReporter
+	// activity posts the session_active rows of tcp sessions created after it
+	// was set. Nil means they post none.
+	activity ActivityReporter
 }
 
 // NewSessionManager creates a new SessionManager with default config applied.
@@ -112,20 +115,20 @@ func (m *SessionManager) SetSSHSessionDeps(deps SSHSessionDeps) {
 	m.sshDeps = deps
 }
 
-// SetTCPActivityReporter wires the reporter tcp sessions post their
+// SetActivityReporter wires the reporter tcp sessions post their
 // session_active rows through. Until it is called, tcp sessions post none, and
 // a session keeps the reporter it was created with.
-func (m *SessionManager) SetTCPActivityReporter(r TCPActivityReporter) {
+func (m *SessionManager) SetActivityReporter(r ActivityReporter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tcpActivity = r
+	m.activity = r
 }
 
 // CreateSession creates and starts a tunnel session for one entry of the pull's
 // sessions block and returns the bound listener address. tcp entries become a
 // TCP forward to their target, bound on the mesh address. ssh entries become an
 // SSH session served over the connections plexd opens to the control plane on
-// request (see ConnectSSHSession), so they bind nothing and return an empty
+// request (see ConnectSession), so they bind nothing and return an empty
 // address, on Linux and macOS and once SetSSHSessionDeps wired it; they are
 // refused with ErrSSHSessionsUnsupported elsewhere and with
 // ErrSSHSessionsDisabled when the node refuses ssh sessions. Any other kind is
@@ -246,7 +249,8 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 	}
 
 	var session managedSession
-	if sess.Kind == api.SessionKindSSH {
+	switch sess.Kind {
+	case api.SessionKindSSH:
 		var err error
 		session, err = newSSHSession(sshSessionParams{
 			entry:     sess,
@@ -258,16 +262,20 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 			m.mu.Unlock()
 			return "", err
 		}
-	} else {
+	case api.SessionKindTCP:
 		tcp := NewSession(sess.SessionID, sess.Target.TCP.Host, sess.Target.TCP.Port, meshIP, expiresAt, m.logger)
 		tcp.MeshInterface = m.meshIface
 		// Only a tcp tunnel reports its traffic: the control plane counts an
 		// ssh session's at its attach gateway. Like the idle window, the report
 		// is armed before start, which launches it.
-		if m.tcpActivity != nil {
-			tcp.setActivityReporter(m.tcpActivity, activityReportInterval(sess.IdleTimeoutSeconds))
+		if m.activity != nil {
+			tcp.setActivityReporter(m.activity, activityReportInterval(sess.IdleTimeoutSeconds))
 		}
 		session = tcp
+	default:
+		// The kind guard at the top let only the kinds above through.
+		m.mu.Unlock()
+		return "", fmt.Errorf("tunnel: session kind is not provisionable")
 	}
 
 	// The idle window is set before start because start arms the idle monitor,
@@ -311,36 +319,41 @@ func (m *SessionManager) CreateSession(ctx context.Context, sess api.NodeStateSe
 	return addr, nil
 }
 
-// ConnectSSHSession serves one connection of the live ssh session sessionID,
-// the one a session_connect event named connectionID: dial opens it to the
-// control plane, and the session runs its SSH login on it under the session's
-// own limits and lifetime. Every refusal comes before dial runs: tunneling or
-// ssh sessions switched off (ErrTunnelingDisabled, ErrSSHSessionsDisabled), a
-// platform without ssh sessions (ErrSSHSessionsUnsupported), an id no live
-// session carries (ErrSessionNotLive), a session of another kind
-// (ErrNotSSHSession), or one already holding its connection limit
-// (ErrSSHConnectionLimit). A failed dial is returned wrapped. Closing the
-// session cancels a dial in flight.
-func (m *SessionManager) ConnectSSHSession(sessionID, connectionID string, dial func(context.Context) (net.Conn, error)) error {
+// ConnectSession serves one connection of the live session sessionID, the one
+// a session_connect event named connectionID: dial opens it to the control
+// plane, and the session is served on it under its own limits and lifetime. An
+// ssh session runs its SSH login on it. Every refusal comes before dial runs:
+// tunneling switched off (ErrTunnelingDisabled), an id no live session carries
+// (ErrSessionNotLive, or ErrSSHSessionsUnsupported or ErrSSHSessionsDisabled on
+// a node that serves no ssh sessions), a session of a kind that takes no
+// connection (ErrSessionTakesNoConnection), or one already holding its
+// connection limit (ErrSSHConnectionLimit). A failed dial is returned wrapped.
+// Closing the session cancels a dial in flight.
+func (m *SessionManager) ConnectSession(sessionID, connectionID string, dial func(context.Context) (net.Conn, error)) error {
 	if !m.cfg.Enabled {
 		return ErrTunnelingDisabled
 	}
-	if !sshSessionsSupported {
-		return ErrSSHSessionsUnsupported
-	}
-	if !m.cfg.SSHSessionsAllowed() {
-		return ErrSSHSessionsDisabled
-	}
 
+	// The lookup comes before the two ssh gates, which speak for ssh sessions
+	// only and must not refuse a live session of another kind. It opens nothing
+	// they would have refused: CreateSession applies the same gates, so a node
+	// that refuses ssh sessions never has a live one. For an id that is not live
+	// they still answer first, because on such a node they are the reason.
 	m.mu.Lock()
 	session, ok := m.sessions[sessionID]
 	m.mu.Unlock()
 	if !ok {
+		if !sshSessionsSupported {
+			return ErrSSHSessionsUnsupported
+		}
+		if !m.cfg.SSHSessionsAllowed() {
+			return ErrSSHSessionsDisabled
+		}
 		return ErrSessionNotLive
 	}
-	connector, ok := session.(sshConnector)
+	connector, ok := session.(sessionConnector)
 	if !ok {
-		return ErrNotSSHSession
+		return ErrSessionTakesNoConnection
 	}
 	// The dial blocks on the control plane, so it runs outside the manager's
 	// lock; a session closing meanwhile refuses it through connect.
