@@ -93,3 +93,21 @@ jobs:
         with:
           name: systemd-e2e-logs
           path: systemd-e2e-logs.txt
+
+  desktop-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Run desktop E2E tests
+        env:
+          LOG_DIR: ${{ runner.temp }}/desktop-e2e-logs
+        run: make test-e2e-desktop
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-e2e-logs
+          path: ${{ runner.temp }}/desktop-e2e-logs

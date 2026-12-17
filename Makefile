@@ -1,4 +1,4 @@
-.PHONY: build test test-e2e test-e2e-docker test-e2e-k8s test-e2e-systemd lint vet docker-build upgrade-fixture docs-figures bpf
+.PHONY: build test test-e2e test-e2e-docker test-e2e-k8s test-e2e-systemd test-e2e-desktop lint vet docker-build upgrade-fixture docs-figures bpf
 
 build:
 	go build ./...
@@ -17,6 +17,9 @@ test-e2e-k8s:
 
 test-e2e-systemd:
 	bash test/e2e/systemd/test.sh
+
+test-e2e-desktop:
+	bash test/e2e/desktop/test.sh
 
 lint: vet
 	golangci-lint run
