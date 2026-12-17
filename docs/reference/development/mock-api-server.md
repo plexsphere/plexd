@@ -43,8 +43,8 @@ The mock refuses what the real handlers refuse, because a fixture that accepts
 more than the contract hides exactly the defects the suite exists to catch. The
 first three gates were added after a release shipped past them; the handshake
 report, the edge PSK route, the endpoint candidates route, the hook version
-route, the policy status report, the ingress status report and the user access
-status report were gated from the start:
+route, the policy status report, the ingress status report, the user access
+status report and the desktop status report were gated from the start:
 
 - **`PUT /v1/nodes/{id}/capabilities`** caps the body at 1 MiB
   (`413 capabilities_body_too_large`), strict-decodes a `CapabilityManifestRequest`
@@ -190,6 +190,15 @@ status report were gated from the start:
   the presence rules of its `health`; and `400 invalid_site_to_site_status` for
   an opted-out report with entries and a repeated `id`. See
   [the route](#put-v1-nodes-id-site-to-site-status).
+- **`PUT /v1/nodes/{id}/desktop-status`** answers `403 node_id_mismatch` for an
+  `id` other than the registered node, caps the body at 4 KiB
+  (`413 desktop_status_body_too_large`) and strict-decodes it. It answers
+  `400 malformed_desktop_status_request` for a body that is not one JSON object
+  of the declared member types, an unknown member, and data after the report;
+  and `400 invalid_desktop_status` for a missing or `null` `state`, a `state`
+  outside `enabled` and `opted_out`, an unknown or repeated mode, an `enabled`
+  report without a mode and an `opted_out` one with a mode. See
+  [the route](#put-v1-nodes-id-desktop-status).
 - **`GET /v1/nodes/{id}/hooks/{name}/versions/{version}`** answers
   `403 node_id_mismatch` for an `id` other than the registered node, then
   `404 hook_not_assigned` for a pair the state fixture's `hooks` block does not
@@ -1151,6 +1160,31 @@ Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `t
 
 **Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`.
 
+### `PUT /v1/nodes/{id}/desktop-status`
+
+Enforces the desktop status report contract (section "Desktop sessions" of the control plane's `plexd-agent-contract.md`, and `PutNodeDesktopStatus`, read at plexsphere `47ea9214`) in the control plane's order. `handleDesktopStatus` captures the body under `desktop-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/desktop-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured.
+
+**Validation order.** The handler returns at the first failure:
+
+1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
+2. **Body size** → `413` `desktop_status_body_too_large` if the body exceeds 4 KiB (4,096 bytes), read through `http.MaxBytesReader`.
+3. **Body decode** → `400` `malformed_desktop_status_request` for an empty body, a body that is not one JSON object, a member of the wrong JSON type, a member other than `state` and `modes`, or data after the report.
+4. **Rules of the report** → `400` `invalid_desktop_status` for a `state` other than `enabled` and `opted_out`, a mode other than `current_screen` and `new_desktop`, a mode listed twice, an `enabled` report without a mode, and an `opted_out` report with one. A missing or `null` `state` is refused here too, not in step 3 as in the sibling reports, and a `null` `modes` reads as no mode. The `detail` names the member and never repeats a value.
+
+**Request body:**
+
+```json
+{ "state": "enabled", "modes": ["current_screen"] }
+```
+
+**Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}`. The mock keeps no report and issues no session from one: a test configures the `desktop` entries of the [sessions block](#post-test-configure-state) itself, for a node that opted out too.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`). Every answer carries `Cache-Control: no-store`.
+
+**Counter:** Increments `desktop_status_count` only when every check passes.
+
+**Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`. The mock never answers the contract's `404 desktop_status_node_gone`, `500` and `501 desktop_status_not_provisioned`.
+
 ### `GET /v1/nodes/{id}/proxy-passwords/{password_id}`
 
 Enforces the proxy password fetch contract (`GetNodeProxyPassword` of the control plane, read at plexsphere `c38275f0`) for the passwords [`POST /test/configure-proxy-passwords`](#post-test-configure-proxy-passwords) configured: the password sealed with AES-256-GCM under the mock NSK, the `nsk` that registration returns, with the contract's additional authenticated data, as the raw response body. The mock serves every configured id, whatever the state fixture's `agent_settings` block names. The control plane serves only the password of the proxy now effective for the node and answers every other id with the same `404`.
@@ -1728,12 +1762,12 @@ The `404` / `409` / `413` problem bodies carry no machine `code`.
 ### `POST /v1/nodes/{id}/sessions/{sid}`
 
 The v1 session activity record. The mock enforces the node-id guard, a 16 KiB body
-cap, strict decoding, and the one-of `ssh` / `k8s` / `tcp` contract: exactly one
-member must be set, and that member must satisfy its per-kind rules —
+cap, strict decoding, and the one-of `ssh` / `k8s` / `tcp` / `desktop` contract:
+exactly one member must be set, and that member must satisfy its per-kind rules:
 `k8s.verb` non-empty, `tcp.phase` one of `session_started` / `session_active` /
 `session_ended` with a valid `terminated_by` when set and, on `session_active`,
-no `listener_endpoint`, or one of the two `ssh` shapes the control plane
-admits:
+no `listener_endpoint`, a `desktop` row of the [table below](#desktop-rows), or
+one of the two `ssh` shapes the control plane admits:
 
 - a lifecycle row (`phase` set) carries no `command`, `exit_code`, `started_at` or `completed_at`; its phase is `session_started` without `terminated_by`, or `session_ended` without `listener_endpoint` and with a valid `terminated_by` when set;
 - a command row carries a `command` of 1 to 1024 bytes and neither `terminated_by` nor `listener_endpoint`.
@@ -1757,9 +1791,10 @@ prunes, so an id drained out of the block stays distinguishable from one that
 was never configured. The registry also keeps the `kind` each id was last
 configured with. A configured entry whose `expires_at` is in the future is
 live, and the row's populated member has to be the one its `kind` calls for (an
-`ssh` member for an `ssh` entry, `k8s` for `k8s`, `tcp` for `tcp`): a match
-increments `session_activity_count`, or `session_active_count` for a `tcp`
-`session_active` row (see below), and returns `204 No Content`, a mismatch is
+`ssh` member for an `ssh` entry, `k8s` for `k8s`, `tcp` for `tcp`, `desktop` for
+`desktop`): a match increments `session_activity_count`, or
+`session_active_count` for a `tcp` or `desktop` `session_active` row (see
+below), and returns `204 No Content`, a mismatch is
 a `400 malformed_session_activity` with the detail
 `activity variant does not match the session's kind`, which counts on neither
 counter (the spec folds the kind mismatch into the structural code). A
@@ -1769,34 +1804,39 @@ but no longer in the block is revoked, and an id in neither is a
 
 An expired or revoked session is dead, and like the control plane since
 [plexsphere/plexsphere#931](https://github.com/plexsphere/plexsphere/issues/931)
-the mock records one row on it: the `session_ended` row of an `ssh` or `tcp`
-session, in the member its `kind` calls for (`ssh.phase` or `tcp.phase` set to
-`session_ended`). That row is answered `204 No Content` and increments
-`session_activity_count`, unless the newest lifecycle row the mock accepted for
-the session (a `tcp` row other than `session_active`, or an `ssh` row with a
-`phase`) is already a `session_ended`. So a listener's end is recorded once, and
-a listener bound again after it still gets its own. Every other row on a dead
-session is a `409 session_expired` (expired) or `409 session_already_revoked`
-(revoked) and increments `session_activity_rejected_count`: a second
-`session_ended`, a `session_started`, a `tcp` `session_active` row, an `ssh`
-command row, any row on a `k8s` session, and a row
-whose member does not match the session's `kind`, which on a dead session is a
-`409` rather than a `400`. Configuring the id again makes it live again. The
-body is captured before validation, so
+the mock records one row on it: the `session_ended` row of an `ssh`, `tcp` or
+`desktop` session, in the member its `kind` calls for (`ssh.phase`, `tcp.phase`
+or `desktop.phase` set to `session_ended`). That row is answered
+`204 No Content` and increments `session_activity_count`, unless the newest
+lifecycle row the mock accepted for the session (a `tcp` row other than
+`session_active`, a `desktop` `session_started` or `session_ended` row, or an
+`ssh` row with a `phase`) is already a `session_ended`. So a listener's end is
+recorded once, and a listener bound again after it still gets its own. Every
+other row on a dead session is a `409 session_expired` (expired) or
+`409 session_already_revoked` (revoked) and increments
+`session_activity_rejected_count`: a second `session_ended`, a
+`session_started`, a `session_active` row, an `ssh` command row, the
+`stream_started`, `stream_ended` and `session_declined` rows of a `desktop`
+session, any row on a `k8s` session, and a row whose member does not match the
+session's `kind`, which on a dead session is a `409` rather than a `400`.
+Configuring the id again makes it live again. The body is captured before
+validation, so
 `GET /test/last-request/session_activity` holds the last posted row whether or
-not it was accepted. The mock accepts configured sessions of any kind, so `k8s`
+not it was accepted, and
+[`GET /test/session-rows/{sid}`](#get-test-session-rows-sid) holds the rows of a
+session in their order. The mock accepts configured sessions of any kind, so `k8s`
 rows are testable against it even though plexd produces none.
 
-A `tcp` `session_active` row on a live session is a touch only: the control
-plane records it as an advance of the session's `last_active_at` and appends no
-row to the session's activity log. The mock answers it `204 No Content` and
-counts it on `session_active_count` alone, never on `session_activity_count`, so
-a suite's exact arithmetic on that counter does not move with a tunnel's
-traffic. It is not a lifecycle row either: it never becomes the session's newest
-lifecycle row, so a `session_ended` posted after a drain is judged by the
-`session_started` or `session_ended` row before it. On a revoked or expired
-session it takes the `409` paths above and counts on
-`session_activity_rejected_count`.
+A `tcp` or `desktop` `session_active` row on a live session is a touch only: the
+control plane records it as an advance of the session's `last_active_at` and
+appends no row to the session's activity log. The mock answers it
+`204 No Content` and counts it on `session_active_count` alone, never on
+`session_activity_count`, so a suite's exact arithmetic on that counter does not
+move with a tunnel's traffic or a viewer's input. It is not a lifecycle row
+either: it never becomes the session's newest lifecycle row, so a
+`session_ended` posted after a drain is judged by the `session_started` or
+`session_ended` row before it. On a revoked or expired session it takes the
+`409` paths above and counts on `session_activity_rejected_count`.
 
 Strict decoding means the accepted `tcp` fields are exactly those of
 `api.TCPActivity`, `listener_endpoint` among them — a node that reports the
@@ -1805,17 +1845,47 @@ an unknown field. The value itself is not validated.
 
 | Status | Problem `code` | Meaning |
 |---|---|---|
-| `204 No Content` | — | Activity record accepted: a row on a live session, or the one `session_ended` row a dead `ssh` or `tcp` session records |
+| `204 No Content` | — | Activity record accepted: a row on a live session, or the one `session_ended` row a dead `ssh`, `tcp` or `desktop` session records |
 | `400 Bad Request` | `malformed_session_activity` | Unreadable body, strict-decode failure, a one-of / per-kind violation (a `tcp` `session_active` row with a `listener_endpoint` among them), or a row whose member does not match a live session's `kind` |
 | `403 Forbidden` | `nsk_node_mismatch` | `{id}` does not match the mock node identity |
 | `404 Not Found` | `session_not_found` | No session resolves for this node and session id |
 | `409 Conflict` | `session_already_revoked` | The id was configured earlier and has drained out of the block since, and the row is not the one `session_ended` row such a session records |
 | `409 Conflict` | `session_expired` | The configured entry's `expires_at` has lapsed, and the row is not the one `session_ended` row such a session records |
 
+[`POST /test/configure-session-activity`](#post-test-configure-session-activity)
+makes the route answer the `desktop` rows of one phase with another status.
+
+#### Desktop rows
+
+A `desktop` row carries a `phase` and the members the contract's table gives
+that phase:
+
+| Phase | Members beside `phase` |
+|---|---|
+| `session_started`, `session_active`, `stream_ended` | none |
+| `stream_started` | `path`, required, always `direct` |
+| `session_declined` | `decline_reason`, required, one of the contract's ten reasons; `decline_detail`, optional, at most 256 characters and no control character, newline and tab included |
+| `session_ended` | `terminated_by`, optional, one of `ttl_expired`, `idle_timeout`, `plexd_close` and `operator_revoke` |
+
+Any other phase, a member on a phase that does not take it, and a missing
+required one are a `400 malformed_session_activity`. The mock decodes the
+`desktop` member into a mock-local type that tells an empty member from one left
+out, as the control plane does, so a `stream_ended` row with `"path": ""` is a
+`400` too. A member sent as `null` reads as left out.
+
+The contract caps the body at 8 KiB and gives these refusals codes of its own.
+The mock keeps its cap and its codes for every kind:
+
+| Case | Contract | Mock |
+|---|---|---|
+| A row that breaks the table, or whose member does not match the session's `kind` | `400 invalid_session_activity` | `400 malformed_session_activity` |
+| A body that does not decode, sets no or more than one member, or exceeds the cap | `400 malformed_session_activity_request` | `400 malformed_session_activity` |
+| Any row but the ending one on an expired session | `409 session_already_revoked` | `409 session_expired` |
+
 ### `GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}`
 
-The connection plexd opens for an ssh session when a `session_connect` event
-asks for one. `{cid}` must be a connection that `POST /test/session-connect`
+The connection plexd opens for an ssh or desktop session when a `session_connect`
+event asks for one. `{cid}` must be a connection that `POST /test/session-connect`
 minted and is still waiting for (see [below](#post-test-session-connect)). The
 route sits behind the bearer gate like every `/v1/` route, so a request without
 the NSK bearer is a `401` that increments `unauthorized_count`. It then answers
@@ -2022,6 +2092,7 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "uplink_status_count": 0,
   "uplink_access_key_count": 0,
   "agent_settings_status_count": 0,
+  "desktop_status_count": 0,
   "proxy_password_count": 0,
   "hook_fetch_count": 0,
   "inject_event_count": 0,
@@ -2500,39 +2571,58 @@ enum: `streaming` or `descoped`.
 
 ### `POST /test/session-token`
 
-Mints the token a mediated ssh session logs in with: a compact JWS signed with
-the mock's current signing key, the key `POST /v1/register` hands out as
+Mints the token a mediated ssh session logs in with, or the one a viewer of a
+desktop session sends in its `hello`: a compact JWS signed with the mock's
+current signing key, the key `POST /v1/register` hands out as
 `signing_public_key` and every state pull carries in `signing_key`, so plexd and
 its session helper accept it the way they accept a token the control plane
 signed with the Domain key.
 
-**Request body:**
+**Request body:** strict-decoded: an unknown field is a `400`.
 
 ```json
 {"session_id": "sess-e2e-ssh-root", "user": "root", "allowed_commands": ["uptime"], "ttl_seconds": 600}
 ```
 
-`allowed_commands` is optional.
+```json
+{"session_id": "sess-e2e-desktop", "kind": "desktop", "mode": "current_screen", "approval_required": true, "ttl_seconds": 600}
+```
+
+| Field | Meaning |
+|---|---|
+| `session_id` | required, the session the token is issued for |
+| `kind` | `ssh` or `desktop`; `ssh` when left out |
+| `user` | required for `ssh` and for the mode `new_desktop`, and refused for `current_screen` |
+| `allowed_commands` | optional, `ssh` only |
+| `mode` | required for `desktop`, `current_screen` or `new_desktop`, and refused for `ssh` |
+| `approval_required` | optional, `desktop` only |
+| `ttl_seconds` | required, 1 to 3600 |
 
 **Response:** `200 OK` with `{"token": "<header>.<claims>.<signature>"}`. The
 header is `{"alg":"EdDSA","kid":"<key id>","typ":"at+jwt"}`, where `kid` is the
 current signing key id (`did:web:plexsphere.com#key-e2e` until
 `POST /test/rotate-signing-key`).
 The claims are `iss` `plexsphere://domain/e2e`, `aud` `resource://e2e`, `sub`
-`identity://e2e`, `jti` equal to `session_id`, `kind` `ssh`, `target`
-`{"kind":"ssh","user":…,"allowed_commands":…}`, and `iat`, `nbf` and `exp` in Unix
-seconds, with `iat` and `nbf` now and `exp` now plus `ttl_seconds`.
+`identity://e2e`, `jti` equal to `session_id`, `kind`, `target`, and `iat`, `nbf`
+and `exp` in Unix seconds, with `iat` and `nbf` now and `exp` now plus
+`ttl_seconds`. The `target` of an `ssh` token is
+`{"kind":"ssh","user":…,"allowed_commands":…}`. The one of a `desktop` token is
+`{"kind":"desktop","mode":…}`, with `user` only for `new_desktop` and
+`approval_required` only when it is `true`.
 
-**Error:** Returns `400` if the body is not valid JSON, `session_id` or `user` is
-empty, or `ttl_seconds` is outside 1 to 3600. Returns `405` if the HTTP method is
-not `POST`.
+The route does not look at the sessions block, so a test mints a token for a
+session, a mode or an approval the block does not carry and proves that plexd
+refuses it.
+
+**Error:** Returns `400` if the body is not valid JSON, contains an unknown field, or breaks a rule of the table, which `error` then names. Returns `405` if the HTTP method is not `POST`.
 
 ### `POST /test/session-connect`
 
-Plays the control plane's side of an attach to an ssh session, so a test can log
-in through a connection plexd opened. The mock opens a relay port for one client
-and, once that client connects, asks plexd for a connection the way the control
-plane does on an attach.
+Plays the control plane's side of an attach to an ssh or desktop session, so a
+test can log in, or negotiate a desktop stream, through a connection plexd
+opened. The mock opens a relay port for one client and, once that client
+connects, asks plexd for a connection the way the control plane does on an
+attach.
 
 **Request body:**
 
@@ -2548,12 +2638,59 @@ mints `connection_id` in UUID form from `crypto/rand` and binds a TCP listener o
 
 - In the background the listener accepts one client within 60 s and then closes.
 - On that accept the mock registers the pending connection with an `expires_at` 10 s ahead (the Go field `SessionConnectWait` changes the wait in in-process tests), then signs and broadcasts a `session_connect` envelope, id `evt-session-connect-<connection_id>`, whose payload carries `event_id`, `occurred_at`, `session_id`, `connection_id` and `expires_at`. The broadcast is recorded in the replay ring like any other.
-- It waits until `expires_at` for plexd to open [`GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}`](#get-v1-nodes-id-sessions-sid-connections-cid). A delivered connection is spliced to the client with `io.Copy` in both directions, and both close when either direction ends, so an SSH client on the port talks to plexd's session listener byte for byte.
+- It waits until `expires_at` for plexd to open [`GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}`](#get-v1-nodes-id-sessions-sid-connections-cid). A delivered connection is spliced to the client with `io.Copy` in both directions, and both close when either direction ends, so an SSH client on the port talks to plexd's session listener byte for byte, and a viewer of a desktop session exchanges the JSON lines of its negotiation.
+- The mock knows no difference between the two kinds. It does not enforce the 262,144 bytes the control plane relays in each direction of a desktop negotiation, nor the 65,536 bytes of one line.
 - A relay plexd never connects to closes its client at `expires_at` and increments `session_connection_timeout_count`.
 - The mock publishes the event for any `session_id`, live or not, where the control plane publishes it only for a session whose newest lifecycle row is `session_started`. The connection route still judges the session when plexd connects, and the looser fixture lets a suite prove that plexd refuses an event for a session it no longer serves.
 - The request body is captured and retrievable via `GET /test/last-request/session_connect`.
 
 **Error:** Returns `400` if the body is not valid JSON or `session_id` is empty. Returns `405` if the HTTP method is not `POST`.
+
+### `GET /test/session-rows/{sid}`
+
+Returns the rows posted to [`POST /v1/nodes/{id}/sessions/{sid}`](#post-v1-nodes-id-sessions-sid) for one session, oldest first. The counters keep no order and `GET /test/last-request/session_activity` keeps one body, so this is where a test reads a sequence. A takeover of a desktop stream, for example, shows as two `stream_started` rows without a `stream_ended` between them.
+
+**Response:** `200 OK` with a JSON array, `[]` for a session without a row:
+
+```json
+[
+  {"status": 204, "body": {"desktop": {"phase": "session_started"}}},
+  {"status": 204, "body": {"desktop": {"phase": "stream_started", "path": "direct"}}},
+  {"status": 409, "code": "session_already_revoked", "body": {"desktop": {"phase": "stream_ended"}}}
+]
+```
+
+**Behavior:**
+
+- `status` is what the mock answered, and `code` the problem code of a refusal, left out for an accepted row.
+- `body` is the row as posted. A body that is not valid JSON is a JSON string of it.
+- Refused rows are kept too, those of a session the mock never knew among them. A row for another node's path and a body over the 16 KiB cap are not.
+- A row is stored before its counter can be read: a test that saw a counter move finds the row.
+- The mock keeps the newest 1024 rows over all sessions and drops the oldest beyond that.
+
+**Error:** Returns `405` if the HTTP method is not `GET`.
+
+### `POST /test/configure-session-activity`
+
+Makes [`POST /v1/nodes/{id}/sessions/{sid}`](#post-v1-nodes-id-sessions-sid) answer the `desktop` rows of one phase with a chosen status. Lets a test prove that a row the control plane refuses ends no stream.
+
+**Request body:** strict-decoded: an unknown field is a `400`.
+
+```json
+{"phase": "stream_started", "status": 500, "code": "internal"}
+```
+
+**Response:** `204 No Content`.
+
+**Behavior:**
+
+- The answer holds for every later `desktop` row of that phase, on every session, until the next POST replaces it. `{}` ends it.
+- A row draws it once it has passed the structural checks, so a malformed row keeps its `400`. Rows of another phase and of another kind are judged as usual.
+- The mock records nothing of such a row: no counter moves, and a `session_started` or `session_ended` row does not become the session's newest lifecycle row. `GET /test/session-rows/{sid}` shows the row with the configured status.
+- `code` is the problem code of the answer, which carries none when it is empty or left out.
+- The request body is captured and retrievable via `GET /test/last-request/configure_session_activity`.
+
+**Error:** Returns `400` if the body is not valid JSON, contains an unknown field, names a `phase` that is none of the six, or carries a `status` outside 400 to 599, and leaves the configured answer as it was. Returns `405` if the HTTP method is not `POST`.
 
 ### `POST /test/rotate-signing-key`
 
@@ -2676,6 +2813,8 @@ keeps the new address across a restart.
 Returns the raw request body captured from the last call to the specified endpoint. Useful for asserting that the client sent the correct payload.
 
 **Path parameter:** `endpoint` — the capture key (e.g., `register`, `heartbeat`, `inject_event`).
+
+The desktop status report captures under `desktop-status`, the last report of `PUT /v1/nodes/{id}/desktop-status`.
 
 The agent settings routes capture under `agent-settings-status`, the last report of `PUT /v1/nodes/{id}/agent-settings-status`, and `configure_proxy_passwords`, the last body of `POST /test/configure-proxy-passwords`.
 
@@ -2867,10 +3006,10 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `metrics_count` | `POST /v1/nodes/{id}/metrics` |
 | `logs_count` | `POST /v1/nodes/{id}/logs` |
 | `audit_count` | `POST /v1/nodes/{id}/audit` |
-| `session_activity_count` | `POST /v1/nodes/{id}/sessions/{sid}` (accepted rows only, tcp `session_active` rows excepted) |
+| `session_activity_count` | `POST /v1/nodes/{id}/sessions/{sid}` (accepted rows only, `session_active` rows excepted) |
 | `session_activity_rejected_count` | `POST /v1/nodes/{id}/sessions/{sid}` (liveness refusals only: `404` / `409`) |
 | `registration_rate_limited_count` | `POST /v1/register` (`429` `token_rate_limited` answers of an armed token rate limit only) |
-| `session_active_count` | `POST /v1/nodes/{id}/sessions/{sid}` (accepted tcp `session_active` rows only, which count on no other counter) |
+| `session_active_count` | `POST /v1/nodes/{id}/sessions/{sid}` (accepted tcp and desktop `session_active` rows only, which count on no other counter) |
 | `session_connection_count` | `GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}` (connections delivered to a relay) |
 | `session_connection_rejected_count` | `GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}` (`404` / `409` / `426` answers) |
 | `session_connection_timeout_count` | `POST /test/session-connect` (relays that waited out `expires_at` without a connection) |
@@ -2884,6 +3023,7 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `uplink_status_count` | `PUT /v1/nodes/{id}/uplink-status` (accepted reports only, `200`) |
 | `uplink_access_key_count` | `GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}` (served `200` envelopes only) |
 | `agent_settings_status_count` | `PUT /v1/nodes/{id}/agent-settings-status` (accepted reports only, `200`) |
+| `desktop_status_count` | `PUT /v1/nodes/{id}/desktop-status` (accepted reports only, `200`) |
 | `proxy_password_count` | `GET /v1/nodes/{id}/proxy-passwords/{password_id}` (served `200` envelopes only) |
 | `hook_fetch_count` | `GET /v1/nodes/{id}/hooks/{name}/versions/{version}` (served `200` versions only) |
 | `inject_event_count` | `POST /test/inject-event` |
@@ -2920,6 +3060,7 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `UserAccessConfig` / `UserAccessProvider` / `UserAccessDevice` — `internal/api.UserAccessConfig` / `internal/api.UserAccessProvider` / `internal/api.UserAccessDevice`
 - `IngressConfig` / `IngressRule` — `internal/api.IngressConfig` / `internal/api.IngressRule`
 - `SiteToSiteConfig` / `SiteToSiteTunnel` — `internal/api.SiteToSiteConfig` / `internal/api.SiteToSiteTunnel`
+- `DesktopStatusResponse` matches `internal/api.DesktopStatusResponse`. The desktop status report and the `desktop` member of a session activity row decode into mock-local structs with the members of `internal/api.DesktopStatusRequest` and `internal/api.DesktopActivity`.
 - `AgentSettingsStatusResponse` matches `internal/api.AgentSettingsStatusResponse`. The agent settings report itself decodes into a mock-local struct with the members of `internal/api.AgentSettingsStatusRequest` and `internal/api.AgentSettingReportEntry`.
 
 ## Dockerfile
