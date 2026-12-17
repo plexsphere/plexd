@@ -20,6 +20,7 @@ The tree builds and its tests run on Linux, macOS and Windows; only the Linux da
 make build        # Build binary
 make test         # Run unit tests
 make test-e2e     # Run integration tests (requires Docker)
+make test-e2e-desktop  # Run the desktop E2E suite (requires Docker)
 make lint         # Run linter
 make bpf          # Rebuild the relay's eBPF object (requires Docker)
 ```
@@ -38,6 +39,7 @@ plexd/
 │   ├── api/                # Control plane API client, SSE, event verification
 │   ├── auditfwd/           # Audit log collection and forwarding (auditd, K8s)
 │   ├── bridge/             # Bridge mode: user access, public ingress, site-to-site, relay
+│   ├── desktop/            # Desktop sessions: WebRTC stream, screen agent, X11, GNOME, PipeWire
 │   ├── fsutil/             # Atomic file operations
 │   ├── integrity/          # Binary and file integrity verification
 │   ├── kubernetes/         # K8s detection, CRD controller, PlexdHook types
@@ -51,7 +53,7 @@ plexd/
 │   ├── policy/             # Network policy evaluation, nftables firewall rules
 │   ├── reconcile/          # Configuration reconciliation loop
 │   ├── registration/       # Token handling, enrollment, Ed25519 key management
-│   ├── tunnel/             # SSH server, secure access tunneling, K8s API proxy
+│   ├── tunnel/             # SSH server, secure access tunneling, K8s API proxy, session helper
 │   └── wireguard/          # WireGuard interface management via netlink
 ├── deploy/
 │   ├── cloud-init/         # Cloud-init templates and Terraform examples

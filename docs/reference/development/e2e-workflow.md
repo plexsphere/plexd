@@ -6,7 +6,7 @@ feature: PXD-0041
 
 # E2E Workflow
 
-The `.github/workflows/e2e.yml` workflow runs all three E2E test suites — Docker, Kubernetes, and systemd — as parallel GitHub Actions jobs. It triggers on pull requests when relevant source paths change, and on manual dispatch.
+The `.github/workflows/e2e.yml` workflow runs all four E2E test suites, Docker, Kubernetes, systemd and desktop, as parallel GitHub Actions jobs. It triggers on pull requests when relevant source paths change, and on manual dispatch.
 
 ## Trigger Configuration
 
@@ -27,7 +27,7 @@ Changes to `docs/`, `README.md`, `.planwerk/`, or other non-runtime files do **n
 
 ## Jobs
 
-All three jobs run in parallel on `ubuntu-latest`. `docker-e2e` and `kubernetes-e2e` have `timeout-minutes: 30`, and `systemd-e2e` has `timeout-minutes: 45`, because its agent settings phase waits for a 30-second trial, five starts of the unit and pulls paced by 30-second heartbeats. No `needs:` dependencies exist between them.
+All four jobs run in parallel on `ubuntu-latest`. `docker-e2e`, `kubernetes-e2e` and `desktop-e2e` have `timeout-minutes: 30`, and `systemd-e2e` has `timeout-minutes: 45`, because its agent settings phase waits for a 30-second trial, five starts of the unit and pulls paced by 30-second heartbeats. No `needs:` dependencies exist between them.
 
 ### docker-e2e
 
@@ -66,15 +66,28 @@ Runs the systemd-in-Docker E2E test.
 | Capture logs | `docker logs` for both containers (on failure) |
 | Upload artifact | `systemd-e2e-logs` (on failure) |
 
+### desktop-e2e
+
+Runs the [desktop sessions](../desktop/desktop-sessions.md) suite in an Ubuntu container with systemd, logind and real sessions on `seat0`. It sets up no Go, because every binary and test builds in Docker.
+
+| Step | Action |
+|------|--------|
+| Checkout | `actions/checkout` (pinned SHA) |
+| Run tests | `make test-e2e-desktop`, with `LOG_DIR` set to `desktop-e2e-logs` in the runner's temporary directory (`runner.temp`) |
+| Upload artifact | `desktop-e2e-logs` (on failure) |
+
+The suite writes its logs to `LOG_DIR` itself, on every way out, so the job has no capture step.
+
 ## Artifact Upload on Failure
 
-Each job captures logs with `if: failure()` before uploading via `actions/upload-artifact`. Log capture uses `|| true` to handle cases where the test script's trap handler has already cleaned up resources.
+Each job but `desktop-e2e` captures logs with `if: failure()` before uploading via `actions/upload-artifact`. Log capture uses `|| true` to handle cases where the test script's trap handler has already cleaned up resources.
 
 | Job | Artifact name | Contents |
 |-----|---------------|----------|
 | docker-e2e | `docker-e2e-logs` | Docker Compose service logs |
 | kubernetes-e2e | `kubernetes-e2e-logs` | plexd pod logs, mock-api logs, DaemonSet description, pod status |
 | systemd-e2e | `systemd-e2e-logs` | mock-api container logs, systemd container logs |
+| desktop-e2e | `desktop-e2e-logs` | the containers' logs, the Node's journals, logind's sessions, the test windows' output, the viewer's reports and pictures, and the output of the gated tests |
 
 To download artifacts from a failed run, navigate to the workflow run in the Actions tab and find the artifacts listed at the bottom of the run summary page.
 
@@ -95,10 +108,12 @@ All actions use pinned SHAs matching the project convention:
 | `test-e2e-docker` | `bash test/e2e/docker/test.sh` |
 | `test-e2e-k8s` | `bash test/e2e/kubernetes/test.sh` |
 | `test-e2e-systemd` | `bash test/e2e/systemd/test.sh` |
+| `test-e2e-desktop` | `bash test/e2e/desktop/test.sh` |
 
 ## See also
 
 - [Docker E2E Test](docker-e2e-test.md) — Test implementation details
 - [Kubernetes E2E Test](kubernetes-e2e-test.md) — kind cluster setup and manifests
 - [Systemd E2E Test](systemd-e2e-test.md) — systemd container and service lifecycle
+- [Desktop E2E Test](desktop-e2e-test.md): sessions on seat0, the viewer and the phases
 - [CI Workflow](ci-workflow.md) — Lint and unit test workflow
