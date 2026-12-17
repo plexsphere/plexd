@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 
@@ -36,16 +37,24 @@ func selectHelperMode(listenPID, listenFDs string, pid int, child bool, trustedK
 	return activated, nil
 }
 
-// sessionHelperKeys returns the keys the helper verifies session tokens
-// against: the socket-activated helper's trust anchor, or the keys plexd passed
-// a child helper.
-func sessionHelperKeys(logger *slog.Logger) ([]ed25519.PublicKey, error) {
+// sessionHelperTrust returns the keys the helper verifies session tokens
+// against, and whether it opens the screen at all: the socket-activated helper's
+// trust anchor and the node's configuration, or the keys plexd passed a child
+// helper. A configuration that cannot be read ends the helper without an answer,
+// which refuses a request of either kind.
+//
+// DECISION: a child helper does not check the opt-out, as it checks no
+// configuration at all (parseTrustedKeys). plexd did, and could open the screen
+// without the child as well.
+func sessionHelperTrust(logger *slog.Logger) ([]ed25519.PublicKey, tunnel.HelperDesktopConfig, error) {
 	socket, err := selectHelperMode(os.Getenv("LISTEN_PID"), os.Getenv("LISTEN_FDS"), os.Getpid(), sessionHelperChild, sessionHelperTrustedKeys)
 	if err != nil {
-		return nil, err
+		return nil, tunnel.HelperDesktopConfig{}, err
 	}
+	screen := tunnel.HelperDesktopConfig{Allowed: true, AgentCommand: desktopAgentCommand}
 	if !socket {
-		return parseTrustedKeys(sessionHelperTrustedKeys)
+		keys, err := parseTrustedKeys(sessionHelperTrustedKeys)
+		return keys, screen, err
 	}
 
 	// The process the helper starts must not believe it was socket-activated.
@@ -54,13 +63,27 @@ func sessionHelperKeys(logger *slog.Logger) ([]ed25519.PublicKey, error) {
 	}
 	cfg, _, err := agent.ParseConfig(cfgFile)
 	if err != nil {
-		return nil, fmt.Errorf("session helper: %w", err)
+		return nil, tunnel.HelperDesktopConfig{}, fmt.Errorf("session helper: %w", err)
 	}
 	key, err := resolveHelperSigningKey(cfg, filepath.Join(filepath.Dir(cfgFile), "session-signing-key"), logger)
 	if err != nil {
-		return nil, err
+		return nil, tunnel.HelperDesktopConfig{}, err
 	}
-	return []ed25519.PublicKey{key}, nil
+	screen.Allowed = cfg.Tunnel.DesktopSessionsAllowed()
+	return []ed25519.PublicKey{key}, screen, nil
+}
+
+// desktopAgentCommand is the command line of the screen agent, or of the card
+// that stands in for a screen nobody can read. The helper starts the binary it
+// runs from, through /proc, and not a path: an upgrade puts a new binary at the
+// old path, and the helper of a running stream would otherwise start an agent of
+// another release at the next switch of the screen.
+func desktopAgentCommand(card bool) *exec.Cmd {
+	args := []string{"desktop-agent"}
+	if card {
+		args = append(args, "--card")
+	}
+	return exec.Command("/proc/self/exe", args...)
 }
 
 // resolveHelperSigningKey returns the key the socket-activated helper verifies

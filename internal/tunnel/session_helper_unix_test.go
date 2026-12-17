@@ -36,10 +36,10 @@ func init() {
 	if os.Getenv("PLEXD_TEST_SESSION_HELPER_CHILD") != "1" {
 		return
 	}
-	os.Exit(runTestSessionHelperChild())
+	os.Exit(runTestSessionHelperChild(HelperDesktopConfig{}))
 }
 
-func runTestSessionHelperChild() int {
+func runTestSessionHelperChild(cfg HelperDesktopConfig) int {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	key, err := ParseSessionSigningPublicKey(os.Getenv("PLEXD_TEST_SESSION_HELPER_KEY"))
 	if err != nil {
@@ -54,7 +54,7 @@ func runTestSessionHelperChild() int {
 		logger.Error("child helper fd 3", "error", err)
 		return 1
 	}
-	if err := RunSessionHelper(fc.(*net.UnixConn), []ed25519.PublicKey{key}, logger); err != nil {
+	if err := RunSessionHelper(fc.(*net.UnixConn), []ed25519.PublicKey{key}, cfg, logger); err != nil {
 		logger.Error("child helper", "error", err)
 		return 1
 	}
@@ -124,7 +124,7 @@ func serveHelperSocket(t *testing.T, keys []ed25519.PublicKey, serve func(*net.U
 		t.Fatalf("listen: %v", err)
 	}
 	if serve == nil {
-		serve = func(c *net.UnixConn) { _ = RunSessionHelper(c, keys, discardLogger()) }
+		serve = func(c *net.UnixConn) { _ = RunSessionHelper(c, keys, HelperDesktopConfig{}, discardLogger()) }
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -591,6 +591,12 @@ func sendRawRequest(t *testing.T, req LaunchRequest, n int) helperResponse {
 // sendRawLine is sendRawRequest for a request line given as bytes.
 func sendRawLine(t *testing.T, line []byte, n int) helperResponse {
 	t.Helper()
+	return sendRawLineTo(t, nil, HelperDesktopConfig{}, line, n)
+}
+
+// sendRawLineTo is sendRawLine to a helper that has keys and cfg.
+func sendRawLineTo(t *testing.T, keys []ed25519.PublicKey, cfg HelperDesktopConfig, line []byte, n int) helperResponse {
+	t.Helper()
 	local, remote, err := newSocketpair()
 	if err != nil {
 		t.Fatal(err)
@@ -608,7 +614,7 @@ func sendRawLine(t *testing.T, line []byte, n int) helperResponse {
 	defer server.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- RunSessionHelper(server, nil, discardLogger()) }()
+	go func() { done <- RunSessionHelper(server, keys, cfg, discardLogger()) }()
 
 	var files []*os.File
 	defer func() { closeFiles(files) }()

@@ -238,3 +238,83 @@ func TestSelectHelperMode(t *testing.T) {
 		})
 	}
 }
+
+// The socket-activated helper asks the node's configuration whether it may open
+// the screen, so a compromised plexd cannot undo the operator's opt-out. A
+// configuration nobody can read refuses every request.
+func TestSessionHelperTrust_DesktopOptOut(t *testing.T) {
+	prevFile, prevChild, prevKeys := cfgFile, sessionHelperChild, sessionHelperTrustedKeys
+	t.Cleanup(func() { cfgFile, sessionHelperChild, sessionHelperTrustedKeys = prevFile, prevChild, prevKeys })
+	key, keyB64 := newHelperTestKey(t)
+
+	activate := func(t *testing.T, yaml string) {
+		t.Helper()
+		dir := t.TempDir()
+		cfgFile = filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(cfgFile, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sessionHelperChild, sessionHelperTrustedKeys = false, nil
+		t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+		t.Setenv("LISTEN_FDS", "1")
+	}
+
+	for _, tc := range []struct {
+		name, tunnel string
+		want         bool
+	}{
+		{"no key", "", true},
+		{"desktop_sessions_enabled: true", "  desktop_sessions_enabled: true\n", true},
+		{"desktop_sessions_enabled: false", "  desktop_sessions_enabled: false\n", false},
+		{"enabled: false", "  enabled: false\n", false},
+		{"ssh sessions alone are off", "  ssh_sessions_enabled: false\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			activate(t, "tunnel:\n  session_signing_public_key: "+keyB64+"\n"+tc.tunnel)
+			keys, screen, err := sessionHelperTrust(discardLogger())
+			if err != nil {
+				t.Fatalf("sessionHelperTrust() error: %v", err)
+			}
+			if screen.Allowed != tc.want {
+				t.Errorf("Allowed = %v, want %v", screen.Allowed, tc.want)
+			}
+			if len(keys) != 1 || !keys[0].Equal(key) {
+				t.Errorf("keys = %v, want the configured one", keys)
+			}
+		})
+	}
+
+	t.Run("configuration that does not parse", func(t *testing.T) {
+		activate(t, "tunnel: [")
+		if _, screen, err := sessionHelperTrust(discardLogger()); err == nil || screen.Allowed {
+			t.Errorf("sessionHelperTrust() = Allowed %v, error %v; want a refusal", screen.Allowed, err)
+		}
+	})
+
+	t.Run("child helper leaves the check to plexd", func(t *testing.T) {
+		activate(t, "tunnel:\n  desktop_sessions_enabled: false\n")
+		t.Setenv("LISTEN_PID", "")
+		sessionHelperChild, sessionHelperTrustedKeys = true, []string{keyB64}
+		_, screen, err := sessionHelperTrust(discardLogger())
+		if err != nil || !screen.Allowed {
+			t.Errorf("sessionHelperTrust() = Allowed %v, error %v; want it allowed", screen.Allowed, err)
+		}
+	})
+}
+
+// The agent runs from the binary the helper runs from, and its command line
+// tells nothing about the session.
+func TestDesktopAgentCommand(t *testing.T) {
+	for _, tc := range []struct {
+		card bool
+		want string
+	}{
+		{false, "/proc/self/exe desktop-agent"},
+		{true, "/proc/self/exe desktop-agent --card"},
+	} {
+		cmd := desktopAgentCommand(tc.card)
+		if got := strings.Join(cmd.Args, " "); got != tc.want || cmd.Path != "/proc/self/exe" {
+			t.Errorf("desktopAgentCommand(%v) = %q with args %q, want %q", tc.card, cmd.Path, got, tc.want)
+		}
+	}
+}

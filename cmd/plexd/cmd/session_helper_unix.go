@@ -24,9 +24,13 @@ var (
 
 var sessionHelperCmd = &cobra.Command{
 	Use:   "session-helper",
-	Short: "Start one process of a mediated ssh session",
+	Short: "Start one process of a mediated session",
 	Long: "Serve one request of plexd's session helper protocol on fd 3: verify the\n" +
-		"session token, then start a login shell or one command as the session's user.\n\n" +
+		"session token, then start a login shell or one command as the user of an ssh\n" +
+		"session, or open the Node's screen for a desktop session. For the screen it\n" +
+		"starts plexd desktop-agent as the user whose session is on seat0.\n\n" +
+		"A desktop session is refused when the configuration turns desktop sessions off\n" +
+		"(tunnel.desktop_sessions_enabled or tunnel.enabled), whatever plexd asks for.\n\n" +
 		"It is not run by hand. plexd-session-helper.socket starts one instance per\n" +
 		"connection, and reads the signing key from tunnel.session_signing_public_key or,\n" +
 		"without it, from the key it pinned from identity.json on its first run. Where the\n" +
@@ -48,7 +52,7 @@ func init() {
 func runSessionHelper(_ *cobra.Command, _ []string) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
-	keys, err := sessionHelperKeys(logger)
+	keys, screen, err := sessionHelperTrust(logger)
 	if err != nil {
 		return err
 	}
@@ -65,7 +69,7 @@ func runSessionHelper(_ *cobra.Command, _ []string) error {
 		return errors.New("session helper: fd 3 is not a Unix socket")
 	}
 	defer conn.Close()
-	return tunnel.RunSessionHelper(conn, keys, logger)
+	return tunnel.RunSessionHelper(conn, keys, screen, logger)
 }
 
 // parseTrustedKeys decodes the keys a child helper is started with.
