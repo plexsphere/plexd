@@ -301,6 +301,23 @@ func (c *ControlPlane) ReportIngressStatus(ctx context.Context, nodeID string, r
 	return &resp, nil
 }
 
+// ReportDesktopStatus reports whether the node serves desktop sessions, and in
+// which modes, and returns the control plane's receipt.
+//
+// It validates nothing and sends the request as passed: the desktop status
+// reporter builds only the shapes the contract admits, and the control plane
+// refuses any other with 400 malformed_desktop_status_request or
+// invalid_desktop_status.
+// PUT /v1/nodes/{node_id}/desktop-status
+func (c *ControlPlane) ReportDesktopStatus(ctx context.Context, nodeID string, req DesktopStatusRequest) (*DesktopStatusResponse, error) {
+	var resp DesktopStatusResponse
+	path := fmt.Sprintf("/v1/nodes/%s/desktop-status", url.PathEscape(nodeID))
+	if err := c.doRequest(ctx, http.MethodPut, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // ReportUserAccessStatus reports whether the bridge's local configuration
 // serves user access, and whether each user access provider of its pull is
 // up, and returns the control plane's receipt.
@@ -792,8 +809,8 @@ func (c *ControlPlane) DeleteStateReport(ctx context.Context, nodeID, key string
 	return c.doRequest(ctx, http.MethodDelete, path, nil, nil)
 }
 
-// ReportSessionActivity posts a one-of session activity record (ssh, k8s, or
-// tcp). Success is 204 No Content.
+// ReportSessionActivity posts a one-of session activity record (ssh, k8s, tcp,
+// or desktop). Success is 204 No Content.
 // POST /v1/nodes/{node_id}/sessions/{session_id}
 func (c *ControlPlane) ReportSessionActivity(ctx context.Context, nodeID, sessionID string, req SessionActivityRequest) error {
 	path := fmt.Sprintf("/v1/nodes/%s/sessions/%s", url.PathEscape(nodeID), url.PathEscape(sessionID))
@@ -806,7 +823,8 @@ var errSessionConnectionUnnamed = errors.New("api: open session connection: node
 
 // OpenSessionConnection opens the connection a session_connect event asked
 // for: a WebSocket, authenticated with the node's bearer, whose binary messages
-// carry the ssh session's SSH bytes in both directions. A refused upgrade comes
+// carry the session's bytes in both directions: the SSH transport of an ssh
+// session, or the negotiation of a desktop session. A refused upgrade comes
 // back as an *APIError with the status and the problem code, such as 404
 // session_connection_not_found once the request expired or 409
 // session_not_active for a session that ended. ctx bounds the handshake only;
