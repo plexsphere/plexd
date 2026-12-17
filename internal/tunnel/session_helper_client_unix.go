@@ -4,6 +4,7 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -14,10 +15,16 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/desktop"
 )
 
 // ErrSessionHelperRefused wraps the reason the session helper gave for not
@@ -32,9 +39,27 @@ const (
 	maxLaunchResponseBytes = 4 << 10
 )
 
+// What the helper answers instead of opening the screen, as far as OpenDesktop
+// tells the refusals apart.
+const (
+	refusalTokenPrefix     = "token refused: "
+	refusalDesktopDisabled = "desktop sessions are disabled on this node"
+)
+
+// The details of a declined attach that come from the way to the screen and not
+// from the screen.
+const (
+	desktopHelperMissing   = "the session helper is not installed; run plexd install and restart plexd"
+	desktopTokenKeyUnknown = "the session helper does not trust the key that signed the token"
+	// desktopUnopenable stands for every cause without a sentence of its own.
+	// The cause itself is in the log.
+	desktopUnopenable = "the session helper could not open the screen"
+)
+
 // SessionHelperClient is the SessionLauncher plexd starts ssh processes
-// through. It reaches the root session helper through its socket, or runs the
-// helper as its own child where no socket exists.
+// through, and opens the screen of a desktop session through (OpenDesktop). It
+// reaches the root session helper through its socket, or runs the helper as its
+// own child where no socket exists.
 //
 // The protocol is one request and one response per connection. plexd writes
 // the LaunchRequest as one JSON line, in a single sendmsg that carries the
@@ -43,6 +68,13 @@ const (
 // {"exit_status":N} or {"error":"<reason>"}, and closes. plexd shutting down
 // its sending side before the answer means "stop the process"; the answer
 // follows once the process is gone.
+//
+// A request in the mode "desktop" carries no descriptors, and the messages of
+// package frame follow it in both directions. A request the helper refuses
+// before it looks for the screen still draws the JSON line, which no message
+// can be mistaken for: no type of message is '{'. plexd shutting down its
+// sending side means "stop" here too, and the helper closes the connection once
+// the screen is let go.
 type SessionHelperClient struct {
 	socketPath string
 	child      func(keys []ed25519.PublicKey) *exec.Cmd
@@ -65,13 +97,29 @@ func NewSessionHelperClient(socketPath string, child func(keys []ed25519.PublicK
 	}
 }
 
-// fileCount is how many descriptors travel with r: the pty slave alone with a
-// pty, else stdin, stdout and stderr.
+// fileCount is how many descriptors travel with r: none for the screen, the pty
+// slave alone with a pty, else stdin, stdout and stderr.
 func (r LaunchRequest) fileCount() int {
-	if r.PTY {
+	switch {
+	case r.Mode == LaunchModeDesktop:
+		return 0
+	case r.PTY:
 		return 1
 	}
 	return 3
+}
+
+// line returns r as the line the helper reads.
+func (r LaunchRequest) line() ([]byte, error) {
+	line, err := json.Marshal(r)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: session helper: encode request: %w", err)
+	}
+	line = append(line, '\n')
+	if len(line) > maxLaunchRequestBytes {
+		return nil, fmt.Errorf("tunnel: session helper: request exceeds %d bytes", maxLaunchRequestBytes)
+	}
+	return line, nil
 }
 
 // helperResponse is the helper's answer: exactly one member is set.
@@ -89,13 +137,9 @@ func (c *SessionHelperClient) Launch(ctx context.Context, req LaunchRequest, fil
 	if want := req.fileCount(); len(files) != want {
 		return 0, fmt.Errorf("tunnel: session helper: %d files for a request that takes %d", len(files), want)
 	}
-	line, err := json.Marshal(req)
+	line, err := req.line()
 	if err != nil {
-		return 0, fmt.Errorf("tunnel: session helper: encode request: %w", err)
-	}
-	line = append(line, '\n')
-	if len(line) > maxLaunchRequestBytes {
-		return 0, fmt.Errorf("tunnel: session helper: request exceeds %d bytes", maxLaunchRequestBytes)
+		return 0, err
 	}
 
 	conn, waitChild, err := c.connect()
@@ -171,6 +215,168 @@ func (c *SessionHelperClient) Launch(ctx context.Context, req LaunchRequest, fil
 	}
 }
 
+// OpenDesktop asks the session helper for the node's screen and returns it once
+// it is open. onAwaiting is called before the person at the screen is asked.
+// The screen is opened as desktop.Opener describes it: a refusal is a
+// *desktop.DeclineError, and canceling ctx, which is the only bound on the
+// wait, withdraws the question.
+//
+// DECISION: without the helper's socket the child helper is started only when
+// plexd can switch users. Inside plexd's own sandbox it could neither read the
+// user's display nor become that user, and the attach would end with a detail
+// that names neither the cause nor the remedy.
+func (c *SessionHelperClient) OpenDesktop(ctx context.Context, req desktop.OpenRequest, onAwaiting func()) (desktop.Source, error) {
+	line, err := LaunchRequest{
+		Version:   launchRequestVersion,
+		SessionID: req.SessionID,
+		Token:     req.Token,
+		Mode:      LaunchModeDesktop,
+	}.line()
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := c.dialSocket()
+	if err != nil {
+		return nil, err
+	}
+	waitChild := func(time.Duration) {}
+	if conn == nil {
+		if !canSwitchUsers() {
+			return nil, &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: desktopHelperMissing}
+		}
+		if conn, waitChild, err = c.startChild(); err != nil {
+			return nil, err
+		}
+	}
+
+	dc := &desktopConn{conn: conn, waitChild: waitChild}
+	if _, err = conn.Write(line); err != nil {
+		dc.Close()
+	} else {
+		var src desktop.Source
+		if src, err = desktop.OpenFramed(ctx, dc, onAwaiting); err == nil {
+			return src, nil
+		}
+	}
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case dc.refusal != "":
+		c.logger.Warn("session helper refused to open the screen", "session_id", req.SessionID, "reason", dc.refusal)
+		return nil, declineOfRefusal(dc.refusal)
+	case !dc.answered:
+		// A helper that finds no signing key, or is not the one this plexd
+		// speaks with, leaves without a word.
+		c.logger.Warn("session helper gave no answer", "session_id", req.SessionID, "error", err)
+		return nil, &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: desktopUnopenable}
+	}
+	return nil, err
+}
+
+// declineOfRefusal says which decline a refusal of the helper is. The helper's
+// key is its own and does not follow the control plane's rotations, so a token
+// plexd accepted may be signed by a key only plexd trusts.
+func declineOfRefusal(refusal string) *desktop.DeclineError {
+	cause, ofToken := strings.CutPrefix(refusal, refusalTokenPrefix)
+	switch {
+	case ofToken && cause == ErrSessionTokenSignature.Error():
+		return &desktop.DeclineError{Reason: api.DesktopDeclineTokenRefused, Detail: desktopTokenKeyUnknown}
+	case ofToken:
+		return &desktop.DeclineError{
+			Reason: api.DesktopDeclineTokenRefused,
+			Detail: "the session helper refused the token: " + strings.TrimPrefix(cause, "tunnel: session token: "),
+		}
+	case refusal == refusalDesktopDisabled:
+		return &desktop.DeclineError{Reason: api.DesktopDeclineTurnedOff, Detail: refusal}
+	}
+	// "unknown mode", for one, or the descriptors a helper from before desktop
+	// sessions misses.
+	return &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: desktopUnopenable}
+}
+
+// desktopConn is the connection of a desktop request as desktop.OpenFramed
+// takes it: it keeps a refusal apart from the messages, and takes a child helper
+// along when it closes.
+type desktopConn struct {
+	conn      *net.UnixConn
+	waitChild func(time.Duration)
+	closeOnce sync.Once
+
+	// answered is true once the helper sent anything, and refusal holds the
+	// reason when that was a refusal.
+	answered bool
+	refusal  string
+}
+
+var _ desktop.FramedConn = (*desktopConn)(nil)
+
+// errDesktopRefused ends the reading of a connection on which the helper
+// refused the request.
+var errDesktopRefused = errors.New("tunnel: session helper: refused the request")
+
+func (c *desktopConn) Read(p []byte) (int, error) {
+	n, err := c.conn.Read(p)
+	if c.answered || n == 0 {
+		return n, err
+	}
+	c.answered = true
+	if p[0] != '{' {
+		return n, err
+	}
+	rest := io.LimitReader(io.MultiReader(bytes.NewReader(p[:n]), c.conn), maxLaunchResponseBytes)
+	line, _ := bufio.NewReader(rest).ReadBytes('\n')
+	var answer helperResponse
+	if json.Unmarshal(line, &answer) != nil || answer.Error == "" {
+		answer.Error = "malformed response"
+	}
+	c.refusal = answer.Error
+	return 0, errDesktopRefused
+}
+
+func (c *desktopConn) Write(p []byte) (int, error) { return c.conn.Write(p) }
+func (c *desktopConn) CloseWrite() error           { return c.conn.CloseWrite() }
+
+// Close closes the connection and waits for a child helper to exit. The helper
+// closed its own end before that, or had its time to stop.
+func (c *desktopConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		err = c.conn.Close()
+		c.waitChild(drainTimeout)
+	})
+	return err
+}
+
+// canSwitchUsers reports whether a child of plexd can become another user. It is
+// a variable so tests can answer for a plexd they do not run as.
+var canSwitchUsers = func() bool {
+	status, err := os.ReadFile("/proc/self/status")
+	return err == nil && capableOfSwitchingUsers(status)
+}
+
+// The bits of the two capabilities that takes.
+const (
+	capSetGID = 6
+	capSetUID = 7
+)
+
+// capableOfSwitchingUsers reads the effective capabilities in status, the
+// content of /proc/self/status. The uid says nothing: plexd's unit runs it as
+// root without either capability.
+func capableOfSwitchingUsers(status []byte) bool {
+	for line := range strings.Lines(string(status)) {
+		mask, ok := strings.CutPrefix(line, "CapEff:")
+		if !ok {
+			continue
+		}
+		caps, err := strconv.ParseUint(strings.TrimSpace(mask), 16, 64)
+		const want = 1<<capSetGID | 1<<capSetUID
+		return err == nil && caps&want == want
+	}
+	return false
+}
+
 // connect reaches the helper. waitChild waits at most the given time for a
 // child helper to exit, and kills it after that; it does nothing for the
 // socket.
@@ -184,22 +390,38 @@ func (c *SessionHelperClient) Launch(ctx context.Context, req LaunchRequest, fil
 // the child helper runs with plexd's own privileges, which is no boundary; it
 // trusts the keys plexd passes it and pins nothing.
 func (c *SessionHelperClient) connect() (*net.UnixConn, func(time.Duration), error) {
-	noChild := func(time.Duration) {}
-
-	if c.socketPath != "" {
-		info, err := os.Stat(c.socketPath)
-		switch {
-		case err == nil && info.Mode()&os.ModeSocket != 0:
-			conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: c.socketPath, Net: "unix"})
-			if err != nil {
-				return nil, nil, fmt.Errorf("tunnel: session helper: dial %s: %w", c.socketPath, err)
-			}
-			return conn, noChild, nil
-		case err != nil && !errors.Is(err, os.ErrNotExist):
-			return nil, nil, fmt.Errorf("tunnel: session helper: stat %s: %w", c.socketPath, err)
-		}
+	conn, err := c.dialSocket()
+	switch {
+	case err != nil:
+		return nil, nil, err
+	case conn != nil:
+		return conn, func(time.Duration) {}, nil
 	}
+	return c.startChild()
+}
 
+// dialSocket connects to the helper's socket, and returns nil without an error
+// where there is none.
+func (c *SessionHelperClient) dialSocket() (*net.UnixConn, error) {
+	if c.socketPath == "" {
+		return nil, nil
+	}
+	info, err := os.Stat(c.socketPath)
+	switch {
+	case err == nil && info.Mode()&os.ModeSocket != 0:
+		conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: c.socketPath, Net: "unix"})
+		if err != nil {
+			return nil, fmt.Errorf("tunnel: session helper: dial %s: %w", c.socketPath, err)
+		}
+		return conn, nil
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("tunnel: session helper: stat %s: %w", c.socketPath, err)
+	}
+	return nil, nil
+}
+
+// startChild runs the helper as plexd's child, on one end of a socketpair.
+func (c *SessionHelperClient) startChild() (*net.UnixConn, func(time.Duration), error) {
 	local, remote, err := newSocketpair()
 	if err != nil {
 		return nil, nil, err

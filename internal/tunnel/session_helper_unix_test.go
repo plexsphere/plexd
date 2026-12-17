@@ -647,32 +647,35 @@ func sendRawLine(t *testing.T, line []byte, n int) helperResponse {
 // with the refusal it answers.
 var wrongFDCountCases = []struct {
 	name string
+	mode string
 	pty  bool
 	n    int
 	want string
 }{
-	{"zero descriptors", false, 0, "expected 3 file descriptors, got 0"},
-	{"two descriptors without a pty", false, 2, "expected 3 file descriptors, got 2"},
-	{"three descriptors with a pty", true, 3, "expected 1 file descriptors, got 3"},
-	{"more descriptors than the helper takes", false, sessionHelperMaxFDs + 1, "request carries too many file descriptors"},
+	{"zero descriptors", LaunchModeExec, false, 0, "expected 3 file descriptors, got 0"},
+	{"two descriptors without a pty", LaunchModeExec, false, 2, "expected 3 file descriptors, got 2"},
+	{"three descriptors with a pty", LaunchModeExec, true, 3, "expected 1 file descriptors, got 3"},
+	{"more descriptors than the helper takes", LaunchModeExec, false, sessionHelperMaxFDs + 1, "request carries too many file descriptors"},
+	{"three descriptors for the screen", LaunchModeDesktop, false, 3, "expected 0 file descriptors, got 3"},
+	{"one descriptor for the screen with a pty", LaunchModeDesktop, true, 1, "expected 0 file descriptors, got 1"},
 }
 
 // wrongFDCountRequest is the request each of wrongFDCountCases sends.
-func wrongFDCountRequest(pty bool) LaunchRequest {
-	return LaunchRequest{Version: 1, SessionID: "sess-helper", User: helperUser, Mode: LaunchModeExec, Command: "id", PTY: pty}
+func wrongFDCountRequest(mode string, pty bool) LaunchRequest {
+	return LaunchRequest{Version: 1, SessionID: "sess-helper", User: helperUser, Mode: mode, Command: "id", PTY: pty}
 }
 
 func TestSessionHelper_RefusesWrongFDCounts(t *testing.T) {
 	for _, tc := range wrongFDCountCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if resp := sendRawRequest(t, wrongFDCountRequest(tc.pty), tc.n); resp.Error != tc.want {
+			if resp := sendRawRequest(t, wrongFDCountRequest(tc.mode, tc.pty), tc.n); resp.Error != tc.want {
 				t.Errorf("answer = %+v, want the refusal %q", resp, tc.want)
 			}
 		})
 	}
 
 	t.Run("malformed requests", func(t *testing.T) {
-		old := wrongFDCountRequest(false)
+		old := wrongFDCountRequest(LaunchModeExec, false)
 		old.Version = 2
 		if resp := sendRawRequest(t, old, 3); resp.Error != "unsupported request version 2" {
 			t.Errorf("answer = %+v, want the version refused", resp)
@@ -699,6 +702,7 @@ func FuzzParseLaunchRequestLine(f *testing.F) {
 	valid, _ := json.Marshal(LaunchRequest{Version: 1, SessionID: "s", User: "u", Token: "t", Mode: LaunchModeExec, Command: "id"})
 	f.Add(append(valid, '\n'))
 	f.Add(valid)
+	f.Add([]byte(`{"v":1,"session_id":"s","user":"","token":"t","mode":"desktop","pty":false}` + "\nS\x00\x00\x00\x00"))
 	f.Add([]byte("{not json}\n"))
 	f.Add([]byte(`{"v":2}` + "\n"))
 	f.Add([]byte("null\n"))
