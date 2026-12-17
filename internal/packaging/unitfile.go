@@ -6,7 +6,8 @@ import (
 )
 
 // The units of the session helper, which starts the processes of mediated ssh
-// sessions outside plexd's sandbox. Their files live beside plexd.service.
+// sessions and opens the screen of desktop sessions outside plexd's sandbox.
+// Their files live beside plexd.service.
 const (
 	SessionHelperSocketUnitName  = "plexd-session-helper.socket"
 	SessionHelperServiceUnitName = "plexd-session-helper@.service"
@@ -84,6 +85,9 @@ Also=plexd-session-helper.socket
 // going past the trigger limit of 200 per 2 s fails the socket until an
 // operator restarts it. MaxConnections is therefore raised above plexd's own
 // bound, which is what limits the helpers, and the trigger limit is turned off.
+// A desktop session holds one connection for as long as its stream runs, and
+// two while a later attach takes the stream over; it counts against the same
+// 10 sessions, so 512 still covers every helper plexd may run.
 func GenerateSessionHelperSocketUnit() string {
 	return fmt.Sprintf(`[Unit]
 Description=plexd session helper socket
@@ -107,13 +111,16 @@ WantedBy=sockets.target
 // cfg.ApplyDefaults() to fill in zero-valued fields.
 //
 // The unit deliberately carries no sandbox directives: it exists to run
-// outside plexd's sandbox, where a shell can become the login user. Its guard
-// is the helper's own check of the session token against a key plexd cannot
-// write. KillMode=control-group takes down whatever a session left behind.
+// outside plexd's sandbox, where a shell can become the login user and the
+// screen agent the user of the screen. Its guard is the helper's own check of
+// the session token against a key plexd cannot write. KillMode=control-group
+// takes down whatever a session left behind; a desktop helper waits for its
+// screen agents before it exits, so it leaves nothing for it in the normal
+// case.
 func GenerateSessionHelperServiceUnit(cfg InstallConfig) string {
 	cfg.ApplyDefaults()
 	return fmt.Sprintf(`[Unit]
-Description=plexd session helper (one mediated ssh process)
+Description=plexd session helper (one mediated session process)
 CollectMode=inactive-or-failed
 
 [Service]
