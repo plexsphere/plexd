@@ -46,7 +46,7 @@ const (
 // The details of an end that the helper gives itself. The others come from the
 // seat and from the agent.
 const (
-	logindSilent       = "logind does not answer on this Node"
+	logindSilent       = seat.NoLogind
 	nobodyToApprove    = "nobody is signed in to approve the session"
 	newDesktopUnserved = "this Node serves the current screen only"
 	tokenExpired       = "the session token expired"
@@ -67,8 +67,12 @@ type desktopSeat interface {
 
 // watchSeat follows seat0 until ctx ends. An error means that logind does not
 // answer. It is a variable so tests can bring a seat of their own.
-var watchSeat = func(context.Context, *slog.Logger) (desktopSeat, error) {
-	return nil, errors.New("session helper: no seat watcher is built in")
+var watchSeat = func(ctx context.Context, logger *slog.Logger) (desktopSeat, error) {
+	w, err := seat.Watch(ctx, logger)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // runDesktopHelper serves a request for the node's screen: it checks the
@@ -184,6 +188,10 @@ type desktopHelper struct {
 
 	// astray is since when cur does not show what is on the seat, or zero.
 	astray time.Time
+	// waiting is since when the attach waits for the X server of session
+	// waitingFor, or zero.
+	waiting    time.Time
+	waitingFor string
 	// failure is why the last agent could not open the screen of the active
 	// session.
 	failure string
@@ -395,6 +403,8 @@ func (h *desktopHelper) loop() *frame.End {
 func (h *desktopHelper) setPace() {
 	var pace time.Duration
 	switch {
+	case !h.opened && !h.waiting.IsZero():
+		pace = screenPollInterval
 	case !h.opened || h.cur.card == "" && h.fits():
 	case h.fits() || !h.astray.IsZero() && time.Since(h.astray) >= screenSwitchGrace:
 		pace = cardPollInterval
@@ -613,15 +623,30 @@ func (h *desktopHelper) seatChanged(st seat.State) *frame.End {
 	return h.follow()
 }
 
-// begin opens the screen for the attach, or declines it.
+// begin opens the screen for the attach, declines it, or waits for the X server
+// of the active session.
 func (h *desktopHelper) begin() *frame.End {
 	h.dropNext()
-	st := h.state
+	st, now := h.state, time.Now()
+	waiting := h.waiting
+	h.waiting = time.Time{}
 	switch {
 	case h.approval && st.NobodySignedIn && st.Display != "":
 		// Whoever could agree is not there, whether the sign-in screen can be
 		// read or not.
 		return declinedEnd(api.DesktopDeclineApprovalTimedOut, nobodyToApprove)
+	case st.Display == frame.DisplayX11 && st.Unavailable != "":
+		// logind announces a session as it starts, and not when its X server
+		// begins to listen, so the attach asks again for as long as a stream
+		// keeps the last picture.
+		if waiting.IsZero() || st.SessionID != h.waitingFor {
+			waiting, h.waitingFor = now, st.SessionID
+		}
+		if now.Sub(waiting) < screenSwitchGrace {
+			h.waiting = waiting
+			return nil
+		}
+		return declinedEnd(api.DesktopDeclineScreenUnavailable, st.Unavailable)
 	case st.Unavailable != "":
 		return declinedEnd(api.DesktopDeclineScreenUnavailable, st.Unavailable)
 	}

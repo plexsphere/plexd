@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -329,6 +330,14 @@ func (r *desktopRig) wantEnd(want frame.End) {
 	r.finished()
 }
 
+// wantEndBy is wantEnd for an end that comes by the given time. plexd hangs up
+// then, so a helper that waits on does not keep the test.
+func (r *desktopRig) wantEndBy(by time.Time, want frame.End) {
+	r.t.Helper()
+	defer time.AfterFunc(time.Until(by), func() { _ = r.plexd.CloseWrite() }).Stop()
+	r.wantEnd(want)
+}
+
 // quiet lets d pass and wants nothing from the helper meanwhile.
 func (r *desktopRig) quiet(d time.Duration) {
 	r.t.Helper()
@@ -401,18 +410,23 @@ func TestDesktopHelper_Declines(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
 				r := newDesktopRig(t, tt.state).start(tt.approval)
-				r.wantEnd(tt.want)
+				r.wantEndBy(start.Add(time.Millisecond), tt.want)
 				r.noAgent()
+				if took := time.Since(start); took != 0 {
+					t.Errorf("declined after %v, want at once", took)
+				}
 			})
 		})
 	}
 
 	t.Run("no logind", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
 			r := newDesktopRig(t, seat.State{})
 			r.seat = nil
-			r.start(true).wantEnd(unavailable("logind does not answer on this Node"))
+			r.start(true).wantEndBy(start.Add(time.Millisecond), unavailable("logind does not answer on this Node"))
 		})
 	})
 	t.Run("agent does not start", func(t *testing.T) {
@@ -481,6 +495,74 @@ func TestDesktopHelper_OpensForNewSession(t *testing.T) {
 		r.want("O")
 		r.hangUp()
 	})
+}
+
+// TestDesktopHelper_WaitsForTheXServer pins that an attach gives the X server of
+// a session the time a stream gives it: logind announces the session, and not
+// when its X server begins to listen, so the helper asks the seat again.
+func TestDesktopHelper_WaitsForTheXServer(t *testing.T) {
+	t.Run("the X server starts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newDesktopRig(t, refusedState(bobState)).start(true)
+			r.quiet(3 * time.Second)
+			r.noAgent()
+			r.seat.become(bobState)
+			start := time.Now()
+			bob := r.agent()
+			if took := time.Since(start); took > screenPollInterval {
+				t.Errorf("the screen was noticed after %v", took)
+			}
+			if !bob.setup.ApprovalRequired || bob.launch.uid != bobState.UID {
+				t.Errorf("agent %+v for uid %d, want one that asks bob", bob.setup, bob.launch.uid)
+			}
+			bob.send(frame.Approval, "")
+			r.want("A")
+			bob.send(frame.Allowed, "")
+			bob.send(frame.Opened, "")
+			r.want("O")
+			r.hangUp()
+		})
+	})
+	t.Run("the X server does not start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			r := newDesktopRig(t, refusedState(bobState)).start(false)
+			r.wantEndBy(start.Add(screenSwitchGrace+screenPollInterval), frame.End{Kind: frame.EndDeclined, Reason: api.DesktopDeclineScreenUnavailable, Detail: refusedState(bobState).Unavailable})
+			if took := time.Since(start); took < screenSwitchGrace || took > screenSwitchGrace+screenPollInterval {
+				t.Errorf("declined after %v, want after about %v", took, screenSwitchGrace)
+			}
+			r.noAgent()
+		})
+	})
+	// A session that takes the seat meanwhile has its own time.
+	t.Run("another session", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newDesktopRig(t, refusedState(aliceState)).start(false)
+			r.quiet(8 * time.Second)
+			r.seat.change(refusedState(bobState))
+			r.quiet(screenSwitchGrace - time.Second)
+			r.noAgent()
+			r.seat.become(bobState)
+			bob := r.agent()
+			bob.send(frame.Opened, "")
+			r.want("O")
+			r.hangUp()
+		})
+	})
+}
+
+// The helper finds the screen through package seat, on the system bus.
+func TestWatchSeat_WithoutASystemBus(t *testing.T) {
+	absent := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+absent)
+	w, err := watchSeat(t.Context(), discardLogger())
+	if err == nil {
+		w.Close()
+		t.Fatal("watchSeat() found a seat without a system bus")
+	}
+	if !strings.Contains(err.Error(), absent) {
+		t.Errorf("watchSeat() error = %v, want the one of a dial to %s", err, absent)
+	}
 }
 
 // TestDesktopHelper_EndsAtTheTokensExpiry pins that a stream ends when its token
