@@ -93,6 +93,11 @@ var routeController = newRouteController
 // only Linux has a real one, which writes /proc/sys.
 var areaForwardingFlag = newAreaForwardingFlag
 
+// newDesktopSessionDeps indirects the build-specific constructor of what desktop
+// sessions are served with, so tests see what an attach would read without
+// opening a screen.
+var newDesktopSessionDeps = desktopSessionDeps
+
 // hostFirewallGuard is the host firewall guard plexd up runs
 // (internal/hostfw): the set of paths the bridge managers and the area
 // transit hand it, the input port the uplink listener hands it, Run, which
@@ -730,9 +735,10 @@ func runAgent(ctx context.Context) error {
 		sessionReporter.ReportSessionEnded(reportCtx, sessionID, info, tunnel.TerminatedByFromReason(reason))
 	})
 
-	// A tcp tunnel posts session_active rows while it forwards bytes. No
-	// control-plane component sees a byte of the tunnel, so the rows are what
-	// keeps the control plane's idle sweeper away from a tunnel in use.
+	// A tcp tunnel posts session_active rows while it forwards bytes, and a
+	// desktop session while its viewer sends input. No control-plane component
+	// sees a byte of either, so the rows are what keeps the control plane's
+	// idle sweeper away from a session in use.
 	meshServer.SessionManager().SetActivityReporter(sessionReporter)
 
 	// Mediated ssh sessions start their processes through the session helper,
@@ -750,6 +756,15 @@ func runAgent(ctx context.Context) error {
 			})
 		}
 	}
+
+	// Desktop sessions open the screen through the session helper too, and are
+	// served on Linux on amd64 and arm64 only; elsewhere desktop entries stay
+	// settled as unsupported. The ssh opt-out does not touch them. A node that
+	// refuses desktop sessions still gets the reporter, which posts the
+	// turned_off row of each of their entries and attaches, and nothing that
+	// could open the screen.
+	meshServer.SessionManager().SetDesktopSessionDeps(newDesktopSessionDeps(
+		cfg.Tunnel.DesktopSessionsAllowed(), verifier, sessionReporter, stunServers.Load, logger))
 
 	// 5d-1. Build the host firewall guard, before the bridge managers that
 	// hand it their paths. A forward base chain of another table, such as
@@ -1491,10 +1506,10 @@ func runAgent(ctx context.Context) error {
 	reconciler.RegisterHandler(nodeAPISrv.ReconcileHandler())
 
 	// The pull carries the Domain signing key on every successful cycle. It is
-	// installed into the verifier that checks envelopes and ssh session tokens
-	// and persisted, first among the dispatch handlers, so the rest of the
-	// cycle already runs under it. A node enrolled before its Domain had a key
-	// of its own learns the key here.
+	// installed into the verifier that checks envelopes and the session tokens
+	// of ssh and desktop sessions and persisted, first among the dispatch
+	// handlers, so the rest of the cycle already runs under it. A node enrolled
+	// before its Domain had a key of its own learns the key here.
 	reconciler.RegisterDispatchHandler(signingKeyDispatchHandler(verifier, cfg.DataDir, api.NodeStateSigningKey{
 		KeyID:     identity.SigningKeyID,
 		PublicKey: identity.SigningPublicKey,
@@ -1574,10 +1589,10 @@ func runAgent(ctx context.Context) error {
 	reconciler.RegisterDispatchHandler(dispatcher.Handle)
 
 	// Mediated-access sessions are consumed from the pull's sessions block on
-	// every successful cycle too, but that block is desired state: a listener is
-	// provisioned when its entry appears and torn down when the entry drains,
-	// unless a verified session_revoked event closed it first (registered
-	// below).
+	// every successful cycle too, but that block is desired state: a session is
+	// provisioned when its entry appears, with a listener for a tcp session, and
+	// torn down when the entry drains, unless a verified session_revoked event
+	// closed it first (registered below).
 	sessionDispatcher := tunnel.NewDispatcher(meshServer.SessionManager(), sessionReporter, logger)
 	reconciler.RegisterDispatchHandler(sessionDispatcher.Handle)
 
@@ -1588,11 +1603,13 @@ func runAgent(ctx context.Context) error {
 	// every other SSE handler.
 	sseMgr.RegisterHandler(api.EventSessionRevoked, sessionDispatcher.SessionRevokedHandler(reconciler))
 
-	// A verified session_connect event asks for one connection of a live ssh
-	// session, so the dispatcher opens it to the control plane and serves the
-	// session's login on it. It carries no desired state and triggers no pull.
-	// Registered whatever the tunnel configuration says, so a node that serves
-	// no ssh sessions logs why it opens nothing instead of dropping the event.
+	// A verified session_connect event asks for one connection of a live ssh or
+	// desktop session, so the dispatcher opens it to the control plane and
+	// serves the session's login or a viewer's attach on it. It carries no
+	// desired state and triggers no pull. Registered whatever the tunnel
+	// configuration says, so a node that serves no ssh sessions logs why it
+	// opens nothing instead of dropping the event, and the attach to a desktop
+	// session this node turned off is answered with turned_off.
 	sseMgr.RegisterHandler(api.EventSessionConnect, sessionDispatcher.SessionConnectHandler(&controlPlaneSessionConnector{cp: client, nodeID: identity.NodeID}))
 
 	// The reachability block is the control plane's own verdict about this node,
@@ -2117,6 +2134,15 @@ func runAgent(ctx context.Context) error {
 		defer wg.Done()
 		_ = settingsReporter.Run(ctx)
 	}()
+
+	// 17k. Report whether this node serves desktop sessions: enabled with the
+	// mode current_screen, or opted_out when tunnel.desktop_sessions_enabled or
+	// tunnel.enabled is false. The control plane issues no desktop session
+	// before it has the report. It is sent once per start, and only by the
+	// builds that serve desktop sessions, from a goroutine of its own that
+	// resends it after a 5xx or a failed request until the control plane takes
+	// or refuses it. It follows no heartbeat interval.
+	startDesktopStatusReporter(ctx, &wg, client, identity.NodeID, cfg.Tunnel.DesktopSessionsAllowed(), logger)
 
 	// 18. Start reconciler. The state stored by the last successful pull is
 	// applied first, before the first pull, so a node that restarts while
@@ -2828,7 +2854,8 @@ func (s *auditForwarderStatus) ForwarderStatus() nodeapi.ForwarderStatus {
 // connections and a session_ended row carrying the terminated_by reason, and
 // one command row before and one after every command it runs. A desktop session
 // gets desktop rows: session_started, session_active and a session_ended row
-// carrying the terminated_by reason.
+// carrying the terminated_by reason, and in between the rows of its attaches,
+// stream_started, stream_ended and session_declined.
 //
 // Each method names every kind it has a row for. A kind it does not name gets
 // no row, rather than the row of another kind.
@@ -2954,6 +2981,13 @@ func (r *controlPlaneSessionReporter) ReportSSHCommandExited(ctx context.Context
 	})
 }
 
+// ReportDesktopActivity posts a row of a desktop session's attach: a stream that
+// started or ended, or an attach it declined. The error is returned: the session
+// logs a row that failed, and never posts it again.
+func (r *controlPlaneSessionReporter) ReportDesktopActivity(ctx context.Context, sessionID string, activity api.DesktopActivity) error {
+	return r.cp.ReportSessionActivity(ctx, r.nodeID, sessionID, api.SessionActivityRequest{Desktop: &activity})
+}
+
 // controlPlaneSessionConnector opens the connections session_connect events
 // ask for, to the control plane, under this node's id.
 type controlPlaneSessionConnector struct {
@@ -3023,13 +3057,14 @@ func signingKeyRotatedHandler(verifier *api.Ed25519Verifier, logger *slog.Logger
 
 // signingKeyDispatchHandler returns the dispatch handler that installs the
 // signing key every state pull carries and persists it into the identity files,
-// so the verifier that checks envelopes and ssh session tokens follows the
-// Domain key, and a restart starts from it. A null block keeps the installed
-// key. A key the verifier refuses leaves the keys as they were and is logged
-// once, and not again until a pull carries a different key, since a control
-// plane serving a broken block serves it on every pull. A pulled key that
-// differs from the persisted pair is committed whether or not it changed the
-// verifier, so a failed commit is retried on the next pull.
+// so the verifier that checks envelopes and the session tokens of ssh and
+// desktop sessions follows the Domain key, and a restart starts from it. A
+// null block keeps the installed key. A key the verifier refuses leaves the
+// keys as they were and is logged once, and not again until a pull carries a
+// different key, since a control plane serving a broken block serves it on
+// every pull. A pulled key that differs from the persisted pair is committed
+// whether or not it changed the verifier, so a failed commit is retried on the
+// next pull.
 //
 // persisted is the pair the identity files hold at startup. The reconcile
 // goroutine is the only caller, one cycle at a time, so the closure's state

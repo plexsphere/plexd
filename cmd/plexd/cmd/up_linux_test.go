@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,37 +188,77 @@ func TestNewTunnelProviders_Linux(t *testing.T) {
 
 const helperSocketWarning = "plexd-session-helper.socket is not listening; ssh sessions run inside plexd's own sandbox and cannot switch users"
 
-func TestNewSessionLauncher_WarnsWithoutSocketUnderSystemd(t *testing.T) {
-	if _, err := os.Stat("/run/plexd-session-helper.sock"); err == nil {
-		t.Skip("this host runs plexd-session-helper.socket")
+// useSessionHelperSocket points the session helper's socket at path for one
+// test, so that the socket of a host that runs plexd decides nothing.
+func useSessionHelperSocket(t *testing.T, path string) {
+	t.Helper()
+	prev := sessionHelperSocket
+	t.Cleanup(func() { sessionHelperSocket = prev })
+	sessionHelperSocket = path
+}
+
+// helperSocketCases are the hosts a warning about the helper socket tells
+// apart: under systemd without the socket, under systemd with a plain file
+// where the socket belongs, under systemd with the socket listening, and
+// outside systemd without the socket. It is wanted in the first two only.
+func helperSocketCases(t *testing.T) []struct {
+	name         string
+	invocationID string
+	socket       string
+	warns        bool
+} {
+	t.Helper()
+	listening := shortSocketPath(t)
+	ln, err := net.Listen("unix", listening)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ln.Close() })
+	plain := filepath.Join(t.TempDir(), "helper.sock")
+	if err := os.WriteFile(plain, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "helper.sock")
+	return []struct {
+		name         string
+		invocationID string
+		socket       string
+		warns        bool
+	}{
+		{"under systemd without the socket", "0123456789abcdef", missing, true},
+		{"under systemd with a file that is no socket", "0123456789abcdef", plain, true},
+		{"under systemd with the socket", "0123456789abcdef", listening, false},
+		{"outside systemd", "", missing, false},
+	}
+}
+
+func TestNewSessionLauncher_WarnsWithoutSocketUnderSystemd(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	verifier := api.NewEd25519Verifier("kid", pub)
 
-	t.Run("under systemd", func(t *testing.T) {
-		t.Setenv("INVOCATION_ID", "0123456789abcdef")
-		logs := newRecordingHandler()
-		if newSessionLauncher(verifier, slog.New(logs)) == nil {
-			t.Fatal("newSessionLauncher() = nil, want a launcher on Linux")
-		}
-		if n := logs.count(slog.LevelWarn, helperSocketWarning); n != 1 {
-			t.Errorf("warned %d times, want 1", n)
-		}
-	})
-
-	t.Run("outside systemd", func(t *testing.T) {
-		t.Setenv("INVOCATION_ID", "")
-		logs := newRecordingHandler()
-		if newSessionLauncher(verifier, slog.New(logs)) == nil {
-			t.Fatal("newSessionLauncher() = nil, want a launcher on Linux")
-		}
-		if n := logs.countAt(slog.LevelWarn); n != 0 {
-			t.Errorf("warned %d times without systemd, want 0", n)
-		}
-	})
+	for _, tc := range helperSocketCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			useSessionHelperSocket(t, tc.socket)
+			t.Setenv("INVOCATION_ID", tc.invocationID)
+			logs := newRecordingHandler()
+			if newSessionLauncher(verifier, slog.New(logs)) == nil {
+				t.Fatal("newSessionLauncher() = nil, want a launcher on Linux")
+			}
+			want := 0
+			if tc.warns {
+				want = 1
+			}
+			if n := logs.count(slog.LevelWarn, helperSocketWarning); n != want {
+				t.Errorf("warned %d times, want %d", n, want)
+			}
+			if n := logs.countAt(slog.LevelWarn); n != want {
+				t.Errorf("%d warnings in all, want %d", n, want)
+			}
+		})
+	}
 }
 
 // Hosts without the helper socket start the child helper with exactly this

@@ -21,6 +21,7 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/tlstest"
+	"github.com/plexsphere/plexd/internal/tunnel"
 )
 
 // TestRunUp_LogsAtTheFileLevel pins the repair of the file's log_level
@@ -112,18 +113,19 @@ const (
 
 // agentSettingsControlPlane is a control plane whose state pull answers the
 // state a test sets. It counts the pulls of each listener it serves, keeps
-// the body of every agent settings report and the time of every heartbeat,
-// and holds the event stream open as a real control plane does: an empty
-// object would end each stream at once, and the reconnect engine dials
-// again without a wait after a clean close. Every other route, the
-// heartbeat's included, answers an empty object.
+// the body of every agent settings report and desktop status report and the
+// time of every heartbeat, and holds the event stream open as a real control
+// plane does: an empty object would end each stream at once, and the
+// reconnect engine dials again without a wait after a clean close. Every
+// other route, the heartbeat's included, answers an empty object.
 type agentSettingsControlPlane struct {
 	state atomic.Pointer[string]
 
-	mu         sync.Mutex
-	pulls      map[string]int
-	reports    [][]byte
-	heartbeats []time.Time
+	mu            sync.Mutex
+	pulls         map[string]int
+	reports       [][]byte
+	desktopStatus []string
+	heartbeats    []time.Time
 }
 
 func newAgentSettingsControlPlane(state string) *agentSettingsControlPlane {
@@ -159,6 +161,13 @@ func (cp *agentSettingsControlPlane) handler(via string) http.Handler {
 			cp.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-12T00:00:00Z"}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/desktop-status"):
+			body, _ := io.ReadAll(r.Body)
+			cp.mu.Lock()
+			cp.desktopStatus = append(cp.desktopStatus, strings.TrimSpace(string(body)))
+			cp.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-17T00:00:00Z"}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			cp.mu.Lock()
 			cp.heartbeats = append(cp.heartbeats, time.Now())
@@ -170,6 +179,14 @@ func (cp *agentSettingsControlPlane) handler(via string) http.Handler {
 			_, _ = io.WriteString(w, "{}")
 		}
 	})
+}
+
+// desktopStatusReports returns the body of every desktop status report
+// received so far.
+func (cp *agentSettingsControlPlane) desktopStatusReports() []string {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return slices.Clone(cp.desktopStatus)
 }
 
 // heartbeatTimes returns when each heartbeat received so far arrived.
@@ -248,6 +265,13 @@ func newAgentSettingsRig(t *testing.T, state string) *agentSettingsRig {
 // the configuration as further top-level blocks.
 func newAgentSettingsRigWith(t *testing.T, state, extraYAML string) *agentSettingsRig {
 	t.Helper()
+	return newAgentSettingsRigWithTunnel(t, state, "tunnel:\n  enabled: false\n", extraYAML)
+}
+
+// newAgentSettingsRigWithTunnel is newAgentSettingsRigWith with tunnelYAML as
+// the tunnel block, as upDaemonYAMLWithTunnel takes it.
+func newAgentSettingsRigWithTunnel(t *testing.T, state, tunnelYAML, extraYAML string) *agentSettingsRig {
+	t.Helper()
 	// Outside a cluster no PlexdHook list runs; an ambient
 	// KUBERNETES_SERVICE_HOST must not turn this into a cluster test.
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
@@ -257,7 +281,7 @@ func newAgentSettingsRigWith(t *testing.T, state, extraYAML string) *agentSettin
 	useWGController(t, &statsWGController{})
 	guard := &recordingHostFirewallGuard{}
 	useHostFirewallGuard(t, guard)
-	dataDir := writeUpConfigWithAPI(t, direct.URL, "  tls_ca_file: "+ca.File()+"\n", upDaemonYAML(t)+
+	dataDir := writeUpConfigWithAPI(t, direct.URL, "  tls_ca_file: "+ca.File()+"\n", upDaemonYAMLWithTunnel(t, tunnelYAML)+
 		"reconcile:\n  interval: 1s\n"+
 		"wireguard:\n  interface_name: "+readdressTestInterface+"\n  mtu: 1420\n"+extraYAML)
 	seedIdentity(t, dataDir, upResumedNodeID, upResumedNSK)
@@ -378,18 +402,76 @@ func TestRunUp_DeliveredLogLevel(t *testing.T) {
 
 // TestRunUp_DeliveredSTUNServers pins that a pull delivering stun_servers
 // reaches the manager plexd up runs: the next report reads the key applied
-// from the control plane with the delivered list.
+// from the control plane with the delivered list. Where plexd serves desktop
+// sessions, the next attach offers the viewer the delivered list too: an
+// attach reads the servers in force when it starts, not those of the start.
 func TestRunUp_DeliveredSTUNServers(t *testing.T) {
-	rig := newAgentSettingsRig(t, "{}")
+	desktopDeps := useDesktopSessionDeps(t)
+	rig := newAgentSettingsRigWithTunnel(t, "{}", "", "")
 	shutdown := startRunUp(t)
 	defer shutdown()
 
 	rig.waitForFirstReport(t)
+	attachServers := desktopDeps.wired(t).STUNServers
+	if !desktopSessionsServed {
+		if attachServers != nil {
+			t.Fatal("a build that serves no desktop sessions wired their STUN servers")
+		}
+	} else if got, want := attachServers(), []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"}; !slices.Equal(got, want) {
+		t.Errorf("STUN servers of a desktop attach before the delivery = %q, want the built-in %q", got, want)
+	}
+
 	rig.cp.setState(fmt.Sprintf(`{"agent_settings":{"revision":%q,"stun_servers":["stun.site.example:3478"]}}`, agentSettingsRevision))
 	waitUntil(t, "the report of the delivered STUN servers", func() bool {
 		e, ok := rig.cp.lastEntry(t, agentsettings.KeySTUNServers)
 		return ok && e.State == "applied" && e.Source == "control_plane" && e.Value != nil && *e.Value == "stun.site.example:3478"
 	})
+	if desktopSessionsServed {
+		waitUntil(t, "the delivered STUN servers at a desktop attach", func() bool {
+			return slices.Equal(attachServers(), []string{"stun.site.example:3478"})
+		})
+	}
+}
+
+// desktopDepsCapture keeps what plexd up wired desktop sessions with.
+type desktopDepsCapture struct {
+	mu   sync.Mutex
+	deps *tunnel.DesktopSessionDeps
+}
+
+// useDesktopSessionDeps records, for one test, what plexd up wires desktop
+// sessions with. It wires the same.
+func useDesktopSessionDeps(t *testing.T) *desktopDepsCapture {
+	t.Helper()
+	c := &desktopDepsCapture{}
+	build := newDesktopSessionDeps
+	t.Cleanup(func() { newDesktopSessionDeps = build })
+	newDesktopSessionDeps = func(allowed bool, verifier *api.Ed25519Verifier, reporter tunnel.DesktopReporter, stunServers func() []string, logger *slog.Logger) tunnel.DesktopSessionDeps {
+		deps := build(allowed, verifier, reporter, stunServers, logger)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.deps = &deps
+		return deps
+	}
+	return c
+}
+
+// reporterAlone reports whether deps hold reporter and nothing else.
+func reporterAlone(deps tunnel.DesktopSessionDeps, reporter tunnel.DesktopReporter) bool {
+	return deps.Reporter == reporter && deps.Keys == nil && deps.Opener == nil && deps.Connect == nil && deps.STUNServers == nil
+}
+
+// wired waits until plexd up wired desktop sessions, and returns with what.
+func (c *desktopDepsCapture) wired(t *testing.T) tunnel.DesktopSessionDeps {
+	t.Helper()
+	var deps *tunnel.DesktopSessionDeps
+	waitUntil(t, "the wiring of desktop sessions", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		deps = c.deps
+		return deps != nil
+	})
+	return *deps
 }
 
 // TestRunUp_DeliveredProxy pins that a delivered proxy carries the pulls

@@ -175,14 +175,29 @@ func newVPNReaddresser(_ bridge.VPNController, _ *bridge.SiteToSiteManager) func
 	return nil
 }
 
+// sessionHelperSocket is where plexd-session-helper.socket listens. The tests
+// point it elsewhere, because a host that runs plexd has a socket there.
+var sessionHelperSocket = tunnel.DefaultSessionHelperSocket
+
 // newSessionLauncher returns the launcher ssh sessions start their processes
-// through: plexd-session-helper.socket when it listens, else this binary run
-// as `plexd session-helper --child`, trusting the verifier's keys.
+// through: the session helper, as newSessionHelperClient reaches it.
 //
 // Under systemd plexd runs sandboxed, and a child helper inherits the sandbox:
 // its shells cannot switch users. A missing socket there is a unit that was
 // not installed, so it is warned about once.
 func newSessionLauncher(verifier *api.Ed25519Verifier, logger *slog.Logger) tunnel.SessionLauncher {
+	if helperSocketMissingUnderSystemd() {
+		logger.Warn("plexd-session-helper.socket is not listening; ssh sessions run inside plexd's own sandbox and cannot switch users",
+			"socket", sessionHelperSocket,
+		)
+	}
+	return newSessionHelperClient(verifier, logger)
+}
+
+// newSessionHelperClient returns a client of the session helper:
+// plexd-session-helper.socket when it listens, else this binary run as `plexd
+// session-helper --child`, trusting the verifier's keys.
+func newSessionHelperClient(verifier *api.Ed25519Verifier, logger *slog.Logger) *tunnel.SessionHelperClient {
 	exe, err := os.Executable()
 	if err != nil {
 		exe = "/proc/self/exe"
@@ -192,12 +207,16 @@ func newSessionLauncher(verifier *api.Ed25519Verifier, logger *slog.Logger) tunn
 		cmd.Stderr = sessionHelperStderr()
 		return cmd
 	}
-	if os.Getenv("INVOCATION_ID") != "" {
-		if info, err := os.Stat(tunnel.DefaultSessionHelperSocket); err != nil || info.Mode()&os.ModeSocket == 0 {
-			logger.Warn("plexd-session-helper.socket is not listening; ssh sessions run inside plexd's own sandbox and cannot switch users",
-				"socket", tunnel.DefaultSessionHelperSocket,
-			)
-		}
+	return tunnel.NewSessionHelperClient(sessionHelperSocket, child, verifier, logger)
+}
+
+// helperSocketMissingUnderSystemd reports whether plexd runs as a systemd
+// service while plexd-session-helper.socket does not listen. Each kind of
+// session that needs the helper warns about it in its own words.
+func helperSocketMissingUnderSystemd() bool {
+	if os.Getenv("INVOCATION_ID") == "" {
+		return false
 	}
-	return tunnel.NewSessionHelperClient(tunnel.DefaultSessionHelperSocket, child, verifier, logger)
+	info, err := os.Stat(sessionHelperSocket)
+	return err != nil || info.Mode()&os.ModeSocket == 0
 }
