@@ -3242,13 +3242,19 @@ func (cp *refusingControlPlane) counts() map[string]int {
 // node-API socket short enough to bind on every platform.
 func upDaemonYAML(t *testing.T) string {
 	t.Helper()
+	return upDaemonYAMLWithTunnel(t, "tunnel:\n  enabled: false\n")
+}
+
+// upDaemonYAMLWithTunnel is upDaemonYAML with tunnelYAML in place of its
+// tunnel block. An empty one leaves the tunnel at its defaults, which serve
+// sessions and bind no listener.
+func upDaemonYAMLWithTunnel(t *testing.T, tunnelYAML string) string {
+	t.Helper()
 	return fmt.Sprintf(`policy:
   enabled: false
-tunnel:
-  enabled: false
-node_api:
+%snode_api:
   socket_path: %s
-`, shortSocketPath(t))
+`, tunnelYAML, shortSocketPath(t))
 }
 
 // startRunUp runs the daemon against a context the test owns and returns the
@@ -6610,6 +6616,16 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 	if err := reporter.ReportSessionActive(ctx, "sess-desktop", api.SessionKindDesktop); err != nil {
 		t.Fatalf("ReportSessionActive(desktop) error: %v", err)
 	}
+	for _, activity := range []api.DesktopActivity{
+		{Phase: api.DesktopPhaseStreamStarted, Path: api.DesktopPathDirect},
+		{Phase: api.DesktopPhaseStreamEnded},
+		{Phase: api.DesktopPhaseSessionDeclined, DeclineReason: api.DesktopDeclineApprovalRefused},
+		{Phase: api.DesktopPhaseSessionDeclined, DeclineReason: api.DesktopDeclineScreenUnavailable, DeclineDetail: "no session is active on seat0"},
+	} {
+		if err := reporter.ReportDesktopActivity(ctx, "sess-desktop", activity); err != nil {
+			t.Fatalf("ReportDesktopActivity(%s) error: %v", activity.Phase, err)
+		}
+	}
 	reporter.ReportSessionEnded(ctx, "sess-desktop", &tunnel.ClosedSessionInfo{Kind: api.SessionKindDesktop}, api.TerminatedByTTLExpired)
 
 	want := []string{
@@ -6622,6 +6638,10 @@ func TestControlPlaneSessionReporter_PostsActivityRows(t *testing.T) {
 		`{"tcp":{"phase":"session_ended","target_host":"10.0.0.5","target_port":22,"bytes_in":4096,"bytes_out":8192,"terminated_by":"plexd_close"}}`,
 		`{"desktop":{"phase":"session_started"}}`,
 		`{"desktop":{"phase":"session_active"}}`,
+		`{"desktop":{"phase":"stream_started","path":"direct"}}`,
+		`{"desktop":{"phase":"stream_ended"}}`,
+		`{"desktop":{"phase":"session_declined","decline_reason":"approval_refused"}}`,
+		`{"desktop":{"phase":"session_declined","decline_reason":"screen_unavailable","decline_detail":"no session is active on seat0"}}`,
 		`{"desktop":{"phase":"session_ended","terminated_by":"ttl_expired"}}`,
 	}
 	got := rows()
