@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -191,6 +192,7 @@ type helper struct {
 	conn    duplex
 	out     *frame.Writer
 	backend *fakeBackend
+	agent   *agent
 	log     *strings.Builder
 
 	mu       sync.Mutex
@@ -228,6 +230,7 @@ func startAgent(t *testing.T, backend *fakeBackend, opts options) *helper {
 	}
 	logger := slog.New(slog.NewTextHandler(h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	a := newAgent(duplex{agentReads, agentWrites}, opts.open, logger)
+	h.agent = a
 	if opts.cpu == nil {
 		opts.cpu = func() (time.Duration, error) { return 0, nil }
 	}
@@ -343,6 +346,13 @@ func (h *helper) stream() {
 	h.send(frame.Start, nil)
 	h.expect("OF")
 	h.backend.take()
+}
+
+// encoding returns the encoding of the agent, nil while it encodes nothing.
+func (h *helper) encoding() *encoding {
+	h.agent.mu.Lock()
+	defer h.agent.mu.Unlock()
+	return h.agent.encoding
 }
 
 // frameOf takes a frame message apart.
@@ -627,6 +637,360 @@ func TestAgent_ReleasesInput(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A pause ends the part of the viewer and keeps the screen: the encoder stops,
+// the viewer's keys and buttons are released, and nothing is read from the
+// screen or sent until the next start, which begins with a key frame and lets
+// the next viewer press keys again.
+func TestStream_Pause(t *testing.T) {
+	// lastInterval returns the interval the screen was told last.
+	lastInterval := func(b *fakeBackend) string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		told := ""
+		for _, call := range b.calls {
+			if strings.HasPrefix(call, "interval") {
+				told = call
+			}
+		}
+		return told
+	}
+
+	t.Run("a pause and a later start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.stream()
+			h.input(key("ShiftLeft", true), button(0, true))
+			h.settle()
+			if got, want := backend.take(), []string{"key 42 true", "button 0 true"}; !slices.Equal(got, want) {
+				t.Fatalf("the screen got %q, want %q", got, want)
+			}
+			first := h.encoding()
+
+			h.send(frame.Pause, nil)
+			h.settle()
+			if got, want := lastInterval(backend), fmt.Sprintf("interval %v", maxInterval); got != want {
+				t.Errorf("while paused the screen was told %q last, want %q", got, want)
+			}
+			if got, want := backend.take(), []string{"button 0 false", "key 42 false"}; !slices.Equal(got, want) {
+				t.Errorf("at the pause the screen got %q, want %q", got, want)
+			}
+			if h.encoding() != nil || !closesWithin(first.done, 0) {
+				t.Error("the encoder did not stop at the pause")
+			}
+
+			// Nothing of the screen leaves and nothing of the viewer arrives
+			// while it is paused, whatever happens on the screen.
+			grabbed := backend.grabbed()
+			for i := range 5 {
+				backend.change([3]byte{byte(i), 200, 0})
+				backend.copied <- fmt.Sprintf("copied while paused %d", i)
+				h.input(key("KeyA", true), button(2, true))
+				h.send(frame.Clipboard, []byte("sent while paused"))
+				h.send(frame.KeyFrame, nil)
+				time.Sleep(time.Second)
+			}
+			h.expect("")
+			if got := backend.take(); len(got) != 0 || backend.grabbed() != grabbed {
+				t.Errorf("while paused the screen got %q and was captured %d times, want nothing", got, backend.grabbed()-grabbed)
+			}
+
+			h.send(frame.Bitrate, frame.EncodeBitrate(900))
+			h.send(frame.Start, nil)
+			keyFrame, _, data := frameOf(t, h.expect("F")[0])
+			if !keyFrame {
+				t.Error("the first frame after the start is no key frame")
+			}
+			// A decoder that saw nothing before reads it.
+			checkColour(t, newDecoder(t).decode(data), 16, 12, [3]byte{4, 200, 0})
+			if got, want := lastInterval(backend), fmt.Sprintf("interval %v", minInterval); got != want {
+				t.Errorf("after the start the screen was told %q last, want %q", got, want)
+			}
+			if got, want := backend.take(), []string{"notice"}; !slices.Equal(got, want) {
+				t.Errorf("at the start the screen got %q, want %q", got, want)
+			}
+			if second := h.encoding(); second == nil || second == first {
+				t.Error("the start did not start another encoder")
+			}
+
+			h.input(key("ShiftLeft", true), button(0, true))
+			h.settle()
+			if got, want := backend.take(), []string{"key 42 true", "button 0 true"}; !slices.Equal(got, want) {
+				t.Errorf("after the start the screen got %q, want %q", got, want)
+			}
+			time.Sleep(time.Second)
+			backend.change([3]byte{9, 9, 9})
+			if keyFrame, _, _ := frameOf(t, h.expect("F")[0]); keyFrame {
+				t.Error("a change after the start made a key frame")
+			}
+			h.stop()
+			if got, want := backend.take(), []string{"button 0 false", "key 42 false", "close"}; !slices.Equal(got, want) {
+				t.Errorf("at the end the screen got %q, want %q", got, want)
+			}
+		})
+	})
+
+	// A keeper that hands the desktop to a later attach sends Pause, Bitrate
+	// and Start back to back. A screen that hangs in an input keeps the loop
+	// away until all of them arrived, so they come in one take.
+	t.Run("a takeover, the pause and the start in one take", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.stream()
+			h.input(key("ShiftLeft", true))
+			h.settle()
+			backend.take()
+			first := h.encoding()
+
+			backend.hang("move")
+			h.input(desktop.InputMessage{Type: desktop.InputPointerMove, X: 0.5, Y: 0.5})
+			h.settle()
+			// The first viewer's, queued behind the move.
+			h.input(key("KeyA", true))
+			h.send(frame.Pause, nil)
+			h.send(frame.Bitrate, frame.EncodeBitrate(900))
+			h.send(frame.Start, nil)
+			// The second viewer's.
+			h.input(key("KeyB", true))
+			h.settle()
+			if got, want := backend.take(), []string{"move 0.5 0.5"}; !slices.Equal(got, want) {
+				t.Fatalf("while the move hangs the screen got %q, want %q", got, want)
+			}
+
+			close(backend.closed)
+			h.settle()
+			// The screen answers again, and its Close has a channel to close.
+			backend.hang("")
+			backend.closed = make(chan struct{})
+			msgs := h.expect("F")
+			if keyFrame, _, _ := frameOf(t, msgs[0]); !keyFrame {
+				t.Error("the first frame of the later attach is no key frame")
+			}
+			if got, want := backend.take(), []string{"key 42 false", "notice", "key 48 true"}; !slices.Equal(got, want) {
+				t.Errorf("at the takeover the screen got %q, want %q", got, want)
+			}
+			if second := h.encoding(); second == nil || second == first || !closesWithin(first.done, 0) {
+				t.Error("the takeover did not replace the encoder")
+			}
+			h.stop()
+			if got, want := backend.take(), []string{"key 48 false", "close"}; !slices.Equal(got, want) {
+				t.Errorf("at the end the screen got %q, want %q", got, want)
+			}
+		})
+	})
+
+	t.Run("a pause before the first start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.expect("O")
+			h.send(frame.Pause, nil)
+			h.settle()
+			if got, want := backend.take(), []string{"open"}; !slices.Equal(got, want) {
+				t.Errorf("the screen got %q, want %q", got, want)
+			}
+			h.send(frame.Start, nil)
+			if keyFrame, _, _ := frameOf(t, h.expect("F")[0]); !keyFrame {
+				t.Error("the first frame is no key frame")
+			}
+			h.input(key("KeyA", true))
+			h.settle()
+			if got, want := backend.take(), []string{"notice", "key 30 true"}; !slices.Equal(got, want) {
+				t.Errorf("the screen got %q, want %q", got, want)
+			}
+			h.stop()
+		})
+	})
+
+	t.Run("the end while paused", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.stream()
+			h.input(key("ShiftLeft", true))
+			h.settle()
+			backend.take()
+			h.send(frame.Pause, nil)
+			h.settle()
+			if got, want := backend.take(), []string{"key 42 false"}; !slices.Equal(got, want) {
+				t.Errorf("at the pause the screen got %q, want %q", got, want)
+			}
+			h.stop()
+			if got, want := backend.take(), []string{"close"}; !slices.Equal(got, want) {
+				t.Errorf("at the end the screen got %q, want %q", got, want)
+			}
+			h.expect("")
+		})
+	})
+
+	// A viewer often leaves while a picture is in the encoder. The pause waits
+	// for its frame, which leaves before the pause is done, and none follows.
+	// The next start captures again and begins with a key frame, although the
+	// stream had a picture in the encoder when it was paused.
+	t.Run("a frame on its way at the pause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.stream()
+			h.input(key("ShiftLeft", true))
+			// The reader takes one more frame, and the next one waits.
+			h.stalled <- struct{}{}
+			backend.change([3]byte{1, 1, 1})
+			time.Sleep(time.Second)
+			backend.change([3]byte{2, 2, 2})
+			time.Sleep(time.Second)
+			h.expect("F")
+			backend.take()
+			first := h.encoding()
+
+			h.send(frame.Pause, nil)
+			time.Sleep(pauseStep / 2)
+			h.settle()
+			if got := backend.take(); len(got) != 0 || h.encoding() != first || closesWithin(first.done, 0) {
+				t.Fatalf("the pause went on while the frame was on its way: the screen got %q", got)
+			}
+			<-h.stalled
+			h.expect("F")
+			if got, want := lastInterval(backend), fmt.Sprintf("interval %v", maxInterval); got != want {
+				t.Errorf("while paused the screen was told %q last, want %q", got, want)
+			}
+			if got, want := backend.take(), []string{"key 42 false"}; !slices.Equal(got, want) {
+				t.Errorf("at the pause the screen got %q, want %q", got, want)
+			}
+			if h.encoding() != nil || !closesWithin(first.done, 0) {
+				t.Error("the encoder did not stop at the pause")
+			}
+
+			grabbed := backend.grabbed()
+			for i := range 3 {
+				backend.change([3]byte{byte(i), 0, 200})
+				time.Sleep(time.Second)
+			}
+			h.expect("")
+			if got := backend.grabbed(); got != grabbed {
+				t.Errorf("while paused the screen was captured %d times, want none", got-grabbed)
+			}
+
+			h.send(frame.Start, nil)
+			keyFrame, _, data := frameOf(t, h.expect("F")[0])
+			if !keyFrame {
+				t.Error("the first frame after the start is no key frame")
+			}
+			checkColour(t, newDecoder(t).decode(data), 16, 12, [3]byte{2, 0, 200})
+			if got, want := backend.take(), []string{"notice"}; !slices.Equal(got, want) {
+				t.Errorf("at the start the screen got %q, want %q", got, want)
+			}
+			h.stop()
+			if got, want := backend.take(), []string{"close"}; !slices.Equal(got, want) {
+				t.Errorf("at the end the screen got %q, want %q", got, want)
+			}
+		})
+	})
+
+	// The pause waits for the frame on its way, so that none follows it. A
+	// helper that does not take it within pauseStep takes nothing any more.
+	t.Run("a frame that does not leave", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			backend := newFakeBackend()
+			h := startAgent(t, backend, options{})
+			h.stream()
+			h.input(key("ShiftLeft", true))
+			// The reader takes one more frame, and the next one hangs.
+			h.stalled <- struct{}{}
+			backend.change([3]byte{1, 1, 1})
+			time.Sleep(time.Second)
+			backend.change([3]byte{2, 2, 2})
+			time.Sleep(time.Second)
+			h.settle()
+			backend.take()
+
+			h.send(frame.Pause, nil)
+			if err := h.wait(pauseStep + endBudget); !errors.Is(err, errHelperTakesNothing) {
+				t.Errorf("Run = %v, want %v", err, errHelperTakesNothing)
+			}
+			if got, want := backend.take(), []string{"key 42 false", "close"}; !slices.Equal(got, want) {
+				t.Errorf("at the end the screen got %q, want %q", got, want)
+			}
+			<-h.stalled
+			_ = h.conn.Close()
+		})
+	})
+}
+
+// A pause drops what the viewer sent and the screen did not take yet, and what
+// the viewer sends before the next start. That start and the pause come in one
+// take when they arrive together, and neither cancels the other.
+func TestInbox_Pause(t *testing.T) {
+	press := viewerEvent{input: key("KeyA", true)}
+	text := viewerEvent{isClipboard: true, text: "text"}
+	later := viewerEvent{input: key("KeyB", true)}
+	check := func(t *testing.T, b *inbox, want requests) {
+		t.Helper()
+		select {
+		case <-b.ready:
+		default:
+			t.Error("the loop was not woken up")
+		}
+		if got := b.take(); !reflect.DeepEqual(got, want) {
+			t.Errorf("the loop takes %+v, want %+v", got, want)
+		}
+	}
+	queue := func(t *testing.T, b *inbox, events ...viewerEvent) {
+		t.Helper()
+		for _, ev := range events {
+			if err := b.event(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("drops what is queued", func(t *testing.T) {
+		b := newInbox()
+		b.start()
+		b.put(func(r *requests) { r.keyFrame, r.kbps = true, 500 })
+		queue(t, b, press, text)
+		b.pause()
+		check(t, b, requests{pause: true})
+	})
+
+	t.Run("drops what comes before the next start", func(t *testing.T) {
+		b := newInbox()
+		b.start()
+		check(t, b, requests{start: true})
+		b.pause()
+		queue(t, b, press, text)
+		check(t, b, requests{pause: true})
+		queue(t, b, press)
+		b.put(func(r *requests) { r.keyFrame = true })
+		check(t, b, requests{keyFrame: true})
+	})
+
+	t.Run("a later start clears it", func(t *testing.T) {
+		b := newInbox()
+		b.start()
+		b.take()
+		b.pause()
+		check(t, b, requests{pause: true})
+		b.start()
+		queue(t, b, press, text)
+		check(t, b, requests{start: true, events: []viewerEvent{press, text}})
+	})
+
+	t.Run("the pause and the start in one take", func(t *testing.T) {
+		b := newInbox()
+		b.start()
+		b.take()
+		queue(t, b, press)
+		b.pause()
+		b.put(func(r *requests) { r.kbps = 900 })
+		queue(t, b, press)
+		b.start()
+		queue(t, b, later)
+		check(t, b, requests{pause: true, start: true, kbps: 900, events: []viewerEvent{later}})
+	})
 }
 
 // The write of a frame may fail before the read sees that the helper is gone.

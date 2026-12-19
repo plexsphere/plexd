@@ -48,7 +48,9 @@ type Opener func(ctx context.Context, setup frame.SetupMessage) (Backend, error)
 // Run is the agent. It reads the setup from conn, asks for approval when the
 // setup requires it, opens the screen, says so, waits for a viewer and streams
 // until the other side half-closes or closes conn, ctx ends, or the screen ends.
-// Whatever ends it, the viewer's keys and buttons are released first.
+// Whatever ends it, the viewer's keys and buttons are released first. A pause
+// ends the viewer's part in the same way and keeps the screen open for the next
+// one.
 //
 // It closes conn. A blocked Read or Write has to return then, as those of a
 // net.Conn do; an os.File around a blocking descriptor does not.
@@ -158,7 +160,7 @@ func (a *agent) run(ctx context.Context) error {
 	encoding := a.encoding
 	a.mu.Unlock()
 	if encoding != nil {
-		close(encoding.quit)
+		encoding.stop()
 	}
 	err := a.finish(ctx, end, encoding)
 
@@ -191,7 +193,7 @@ func (a *agent) finish(ctx context.Context, end error, encoding *encoding) error
 	// step of the last message.
 	began := time.Now()
 	if encoding != nil && !a.step(encoding.done, messageStep) {
-		return errors.New("desktop: screen: the helper does not take what the agent sends")
+		return errHelperTakesNothing
 	}
 	return a.sendEnd(end, messageStep-time.Since(began))
 }
@@ -224,6 +226,15 @@ func (a *agent) release(input *viewerInput) {
 	if err := input.release(); err != nil {
 		a.logger.Warn("releasing the viewer's input failed", "error", err)
 	}
+}
+
+// releaseInput releases the input of the viewer the screen has now: a pause
+// gives the next viewer an input of its own.
+func (a *agent) releaseInput() {
+	a.mu.Lock()
+	input := a.input
+	a.mu.Unlock()
+	a.release(input)
 }
 
 // sendEnd writes the last message, for at most d.
@@ -293,6 +304,8 @@ func (a *agent) read() error {
 			a.setup <- setup
 		case frame.Start:
 			a.inbox.start()
+		case frame.Pause:
+			a.inbox.pause()
 		case frame.KeyFrame:
 			a.inbox.put(func(r *requests) { r.keyFrame = true })
 		case frame.Bitrate:
@@ -348,7 +361,7 @@ func (a *agent) serve(ctx context.Context) error {
 	if err := a.out.Write(frame.Opened, nil); err != nil {
 		return &writeError{err}
 	}
-	defer a.release(input)
+	defer a.releaseInput()
 	return newStream(a, backend, input).run(ctx)
 }
 
