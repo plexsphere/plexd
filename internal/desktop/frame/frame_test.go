@@ -163,6 +163,7 @@ func FuzzFrame(f *testing.F) {
 	f.Add(append(header(Clipboard, 4), "text"...))
 	f.Add(append(header(Frame, 11), EncodeFrame(true, time.Second, []byte{1, 2})...))
 	f.Add(append(header(Bitrate, 4), EncodeBitrate(300)...))
+	f.Add(append(header(Pause, 0), header(Start, 0)...))
 	f.Add(header(Frame, 1<<32-1))
 	f.Add([]byte(`{"error":"token refused"}` + "\n"))
 	f.Fuzz(func(t *testing.T, in []byte) {
