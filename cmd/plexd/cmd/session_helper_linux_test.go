@@ -3,11 +3,15 @@
 package cmd
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -302,6 +306,99 @@ func TestSessionHelperTrust_DesktopOptOut(t *testing.T) {
 	})
 }
 
+// The socket-activated helper hands its keeper the way to read the node's
+// configuration again, as the helper read it at the start: an opt-out, a new
+// configured or pinned key and a configuration that no longer parses reach a
+// desktop the helper keeps. A child helper reads no configuration, and hands
+// none.
+func TestSessionHelperTrust_Reload(t *testing.T) {
+	prevFile, prevChild, prevKeys, prevExe := cfgFile, sessionHelperChild, sessionHelperTrustedKeys, desktopUnitExecutable
+	t.Cleanup(func() {
+		cfgFile, sessionHelperChild, sessionHelperTrustedKeys, desktopUnitExecutable = prevFile, prevChild, prevKeys, prevExe
+	})
+	desktopUnitExecutable = func() (string, error) { return "/usr/bin/plexd", nil }
+	first, firstB64 := newHelperTestKey(t)
+	second, secondB64 := newHelperTestKey(t)
+	pinned, pinnedB64 := newHelperTestKey(t)
+	dir := t.TempDir()
+	cfgFile = filepath.Join(dir, "config.yaml")
+	write := func(t *testing.T, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, "config.yaml", "tunnel:\n  session_signing_public_key: "+firstB64+"\n")
+	sessionHelperChild, sessionHelperTrustedKeys = false, nil
+	t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+	t.Setenv("LISTEN_FDS", "1")
+	keys, screen, err := sessionHelperTrust(discardLogger())
+	if err != nil {
+		t.Fatalf("sessionHelperTrust() error: %v", err)
+	}
+	if !screen.Allowed || len(keys) != 1 || !keys[0].Equal(first) {
+		t.Fatalf("sessionHelperTrust() = Allowed %v, keys %v; want allowed with the configured key", screen.Allowed, keys)
+	}
+	if screen.Reload == nil {
+		t.Fatal("the socket-activated helper hands its keeper no Reload")
+	}
+
+	for _, tc := range []struct {
+		name, config, pin string
+		allowed           bool
+		key               ed25519.PublicKey
+	}{
+		{name: "unchanged", config: "tunnel:\n  session_signing_public_key: " + firstB64 + "\n", allowed: true, key: first},
+		{name: "opt-out", config: "tunnel:\n  session_signing_public_key: " + firstB64 + "\n  desktop_sessions_enabled: false\n", key: first},
+		{name: "tunnel off", config: "tunnel:\n  session_signing_public_key: " + firstB64 + "\n  enabled: false\n", key: first},
+		{name: "a new configured key", config: "tunnel:\n  session_signing_public_key: " + secondB64 + "\n", allowed: true, key: second},
+		{name: "the pinned key", config: "tunnel:\n  ssh_sessions_enabled: true\n", pin: pinnedB64 + "\n", allowed: true, key: pinned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(t, "config.yaml", tc.config)
+			if tc.pin != "" {
+				write(t, "session-signing-key", tc.pin)
+			}
+			allowed, keys, err := screen.Reload()
+			if err != nil {
+				t.Fatalf("Reload() error: %v", err)
+			}
+			if allowed != tc.allowed || len(keys) != 1 || !keys[0].Equal(tc.key) {
+				t.Errorf("Reload() = %v, %v; want %v and the one key %v", allowed, keys, tc.allowed, tc.key)
+			}
+		})
+	}
+
+	t.Run("a configuration that does not parse", func(t *testing.T) {
+		write(t, "config.yaml", "tunnel: [")
+		allowed, keys, err := screen.Reload()
+		if err == nil || !strings.HasPrefix(err.Error(), "session helper: ") || allowed || keys != nil {
+			t.Errorf("Reload() = %v, %v, %v; want the error of the start and nothing allowed", allowed, keys, err)
+		}
+	})
+
+	t.Run("a pinned key that is malformed", func(t *testing.T) {
+		write(t, "config.yaml", "tunnel:\n  ssh_sessions_enabled: true\n")
+		write(t, "session-signing-key", "garbage")
+		allowed, keys, err := screen.Reload()
+		if want := "session helper: pinned key " + filepath.Join(dir, "session-signing-key") + " is malformed: "; err == nil || !strings.HasPrefix(err.Error(), want) || allowed || keys != nil {
+			t.Errorf("Reload() = %v, %v, %v; want an error with the prefix %q", allowed, keys, err, want)
+		}
+	})
+
+	t.Run("child helper", func(t *testing.T) {
+		t.Setenv("LISTEN_PID", "")
+		sessionHelperChild, sessionHelperTrustedKeys = true, []string{firstB64}
+		_, screen, err := sessionHelperTrust(discardLogger())
+		if err != nil {
+			t.Fatalf("sessionHelperTrust() error: %v", err)
+		}
+		if screen.Reload != nil {
+			t.Error("a child helper hands a Reload, but reads no configuration")
+		}
+	})
+}
+
 // The agent runs from the binary the helper runs from, and its command line
 // tells nothing about the session.
 func TestDesktopAgentCommand(t *testing.T) {
@@ -317,4 +414,69 @@ func TestDesktopAgentCommand(t *testing.T) {
 			t.Errorf("desktopAgentCommand(%v) = %q with args %q, want %q", tc.card, cmd.Path, got, tc.want)
 		}
 	}
+}
+
+// The socket-activated helper keeps new desktops: it passes on the configured
+// desktop and starts the unit from the path of its own binary, also after an
+// upgrade replaced it. A child helper keeps none.
+func TestSessionHelperTrust_NewDesktop(t *testing.T) {
+	prevFile, prevChild, prevKeys, prevExe := cfgFile, sessionHelperChild, sessionHelperTrustedKeys, desktopUnitExecutable
+	t.Cleanup(func() {
+		cfgFile, sessionHelperChild, sessionHelperTrustedKeys, desktopUnitExecutable = prevFile, prevChild, prevKeys, prevExe
+	})
+	_, keyB64 := newHelperTestKey(t)
+	cfgFile = filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "tunnel:\n  session_signing_public_key: " + keyB64 + "\n  new_desktop_session: gnome\n"
+	if err := os.WriteFile(cfgFile, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	activated := func(t *testing.T) {
+		sessionHelperChild, sessionHelperTrustedKeys = false, nil
+		t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+		t.Setenv("LISTEN_FDS", "1")
+	}
+	want := []string{"/usr/bin/plexd", "desktop-agent", "--new-desktop"}
+
+	for _, exe := range []string{"/usr/bin/plexd", "/usr/bin/plexd (deleted)"} {
+		t.Run(exe, func(t *testing.T) {
+			activated(t)
+			desktopUnitExecutable = func() (string, error) { return exe, nil }
+			_, screen, err := sessionHelperTrust(discardLogger())
+			if err != nil {
+				t.Fatalf("sessionHelperTrust() error: %v", err)
+			}
+			if screen.NewDesktopSession != "gnome" || !slices.Equal(screen.DesktopUnitCommand, want) {
+				t.Errorf("NewDesktopSession = %q, DesktopUnitCommand = %q; want gnome and %q", screen.NewDesktopSession, screen.DesktopUnitCommand, want)
+			}
+		})
+	}
+
+	t.Run("no path of the binary", func(t *testing.T) {
+		activated(t)
+		desktopUnitExecutable = func() (string, error) { return "", errors.New("readlink /proc/self/exe: no such file or directory") }
+		var logs bytes.Buffer
+		_, screen, err := sessionHelperTrust(slog.New(slog.NewTextHandler(&logs, nil)))
+		if err != nil {
+			t.Fatalf("sessionHelperTrust() error: %v", err)
+		}
+		if screen.DesktopUnitCommand != nil {
+			t.Errorf("DesktopUnitCommand = %q, want none", screen.DesktopUnitCommand)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "readlink /proc/self/exe") {
+			t.Errorf("the helper did not warn:\n%s", logs.String())
+		}
+	})
+
+	t.Run("child helper", func(t *testing.T) {
+		desktopUnitExecutable = func() (string, error) { return "/usr/bin/plexd", nil }
+		t.Setenv("LISTEN_PID", "")
+		sessionHelperChild, sessionHelperTrustedKeys = true, []string{keyB64}
+		_, screen, err := sessionHelperTrust(discardLogger())
+		if err != nil {
+			t.Fatalf("sessionHelperTrust() error: %v", err)
+		}
+		if screen.DesktopUnitCommand != nil || screen.NewDesktopSession != "" {
+			t.Errorf("NewDesktopSession = %q, DesktopUnitCommand = %q; want neither for a child", screen.NewDesktopSession, screen.DesktopUnitCommand)
+		}
+	})
 }

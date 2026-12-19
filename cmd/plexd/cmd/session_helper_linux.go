@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/fsutil"
@@ -41,7 +42,10 @@ func selectHelperMode(listenPID, listenFDs string, pid int, child bool, trustedK
 // against, and whether it opens the screen at all: the socket-activated helper's
 // trust anchor and the node's configuration, or the keys plexd passed a child
 // helper. A configuration that cannot be read ends the helper without an answer,
-// which refuses a request of either kind.
+// which refuses a request of either kind. Only the socket-activated helper gets
+// the command of a new desktop's unit, and the Reload a keeper reads the
+// configuration with again: a child ends with plexd, and so cannot keep a
+// desktop.
 //
 // DECISION: a child helper does not check the opt-out, as it checks no
 // configuration at all (parseTrustedKeys). plexd did, and could open the screen
@@ -61,16 +65,57 @@ func sessionHelperTrust(logger *slog.Logger) ([]ed25519.PublicKey, tunnel.Helper
 	for _, name := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
 		_ = os.Unsetenv(name)
 	}
-	cfg, _, err := agent.ParseConfig(cfgFile)
-	if err != nil {
-		return nil, tunnel.HelperDesktopConfig{}, fmt.Errorf("session helper: %w", err)
-	}
-	key, err := resolveHelperSigningKey(cfg, filepath.Join(filepath.Dir(cfgFile), "session-signing-key"), logger)
+	path := cfgFile
+	cfg, key, err := readHelperTrust(path, logger)
 	if err != nil {
 		return nil, tunnel.HelperDesktopConfig{}, err
 	}
 	screen.Allowed = cfg.Tunnel.DesktopSessionsAllowed()
+	screen.NewDesktopSession = cfg.Tunnel.NewDesktopSession
+	screen.DesktopUnitCommand = desktopUnitCommand(logger)
+	screen.Reload = func() (bool, []ed25519.PublicKey, error) {
+		cfg, key, err := readHelperTrust(path, logger)
+		if err != nil {
+			return false, nil, err
+		}
+		return cfg.Tunnel.DesktopSessionsAllowed(), []ed25519.PublicKey{key}, nil
+	}
 	return []ed25519.PublicKey{key}, screen, nil
+}
+
+// readHelperTrust reads the node's configuration at path and the key the
+// socket-activated helper verifies session tokens against
+// (resolveHelperSigningKey), from the session-signing-key beside it.
+func readHelperTrust(path string, logger *slog.Logger) (*agent.AgentConfig, ed25519.PublicKey, error) {
+	cfg, _, err := agent.ParseConfig(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session helper: %w", err)
+	}
+	key, err := resolveHelperSigningKey(cfg, filepath.Join(filepath.Dir(path), "session-signing-key"), logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, key, nil
+}
+
+// desktopUnitExecutable names the binary the helper runs from. Tests replace
+// it.
+var desktopUnitExecutable = os.Executable
+
+// desktopUnitCommand is the command line the unit of a new desktop runs: the
+// agent of the helper's binary, by its path. systemd starts the unit as the
+// session's user, so /proc/self/exe would name systemd's own binary there.
+// After an upgrade replaced the binary, the kernel names the old one with
+// " (deleted)" behind the path, and the path names the new release, which is
+// what a desktop started after the upgrade runs. Without a path the helper
+// declines new desktops.
+func desktopUnitCommand(logger *slog.Logger) []string {
+	exe, err := desktopUnitExecutable()
+	if err != nil {
+		logger.Warn("session helper cannot name its binary, so it declines new desktops", "error", err)
+		return nil
+	}
+	return []string{strings.TrimSuffix(exe, " (deleted)"), "desktop-agent", "--new-desktop"}
 }
 
 // desktopAgentCommand is the command line of the screen agent, or of the card
