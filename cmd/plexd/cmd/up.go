@@ -2144,6 +2144,13 @@ func runAgent(ctx context.Context) error {
 	// until the control plane takes or refuses it. It follows no heartbeat
 	// interval.
 	startDesktopStatusReporter(ctx, &wg, client, identity.NodeID, cfg.Tunnel.DesktopSessionsAllowed(), logger)
+	// A node that does not serve desktop sessions ends the new desktops an
+	// earlier start kept, from a goroutine of its own that does not wait for
+	// the first pull. The session dispatcher runs whatever tunnel.enabled says
+	// and sweeps after each pass too, but only once a pull succeeded.
+	if !cfg.Tunnel.DesktopSessionsAllowed() {
+		sweepKeptDesktops(ctx, &wg, logger)
+	}
 
 	// 18. Start reconciler. The state stored by the last successful pull is
 	// applied first, before the first pull, so a node that restarts while
