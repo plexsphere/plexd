@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,11 +76,18 @@ const (
 // can be mistaken for: no type of message is '{'. plexd shutting down its
 // sending side means "stop" here too, and the helper closes the connection once
 // the screen is let go.
+//
+// A helper that started a new desktop stays as its keeper and listens on a
+// socket of its own in the keeper directory (desktopKeeperSocket). A later
+// attach of the session sends the same request there, and the end of the
+// session sends LaunchModeDesktopEnd (EndDesktop, SweepDesktops).
 type SessionHelperClient struct {
 	socketPath string
-	child      func(keys []ed25519.PublicKey) *exec.Cmd
-	keys       SigningKeySource
-	logger     *slog.Logger
+	// keeperDir is where the keepers of new desktops listen.
+	keeperDir string
+	child     func(keys []ed25519.PublicKey) *exec.Cmd
+	keys      SigningKeySource
+	logger    *slog.Logger
 }
 
 var _ SessionLauncher = (*SessionHelperClient)(nil)
@@ -87,14 +95,24 @@ var _ SessionLauncher = (*SessionHelperClient)(nil)
 // NewSessionHelperClient returns a client that dials socketPath when it is a
 // Unix socket, and otherwise starts child(keys) with one end of a socketpair as
 // its fd 3. An empty socketPath always starts the child: macOS has no helper
-// socket. The child's stderr is plexd's own unless child set one.
+// socket. The child's stderr is plexd's own unless child set one. The keepers
+// of new desktops are looked for in DefaultDesktopKeeperDir until
+// SetDesktopKeeperDir names another directory.
 func NewSessionHelperClient(socketPath string, child func(keys []ed25519.PublicKey) *exec.Cmd, keys SigningKeySource, logger *slog.Logger) *SessionHelperClient {
 	return &SessionHelperClient{
 		socketPath: socketPath,
+		keeperDir:  DefaultDesktopKeeperDir,
 		child:      child,
 		keys:       keys,
 		logger:     logger.With("component", "tunnel"),
 	}
+}
+
+// SetDesktopKeeperDir makes dir the directory the client looks for the keepers
+// of new desktops in. Tests point it away from the host's. It is called before
+// the client is first used.
+func (c *SessionHelperClient) SetDesktopKeeperDir(dir string) {
+	c.keeperDir = dir
 }
 
 // fileCount is how many descriptors travel with r: none for the screen and for
@@ -216,16 +234,24 @@ func (c *SessionHelperClient) Launch(ctx context.Context, req LaunchRequest, fil
 	}
 }
 
-// OpenDesktop asks the session helper for the node's screen and returns it once
-// it is open. onAwaiting is called before the person at the screen is asked.
-// The screen is opened as desktop.Opener describes it: a refusal is a
-// *desktop.DeclineError, and canceling ctx, which is the only bound on the
-// wait, withdraws the question.
+// OpenDesktop asks the session helper for the node's screen, or for the new
+// desktop req asks for, and returns it once it is open. onAwaiting is called
+// before the person at the screen is asked. The screen is opened as
+// desktop.Opener describes it: a refusal is a *desktop.DeclineError, and
+// canceling ctx, which is the only bound on the wait, withdraws the question.
+//
+// A new desktop goes to the keeper of the session first, the helper that keeps
+// the desktop an earlier attach started, and to the helper's socket only where
+// no keeper listens. A request for the current screen never looks for a
+// keeper.
 //
 // DECISION: without the helper's socket the child helper is started only when
 // plexd can switch users. Inside plexd's own sandbox it could neither read the
 // user's display nor become that user, and the attach would end with a detail
-// that names neither the cause nor the remedy.
+// that names neither the cause nor the remedy. A new desktop is declined there
+// even when plexd could switch users: startChild kills a child once its
+// connection closes, and a child of plexd ends with plexd, so a child cannot
+// keep a desktop between attaches or across a restart.
 func (c *SessionHelperClient) OpenDesktop(ctx context.Context, req desktop.OpenRequest, onAwaiting func()) (desktop.Source, error) {
 	line, err := LaunchRequest{
 		Version:   launchRequestVersion,
@@ -237,22 +263,47 @@ func (c *SessionHelperClient) OpenDesktop(ctx context.Context, req desktop.OpenR
 		return nil, err
 	}
 
+	if req.NewDesktop {
+		conn, err := dialDesktopKeeper(ctx, desktopKeeperSocket(c.keeperDir, req.SessionID))
+		switch {
+		case err == nil:
+			return c.openDesktopOn(ctx, req, &desktopConn{conn: conn, waitChild: func(time.Duration) {}}, line, onAwaiting)
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case !noDesktopKeeper(err):
+			// The helper sorts it out: it declines the attach while a keeper
+			// answers on the socket, and starts the desktop where none does.
+			c.logger.Warn("cannot reach the keeper of the session's desktop; asking the session helper",
+				"session_id", req.SessionID,
+				"error", err,
+			)
+		}
+	}
+
 	conn, err := c.dialSocket()
 	if err != nil {
 		return nil, err
 	}
 	waitChild := func(time.Duration) {}
 	if conn == nil {
-		if !canSwitchUsers() {
+		switch {
+		case req.NewDesktop:
+			return nil, &desktop.DeclineError{Reason: api.DesktopDeclineNewDesktopUnavailable, Detail: desktopHelperMissing}
+		case !canSwitchUsers():
 			return nil, &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: desktopHelperMissing}
 		}
 		if conn, waitChild, err = c.startChild(); err != nil {
 			return nil, err
 		}
 	}
+	return c.openDesktopOn(ctx, req, &desktopConn{conn: conn, waitChild: waitChild}, line, onAwaiting)
+}
 
-	dc := &desktopConn{conn: conn, waitChild: waitChild}
-	if _, err = conn.Write(line); err != nil {
+// openDesktopOn sends line, the request of req, on dc and reads the answer of
+// the helper or keeper behind it.
+func (c *SessionHelperClient) openDesktopOn(ctx context.Context, req desktop.OpenRequest, dc *desktopConn, line []byte, onAwaiting func()) (desktop.Source, error) {
+	_, err := dc.conn.Write(line)
+	if err != nil {
 		dc.Close()
 	} else {
 		var src desktop.Source
@@ -480,6 +531,160 @@ func newSocketpair() (local, remote *os.File, err error) {
 		return nil, nil, fmt.Errorf("tunnel: session helper: socketpair: %w", err)
 	}
 	return os.NewFile(uintptr(pair[0]), "plexd-session-helper"), os.NewFile(uintptr(pair[1]), "plexd-session-helper-child"), nil
+}
+
+// EndDesktop ends the new desktop the keeper of sessionID holds, and returns
+// once the keeper closed the connection, which it does when the desktop is
+// gone. Where no keeper listens there is nothing to end, and it returns nil:
+// the socket is missing, or a file nobody listens on is left behind. A keeper
+// that has not closed when ctx ends is an error that wraps ctx's.
+func (c *SessionHelperClient) EndDesktop(ctx context.Context, sessionID string) error {
+	conn, err := dialDesktopKeeper(ctx, desktopKeeperSocket(c.keeperDir, sessionID))
+	switch {
+	case err == nil:
+		err = endDesktopKeeper(ctx, conn, sessionID)
+	case noDesktopKeeper(err):
+		return nil
+	}
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("tunnel: session helper: the desktop of session %s did not end: %w", sessionID, ctx.Err())
+	}
+	return err
+}
+
+// SweepDesktops ends every new desktop whose keeper belongs to none of the
+// sessions in live, the sessions plexd still wants, and removes each keeper
+// socket nobody listens on. It is how plexd ends the desktop of a session that
+// ended while plexd was down, or that it never learned of. A directory that
+// does not exist keeps nothing.
+//
+// The desktops end beside each other, and SweepDesktops returns once every one
+// ended or failed to; ctx bounds them all. A desktop that does not end is
+// logged, and the others go on. The end request carries no session id: the
+// sweep knows a keeper by its socket's name alone.
+func (c *SessionHelperClient) SweepDesktops(ctx context.Context, live []string) error {
+	entries, err := os.ReadDir(c.keeperDir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("tunnel: session helper: read %s: %w", c.keeperDir, err)
+	}
+	keep := make(map[string]struct{}, len(live))
+	for _, id := range live {
+		keep[desktopKeeperSocket(c.keeperDir, id)] = struct{}{}
+	}
+	var wg sync.WaitGroup
+	for _, entry := range entries {
+		path := filepath.Join(c.keeperDir, entry.Name())
+		if _, ok := keep[path]; ok || entry.Type()&os.ModeSocket == 0 || !strings.HasSuffix(entry.Name(), ".sock") {
+			continue
+		}
+		wg.Go(func() { c.sweepDesktopKeeper(ctx, path) })
+	}
+	wg.Wait()
+	return nil
+}
+
+// sweepDesktopKeeper ends the desktop of the keeper that listens at path, or
+// removes the socket when nobody does.
+func (c *SessionHelperClient) sweepDesktopKeeper(ctx context.Context, path string) {
+	conn, err := dialDesktopKeeper(ctx, path)
+	switch {
+	case err == nil:
+		err = endDesktopKeeper(ctx, conn, "")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		var removed bool
+		if removed, err = removeStaleDesktopKeeper(ctx, c.keeperDir, path); err == nil && !removed {
+			return
+		}
+	case errors.Is(err, syscall.ENOENT):
+		// The keeper ended its desktop meanwhile and took its socket along.
+		return
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("tunnel: session helper: the desktop of %s did not end: %w", path, ctx.Err())
+		}
+		c.logger.Warn("a kept desktop without a live session did not end", "socket", path, "error", err)
+		return
+	}
+	c.logger.Info("ended a kept desktop without a live session", "socket", path)
+}
+
+// removeStaleDesktopKeeper removes the keeper socket at path, which refused a
+// dial. It holds the lock of dir while it dials again and removes, so a keeper
+// that took the socket in the meantime keeps it, and it removes nothing after
+// ctx ended. removed is false when a keeper listens there now or the socket is
+// gone.
+func removeStaleDesktopKeeper(ctx context.Context, dir, path string) (removed bool, err error) {
+	lock, err := lockDesktopKeeperDir(dir)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+
+	conn, err := dialDesktopKeeper(ctx, path)
+	switch {
+	case err == nil:
+		conn.Close()
+		return false, nil
+	case errors.Is(err, syscall.ENOENT):
+		return false, nil
+	case !errors.Is(err, syscall.ECONNREFUSED):
+		return false, err
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("tunnel: session helper: remove %s: %w", path, err)
+	}
+	return true, nil
+}
+
+// endDesktopKeeper sends the keeper behind conn a LaunchModeDesktopEnd request
+// and reads until the keeper closes the connection, which it does once the
+// desktop is gone. A keeper writes nothing then, so anything it writes is a
+// refusal. ctx bounds the exchange, and conn is closed when it returns.
+func endDesktopKeeper(ctx context.Context, conn *net.UnixConn, sessionID string) error {
+	defer conn.Close()
+	line, err := LaunchRequest{Version: launchRequestVersion, SessionID: sessionID, Mode: LaunchModeDesktopEnd}.line()
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	if _, err := conn.Write(line); err != nil {
+		return fmt.Errorf("tunnel: session helper: send the end of a kept desktop: %w", err)
+	}
+	answer, err := io.ReadAll(io.LimitReader(conn, maxLaunchResponseBytes))
+	switch {
+	case err != nil:
+		return fmt.Errorf("tunnel: session helper: wait for the end of a kept desktop: %w", err)
+	case len(answer) == 0:
+		return nil
+	}
+	var refusal helperResponse
+	if json.Unmarshal(answer, &refusal) != nil || refusal.Error == "" {
+		refusal.Error = "malformed response"
+	}
+	return fmt.Errorf("%w to end a kept desktop: %s", ErrSessionHelperRefused, refusal.Error)
+}
+
+// dialDesktopKeeper connects to the keeper socket at path.
+func dialDesktopKeeper(ctx context.Context, path string) (*net.UnixConn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: session helper: dial %s: %w", path, err)
+	}
+	return conn.(*net.UnixConn), nil
+}
+
+// noDesktopKeeper reports whether err, a dial of a keeper socket that failed,
+// says that no keeper listens there: the socket is missing (ENOENT), or a file
+// nobody listens on is left behind (ECONNREFUSED).
+func noDesktopKeeper(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // lockDesktopKeeperDir takes the exclusive flock of dir, the directory of the
