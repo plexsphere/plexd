@@ -574,8 +574,11 @@ On Windows the catch-all is plexd's rule for `.`, and it is exclusive: it takes 
 
 ```bash
 plexd logs | grep -E 'desktop|session_connect|session helper' # plexd: the session, each attach and its end
-journalctl -u 'plexd-session-helper@*'                         # Linux: the helper, its look at the seat and the screen agent
+journalctl -u 'plexd-session-helper@*'                         # Linux: the helper, its look at the seat and the screen agent, and the keeper of a new desktop
 loginctl seat-status seat0                                     # Linux: the session that holds the screen
+journalctl -t plexd-desktop                                    # Linux: the agent of a new desktop and the desktop's programs
+loginctl list-sessions                                         # Linux: the logind sessions, a new desktop's without a seat
+ls /run/plexd-desktops                                         # Linux: the sockets of the kept new desktops
 ```
 
 plexd serves desktop sessions on Linux on amd64 and arm64 (see [Desktop Sessions](../reference/desktop/desktop-sessions.md)). Where it went wrong shows in which of these lines exist.
@@ -587,17 +590,37 @@ plexd serves desktop sessions on Linux on amd64 and arm64 (see [Desktop Sessions
 **An attach is declined.** The viewer reads the reason and the detail, and plexd logs `desktop attach declined` with both. The [table of decline details](../reference/desktop/desktop-sessions.md#decline-details) names the cause of each. The common ones:
 
 - `the session helper is not installed; run plexd install and restart plexd`: the host predates the session helper units, and plexd logged `plexd-session-helper.socket is not listening; desktop sessions are declined, since plexd's own sandbox cannot reach a screen` at its start. Run `plexd install && systemctl restart plexd`.
-- `logind does not answer on this Node`: the helper reaches no logind on the system bus, as in most containers. A node without a screen can set `tunnel.desktop_sessions_enabled: false`.
+- `logind does not answer on this Node`: the helper reaches no logind on the system bus, as in most containers. `tunnel.desktop_sessions_enabled: false` turns off both modes, new desktops included, so set it only on a node that should serve neither; a node that only lacks a screen may still start new desktops.
 - `no session is active on seat0`, `the active session on seat0 is a text console`: nobody's graphical session holds the seat. `loginctl seat-status seat0` shows which session does. An X server started with `startx` from a text console keeps the console's type and is declined as one.
 - `the screen is locked, and GNOME lets no other program read a locked screen`, or the sign-in screen sentence: GNOME does not let plexd read these. Unlock the screen, or sign in, and attach again.
 - `the Wayland compositor of this session (<Desktop>) is not supported`: plexd reads GNOME alone on Wayland. An X11 session of the same desktop is served.
 - `the X server of display :<n> refused the connection`: the X server takes no connection. Either its socket did not answer the helper within the 10 s an attach waits for it, and the helper's journal has `X server does not answer` with the error, or the X server refused the agent, for example the cookie the helper found, and the agent's line `X server refused the connection` names the error.
 - `token_refused` with `the session helper does not trust the key that signed the token`: the helper's pinned key is older than the Domain's signing key. See [Trust anchor](../reference/networking/secure-access-tunneling.md#trust-anchor).
-- `the session helper could not open the screen`: every other cause. The helper's journal has the line that names it, such as `screen agent did not start`, `screen ended before it was open`, `screen agent declined for a reason that is not its own`, `no X server found for the active session` or `logind gave an answer that cannot be used`.
+- `the session helper could not open the screen`: every other cause. The helper's journal has the line that names it, such as `screen agent did not start`, `screen ended before it was open`, `screen agent declined for a reason that is not its own`, `no X server found for the active session` or `logind gave an answer that cannot be used`. A new desktop that did not open within 75 s is declined the same way.
+
+**A new desktop is declined.** A `new_desktop` attach is declined with `user_unknown` or `new_desktop_unavailable`, and the detail names what the Node lacks:
+
+- `the session token names no user`: the control plane issued the `new_desktop` session without a user. Issue it for one.
+- `user "<name>" does not exist on this node`: the control plane issued the session for a user that `/etc/passwd` does not list. LDAP and SSSD users are not looked up. Create the local account, or issue the session for one.
+- `the session helper is not installed; run plexd install and restart plexd`: a new desktop needs `plexd-session-helper.socket` on every host, whatever plexd's privileges. Run `plexd install && systemctl restart plexd`. A container or a Pod has no such socket and starts no new desktop.
+- `systemd does not answer on this Node`: the keeper reaches no systemd on the system bus. A new desktop runs in a systemd unit.
+- `PAM's login service refused a session for user "<name>"`: PAM's service `login` refused the account, for example because it is locked or expired. `journalctl -u 'plexd-desktop-*'` has systemd's line about the unit.
+- `systemd does not know user "<name>"`, or `user "<name>" cannot run /bin/sh`: systemd could not become the user, or the user cannot execute the shell that runs the agent; give the user execute permission on `/bin/sh`.
+- `systemd did not start the desktop unit in time`, `systemd refused the desktop unit (<D-Bus error name>)` or `systemd could not start the desktop unit (status <n>)`: `journalctl -u 'plexd-desktop-*'` shows what systemd did with the unit.
+- `PAM's login service opened no logind session for user "<name>"`: the service `login` does not run pam_systemd, so the user has no runtime directory. Make the PAM service `login` run pam_systemd, which the package `libpam-systemd` provides on Debian and Ubuntu.
+- `this Node has no desktop to start: it needs Xvfb and an X session, or GNOME Shell`, `Xvfb is not installed`, `GNOME Shell is not installed` or `the X session "<name>" is not installed`: install the desktop, such as `xvfb` and `xfce4-session` with `xfwm4`, `xfce4-panel` and `xfdesktop4`, or `gnome-shell` with `pipewire` and `dbus-user-session`, or set `tunnel.new_desktop_session` to one that is installed. `ls /usr/share/xsessions` lists the X sessions; one that is `Hidden`, `NoDisplay`, has no `Exec` or `Exec=default`, or whose `TryExec` is not on `PATH`, does not count.
+- `the X session "<name>" starts GNOME; set tunnel.new_desktop_session to gnome`: plexd starts GNOME as GNOME Shell, not through its X session.
+- `the X session "<name>" ended right after its start (status <n>); user "<user>" may already run it`: the session's program gave up within 1 s, as XFCE does for a user who runs it already, for example on the seat. `journalctl -t plexd-desktop` has its output.
+- `user "<user>" has no session bus`, or `the session bus of user "<user>" does not answer`: GNOME Shell needs the user's session bus, which `dbus-user-session` provides through the user's manager.
+- `user "<user>" already runs GNOME Shell, which runs once per user`, or `another GNOME Shell of user "<user>" owns the session bus`: the user runs GNOME elsewhere, such as on the seat. Sign that session out, or use an X session.
+- `GNOME Shell ended before it offered its screen (status <n>)`, or `GNOME Shell did not offer its screen in time`: `journalctl -t plexd-desktop` has GNOME Shell's output.
+- `the desktop of this session runs for user "<name>"`: the token of this attach names another user, or another mode, than the desktop the session keeps.
+- `the desktop of this session just ended; attach again`, or `the desktop of this session is already kept; attach again`: the attach met the end of the desktop, or could not reach its keeper. Attach again.
+- `the session helper could not start the desktop`: every other cause. The keeper's journal, `journalctl -u 'plexd-session-helper@*'`, has the line that names it, such as `session helper could not start the desktop unit` or `the desktop's agent declined for a reason that is not its own`. When `journalctl -t plexd-desktop` has `/usr/local/bin/plexd: 1: /usr/local/bin/plexd: Permission denied`, the user cannot execute plexd's binary; give the user execute permission on the binary and its directories.
 
 **The attach ends without a stream.** `desktop attach ended without a stream` names the `step`. At `stream` after 30 s, the viewer and the node found no UDP path between them: the only path is direct, with no relay. The host must let the node send UDP to the viewer's addresses and admit the answers, and the STUN servers in force must be reachable for the node to learn its public address. A STUN server without a port is left out with `desktop: left out a STUN server that is not host:port`. At `hello`, the viewer sent nothing within 10 s; at `screen`, for example the viewer left or a newer attach took its place while the screen opened.
 
-**The stream ends.** `desktop stream ended` carries the `detail`. `the screen ended: ` and a sentence means the screen went away: the agent crashed or stopped taking input, the X server closed, another user took the seat of a stream that needed approval, the notice could not be shown, or the session token reached its `exp` (`the session token expired`). An idle viewer, one that only watches, is closed with `idle_timeout`, because only its input and clipboard messages count as activity.
+**The stream ends.** `desktop stream ended` carries the `detail`. `the screen ended: ` and a sentence means the screen went away: the agent crashed or stopped taking input, the X server closed, another user took the seat of a stream that needed approval, the notice could not be shown, or the session token reached its `exp` (`the session token expired`). For a new desktop the sentence names the program that ended, such as `the X session xfce ended (status 0)` or `GNOME Shell ended (status 1)`, or a GNOME lock or the stop button of GNOME's indicator ended the desktop; the next attach starts a new one. `a later attach took the desktop` means another attach of the session now streams it. An idle viewer, one that only watches, is closed with `idle_timeout`, because only its input and clipboard messages count as activity.
 
 
 ## Hook execution fails with integrity violation

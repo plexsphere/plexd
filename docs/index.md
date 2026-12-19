@@ -11,7 +11,7 @@ The Plexsphere node agent (`plexd`) is a lightweight daemon that runs on every m
 - **NAT Traversal** — discovers public endpoints via STUN and exchanges them with peers
 - **Network Policy** — enforces peer visibility rules and firewall policies via nftables on Linux, pf on macOS and the Windows Filtering Platform on Windows
 - **Secure Tunneling** — provides SSH-based secure access tunnels through the mesh
-- **Desktop Sessions**: streams the screen of a Linux Node to the browser over WebRTC, with keyboard, pointer and clipboard
+- **Desktop Sessions**: streams the screen of a Linux Node, or a desktop plexd starts and keeps for the session's user, to the browser over WebRTC, with keyboard, pointer and clipboard
 - **State Reconciliation** — periodically fetches desired state and applies drift corrections
 - **Remote Actions** — executes built-in and hook-based actions dispatched in the state pull
 - **Observability** — collects and forwards metrics, logs, and audit events to the control plane
@@ -118,7 +118,7 @@ Developer and contributor reference for plexd subsystem internals.
 
 ### Desktop Sessions
 
-- [Desktop Sessions](reference/desktop/desktop-sessions.md): the screen of a Linux Node in the browser: coverage, configuration, flow, ports, limits and logs
+- [Desktop Sessions](reference/desktop/desktop-sessions.md): the screen of a Linux Node, or a new desktop, in the browser: coverage, configuration, flow, new desktops, ports, limits and logs
 - [Video Encoder Decision](reference/desktop/video-encoder-decision.md): the encoders measured for desktop sessions, and the one plexd uses
 
 ### Bridge
@@ -155,6 +155,6 @@ Developer and contributor reference for plexd subsystem internals.
 - [Docker E2E Test](reference/development/docker-e2e-test.md) — Docker Compose-based E2E test
 - [Kubernetes E2E Test](reference/development/kubernetes-e2e-test.md) — kind-based Kubernetes E2E test
 - [Systemd E2E Test](reference/development/systemd-e2e-test.md) — Systemd-based E2E test
-- [Desktop E2E Test](reference/development/desktop-e2e-test.md): desktop sessions against real sessions on seat0
+- [Desktop E2E Test](reference/development/desktop-e2e-test.md): desktop sessions against real sessions on seat0 and new desktops
 - [Mock Central API Server](reference/development/mock-api-server.md) — Mock API server for testing
 - [File System Utilities](reference/development/fsutil.md) — File system utility functions

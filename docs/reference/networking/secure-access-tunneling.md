@@ -20,7 +20,7 @@ The block is **desired state, not a delivery queue**: an entry stands for as lon
 2. `Dispatcher.Handle` runs on every successful pull, **before** the empty-diff short-circuit, so an unchanged snapshot still reconciles sessions
 3. Teardown pass: every live session whose entry is no longer in the block is closed, with the reason derived from its capped local expiry
 4. Provision pass, in block order: each entry not yet settled is validated and, if it is a `tcp` entry, on Linux and macOS an `ssh` entry, or on Linux on amd64 and arm64 a `desktop` entry, handed to `SessionManager.CreateSession`. A `tcp` session opens a listener on `meshIP:0`. An `ssh` or `desktop` session binds nothing and needs no mesh address: it is ready to serve the connections the control plane asks for (see [Listener](#listener) and [Desktop Sessions](#desktop-sessions))
-5. Report pass: once the block is provisioned, `SessionActivityReporter.ReportSessionStarted` posts a `session_started` row per session whose row is still outstanding. The `tcp` row carries the target host and port and the `listener_endpoint` the listener actually bound. The `ssh` lifecycle row carries the phase alone, no `listener_endpoint`, and means the session is ready to serve. A row that does not land is re-posted on the next pull from the same session, so a `tcp` row's `listener_endpoint` stays stable across attempts. The posts run concurrently and each is bounded, so a stalled control plane cannot hold the reconciler's single goroutine for the length of the block. A row answered with a terminal-state verdict (a `409` `session_already_revoked` or `session_expired`, classified by `api.IsSessionRevokedOrExpired`) is settled rather than re-posted and is logged at Info (`session no longer live server-side; awaiting the drain`); the listener stays up until the block drain, or a verified `session_revoked` event naming the session, closes it, and every pull that still carries the settled entry warns that the listener is forwarding for a session the platform has withdrawn. A `404` `session_not_found` is not a terminal state — the block and the session store are separate reads that can disagree — so it stays on the re-post path
+5. Report pass: once the block is provisioned, `SessionActivityReporter.ReportSessionStarted` posts a `session_started` row per session whose row is still outstanding. The `tcp` row carries the target host and port and the `listener_endpoint` the listener actually bound. The `ssh` lifecycle row carries the phase alone, no `listener_endpoint`, and means the session is ready to serve. A row that does not land is re-posted on the next pull from the same session, so a `tcp` row's `listener_endpoint` stays stable across attempts. The posts run concurrently and each is bounded, so a stalled control plane cannot hold the reconciler's single goroutine for the length of the block. A row answered with a terminal-state verdict (a `409` `session_already_revoked` or `session_expired`, classified by `api.IsSessionRevokedOrExpired`) is settled rather than re-posted and is logged at Info (`session no longer live server-side; awaiting the drain`); the listener stays up until the block drain, or a verified `session_revoked` event naming the session, closes it, and every pull that still carries the settled entry warns that the listener is forwarding for a session the platform has withdrawn. A `404` `session_not_found` is not a terminal state — the block and the session store are separate reads that can disagree — so it stays on the re-post path. Last, `SessionManager.SweepDesktops` ends, within 10 s, every new desktop kept for a session that is neither live nor left for a retry by this pass (see [Lifetime](../desktop/desktop-sessions.md#lifetime)); a pass whose block is absent sweeps nothing
 6. A client connects through the mesh to a `tcp` listener, and `Session` forwards to the target. While bytes cross, the session posts `session_active` rows through `ActivityReporter.ReportSessionActive`, at most one per interval, so the control plane's idle sweeper does not revoke a tunnel in use (see [Activity Reports](#activity-reports)). A client of an `ssh` session attaches through the control plane, which sends a `session_connect` event for each connection; plexd opens it to the control plane, outside the reconcile cycle
 7. A session ends when its entry drains from the block, when a verified `session_revoked` event names it (`Dispatcher.SessionRevokedHandler`), when its capped expiry fires, when its idle window elapses, or on `Shutdown`
 8. The `SessionManager`'s on-closed callback fires the production reporter's `ReportSessionEnded`, posting a `session_ended` row with a `terminated_by` reason for every close reason, `Shutdown` included: the `tcp` row carries the byte counters, the `ssh` row picks its shape from `ClosedSessionInfo.Kind`. For a close caused by the drain or by a `session_revoked` event the platform already holds the session as revoked or expired, and it records the ending row of the session's current listener once instead of refusing it. A `409` to the ending row means the listener's end is already recorded, or a control plane that predates that rule; the row is fire-once and nothing re-posts it, so plexd warns (`tunnel session ended row refused; its counters are recorded only here`, `ssh session ended row refused; its terminating reason is recorded only here` for an ssh session, or `desktop session ended row refused; its terminating reason is recorded only here` for a desktop session) and carries `terminated_by`, plus a `tcp` row's byte counters, into that line, which is where they survive
@@ -37,7 +37,8 @@ The block is **desired state, not a delivery queue**: an entry stands for as lon
 | `SSHListenAddr`  | `string`        | —       | SSH mesh server listen address (empty = no SSH server) |
 | `HostKeyDir`     | `string`        | —       | Directory for SSH host key (empty = transient key)     |
 | `SSHSessionsEnabled` | `*bool`     | `true`  | `ssh_sessions_enabled`: whether the node serves mediated ssh sessions; read through `SSHSessionsAllowed()`, where nil means true |
-| `DesktopSessionsEnabled` | `*bool` | `true`  | `desktop_sessions_enabled`: whether the node serves desktop sessions; read through `DesktopSessionsAllowed()`, which is `Enabled` and nil or true. The root session helper reads it from the configuration file too |
+| `DesktopSessionsEnabled` | `*bool` | `true`  | `desktop_sessions_enabled`: whether the node serves desktop sessions, in both modes; read through `DesktopSessionsAllowed()`, which is `Enabled` and nil or true. The root session helper reads it from the configuration file too |
+| `NewDesktopSession` | `string` | `auto` | `new_desktop_session`: the desktop a session of the mode `new_desktop` starts: `auto`, `gnome` or the name of an X session (see [Choosing the desktop](../desktop/desktop-sessions.md#choosing-the-desktop)). Set by `ApplyDefaults` when empty. Only the session helper reads it, at each new desktop it starts |
 | `SessionSigningPublicKey` | `string` | —     | `session_signing_public_key`: standard-base64 Ed25519 key the session helper verifies tokens against; empty means the helper pins the identity's key. Read only by Linux's socket-activated session helper; unused on macOS (see [Trust anchor](#trust-anchor)) |
 
 ```go
@@ -63,8 +64,9 @@ In the config file, `tunnel.enabled: false` switches tunneling off whatever othe
 | `MaxSessions`    | Must be > 0 when enabled  | `tunnel: config: MaxSessions must be positive when enabled`   |
 | `DefaultTimeout` | Must be >= 1m when enabled| `tunnel: config: DefaultTimeout must be at least 1m when enabled` |
 | `SessionSigningPublicKey` | Empty, or standard base64 decoding to 32 bytes | `tunnel: config: session_signing_public_key: ...` |
+| `NewDesktopSession` | Empty, `auto`, `gnome`, or 1 to 64 letters, digits, `.`, `_`, `+` and `-` that start with a letter or a digit | `tunnel: config: new_desktop_session: want auto, gnome or the name of an X session` |
 
-The key is checked whatever `Enabled` says, because the session helper reads it either way. The other rules are skipped when `Enabled` is `false`.
+These two keys are checked whatever `Enabled` says, because the session helper reads them either way. The other rules are skipped when `Enabled` is `false`.
 
 ## Session
 
@@ -132,10 +134,11 @@ func NewSessionManager(cfg Config, meshIP, meshIface string, logger *slog.Logger
 | `CreateSession`  | `(ctx context.Context, sess api.NodeStateSession) (string, error)` | Validates one entry of the `sessions` block, creates and starts its session, and returns the bound listener address of a tcp session, or an empty address for an ssh or desktop session, which binds nothing |
 | `ConnectSession` | `(sessionID, connectionID string, dial func(context.Context) (net.Conn, error)) error` | Opens one connection of a live session with `dial` and serves the session on it: an ssh session's login, or a desktop session's attach. A tcp session takes no connection and is refused with `ErrSessionTakesNoConnection`. The `session_connect` handler calls it (see [Listener](#listener)) |
 | `SetSSHSessionDeps` | `(deps SSHSessionDeps)`                                         | Wires the host key, signing keys, command reporter and session launcher ssh sessions need; `plexd up` calls it on Linux and macOS |
-| `SetDesktopSessionDeps` | `(deps DesktopSessionDeps)`                                 | Wires the signing keys, the opener of the screen, the WebRTC connect, the STUN servers and the reporter of the rows desktop sessions need; a nil `Opener` means the node serves none (see [Desktop Sessions](#desktop-sessions)) |
+| `SetDesktopSessionDeps` | `(deps DesktopSessionDeps)`                                 | Wires the signing keys, the opener of the screen, the WebRTC connect, the STUN servers, the reporter of the rows desktop sessions need, and the keeper that ends new desktops; a nil `Opener` means the node serves none (see [Desktop Sessions](#desktop-sessions)) |
+| `SweepDesktops` | `(ctx context.Context, keep []string) error` | Hands the `Keeper` the ids of every live session, of any kind, and those of `keep`, each once, so it ends every new desktop kept for another session; `keep` names the sessions still wanted that are not live, such as the entries a pass left for a retry; does nothing without a `Keeper`, when `ctx` is done, and once `Shutdown` began. The dispatcher calls it at the end of each pass |
 | `SetActivityReporter` | `(r ActivityReporter)`                                        | Wires the reporter tcp and desktop sessions post their `session_active` rows through. Until it is called, they post none, and a session keeps the reporter it was created with; `plexd up` calls it (see [Activity Reports](#activity-reports)) |
 | `CloseSession`   | `(sessionID string, reason string) *ClosedSessionInfo`             | Closes and removes a session by ID; returns session info |
-| `Shutdown`       | `()`                                                               | Closes all active sessions, reporting each through the on-closed callback |
+| `Shutdown`       | `()`                                                               | Closes all active sessions, reporting each through the on-closed callback. Kept new desktops stay with their keepers |
 | `SetMeshIP`      | `(meshIP string)`                                                  | Makes `meshIP` the address tcp session listeners bind and closes every live tcp session with the reason `readdressed`; the same address does nothing (see [WireGuard Mesh](#wireguard-mesh-internal-wireguard)) |
 | `ActiveSessions` | `() map[string]time.Time`                                          | Snapshot of live session IDs and their **capped** local expiry; the dispatcher's teardown input |
 | `ActiveCount`    | `() int`                                                           | Returns number of active sessions                        |
@@ -161,7 +164,7 @@ cap count them together.
 | Missing ID (`ssh`)     | Empty `session_id`                          | `tunnel: invalid session setup: session_id is required` |
 | Unsupported (`desktop`) | Not Linux on amd64 or arm64, or no `Opener` wired | `ErrDesktopSessionsUnsupported` (`tunnel: desktop sessions are not supported on this platform`) |
 | Refused (`desktop`)    | `desktop_sessions_enabled: false` or `enabled: false`; checked before the `Opener` | `ErrDesktopSessionsDisabled` (`tunnel: desktop sessions are disabled on this node`) |
-| Not wired (`desktop`)  | Any other `DesktopSessionDeps` member is nil | `tunnel: desktop sessions are not wired: signing keys, connect, STUN servers and reporter are required` |
+| Not wired (`desktop`)  | `Keys`, `Connect`, `STUNServers` or `Reporter` is nil (a nil `Keeper` is allowed) | `tunnel: desktop sessions are not wired: signing keys, connect, STUN servers and reporter are required` |
 | Missing ID (`desktop`) | Empty `session_id`                          | `tunnel: invalid session setup: session_id is required` |
 | Already expired        | `ExpiresAt` in the past                     | `tunnel: session already expired`                   |
 | Duplicate ID           | Session ID already exists                   | `tunnel: duplicate session ID: {id}`                |
@@ -383,7 +386,9 @@ outstanding-row set, from the opted-out set and from the `revoked` set, which bo
 size of the block. The pass carries no dispatch budget: it is bounded by the
 live sessions `MaxSessions` caps plus the length of the block, and its only
 network call is a single bounded activity post per session whose started row is
-still outstanding.
+still outstanding. It ends with the sweep of the new desktops kept for sessions
+that are neither live nor left for a retry, which talks to the local keepers
+over their Unix sockets within 10 s.
 
 ### Registration
 
@@ -1026,12 +1031,14 @@ Whatever plexd checked, the helper:
 6. once the process exits, kills what is left of its group and answers with the exit code, or 128 plus the signal for a death by signal.
 
 No PAM session, no utmp, wtmp or lastlog record and no resource limit apply: plexd
-links no libpam.
+links no libpam. A new desktop is the exception: systemd opens a PAM session of
+the service `login` for its unit (see [Desktop mode](#desktop-mode)).
 
 #### Desktop mode
 
-On Linux on amd64 and arm64 the helper has a third mode, `desktop`, for the
-screen of a [desktop session](../desktop/desktop-sessions.md). plexd sends the
+On Linux on amd64 and arm64 the helper has a third mode, `desktop`, for a
+[desktop session](../desktop/desktop-sessions.md): the current screen, or a new
+desktop it starts and keeps. plexd sends the
 request line with the mode `desktop`, the session id and the token, with empty
 `user`, `command` and `term` and no file descriptors. After it, the same
 connection carries framed messages in both directions: one type byte, a 4-byte
@@ -1044,6 +1051,12 @@ each encoded frame, `C` for clipboard text and `E` when the screen ends, with
 `kind` `declined` or `closed`, a `reason` and a `detail`. plexd sends `S` to
 start, `K` for a key frame, `B` for a bitrate, `I` for the viewer's input and
 `C` for its clipboard text. plexd closing its end of the connection means stop.
+For a new desktop it ends the attach and not the desktop, except when the attach
+that started the desktop closes before the desktop opened: then the keeper ends
+the desktop too. Between the keeper of a
+new desktop and its agent `P` means that no viewer is attached any more: the agent
+stops encoding and capturing and lets go of the viewer's keys and buttons until
+the next `S`, which it answers with a key frame.
 
 Like every request, one that is malformed or carries file descriptors is refused
 before any check of the desktop mode, the configuration included (`expected 0
@@ -1058,10 +1071,12 @@ helper then checks, in this order:
    and `exp`. It takes `approval_required` from the token it verified, not from
    plexd;
 3. that the request names no user, command or terminal;
-4. the mode: anything but `current_screen` is declined with
-   `new_desktop_unavailable`.
+4. the mode: `new_desktop` makes the helper the keeper of a new desktop, as
+   described below, and a mode that is neither `current_screen` nor
+   `new_desktop` is declined with `new_desktop_unavailable` and
+   `this Node does not serve the mode "<mode>"`.
 
-It then asks logind for the active session on `seat0`: its user, type, class,
+For the current screen it then asks logind for the active session on `seat0`: its user, type, class,
 desktop, display and lock state, and the user's group and runtime directory. Uid
 and gid come from logind, not from `/etc/passwd`, because display managers may
 run their sign-in screen under a dynamic user. When the active session is an X11
@@ -1101,13 +1116,36 @@ active session changes, as [Following the seat](../desktop/desktop-sessions.md#f
 describes. On macOS and Windows no helper serves the mode: plexd serves no
 desktop session there.
 
+For a `new_desktop` token the helper becomes the keeper of the session's
+desktop, which [New desktops](../desktop/desktop-sessions.md#new-desktops)
+describes. It looks the token's user up in `/etc/passwd`, listens on
+`/run/plexd-desktops/<id>.sock`, where `<id>` is the first 32 hex characters of
+the SHA-256 of the session id, in a directory of mode 0700 under its exclusive
+`flock`, and asks systemd over D-Bus for the transient unit
+`plexd-desktop-<pid>.service` with `PAMName=login`, which runs
+`<path of plexd's binary> desktop-agent --new-desktop` from `/bin/sh` as the
+user, its connection to the keeper on standard input. Only the socket-activated helper can
+keep a desktop, because a child of plexd ends with plexd; it names its binary
+with `os.Executable`, since `/proc/self/exe` would name systemd's in the unit.
+The keeper runs until the desktop ends and serves the later attaches of its
+session on its socket: plexd dials that socket first and falls back to
+`/run/plexd-session-helper.sock` when nobody listens there. It takes
+connections of uid 0 alone, and requests of the mode `desktop` and of the mode
+`desktop-end`, which carries no token and ends the desktop; plexd sends it when
+the session closes for any reason but its own shutdown, and when it sweeps the
+desktops of sessions that are neither live nor left for a retry. The keeper
+reads the node's configuration and its trust anchor again for each later attach.
+It ends the desktop at the latest `exp` of the tokens it admitted, and on
+`SIGTERM`, `SIGINT` or `SIGHUP`.
+
 Without `/run/plexd-session-helper.sock`, the child helper runs inside plexd's
 sandbox and cannot become the screen's user. Unless plexd's effective
 capabilities hold both `CAP_SETUID` and `CAP_SETGID`, as for plexd running as
 unconfined root, plexd declines the attach with `screen_unavailable` and
 `the session helper is not installed; run plexd install and restart plexd`
-without starting a child. A child helper does not read the opt-out itself;
-plexd has checked it.
+without starting a child. A `new_desktop` attach is declined with
+`new_desktop_unavailable` and the same detail whatever plexd's capabilities. A
+child helper does not read the opt-out itself; plexd has checked it.
 
 ### Trust anchor
 
@@ -1173,14 +1211,16 @@ The helper cannot see the sessions block, so it cannot honour a revocation: a
 compromised plexd can reuse a token a client presented until that token's `exp`.
 The listener itself closes on the drain, or earlier on a verified
 `session_revoked` event. A desktop stream the helper serves ends at the token's
-`exp` at the latest, whatever plexd does.
+`exp` at the latest, whatever plexd does, and so does a new desktop its keeper
+keeps. While plexd is down nobody applies a revocation or the idle timeout to a
+kept desktop, so its token's `exp` alone bounds it then.
 
 ### Deployment notes
 
 - A Linux host installed before the helper units keeps its old `plexd.service` until `plexd install` runs again; `service.upgrade` does not rewrite units. Until then plexd uses the child helper and warns, and every login as a user other than root fails. `plexd install` writes the units and reloads systemd but neither enables nor starts the socket, so run `plexd install && systemctl restart plexd`: plexd pulls the socket in through `Wants=` when it starts. A host installed before this release likewise lacks `plexd-upgrade-helper.service`, a second unit a self-upgrade does not bring, so its `service.upgrade` fails with `read-only file system` until the same `plexd install` writes it (see [An upgrade fails with a read-only file system](../../guide/troubleshooting.md#an-upgrade-fails-with-a-read-only-file-system)).
 - Nodes without a usable shell, such as the distroless Kubernetes DaemonSet and container images, should set `tunnel.ssh_sessions_enabled: false`: their listeners would come up, and every launch would fail.
-- Desktop sessions are on by default on Linux on amd64 and arm64, and a node without a screen reports them as served. Such a node, a container and a Kubernetes Pod among them, can set `tunnel.desktop_sessions_enabled: false`, so that the control plane issues none for it instead of every attach being declined with `screen_unavailable`.
-- A desktop session needs `plexd-session-helper.socket` like an ssh session: a host installed before the helper units declines every attach with `the session helper is not installed; run plexd install and restart plexd` until `plexd install && systemctl restart plexd` ran. The stream needs no port in the host's firewall (see [Ports and traffic](../desktop/desktop-sessions.md#ports-and-traffic)).
+- Desktop sessions are on by default on Linux on amd64 and arm64, in both modes, and a node without a screen reports them as served. Such a node declines its `current_screen` attaches with `screen_unavailable`, and may still start new desktops (see [What a Node needs](../desktop/desktop-sessions.md#what-a-node-needs)). `tunnel.desktop_sessions_enabled: false` turns off both modes at once; set it on a node that should serve neither, such as a container or a Kubernetes Pod, which runs no `plexd-session-helper.socket` and so starts no new desktop.
+- A desktop session needs `plexd-session-helper.socket` like an ssh session, and a new desktop needs it on every host: a host installed before the helper units declines every attach with `the session helper is not installed; run plexd install and restart plexd` until `plexd install && systemctl restart plexd` ran. The stream needs no port in the host's firewall (see [Ports and traffic](../desktop/desktop-sessions.md#ports-and-traffic)).
 - An ssh session needs no WireGuard data plane. It binds nothing on the mesh, so a node whose WireGuard setup failed or never ran, such as an agent in a Pod without `NET_ADMIN` and with `policy.enabled: false`, serves it too. Its connections leave the node as outbound HTTPS to the control plane, one WebSocket per open terminal.
 - A node on this release behind a control plane that predates plexsphere/plexsphere#928 serves no ssh login: the session comes up and posts its `session_started` row, but nothing asks for a connection, and there is no fallback mesh listener for a client on a mesh-joined machine.
 - On Linux, macOS and Windows the policy governs mesh traffic addressed to the node itself and ends in a default deny (see [What the rules govern](./pf-wfp-firewall.md#what-the-rules-govern)). A tcp session's listener is therefore reachable only where the node's compiled policy allows inbound mesh TCP to the node; a Project's allow-all policy does. Otherwise the `session_started` row is posted, but clients time out. plexd opens no port itself. A Linux node before this release filtered only the traffic it forwarded, so its listeners needed no rule; `policy.enabled: false` turns the filtering off. On Linux a client on the node itself connects over `lo`, which the policy does not filter. An ssh session is not affected: its connections go to the control plane and do not cross the mesh.
@@ -1209,16 +1249,23 @@ type DesktopSessionDeps struct {
     Connect     func(context.Context, *desktop.Negotiation, desktop.Source, desktop.StreamConfig) (desktop.Stream, error)
     STUNServers func() []string
     Reporter    DesktopReporter
+    Keeper      desktop.Keeper
 }
 ```
 
 On Linux on amd64 and arm64 `plexd up` passes the verifier's keys, an opener
 that asks the [session helper](#session-helper) for the screen with
 `SessionHelperClient.OpenDesktop`, `desktop.Connect`, the STUN servers in force,
-read at each attach, and the production reporter. A node whose
+read at each attach, the production reporter, and the same opener as the
+`Keeper`, which ends the new desktop of a session that closed and sweeps those
+of sessions that are neither live nor left for a retry. A node whose
 `tunnel.desktop_sessions_enabled` or `tunnel.enabled` is `false` gets the
-reporter alone, which posts the `turned_off` rows, so nothing in plexd can open
-its screen. A nil `Opener` means the node serves no desktop session. On every
+reporter, which posts the `turned_off` rows, and the `Keeper` alone, so nothing
+in plexd can open its screen, and `plexd up` starts a sweep of such a node's
+kept desktops once at its start, bounded by 10 s, which runs beside the first
+pull and does not wait for it. A nil `Opener` means the
+node serves no desktop session, and a nil `Keeper` that nothing is kept. The
+`Keeper` is not needed for the other members to count as wired. On every
 other target the constant `desktopSessionsSupported` is false, so its desktop
 entries are settled as unsupported before anything is wired, and its build
 carries neither a desktop session nor pion: `internal/desktop/peer.go`, the only
@@ -1301,5 +1348,7 @@ launchd daemon. Its lines are text: `session helper started process`
 `sha256`) at Info, and `session helper refused a request` (`session_id`,
 `reason`) at Warn.
 
-The log lines of desktop sessions, plexd's, the helper's and the screen agent's,
-are listed in [Desktop Sessions](../desktop/desktop-sessions.md#logs).
+The log lines of desktop sessions, plexd's, the helper's, the keeper's and the
+agents', are listed in [Desktop Sessions](../desktop/desktop-sessions.md#logs). The
+agent of a new desktop and the desktop's programs log under
+`journalctl -t plexd-desktop`.

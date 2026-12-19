@@ -1466,7 +1466,7 @@ section "Desktop sessions".
 **Request body** (`DesktopStatusRequest`, at most 4 KiB). plexd sends one of two:
 
 ```json
-{ "state": "enabled", "modes": ["current_screen"] }
+{ "state": "enabled", "modes": ["current_screen", "new_desktop"] }
 ```
 
 ```json
@@ -1480,13 +1480,16 @@ section "Desktop sessions".
 - `modes`: the modes the node serves, each at most once. An `enabled` report
   lists at least one, and an `opted_out` report lists none; plexd leaves the
   member out there. `current_screen` shares the screen of whoever sits at the
-  node, and is the one mode plexd offers. `new_desktop` starts a desktop of its
-  own for the operating system user the session's target names.
+  node. `new_desktop` starts a desktop of its own for the operating system user
+  the session's target names. plexd lists both modes in every `enabled` report.
 
 plexd serves desktop sessions on Linux on amd64 and arm64. On every other target
 it sends no report, so the control plane answers `409 desktop_not_served` there.
-A node without a screen reports `enabled` too, because the contract has no third
-state, and declines its attaches with `screen_unavailable`.
+A node without a screen reports `enabled` with both modes too, because the
+contract has no third state. It declines its `current_screen` attaches with
+`screen_unavailable`, and a node that cannot start a new desktop declines its
+`new_desktop` attaches with `new_desktop_unavailable` and a detail that names
+what it lacks (see [Decline details](../desktop/desktop-sessions.md#decline-details)).
 
 `ReportDesktopStatus` validates nothing and sends the request as passed.
 
@@ -2346,10 +2349,13 @@ A `desktop` entry names the mode the node serves the session's attaches in:
 
 `mode` is `current_screen` or `new_desktop` (see [Desktop Status](#desktop-status)).
 A `new_desktop` target always carries `user`, the operating system user the new
-desktop is started for, and a `current_screen` target never does. plexd declines
-the attaches of a `new_desktop` session with `new_desktop_unavailable`.
+desktop is started for, and a `current_screen` target never does. plexd reads
+the mode and the user from the signed session token, not from this target, and
+starts the new desktop of a `new_desktop` session as that user (see
+[New desktops](../desktop/desktop-sessions.md#new-desktops)).
 `approval_required` is present only when it is `true`: the person at the node
-must approve the session before the node streams the screen. The control plane
+must approve a `current_screen` session before the node streams the screen. A
+new desktop asks nobody, whatever the target says. The control plane
 sets it when it issues the session, from the Domain's `desktop_approval_required`
 setting, and signs it into the session token.
 

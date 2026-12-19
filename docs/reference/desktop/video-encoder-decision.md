@@ -45,7 +45,7 @@ An import of hwmediacodec has to be confined to files whose names end in `_darwi
 
 The author of [#289](https://github.com/plexsphere/plexd/issues/289) settled the encoder on 2026-12-17: the picture of a desktop session is one VP9 video track, encoded by govpx v0.5.3, the library of `go-vp9`. No candidate passed the cost gate, so this is a choice, not an outcome of the rule. On Linux `go-vp9` passed the first four gates, the browsers included, and failed gate 5 on CPU alone: 1.43 cores on `scroll` and 1.04 on `idle`. `go-vp8` failed the same gate on bitrate as well.
 
-The encoder runs in the screen agent, `plexd desktop-agent`, a process with neither plexd's privileges nor root's, which the session helper starts as the screen's user. It uses the lab's settings: profile 0, 4:2:0, CBR, `DeadlineRealtime`, `CpuUsed` 8, screen content mode, 2 threads, and BT.601 studio range. A key frame comes first and then only when the viewer asks for one.
+The encoder runs in the screen agent, `plexd desktop-agent`, a process with neither plexd's privileges nor root's, which the session helper starts as the screen's user, or which the unit of a new desktop starts as the session's user. It uses the lab's settings: profile 0, 4:2:0, CBR, `DeadlineRealtime`, `CpuUsed` 8, screen content mode, 2 threads, and BT.601 studio range. A key frame comes first and then only when the viewer asks for one.
 
 Two things differ from the lab, and they set the price:
 
