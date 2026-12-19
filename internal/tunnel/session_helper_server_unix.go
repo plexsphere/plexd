@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -47,6 +48,20 @@ type HelperDesktopConfig struct {
 	// that stands in for a screen nobody can read. The helper adds the user it
 	// runs as, its environment and its connection on fd 3.
 	AgentCommand func(card bool) *exec.Cmd
+	// NewDesktopSession is tunnel.new_desktop_session, the desktop a new
+	// desktop starts: auto, gnome or the name of an X session.
+	NewDesktopSession string
+	// DesktopUnitCommand is the command line the unit of a new desktop runs as
+	// the session's user: the agent of the helper's binary, by a path that user
+	// can execute. A helper without one declines new desktops, as a child of
+	// plexd does, which ends with plexd and so cannot keep one.
+	DesktopUnitCommand []string
+	// Reload reads the node's configuration again and returns what Allowed and
+	// the keys would be now. A keeper outlives the configuration its helper read
+	// at the start, so it calls Reload for each later attach, as a fresh helper
+	// reads the configuration for every other request. Nil keeps what the helper
+	// read at the start: a child helper reads no configuration.
+	Reload func() (allowed bool, keys []ed25519.PublicKey, err error)
 }
 
 // RunSessionHelper serves one request of the session helper protocol on conn
@@ -299,6 +314,11 @@ type loginUser struct {
 	groups      []uint32
 }
 
+// errLoginUserUnknown is in the chain of lookupPasswdUser's error for a name the
+// passwd file does not list, so the keeper of a new desktop tells it from a
+// file it cannot read.
+var errLoginUserUnknown = errors.New("does not exist on this node")
+
 // lookupPasswdUser resolves name from the passwd file at path. Supplementary
 // groups come from os/user, which reads /etc/group; the primary group stands
 // in when that fails. NSS sources such as LDAP are not consulted.
@@ -330,7 +350,7 @@ func lookupPasswdUser(path, name string) (loginUser, error) {
 	if err := scanner.Err(); err != nil {
 		return loginUser{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	return loginUser{}, fmt.Errorf("user %q does not exist on this node", name)
+	return loginUser{}, fmt.Errorf("user %q %w", name, errLoginUserUnknown)
 }
 
 func supplementaryGroups(uid string, gid uint32) []uint32 {

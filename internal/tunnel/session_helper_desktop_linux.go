@@ -46,10 +46,9 @@ const (
 // The details of an end that the helper gives itself. The others come from the
 // seat and from the agent.
 const (
-	logindSilent       = seat.NoLogind
-	nobodyToApprove    = "nobody is signed in to approve the session"
-	newDesktopUnserved = "this Node serves the current screen only"
-	tokenExpired       = "the session token expired"
+	logindSilent    = seat.NoLogind
+	nobodyToApprove = "nobody is signed in to approve the session"
+	tokenExpired    = "the session token expired"
 )
 
 // desktopStopSignals stop a stream the way plexd hanging up does. A stop of the
@@ -75,10 +74,12 @@ var watchSeat = func(ctx context.Context, logger *slog.Logger) (desktopSeat, err
 	return w, nil
 }
 
-// runDesktopHelper serves a request for the node's screen: it checks the
-// node's configuration, the token and the token's mode, and then runs the
-// screen agents of the stream until plexd hangs up or the screen ends. What the
-// session may do comes from the token, and the request only names the session.
+// runDesktopHelper serves a request for a desktop session: it checks the
+// node's configuration, the token and the token's mode. For the node's screen
+// it then runs the screen agents of the stream until plexd hangs up or the
+// screen ends; for a new desktop it becomes the desktop's keeper
+// (runDesktopKeeper). What the session may do comes from the token, and the
+// request only names the session.
 func runDesktopHelper(conn *net.UnixConn, req decodedLaunchRequest, keys []ed25519.PublicKey, cfg HelperDesktopConfig, refuse func(string) error, logger *slog.Logger) error {
 	if !cfg.Allowed {
 		return refuse(refusalDesktopDisabled)
@@ -90,14 +91,13 @@ func runDesktopHelper(conn *net.UnixConn, req decodedLaunchRequest, keys []ed255
 	if req.User != "" || req.Command != "" || req.Term != "" || req.PTY {
 		return refuse("desktop request names a user, a command or a terminal")
 	}
-	if claims.Mode != api.DesktopModeCurrentScreen {
-		end := declinedEnd(api.DesktopDeclineNewDesktopUnavailable, newDesktopUnserved)
-		logger.Warn("session helper declined a request", "session_id", req.SessionID, "reason", end.Reason, "detail", end.Detail)
-		_ = conn.SetWriteDeadline(time.Now().Add(sessionHelperIOTimeout))
-		if err := frame.NewWriter(conn).WriteJSON(frame.Ended, end); err != nil {
-			return fmt.Errorf("session helper: write response: %w", err)
-		}
-		return nil
+	switch claims.Mode {
+	case api.DesktopModeCurrentScreen:
+	case api.DesktopModeNewDesktop:
+		return runDesktopKeeper(conn, req, claims, keys, cfg, logger)
+	default:
+		end := declinedEnd(api.DesktopDeclineNewDesktopUnavailable, fmt.Sprintf("this Node does not serve the mode %q", claims.Mode))
+		return writeDecline(conn, end, logger.With("session_id", req.SessionID))
 	}
 
 	logger = logger.With("session_id", req.SessionID)
@@ -765,6 +765,17 @@ func (h *desktopHelper) open(a *screenAgent, setup frame.SetupMessage) *frame.En
 	a.run(h.messages, &h.agents, h.logger)
 	h.next = a
 	h.logger.Info("screen agent started", "uid", a.launch.uid, "pid", a.proc.pid, "card", a.launch.card)
+	return nil
+}
+
+// writeDecline answers a desktop request with end, a decline, as its only
+// message. logger names the session.
+func writeDecline(conn *net.UnixConn, end *frame.End, logger *slog.Logger) error {
+	logger.Warn("session helper declined a request", "reason", end.Reason, "detail", end.Detail)
+	_ = conn.SetWriteDeadline(time.Now().Add(sessionHelperIOTimeout))
+	if err := frame.NewWriter(conn).WriteJSON(frame.Ended, end); err != nil {
+		return fmt.Errorf("session helper: write response: %w", err)
+	}
 	return nil
 }
 

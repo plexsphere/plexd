@@ -279,10 +279,18 @@ func TestDesktopHelper_RefusesTokens(t *testing.T) {
 			t.Errorf("answer = %+v, want %q", resp, want)
 		}
 	})
-	t.Run("token of another mode", func(t *testing.T) {
+	t.Run("token of a mode the Node does not know", func(t *testing.T) {
+		token := desktopToken(t, priv, with("target", map[string]any{"kind": "desktop", "mode": "other"}))
+		_, err := client.OpenDesktop(t.Context(), desktop.OpenRequest{SessionID: "sess-1", Token: token}, nil)
+		wantDecline(t, err, api.DesktopDeclineNewDesktopUnavailable, `this Node does not serve the mode "other"`)
+	})
+	// A helper that was given no command for the unit of a new desktop, as a
+	// child of plexd is not, declines one before it looks for a user, a
+	// directory or systemd.
+	t.Run("new desktop without a unit command", func(t *testing.T) {
 		token := desktopToken(t, priv, with("target", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"}))
 		_, err := client.OpenDesktop(t.Context(), desktop.OpenRequest{SessionID: "sess-1", Token: token}, nil)
-		wantDecline(t, err, api.DesktopDeclineNewDesktopUnavailable, "this Node serves the current screen only")
+		wantDecline(t, err, api.DesktopDeclineNewDesktopUnavailable, desktopHelperMissing)
 	})
 }
 
