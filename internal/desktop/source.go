@@ -20,13 +20,19 @@ import (
 type OpenRequest struct {
 	SessionID string
 	Token     string
+	// NewDesktop is true for a token of the mode new_desktop: the opener starts
+	// a desktop for the token's user, or finds the one it keeps for the
+	// session, in place of the node's screen.
+	NewDesktop bool
 }
 
 // Opener finds the screen of a session and opens it.
 type Opener interface {
-	// Open finds the screen and asks for approval when the token requires it.
-	// onAwaiting is called at most once, before the question is shown. The
-	// returned Source is idle: nothing is encoded before its Start.
+	// Open finds the screen and asks for approval when the token requires it,
+	// or starts or finds the new desktop req asks for, which asks nobody.
+	// onAwaiting, when not nil, is called at most once, before the question is
+	// shown; plexd passes nil for a new desktop. The returned Source is idle:
+	// nothing is encoded before its Start.
 	//
 	// A failure the contract has a decline reason for is a *DeclineError. Any
 	// other error ends the attach as screen_unavailable with a fixed detail,

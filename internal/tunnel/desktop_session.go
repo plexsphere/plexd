@@ -31,7 +31,8 @@ var ErrDesktopSessionsDisabled = errors.New("tunnel: desktop sessions are disabl
 type DesktopSessionDeps struct {
 	// Keys are the keys a viewer's session token verifies against.
 	Keys SigningKeySource
-	// Opener opens the screen.
+	// Opener opens the screen of a current_screen attach, and starts or finds
+	// the kept desktop of a new_desktop one.
 	Opener desktop.Opener
 	// Connect sets up the stream to a viewer; desktop.Connect is the production
 	// implementation. Its context bounds the call and not the stream.
@@ -51,7 +52,9 @@ func (d DesktopSessionDeps) complete() bool {
 const (
 	// desktopOpenTimeout bounds opening the screen as a whole: the 60 s the
 	// question stands on the screen, and what finding the screen and starting its
-	// agent takes around it.
+	// agent takes around it. A new desktop asks nobody, and its start fits as
+	// well: at most 20 s for systemd to start its unit and 30 s for GNOME Shell
+	// to offer its screen, or 10 s for Xvfb and 1 s for an X session.
 	desktopOpenTimeout = 75 * time.Second
 	// maxWaitingDesktopRows is how many rows of a session may wait for the one
 	// being posted. An attach makes two at most, so only a control plane that
@@ -318,7 +321,8 @@ func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (st
 	if err != nil {
 		return nil, "hello", err
 	}
-	if err := s.admit(hello); err != nil {
+	claims, err := s.admit(hello)
+	if err != nil {
 		return nil, "hello", err
 	}
 
@@ -339,7 +343,11 @@ func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (st
 		return nil, "screen", cause
 	}
 
-	src, err := s.openScreen(a.ctx, n, hello.Token)
+	src, err := s.openScreen(a.ctx, n, desktop.OpenRequest{
+		SessionID:  s.sessionID,
+		Token:      hello.Token,
+		NewDesktop: claims.Mode == api.DesktopModeNewDesktop,
+	})
 	if err != nil {
 		return nil, "screen", err
 	}
@@ -358,10 +366,11 @@ func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (st
 
 // admit judges the viewer's hello: the protocol before the token, because
 // another version may put another kind of token there, and the token before
-// anything it says.
-func (s *desktopSession) admit(hello desktop.Hello) error {
+// anything it says. It returns the token's claims, whose mode says what the
+// attach opens.
+func (s *desktopSession) admit(hello desktop.Hello) (DesktopTokenClaims, error) {
 	if hello.Protocol != desktop.ProtocolVersion {
-		return &desktopDecline{
+		return DesktopTokenClaims{}, &desktopDecline{
 			reason: api.DesktopDeclineProtocolUnsupported,
 			detail: fmt.Sprintf("this node speaks protocol %d", desktop.ProtocolVersion),
 		}
@@ -371,24 +380,40 @@ func (s *desktopSession) admit(hello desktop.Hello) error {
 	if err != nil {
 		// The error is one of the ErrSessionToken* sentinels, which say nothing
 		// of the token but the check it failed.
-		return &desktopDecline{
+		return DesktopTokenClaims{}, &desktopDecline{
 			reason: api.DesktopDeclineTokenRefused,
 			detail: strings.TrimPrefix(err.Error(), "tunnel: session token: "),
 			cause:  err,
 		}
 	}
-	if claims.Mode != api.DesktopModeCurrentScreen {
-		return &desktopDecline{
+	switch claims.Mode {
+	case api.DesktopModeCurrentScreen:
+	case api.DesktopModeNewDesktop:
+		// A new desktop runs as the token's user, so a token without one names
+		// nobody to start it for.
+		if claims.User == "" {
+			return DesktopTokenClaims{}, &desktopDecline{
+				reason: api.DesktopDeclineUserUnknown,
+				detail: "the session token names no user",
+			}
+		}
+	default:
+		return DesktopTokenClaims{}, &desktopDecline{
 			reason: api.DesktopDeclineNewDesktopUnavailable,
-			detail: "this node serves its current screen only",
+			detail: fmt.Sprintf("this node does not serve the mode %q", claims.Mode),
 		}
 	}
-	return nil
+	return claims, nil
 }
 
-// openScreen opens the screen while it watches the viewer: one that leaves
-// withdraws the question on the screen, as the attach's own cancel does.
-func (s *desktopSession) openScreen(ctx context.Context, n *desktop.Negotiation, token string) (desktop.Source, error) {
+// openScreen opens the screen, or the new desktop req asks for, while it
+// watches the viewer: one that leaves withdraws the question on the screen, as
+// the attach's own cancel does.
+//
+// DECISION: a new desktop gets no onAwaiting, so its viewer never reads
+// awaiting_approval, whatever the opener reports. approval_required does not
+// apply to it: it shows nobody's screen, and nobody sits at it to ask.
+func (s *desktopSession) openScreen(ctx context.Context, n *desktop.Negotiation, req desktop.OpenRequest) (desktop.Source, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, desktopOpenTimeout, errDesktopOpenTimeout)
 	defer cancel()
 	ctx, withdraw := context.WithCancelCause(ctx)
@@ -401,10 +426,14 @@ func (s *desktopSession) openScreen(ctx context.Context, n *desktop.Negotiation,
 		}
 	})
 
-	src, err := s.deps.Opener.Open(ctx, desktop.OpenRequest{SessionID: s.sessionID, Token: token}, func() {
-		// A viewer that does not take the message has left, or will.
-		_ = n.AwaitingApproval()
-	})
+	var onAwaiting func()
+	if !req.NewDesktop {
+		onAwaiting = func() {
+			// A viewer that does not take the message has left, or will.
+			_ = n.AwaitingApproval()
+		}
+	}
+	src, err := s.deps.Opener.Open(ctx, req, onAwaiting)
 
 	cause := context.Cause(ctx)
 	timedOut := errors.Is(cause, errDesktopOpenTimeout)

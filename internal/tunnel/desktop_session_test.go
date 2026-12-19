@@ -118,8 +118,9 @@ type fakeScreen struct {
 	calls int
 	// opening counts the Opens running, and most the highest it was.
 	opening, most int
-	tokens        []string
-	sources       []*fakeSource
+	// requests are what each Open was asked, in order.
+	requests []desktop.OpenRequest
+	sources  []*fakeSource
 }
 
 func (f *fakeScreen) Open(ctx context.Context, req desktop.OpenRequest, onAwaiting func()) (desktop.Source, error) {
@@ -127,7 +128,7 @@ func (f *fakeScreen) Open(ctx context.Context, req desktop.OpenRequest, onAwaiti
 	f.calls++
 	f.opening++
 	f.most = max(f.most, f.opening)
-	f.tokens = append(f.tokens, req.SessionID+" "+req.Token)
+	f.requests = append(f.requests, req)
 	open := f.open
 	f.mu.Unlock()
 
@@ -576,16 +577,16 @@ func TestDesktopSession_Declines(t *testing.T) {
 				expired(c, now)
 			}),
 			reason: api.DesktopDeclineTokenRefused, detail: "expired"},
-		{name: "a new desktop", protocol: 1,
+		{name: "a new desktop without a user", protocol: 1,
 			token: func(t *testing.T, h *desktopHarness) string {
-				return h.token(t, map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"})
+				return h.token(t, map[string]any{"kind": "desktop", "mode": "new_desktop"})
 			},
-			reason: api.DesktopDeclineNewDesktopUnavailable, detail: "this node serves its current screen only"},
+			reason: api.DesktopDeclineUserUnknown, detail: "the session token names no user"},
 		{name: "a mode plexd does not know", protocol: 1,
 			token: func(t *testing.T, h *desktopHarness) string {
-				return h.token(t, map[string]any{"kind": "desktop", "mode": "wall"})
+				return h.token(t, map[string]any{"kind": "desktop", "mode": "other"})
 			},
-			reason: api.DesktopDeclineNewDesktopUnavailable, detail: "this node serves its current screen only"},
+			reason: api.DesktopDeclineNewDesktopUnavailable, detail: `this node does not serve the mode "other"`},
 		{name: "no screen", protocol: 1, token: valid, opens: true,
 			open: func(context.Context, func()) error {
 				return fmt.Errorf("open: %w", &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: "no session is active on seat0"})
@@ -679,10 +680,13 @@ func TestDesktopSession_HelloErrorsPostNoRow(t *testing.T) {
 }
 
 // asking returns an open that shows a question and takes its answer from
-// answers. A withdrawn question takes leaves to go.
+// answers. A withdrawn question takes leaves to go. It tells onAwaiting of the
+// question when plexd passed one.
 func asking(answers <-chan error, leaves time.Duration) func(context.Context, func()) error {
 	return func(ctx context.Context, onAwaiting func()) error {
-		onAwaiting()
+		if onAwaiting != nil {
+			onAwaiting()
+		}
 		select {
 		case err := <-answers:
 			return err
@@ -806,6 +810,73 @@ func TestDesktopSession_Approval(t *testing.T) {
 			})
 		}
 	})
+}
+
+// The token's mode says what the opener opens: a new desktop for a new_desktop
+// token, the node's screen for a current_screen one.
+func TestDesktopSession_NewDesktopOpensWithTheMode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		target     map[string]any
+		newDesktop bool
+	}{
+		{"new_desktop", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"}, true},
+		{"current_screen", map[string]any{"kind": "desktop", "mode": "current_screen"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				token := h.token(t, tt.target)
+				h.attach(t, "conn-1").hello(t, 1, token)
+				h.requireRows(t, "stream_started direct")
+
+				h.screen.mu.Lock()
+				defer h.screen.mu.Unlock()
+				want := []desktop.OpenRequest{{SessionID: desktopTestID, Token: token, NewDesktop: tt.newDesktop}}
+				if !slices.Equal(h.screen.requests, want) {
+					t.Errorf("the opener was asked %+v, want %+v", h.screen.requests, want)
+				}
+			})
+		})
+	}
+}
+
+// A new desktop asks nobody, though its token says approval_required: its
+// viewer reads no awaiting_approval, even from an opener that reports a
+// question, and its stream starts. The same opener's question reaches the
+// viewer of the current screen.
+func TestDesktopSession_NewDesktopAsksNobody(t *testing.T) {
+	const awaiting = `{"type":"awaiting_approval"}`
+	for _, tt := range []struct {
+		name   string
+		target map[string]any
+		asks   bool
+	}{
+		{"new_desktop", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice", "approval_required": true}, false},
+		{"current_screen", map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": true}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				answers := make(chan error)
+				h.screen.open = asking(answers, 0)
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, tt.target))
+				synctest.Wait()
+				if tt.asks {
+					v.requireRead(t, awaiting)
+				}
+				v.requireQuiet(t)
+
+				answers <- nil
+				h.requireRows(t, "stream_started direct")
+				v.requireQuiet(t)
+				if got := h.journal.with("stream 1 started"); len(got) != 1 {
+					t.Errorf("the stream was started %d times, want once", len(got))
+				}
+			})
+		})
+	}
 }
 
 func TestDesktopSession_StreamStartedOnlyWhenConnected(t *testing.T) {
