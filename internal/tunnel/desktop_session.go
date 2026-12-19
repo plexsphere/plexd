@@ -42,9 +42,15 @@ type DesktopSessionDeps struct {
 	STUNServers func() []string
 	// Reporter posts the stream and decline rows.
 	Reporter DesktopReporter
+	// Keeper ends the new desktop kept for a session that closed, and the ones
+	// kept for sessions that are neither live nor still wanted
+	// (SessionManager.SweepDesktops). It is nil where nothing is kept, and a
+	// node that refuses desktop sessions may have one, to end what an earlier
+	// start left. It is not part of complete.
+	Keeper desktop.Keeper
 }
 
-// complete reports whether every member is set.
+// complete reports whether every member an attach needs is set.
 func (d DesktopSessionDeps) complete() bool {
 	return d.Keys != nil && d.Opener != nil && d.Connect != nil && d.STUNServers != nil && d.Reporter != nil
 }
@@ -56,6 +62,11 @@ const (
 	// well: at most 20 s for systemd to start its unit and 30 s for GNOME Shell
 	// to offer its screen, or 10 s for Xvfb and 1 s for an X session.
 	desktopOpenTimeout = 75 * time.Second
+	// keptDesktopEndTimeout bounds ending the new desktop kept for a session
+	// that closed. Its keeper gives the desktop's agent agentStopGrace (1.5 s)
+	// to stop and then kills what is left, so a keeper that takes longer is
+	// stuck, and the close goes on without it.
+	keptDesktopEndTimeout = 5 * time.Second
 	// maxWaitingDesktopRows is how many rows of a session may wait for the one
 	// being posted. An attach makes two at most, so only a control plane that
 	// keeps asking for attaches and answers no row gets here.
@@ -601,7 +612,16 @@ func (s *desktopSession) Close() error {
 // closeFor ends the session idempotently for reason, one of the close reasons
 // CloseSession takes. The viewer of a running stream reads the terminated_by
 // value the session_ended row will carry. The close takes as long as the stream
-// takes to end and then at most drainTimeout.
+// takes to end, then at most drainTimeout, and then at most
+// keptDesktopEndTimeout to end a kept desktop.
+//
+// DECISION: every reason but reasonShutdown ends the new desktop kept for the
+// session, the empty reason of Close included. A shutdown leaves it to its
+// keeper, so that it outlives a restart of plexd, and the restarted plexd finds
+// it again or sweeps it. plexd keeps no mode per session, so the close of a
+// current_screen session asks too, and finds no keeper. It asks once the
+// session drained: an attach in flight has let go of its connection by then,
+// and the keeper of a desktop that attach was starting ends it.
 func (s *desktopSession) closeFor(reason string) {
 	s.mu.Lock()
 	if s.closed {
@@ -627,7 +647,20 @@ func (s *desktopSession) closeFor(reason string) {
 	if !waitWithin(&s.wg, drainTimeout) {
 		s.logger.Warn("timed out waiting for the desktop session to drain")
 	}
+	if reason != reasonShutdown && s.deps.Keeper != nil {
+		s.endKeptDesktop()
+	}
 	s.logger.Info("desktop session closed", "duration", time.Since(s.startTime).String())
+}
+
+// endKeptDesktop ends the new desktop kept for the session, within
+// keptDesktopEndTimeout. The session's own context is canceled by now.
+func (s *desktopSession) endKeptDesktop() {
+	ctx, cancel := context.WithTimeout(context.Background(), keptDesktopEndTimeout)
+	defer cancel()
+	if err := s.deps.Keeper.End(ctx, s.sessionID); err != nil {
+		s.logger.Warn("kept desktop did not end", "error", err)
+	}
 }
 
 // waitWithin waits for wg, at most for timeout, and reports whether wg was done.
