@@ -103,6 +103,7 @@ x11 root TestApprovalDialog_Real
 x11 root TestApprovalDialog_Focus_Real
 x11 root TestClose_HungServer_Real
 tunnel root TestDesktopAgentCommand_Real
+tunnel root TestStartDesktopUnit_Real
 cmd alice TestDesktopAgentOpener_Notifier_Real
 "
 
