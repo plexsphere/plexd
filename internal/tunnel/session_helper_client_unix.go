@@ -97,11 +97,12 @@ func NewSessionHelperClient(socketPath string, child func(keys []ed25519.PublicK
 	}
 }
 
-// fileCount is how many descriptors travel with r: none for the screen, the pty
-// slave alone with a pty, else stdin, stdout and stderr.
+// fileCount is how many descriptors travel with r: none for the screen and for
+// the end of a kept desktop, the pty slave alone with a pty, else stdin, stdout
+// and stderr.
 func (r LaunchRequest) fileCount() int {
 	switch {
-	case r.Mode == LaunchModeDesktop:
+	case r.Mode == LaunchModeDesktop, r.Mode == LaunchModeDesktopEnd:
 		return 0
 	case r.PTY:
 		return 1
@@ -479,6 +480,28 @@ func newSocketpair() (local, remote *os.File, err error) {
 		return nil, nil, fmt.Errorf("tunnel: session helper: socketpair: %w", err)
 	}
 	return os.NewFile(uintptr(pair[0]), "plexd-session-helper"), os.NewFile(uintptr(pair[1]), "plexd-session-helper-child"), nil
+}
+
+// lockDesktopKeeperDir takes the exclusive flock of dir, the directory of the
+// keeper sockets. A keeper holds it while it takes its socket, and plexd while
+// it removes a socket nobody listens on, so neither unlinks a socket the other
+// just bound. Closing the returned file lets go of the lock.
+func lockDesktopKeeperDir(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: session helper: open %s: %w", dir, err)
+	}
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("tunnel: session helper: lock %s: %w", dir, err)
+	}
+	return f, nil
 }
 
 func closeFiles(files []*os.File) {

@@ -2,9 +2,12 @@ package tunnel
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -26,6 +29,18 @@ var ErrSSHSessionsUnsupported = errors.New("tunnel: ssh sessions are not support
 // plexd starts ssh processes and opens the screen through it whenever it
 // exists.
 const DefaultSessionHelperSocket = "/run/plexd-session-helper.sock"
+
+// DefaultDesktopKeeperDir is where the session helpers that keep a new desktop
+// listen, one socket per desktop session. Only root may enter it.
+const DefaultDesktopKeeperDir = "/run/plexd-desktops"
+
+// desktopKeeperSocket returns the path of the socket the keeper of a session's
+// new desktop listens on in dir. Session ids are not validated anywhere, so the
+// name is the first 32 hex characters of the id's SHA-256 and never the id.
+func desktopKeeperSocket(dir, sessionID string) string {
+	sum := sha256.Sum256([]byte(sessionID))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".sock")
+}
 
 // SSHCommandReporter posts the command rows of an ssh session: one when an
 // exec request is about to run, and one when it exited. Both return the post's
@@ -71,6 +86,10 @@ const (
 	// request names no user, command or terminal, since the token and the screen
 	// decide what is opened, and no descriptors travel with it.
 	LaunchModeDesktop = "desktop"
+	// LaunchModeDesktopEnd ends the new desktop a keeper holds. It goes to the
+	// keeper's socket only, carries no token and no descriptors, and the keeper
+	// closes the connection once the desktop is gone.
+	LaunchModeDesktopEnd = "desktop-end"
 )
 
 // LaunchRequest is what plexd asks the session helper to start. It travels as
