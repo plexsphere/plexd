@@ -30,6 +30,9 @@ type inbox struct {
 // requests is what arrived since the last take. What only its last value or its
 // presence matters for is merged.
 type requests struct {
+	// pause says that the viewer left. It counts first: everything else here
+	// arrived after it, the start of the next viewer included.
+	pause    bool
 	start    bool
 	keyFrame bool
 	// kbps is 0 when no bitrate arrived.
@@ -71,6 +74,21 @@ func (b *inbox) start() {
 	b.put(func(r *requests) {
 		r.start = true
 		b.started = true
+	})
+}
+
+// pause notes that the viewer left. What arrived before and did not reach the
+// screen yet was the viewer's and is dropped, and nothing counts until the next
+// start.
+//
+// DECISION: the pause and a start after it travel together and do not cancel
+// out. A keeper that hands the desktop to a later attach sends Pause, Bitrate
+// and Start back to back, and the stream has to end the first viewer's part,
+// its held keys included, before the second one's begins with a key frame.
+func (b *inbox) pause() {
+	b.put(func(r *requests) {
+		*r = requests{pause: true}
+		b.started = false
 	})
 }
 
