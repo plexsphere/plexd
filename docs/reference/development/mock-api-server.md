@@ -1174,7 +1174,7 @@ Enforces the desktop status report contract (section "Desktop sessions" of the c
 **Request body:**
 
 ```json
-{ "state": "enabled", "modes": ["current_screen"] }
+{ "state": "enabled", "modes": ["current_screen", "new_desktop"] }
 ```
 
 **Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}`. The mock keeps no report and issues no session from one: a test configures the `desktop` entries of the [sessions block](#post-test-configure-state) itself, for a node that opted out too.
