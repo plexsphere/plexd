@@ -41,6 +41,16 @@ type Opener interface {
 	Open(ctx context.Context, req OpenRequest, onAwaiting func()) (Source, error)
 }
 
+// Keeper ends the new desktops a node keeps between the attaches of their session.
+type Keeper interface {
+	// End ends the desktop kept for the session sessionID and returns once it
+	// is gone. Where none is kept it returns nil at once.
+	End(ctx context.Context, sessionID string) error
+	// Sweep ends every kept desktop whose session is none of live: the
+	// sessions that are live, and those still wanted that are not live yet.
+	Sweep(ctx context.Context, live []string) error
+}
+
 // Source is an open screen. Its methods may be called from several goroutines,
 // and after Close they do nothing.
 type Source interface {

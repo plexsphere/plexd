@@ -1104,6 +1104,169 @@ func TestDesktopSession_EndsWithReason(t *testing.T) {
 	}
 }
 
+// plexdKeptDesktopHarness is a desktop harness with keeper as its Keeper and one
+// live session, desktopTestID. keeper's ends go to the journal.
+func plexdKeptDesktopHarness(t *testing.T, keeper *plexdKeeperRecorder) *desktopHarness {
+	t.Helper()
+	h := newDesktopHarness(t, Config{})
+	if keeper.end == nil {
+		keeper.end = func(_ context.Context, sessionID string) error {
+			h.journal.add("kept desktop of %s ended", sessionID)
+			return nil
+		}
+	}
+	deps := h.mgr.desktopDeps
+	deps.Keeper = keeper
+	h.mgr.SetDesktopSessionDeps(deps)
+	h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(20*time.Minute))))
+	if h.mgr.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount() = %d, want 1\n%s", h.mgr.ActiveCount(), h.logs)
+	}
+	return h
+}
+
+// A session that closes ends its kept desktop once, within
+// keptDesktopEndTimeout, after its stream ended and an attach in flight let go,
+// and before its session_ended row, for every reason but a shutdown: the
+// desktop outlives a restart of plexd, and the restarted plexd finds it again.
+func TestDesktopSession_CloseEndsTheKeptDesktop(t *testing.T) {
+	const ended = "kept desktop of " + desktopTestID + " ended"
+	byManager := func(reason string) func(*testing.T, *desktopHarness) {
+		return func(_ *testing.T, h *desktopHarness) { h.mgr.CloseSession(desktopTestID, reason) }
+	}
+	for _, tt := range []struct {
+		name  string
+		close func(*testing.T, *desktopHarness)
+		// told is what the stream is told, ends whether the kept desktop ends,
+		// and row whether the manager posts a session_ended row.
+		told      string
+		ends, row bool
+	}{
+		{"expired", byManager(reasonExpired), api.TerminatedByTTLExpired, true, true},
+		{"drained", byManager(reasonDrained), api.TerminatedByPlexdClose, true, true},
+		{"idle", byManager(reasonIdle), api.TerminatedByIdleTimeout, true, true},
+		{"revoked", byManager(reasonRevoked), api.TerminatedByOperatorRevoke, true, true},
+		{"readdressed", byManager(reasonReaddressed), api.TerminatedByPlexdClose, true, true},
+		{"the empty reason of Close", func(t *testing.T, h *desktopHarness) { _ = h.session(t).Close() },
+			api.TerminatedByPlexdClose, true, false},
+		{"shutdown", func(_ *testing.T, h *desktopHarness) { h.mgr.Shutdown() }, api.TerminatedByPlexdClose, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				keeper := &plexdKeeperRecorder{}
+				h := plexdKeptDesktopHarness(t, keeper)
+				h.stream(t, "conn-1")
+				sess := h.session(t)
+
+				tt.close(t, h)
+				synctest.Wait()
+				want := []string{"row session_started desktop", "stream 1 started", "row stream_started direct", "stream 1 told " + tt.told}
+				if tt.ends {
+					want = append(want, ended)
+				}
+				if tt.row {
+					want = append(want, "row session_ended desktop "+tt.told)
+				}
+				if got := h.journal.with(""); !equalButForTheRow(got, want) {
+					t.Errorf("journal = %q, want %q", got, want)
+				}
+
+				// A second close is no second end.
+				_ = sess.Close()
+				h.mgr.CloseSession(desktopTestID, reasonExpired)
+				h.mgr.Shutdown()
+				synctest.Wait()
+				keeper.mu.Lock()
+				defer keeper.mu.Unlock()
+				wantEnds := []string(nil)
+				if tt.ends {
+					wantEnds = []string{desktopTestID}
+				}
+				if !slices.Equal(keeper.ends, wantEnds) {
+					t.Errorf("End was asked for %q, want %q", keeper.ends, wantEnds)
+				}
+				for _, left := range keeper.endsLeft {
+					if left != keptDesktopEndTimeout {
+						t.Errorf("End had %v left, want %v", left, keptDesktopEndTimeout)
+					}
+				}
+			})
+		})
+	}
+
+	// An attach that is still opening its new desktop lets go of its
+	// connection to the keeper only a while after the cancel: OpenFramed waits
+	// for the keeper to close it. End comes after that, once the session
+	// drained, so the keeper ends the desktop with no attach left on it.
+	t.Run("an attach still opening", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := plexdKeptDesktopHarness(t, &plexdKeeperRecorder{})
+			h.screen.open = func(ctx context.Context, _ func()) error {
+				<-ctx.Done()
+				// Within drainTimeout, the longest the close waits for the drain.
+				time.Sleep(drainTimeout / 2)
+				h.journal.add("the attach let go of the keeper")
+				return ctx.Err()
+			}
+			h.attach(t, "conn-1").hello(t, 1, h.token(t, map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"}))
+			synctest.Wait()
+
+			h.mgr.CloseSession(desktopTestID, reasonRevoked)
+			synctest.Wait()
+			if got, want := h.journal.with(""), []string{
+				"row session_started desktop",
+				"the attach let go of the keeper",
+				ended,
+				"row session_ended desktop " + api.TerminatedByOperatorRevoke,
+			}; !slices.Equal(got, want) {
+				t.Errorf("journal = %q, want %q", got, want)
+			}
+			if h.logged("timed out waiting for the desktop session to drain") != 0 {
+				t.Errorf("the close did not wait for the drain:\n%s", h.logs)
+			}
+		})
+	})
+
+	t.Run("no keeper", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.stream(t, "conn-1")
+			h.mgr.CloseSession(desktopTestID, reasonExpired)
+			h.requireRows(t, "stream_started direct", "session_ended desktop ttl_expired")
+		})
+	})
+}
+
+// A keeper that does not end the desktop costs the close keptDesktopEndTimeout
+// and a warning, and the close finishes all the same.
+func TestDesktopSession_KeeperEndError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := plexdKeptDesktopHarness(t, &plexdKeeperRecorder{
+			end: func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		start := time.Now()
+		h.mgr.CloseSession(desktopTestID, reasonRevoked)
+		if got := time.Since(start); got != keptDesktopEndTimeout {
+			t.Errorf("CloseSession took %v, want %v", got, keptDesktopEndTimeout)
+		}
+		h.requireRows(t, "session_ended desktop operator_revoke")
+		if h.mgr.ActiveCount() != 0 {
+			t.Error("the session is still live")
+		}
+		logs := h.logs.String()
+		if h.logged("kept desktop did not end") != 1 || !strings.Contains(logs, `level=WARN msg="kept desktop did not end"`) ||
+			!strings.Contains(logs, context.DeadlineExceeded.Error()) {
+			t.Errorf("the log does not warn once that the kept desktop did not end:\n%s", logs)
+		}
+		if h.logged("desktop session closed") != 1 {
+			t.Errorf("the close did not finish:\n%s", logs)
+		}
+	})
+}
+
 // equalButForTheRow compares two journals. The second and the third line come
 // from two goroutines, so they may have changed places.
 func equalButForTheRow(got, want []string) bool {

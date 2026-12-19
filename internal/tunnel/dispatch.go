@@ -24,6 +24,13 @@ import (
 // to the same control plane still succeeds.
 const sessionStartedReportTimeout = 15 * time.Second
 
+// keptDesktopSweepTimeout bounds the sweep of kept desktops at the end of a
+// pass. The sweep ends the desktops beside each other, each in about the 1.5 s
+// its keeper gives the desktop's agent to stop, so the bound only cuts off
+// keepers that are stuck. It runs on the reconciler's single goroutine, as the
+// pass does.
+const keptDesktopSweepTimeout = 10 * time.Second
+
 // Dispatcher consumes the sessions block of the reconciliation pull and holds
 // the node's mediated-access listeners level with it. The block is desired
 // state, not a delivery queue like the executions block: an entry stands for as
@@ -49,7 +56,9 @@ const sessionStartedReportTimeout = 15 * time.Second
 // The pass carries no dispatch budget, unlike the executions block's: it is
 // bounded by the live sessions the manager caps at MaxSessions plus the length
 // of the block, and its only network call is a single bounded activity post per
-// session whose started row is still outstanding.
+// session whose started row is still outstanding. It ends with the sweep of the
+// new desktops kept for sessions that are neither live nor left for a retry,
+// which talks to local keepers within keptDesktopSweepTimeout.
 type Dispatcher struct {
 	manager  *SessionManager
 	reporter SessionActivityReporter
@@ -150,8 +159,9 @@ type startedSession struct {
 
 // Handle reconciles the snapshot's sessions block: it first tears down every
 // live session the block no longer carries, then provisions the entries it does
-// not yet serve, in block order, and finally reports the listeners it brought
-// up. Its signature matches reconcile.DispatchHandler.
+// not yet serve, in block order, reports the listeners it brought up, and
+// finally ends the new desktops kept for sessions that are neither live nor
+// left for a retry. Its signature matches reconcile.DispatchHandler.
 func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot) {
 	// A block the control plane did not populate is not an empty block. Absence
 	// is destructive here — it closes every live session — so a null block, or a
@@ -222,6 +232,10 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 	// turnedOff are the desktop sessions this pass turned down because the
 	// operator switched them off. The report pass tells the control plane.
 	var turnedOff []string
+	// retried are the entries this pass could not provision and leaves for the
+	// next pull. The block still wants them, so the sweep at the end keeps the
+	// desktops kept for them.
+	var retried []string
 
 	for _, entry := range entries {
 		// Already dropped, with its error logged, in the collection pass above.
@@ -400,6 +414,7 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 				"session_id", entry.SessionID,
 				"error", err,
 			)
+			retried = append(retried, entry.SessionID)
 		}
 	}
 
@@ -511,6 +526,21 @@ func (d *Dispatcher) Handle(ctx context.Context, desired *api.NodeStateSnapshot)
 	}
 	d.revokedMu.Unlock()
 	d.manager.optedOut.keepOnly(present)
+
+	// A new desktop kept for a session that is not live here ends: one that
+	// was revoked or dropped while plexd was down, or that a start without
+	// stored state never learned of. The live ids are read now, after this
+	// pass tore down and provisioned. The desktops of the entries left for a
+	// retry are kept: after a restart the first pass may find the cap taken
+	// before such an entry, which the block still lists and a later pull
+	// provisions. An entry settled as expired, revoked, declined or
+	// unsupported keeps nothing. A block that is absent returned above and
+	// sweeps nothing, as it closes nothing.
+	sweepCtx, cancel := context.WithTimeout(ctx, keptDesktopSweepTimeout)
+	defer cancel()
+	if err := d.manager.SweepDesktops(sweepCtx, retried); err != nil {
+		d.logger.Warn("kept desktops were not swept", "error", err)
+	}
 }
 
 // settleUnsupported settles an entry of a kind this node cannot serve.

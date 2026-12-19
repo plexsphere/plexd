@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -101,6 +103,10 @@ type SessionManager struct {
 	// optedOut answers the attaches of desktop sessions this node turned down.
 	// It locks for itself.
 	optedOut *desktopOptOut
+
+	// shuttingDown is set when Shutdown begins. SweepDesktops does nothing from
+	// then on.
+	shuttingDown bool
 }
 
 // NewSessionManager creates a new SessionManager with default config applied.
@@ -521,9 +527,12 @@ func (m *SessionManager) closeSession(sessionID, reason string, want managedSess
 // report rather than their sum. Closing serially instead would let a slow or
 // unreachable control plane stretch teardown to MaxSessions times the per-report
 // bound, overrunning a typical orchestrator termination grace period. The
-// attaches to turned-off desktop sessions end beside them.
+// attaches to turned-off desktop sessions end beside them. Kept new desktops
+// stay with their keepers: no close for a shutdown ends one, and SweepDesktops
+// does nothing from here on.
 func (m *SessionManager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
@@ -542,6 +551,30 @@ func (m *SessionManager) Shutdown() {
 	wg.Wait()
 
 	m.logger.Info("all tunnel sessions closed")
+}
+
+// SweepDesktops ends the new desktops kept for sessions that are neither live
+// here nor named in keep: the session ended while plexd was down, or plexd
+// started without the state that named it. keep holds the ids of sessions that
+// are still wanted but not live yet, such as an entry the dispatcher could not
+// provision at the cap and retries on the next pull; their desktops wait for
+// them. It hands the Keeper the ids of every live session, of any kind, and
+// those of keep, each once, and returns the Keeper's error.
+//
+// It does nothing where nothing is kept, when ctx is done, and once Shutdown
+// began. A shutdown leaves kept desktops to their keepers, and the reconciler
+// may run one more pass after it, which finds no session live.
+func (m *SessionManager) SweepDesktops(ctx context.Context, keep []string) error {
+	m.mu.Lock()
+	keeper, stopping := m.desktopDeps.Keeper, m.shuttingDown
+	ids := slices.AppendSeq(make([]string, 0, len(m.sessions)+len(keep)), maps.Keys(m.sessions))
+	m.mu.Unlock()
+	if keeper == nil || stopping || ctx.Err() != nil {
+		return nil
+	}
+	ids = append(ids, keep...)
+	slices.Sort(ids)
+	return keeper.Sweep(ctx, slices.Compact(ids))
 }
 
 // SetMeshIP makes meshIP the address tcp session listeners bind and closes

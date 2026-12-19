@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/desktop"
 )
 
 // countingHandler counts emitted log records by message so a test can pin log
@@ -107,6 +110,104 @@ func echoSession(t *testing.T, sessionID, echoAddr string) api.NodeStateSession 
 		t.Fatalf("Atoi(%q) error: %v", portStr, err)
 	}
 	return tcpSession(sessionID, host, port, time.Now().Add(5*time.Minute))
+}
+
+// plexdKeeperRecorder is a desktop.Keeper that records what it is asked. end
+// and sweep, when set, decide what End and Sweep return.
+type plexdKeeperRecorder struct {
+	end   func(ctx context.Context, sessionID string) error
+	sweep func(ctx context.Context) error
+
+	mu sync.Mutex
+	// ends are the ids End was asked for, and endsLeft the time each call's
+	// context had left, or -1 for none.
+	ends     []string
+	endsLeft []time.Duration
+	// sweeps are the live ids of each Sweep, sorted, and sweepsLeft the time
+	// each call's context had left, or -1 for none.
+	sweeps     [][]string
+	sweepsLeft []time.Duration
+}
+
+func plexdTimeLeft(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return time.Until(deadline)
+	}
+	return -1
+}
+
+func (k *plexdKeeperRecorder) End(ctx context.Context, sessionID string) error {
+	k.mu.Lock()
+	k.ends = append(k.ends, sessionID)
+	k.endsLeft = append(k.endsLeft, plexdTimeLeft(ctx))
+	end := k.end
+	k.mu.Unlock()
+	if end != nil {
+		return end(ctx, sessionID)
+	}
+	return nil
+}
+
+func (k *plexdKeeperRecorder) Sweep(ctx context.Context, live []string) error {
+	k.mu.Lock()
+	k.sweeps = append(k.sweeps, slices.Sorted(slices.Values(live)))
+	k.sweepsLeft = append(k.sweepsLeft, plexdTimeLeft(ctx))
+	sweep := k.sweep
+	k.mu.Unlock()
+	if sweep != nil {
+		return sweep(ctx)
+	}
+	return nil
+}
+
+// recorded returns copies of what the keeper was asked so far.
+func (k *plexdKeeperRecorder) recorded() (ends []string, sweeps [][]string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Clone(k.ends), slices.Clone(k.sweeps)
+}
+
+// sweepDesktopEntry builds a new_desktop entry of the pull's sessions block.
+// desktopEntry builds only where desktop sessions are served.
+func sweepDesktopEntry(sessionID string, expiresAt time.Time) api.NodeStateSession {
+	return api.NodeStateSession{
+		SessionID: sessionID,
+		JTI:       sessionID,
+		Kind:      api.SessionKindDesktop,
+		Target:    api.SessionTarget{Desktop: &api.SessionTargetDesktop{Mode: api.DesktopModeNewDesktop, User: "alice"}},
+		ExpiresAt: expiresAt,
+	}
+}
+
+// errSweepNoScreen is what sweepNoScreen answers an attach with.
+var errSweepNoScreen = errors.New("tunnel: this test serves no screen")
+
+// sweepNoScreen opens no screen and drops the rows of desktop sessions. It
+// stands in for both where a test provisions desktop sessions and attaches no
+// viewer.
+type sweepNoScreen struct{}
+
+func (sweepNoScreen) Open(context.Context, desktop.OpenRequest, func()) (desktop.Source, error) {
+	return nil, errSweepNoScreen
+}
+
+func (sweepNoScreen) ReportDesktopActivity(context.Context, string, api.DesktopActivity) error {
+	return nil
+}
+
+// sweepDesktopDeps are desktop session deps complete enough for the manager to
+// provision a desktop session, with keeper as their Keeper.
+func sweepDesktopDeps(keeper desktop.Keeper) DesktopSessionDeps {
+	return DesktopSessionDeps{
+		Keys:   staticKeys{},
+		Opener: sweepNoScreen{},
+		Connect: func(context.Context, *desktop.Negotiation, desktop.Source, desktop.StreamConfig) (desktop.Stream, error) {
+			return nil, errSweepNoScreen
+		},
+		STUNServers: func() []string { return nil },
+		Reporter:    sweepNoScreen{},
+		Keeper:      keeper,
+	}
 }
 
 // recordCloses registers an on-closed callback collecting every close.
@@ -1278,6 +1379,111 @@ func TestDispatcher_StartedReportIsBounded(t *testing.T) {
 	if got := reporter.remaining[0]; got <= 0 || got > sessionStartedReportTimeout {
 		t.Errorf("started report deadline left %v, want a bound in (0, %v]", got, sessionStartedReportTimeout)
 	}
+}
+
+// TestDispatcher_SweepsKeptDesktops pins the sweep of kept desktops at the end
+// of each pass: with the ids live once the pass tore down and provisioned, an
+// empty list when the block holds no session, within keptDesktopSweepTimeout,
+// and with a failure warned about. A pass over an absent block, a pass whose
+// context is done and every pass after the shutdown sweep nothing, because a
+// shutdown leaves the kept desktops to their keepers. The ids of the entries a
+// pass leaves for the next pull to retry are kept too, and those of entries it
+// settles are not.
+//
+// The live sessions are tcp ones, since the test runs on every platform and
+// only linux/amd64 and arm64 serve desktop sessions. The retried entries are
+// desktop ones, and where desktop sessions are not served they are settled as
+// unsupported, so nothing is kept for them.
+func TestDispatcher_SweepsKeptDesktops(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	d, mgr, _, logs := newTestDispatcher(t, Config{})
+	keeper := &plexdKeeperRecorder{}
+	mgr.SetDesktopSessionDeps(DesktopSessionDeps{Keeper: keeper})
+	ctx := context.Background()
+	requireSweeps := func(want ...[]string) {
+		t.Helper()
+		if _, got := keeper.recorded(); !slices.EqualFunc(got, want, slices.Equal) {
+			t.Errorf("sweeps = %q, want %q", got, want)
+		}
+	}
+
+	d.Handle(ctx, sessionsSnapshot(echoSession(t, "sess-a", echoAddr), echoSession(t, "sess-b", echoAddr)))
+	requireSweeps([]string{"sess-a", "sess-b"})
+	// sess-b drains and sess-c comes up in the same pass.
+	d.Handle(ctx, sessionsSnapshot(echoSession(t, "sess-a", echoAddr), echoSession(t, "sess-c", echoAddr)))
+	requireSweeps([]string{"sess-a", "sess-b"}, []string{"sess-a", "sess-c"})
+	d.Handle(ctx, sessionsSnapshot())
+	requireSweeps([]string{"sess-a", "sess-b"}, []string{"sess-a", "sess-c"}, []string{})
+	keeper.mu.Lock()
+	for i, left := range keeper.sweepsLeft {
+		if left <= 0 || left > keptDesktopSweepTimeout {
+			t.Errorf("sweep %d had %v left, want a bound in (0, %v]", i+1, left, keptDesktopSweepTimeout)
+		}
+	}
+	keeper.mu.Unlock()
+
+	d.Handle(ctx, &api.NodeStateSnapshot{})
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	d.Handle(canceled, sessionsSnapshot())
+	requireSweeps([]string{"sess-a", "sess-b"}, []string{"sess-a", "sess-c"}, []string{})
+
+	const failed = "kept desktops were not swept"
+	keeper.mu.Lock()
+	keeper.sweep = func(context.Context) error {
+		return errors.New("tunnel: session helper: read /run/plexd-desktops: permission denied")
+	}
+	keeper.mu.Unlock()
+	d.Handle(ctx, sessionsSnapshot())
+	if logs.count(failed) != 1 || logs.level(failed) != slog.LevelWarn || !strings.Contains(logs.attr(failed, "error"), "permission denied") {
+		t.Errorf("a failed sweep logged %d times at %v with %q, want one warning with the error",
+			logs.count(failed), logs.level(failed), logs.attr(failed, "error"))
+	}
+
+	mgr.Shutdown()
+	d.Handle(ctx, sessionsSnapshot())
+	if _, got := keeper.recorded(); len(got) != 4 {
+		t.Errorf("%d sweeps, want 4: none after the shutdown", len(got))
+	}
+
+	// After a restart, the first pass can find the cap taken before the entry
+	// of a kept desktop: that entry stays in the block, and the pass leaves it
+	// for the next pull, so its desktop must outlive the pass. The lapsed
+	// entry is settled as expired and keeps nothing. sess-d2 stands twice, as
+	// a block may list an entry twice, and the sweep names it once.
+	t.Run("an entry left for a retry", func(t *testing.T) {
+		d, mgr, _, logs := newTestDispatcher(t, Config{Enabled: true, MaxSessions: 1, DefaultTimeout: 5 * time.Minute})
+		keeper := &plexdKeeperRecorder{}
+		mgr.SetDesktopSessionDeps(sweepDesktopDeps(keeper))
+		expiresAt := time.Now().Add(5 * time.Minute)
+		snapshot := sessionsSnapshot(
+			sweepDesktopEntry("sess-d1", expiresAt),
+			sweepDesktopEntry("sess-d2", expiresAt),
+			sweepDesktopEntry("sess-d2", expiresAt),
+			sweepDesktopEntry("sess-lapsed", time.Now().Add(-time.Minute)),
+		)
+		kept, failures := []string{"sess-d1", "sess-d2"}, 2
+		if !desktopSessionsSupported {
+			kept, failures = []string{}, 0
+		}
+
+		const setupFailed = "session listener setup failed"
+		// The second pass retries sess-d2 and finds the cap taken again.
+		for pass := 1; pass <= 2; pass++ {
+			d.Handle(ctx, snapshot)
+			if got := logs.count(setupFailed); got != pass*failures {
+				t.Fatalf("pass %d: %d setup failures, want %d", pass, got, pass*failures)
+			}
+		}
+		if failures > 0 {
+			if id, cause := logs.attr(setupFailed, "session_id"), logs.attr(setupFailed, "error"); id != "sess-d2" || !strings.Contains(cause, "max sessions reached (1)") {
+				t.Errorf("setup of %q failed with %q, want sess-d2 at the cap", id, cause)
+			}
+		}
+		if _, got := keeper.recorded(); !slices.EqualFunc(got, [][]string{kept, kept}, slices.Equal) {
+			t.Errorf("sweeps = %q, want %q after each pass", got, kept)
+		}
+	})
 }
 
 // newSSHTestDispatcher is newTestDispatcher with ssh sessions wired, their
