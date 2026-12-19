@@ -247,3 +247,39 @@ func TestOpenDesktop_Canceled(t *testing.T) {
 		t.Error("OpenDesktop returned before the helper let go")
 	}
 }
+
+// TestLockDesktopKeeperDir takes the lock twice: the second holder gets it only
+// once the first let go, and a directory that does not exist is an error.
+func TestLockDesktopKeeperDir(t *testing.T) {
+	dir := t.TempDir()
+	first, err := lockDesktopKeeperDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken := make(chan error, 1)
+	go func() {
+		second, err := lockDesktopKeeperDir(dir)
+		if err == nil {
+			second.Close()
+		}
+		taken <- err
+	}()
+	select {
+	case err := <-taken:
+		t.Fatalf("the second lock was taken while the first was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	first.Close()
+	select {
+	case err := <-taken:
+		if err != nil {
+			t.Fatalf("second lock: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second lock was not taken after the first let go")
+	}
+
+	if _, err := lockDesktopKeeperDir(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lockDesktopKeeperDir(missing) = %v, want an error that wraps os.ErrNotExist", err)
+	}
+}
