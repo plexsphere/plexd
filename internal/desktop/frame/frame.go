@@ -1,8 +1,8 @@
 // Package frame is the framing of the messages plexd, its session helper and
-// the screen agent exchange while a desktop stream is open. Both connections,
-// plexd to the helper and the helper to the agent, carry it in both
-// directions: one type byte, the length of the payload as four bytes in
-// big-endian order, the payload.
+// the screen agent exchange while a desktop stream is open, and while a helper
+// keeps a new desktop between streams. Both connections, plexd to the helper
+// and the helper to the agent, carry it in both directions: one type byte, the
+// length of the payload as four bytes in big-endian order, the payload.
 package frame
 
 import (
@@ -47,6 +47,10 @@ const (
 	Bitrate Type = 'B'
 	// Input is one input message, the contract's JSON.
 	Input Type = 'I'
+	// Pause says that no viewer is attached any more: the agent stops encoding
+	// and lets go of what the viewer held down until the next Start. Only the
+	// keeper of a new desktop sends it, to the agent.
+	Pause Type = 'P'
 )
 
 // Clipboard is a text, as UTF-8, in either direction.
@@ -203,6 +207,9 @@ const (
 	DisplayWayland = "wayland"
 	// DisplayCard is no screen: the agent encodes a picture that says Card.
 	DisplayCard = "card"
+	// DisplayNew is a desktop the agent starts itself, as the user it runs
+	// as: Session names which one.
+	DisplayNew = "new"
 )
 
 // SetupMessage tells the agent what to open. It travels on the agent's
@@ -220,4 +227,7 @@ type SetupMessage struct {
 	ApprovalRequired bool `json:"approval_required,omitempty"`
 	// Card is the sentence of a DisplayCard.
 	Card string `json:"card,omitempty"`
+	// Session is the desktop of a DisplayNew: the value of the configuration
+	// key tunnel.new_desktop_session, auto, gnome or the name of an X session.
+	Session string `json:"session,omitempty"`
 }
