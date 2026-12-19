@@ -24,26 +24,28 @@ const killPasses = 3
 // for the unit's PAM session.
 const sdPam = "(sd-pam)"
 
-// killCgroup sends SIGKILL to every process of the agent's cgroup but the agent
-// and its (sd-pam). The agent runs in the scope of its logind session, which
-// holds the unit's process, the (sd-pam) systemd forked from it, what the
-// desktop started, and what that started in turn.
+// killCgroup sends SIGKILL to every process of the agent's cgroup but the
+// agent, its parent and their (sd-pam). The agent runs in the scope of its
+// logind session, which holds the unit's main process, the shell that runs the
+// agent, the (sd-pam) systemd forked from the shell, what the desktop started,
+// and what that started in turn.
 //
-// (sd-pam) calls pam_close_session once the agent exited, when the kernel sends
-// it SIGTERM as its parent's death signal. Killed with the desktop, it would
-// leave the PAM session open: no close in the journal and the audit log, no
-// close step of a session module such as pam_mount. Its end also ends the
-// logind session, and on a host with KillUserProcesses=yes logind then stops
-// the scope, the agent included, before the agent sent its last message. Only
-// a process of that name whose parent is the agent is spared: a program of the
-// desktop may call itself (sd-pam) too. The keeper's kill of the unit ends
-// whatever is left after the agent exited.
+// (sd-pam) calls pam_close_session once the shell exited, when the kernel sends
+// it SIGTERM as its parent's death signal, and the shell exits after the agent.
+// Killed with the desktop, either would leave the PAM session open: no close in
+// the journal and the audit log, no close step of a session module such as
+// pam_mount. The end of (sd-pam) also ends the logind session, and on a host
+// with KillUserProcesses=yes logind then stops the scope, the agent included,
+// before the agent sent its last message. Only a process of that name whose
+// parent is the shell or the agent is spared: a program of the desktop may call
+// itself (sd-pam) too. The keeper's kill of the unit ends whatever is left
+// after the agent exited.
 func (d *Desktop) killCgroup() error {
 	procs, err := d.cgroupProcs()
 	if err != nil {
 		return err
 	}
-	self := os.Getpid()
+	self, parent := os.Getpid(), d.opt.parent()
 	for pass := range killPasses {
 		if pass > 0 {
 			time.Sleep(d.opt.killPause)
@@ -54,7 +56,7 @@ func (d *Desktop) killCgroup() error {
 		}
 		killed := 0
 		for _, pid := range pids {
-			if pid == self || d.isSdPam(pid, self) {
+			if pid == self || pid == parent || d.isSdPam(pid, self) || d.isSdPam(pid, parent) {
 				continue
 			}
 			// A process that ended since the read is gone already.
@@ -69,14 +71,14 @@ func (d *Desktop) killCgroup() error {
 }
 
 // isSdPam reports whether the process pid is called (sd-pam) and is a child of
-// the agent. A process whose stat cannot be read is not.
-func (d *Desktop) isSdPam(pid, agent int) bool {
+// the process of. A process whose stat cannot be read is not.
+func (d *Desktop) isSdPam(pid, of int) bool {
 	data, err := os.ReadFile(filepath.Join(d.opt.procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
 		return false
 	}
 	name, parent, ok := parseStat(data)
-	return ok && name == sdPam && parent == agent
+	return ok && name == sdPam && parent == of
 }
 
 // parseStat returns the name of a process and its parent's process id from its

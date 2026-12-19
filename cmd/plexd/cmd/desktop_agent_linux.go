@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"github.com/plexsphere/plexd/internal/desktop/frame"
 	"github.com/plexsphere/plexd/internal/desktop/newdesktop"
@@ -75,9 +76,10 @@ var desktopAgentCmd = &cobra.Command{
 		"viewer still holds are released on every way out, SIGTERM included.\n\n" +
 		"It is not run by hand. plexd session-helper starts it as the user whose\n" +
 		"session is on seat0, and with --card as nobody, to show a picture that says\n" +
-		"why the screen cannot be read. With --new-desktop it is the main process of\n" +
-		"the unit a keeper of a new desktop starts: it serves the keeper on fd 0,\n" +
-		"starts the desktop itself, shows no notice and ends the desktop when it ends.",
+		"why the screen cannot be read. With --new-desktop it runs from a shell, the\n" +
+		"main process of the unit a keeper of a new desktop starts: it serves the\n" +
+		"keeper on fd 0, starts the desktop itself, shows no notice, ends with the\n" +
+		"shell and ends the desktop when it ends.",
 	Hidden:       true,
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
@@ -140,9 +142,33 @@ func runDesktopAgent(cmd *cobra.Command, _ []string) error {
 	defer stop()
 	busAddress := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
 	if desktopAgentNewDesktop {
+		if err := endWithItsShell(); err != nil {
+			conn.Close()
+			return fmt.Errorf("desktop agent: %w", err)
+		}
 		return serveNewDesktop(ctx, conn, busAddress, logger)
 	}
 	return screen.Run(ctx, conn, desktopAgentOpener(desktopAgentCard, busAddress, logger), logger)
+}
+
+// endWithItsShell has the kernel send the agent SIGTERM once its parent ended,
+// which the agent takes as a stop. The unit of a new desktop runs the agent
+// from a shell, its main process (desktopUnitShell), so a stop or a kill of the
+// unit reaches the shell alone: the agent runs in the scope of its logind
+// session, outside the unit's cgroup. The signal belongs to the thread that
+// asks for it, so that thread stays the main goroutine's for the rest of the
+// agent's run. A parent that ended before the agent asked is caught by the
+// second look at the parent's id.
+func endWithItsShell() error {
+	runtime.LockOSThread()
+	parent := os.Getppid()
+	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGTERM), 0, 0, 0); err != nil {
+		return fmt.Errorf("ask for the parent's death signal: %w", err)
+	}
+	if os.Getppid() != parent {
+		return errors.New("the shell that runs the agent ended")
+	}
+	return nil
 }
 
 // serveNewDesktop runs the agent of a new desktop on conn, and ends the desktop

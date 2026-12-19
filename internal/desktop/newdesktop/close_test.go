@@ -60,15 +60,19 @@ const (
 	// sdPamOfTheAgent is a child of the test process, the agent, as systemd
 	// forks (sd-pam) from the process that becomes the unit's main process.
 	sdPamOfTheAgent = "the agent"
+	// sdPamOfTheShell is a child of the agent's parent, the shell that is the
+	// unit's main process and runs the agent.
+	sdPamOfTheShell = "the shell"
 	// sdPamOfAnother is a child of another process, as a program of the
 	// desktop that calls itself (sd-pam) would be.
 	sdPamOfAnother = "another process"
 )
 
 // startSdPam starts the stand-in for (sd-pam) as a child of parent, one of
-// sdPamOfTheAgent and sdPamOfAnother, and returns its process id once it calls
-// itself (sd-pam). The command it returns is the stand-in's, or that of its
-// parent, which exits as the stand-in ended and takes it along when killed.
+// sdPamOfTheAgent, sdPamOfTheShell and sdPamOfAnother, and returns its process
+// id once it calls itself (sd-pam). The command it returns is the stand-in's,
+// or that of its parent, which exits as the stand-in ended and takes it along
+// when killed.
 func startSdPam(t *testing.T, s *standIns, parent string) (*exec.Cmd, int) {
 	t.Helper()
 	name := standInSdPamParent
@@ -113,11 +117,11 @@ func expectSdPamKilled(t *testing.T, parent *exec.Cmd) {
 	}
 }
 
-// Close kills every process of the agent's cgroup but the agent and the
-// agent's (sd-pam), whether the desktop still runs or ended on its own, whether
-// its programs take SIGTERM or not, and wherever the host mounts the cgroup2
-// hierarchy. (sd-pam) closes the PAM session of the unit after the agent
-// exited; one that another process started is killed.
+// Close kills every process of the agent's cgroup but the agent, the shell that
+// runs it and their (sd-pam), whether the desktop still runs or ended on its
+// own, whether its programs take SIGTERM or not, and wherever the host mounts
+// the cgroup2 hierarchy. (sd-pam) closes the PAM session of the unit after the
+// unit's main process exited; one that another process started is killed.
 func TestDesktop_CloseKillsTheCgroup(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -136,11 +140,16 @@ func TestDesktop_CloseKillsTheCgroup(t *testing.T) {
 		{name: "the session's program ignores SIGTERM", session: "deaf"},
 		{name: "a host in systemd's hybrid mode", session: "stay", layout: cgroupHybrid},
 		{name: "the agent's (sd-pam) is spared", session: "stay", sdPam: sdPamOfTheAgent},
+		{name: "the shell and its (sd-pam) are spared", session: "stay", sdPam: sdPamOfTheShell},
 		{name: "a (sd-pam) of another process is killed", session: "stay", sdPam: sdPamOfAnother},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newXFixture(t, "display", tc.session)
 			f.opt.stopGrace = 500 * time.Millisecond
+			// The agent's parent is the test's own unless a stand-in plays the
+			// shell.
+			shell := os.Getppid()
+			f.opt.parent = func() int { return shell }
 			sleepers := startSleepers(t, f.standIns, 2)
 			d, err := start(t.Context(), "plexdtest", slog.New(slog.DiscardHandler), f.opt)
 			if err != nil {
@@ -158,10 +167,16 @@ func TestDesktop_CloseKillsTheCgroup(t *testing.T) {
 			}
 			pids := []int{sleepers[0].Process.Pid, os.Getpid(), sleepers[1].Process.Pid}
 			var sdPam *exec.Cmd
+			var shellSdPam int
 			if tc.sdPam != "" {
 				var pid int
 				sdPam, pid = startSdPam(t, f.standIns, tc.sdPam)
 				pids = append(pids, pid)
+				if tc.sdPam == sdPamOfTheShell {
+					// The stand-in's parent plays the shell.
+					shell, shellSdPam = sdPam.Process.Pid, pid
+					pids = append(pids, shell)
+				}
 			}
 			writeCgroupLayout(t, f.opt, layout, pids...)
 
@@ -184,6 +199,14 @@ func TestDesktop_CloseKillsTheCgroup(t *testing.T) {
 				_ = sdPam.Wait()
 				if ws, ok := sdPam.ProcessState.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
 					t.Errorf("the agent's (sd-pam) ended with %v, want the SIGTERM the test sent after Close", sdPam.ProcessState)
+				}
+			case sdPamOfTheShell:
+				// The kernel sends (sd-pam) SIGTERM once the shell exited, and
+				// the shell exits after the agent.
+				for _, pid := range []int{shell, shellSdPam} {
+					if err := syscall.Kill(pid, 0); err != nil {
+						t.Errorf("Close killed the process %d of the shell: kill 0 = %v", pid, err)
+					}
 				}
 			case sdPamOfAnother:
 				expectSdPamKilled(t, sdPam)
@@ -291,7 +314,7 @@ func TestDefaultOptions(t *testing.T) {
 	if opt.procRoot != "/proc" {
 		t.Errorf("the cgroup is found through %s, want /proc", opt.procRoot)
 	}
-	if opt.lookPath == nil || opt.userName == nil || opt.shellPoll <= 0 || opt.killPause <= 0 {
+	if opt.lookPath == nil || opt.userName == nil || opt.parent == nil || opt.shellPoll <= 0 || opt.killPause <= 0 {
 		t.Errorf("defaultOptions = %+v, want every seam set", opt)
 	}
 }

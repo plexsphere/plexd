@@ -103,19 +103,41 @@ func readHelperTrust(path string, logger *slog.Logger) (*agent.AgentConfig, ed25
 var desktopUnitExecutable = os.Executable
 
 // desktopUnitCommand is the command line the unit of a new desktop runs: the
-// agent of the helper's binary, by its path. systemd starts the unit as the
-// session's user, so /proc/self/exe would name systemd's own binary there.
-// After an upgrade replaced the binary, the kernel names the old one with
-// " (deleted)" behind the path, and the path names the new release, which is
-// what a desktop started after the upgrade runs. Without a path the helper
-// declines new desktops.
+// agent of the helper's binary, by its path, from a shell (desktopUnitShell).
+// systemd starts the unit as the session's user, so /proc/self/exe would name
+// systemd's own binary there. After an upgrade replaced the binary, the kernel
+// names the old one with " (deleted)" behind the path, and the path names the
+// new release, which is what a desktop started after the upgrade runs. Without
+// a path the helper declines new desktops.
 func desktopUnitCommand(logger *slog.Logger) []string {
 	exe, err := desktopUnitExecutable()
 	if err != nil {
 		logger.Warn("session helper cannot name its binary, so it declines new desktops", "error", err)
 		return nil
 	}
-	return []string{strings.TrimSuffix(exe, " (deleted)"), "desktop-agent", "--new-desktop"}
+	return desktopUnitShell(strings.TrimSuffix(exe, " (deleted)"), "desktop-agent", "--new-desktop")
+}
+
+// desktopUnitScript runs its arguments as a child of the shell and exits with
+// their status. The command after them keeps the shell from replacing itself
+// with them, as a shell may do with the last command of its script.
+const desktopUnitScript = `"$0" "$@"; exit $?`
+
+// desktopUnitShell is the command line that runs argv from /bin/sh, which stays
+// the unit's main process.
+//
+// DECISION: the agent is not the unit's main process. systemd forks (sd-pam)
+// from the main process for the unit's PAM session, and (sd-pam) closes that
+// session only when its parent's process id changed by the time the parent's
+// death signal reached it. The kernel sends that signal when the thread that
+// forked (sd-pam) ends. In a process of many threads, such as the agent, that
+// thread can end before the others, and the kernel then hands (sd-pam) to one
+// of them, so the id is the same and the close is skipped: no close in the
+// journal and the audit log, and no close step of a module such as pam_mount.
+// With the node's CPUs busy it happened at every end of a desktop. A shell
+// has one thread.
+func desktopUnitShell(argv ...string) []string {
+	return append([]string{"/bin/sh", "-c", desktopUnitScript}, argv...)
 }
 
 // desktopAgentCommand is the command line of the screen agent, or of the card

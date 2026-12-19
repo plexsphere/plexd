@@ -361,6 +361,7 @@ func testOptions(t *testing.T, environ []string, programs map[string]string) opt
 		},
 		userName:      func() string { return "alice" },
 		procRoot:      filepath.Join(root, "proc"),
+		parent:        os.Getppid,
 		displayWait:   time.Minute,
 		sessionSettle: 100 * time.Millisecond,
 		shellWait:     time.Minute,

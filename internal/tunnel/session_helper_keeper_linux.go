@@ -386,9 +386,10 @@ func (k *desktopKeeper) loop(started <-chan keeperStart) (end keeperEnd, startin
 		case m := <-fromAgent:
 			e = k.agentSaid(m)
 		case <-exited:
-			// What the agent wrote before it ended is still to be read. Its
-			// connection may stay open past the agent: systemd may hold the
-			// unit's copy.
+			// The unit's main process, the shell that runs the agent, exits
+			// with the agent, and the agent with it. What the agent wrote
+			// before it ended is still to be read. Its connection may stay
+			// open past the agent: systemd may hold the unit's copy.
 			exited = nil
 			k.logger.Info("desktop's agent exited", "pid", k.unit.PID)
 			_ = k.agent.conn.SetReadDeadline(time.Now().Add(k.stopGrace))
@@ -712,7 +713,8 @@ func (k *desktopKeeper) finish(ln *net.UnixListener, end keeperEnd, cancel conte
 
 // stopAgent half-closes the agent's connection, which tells it to stop, and
 // waits stopGrace at most for its end: the end of its connection, or the end of
-// the unit's main process. What it says meanwhile may be its last word.
+// the unit's main process, the shell that exits with the agent. What it says
+// meanwhile may be its last word.
 func (k *desktopKeeper) stopAgent() {
 	defer close(k.agentQuit)
 	if k.agent == nil {
