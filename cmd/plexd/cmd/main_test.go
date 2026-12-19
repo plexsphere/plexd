@@ -1,13 +1,16 @@
 package cmd
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/meshdns"
+	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/uplink"
 )
 
@@ -34,12 +37,28 @@ import (
 // host's links while the uplink listener runs. A test that exercises the
 // wiring replaces newUplinkDiscoverer or newUplinkAnnouncer with a fake and
 // restores it when it ends.
+//
+// It points the keeper directory of new desktops at an empty directory of its
+// own. plexd up sweeps that directory after every pull, and at the start when
+// desktop sessions are off, and ends the desktop of every keeper it finds there
+// that belongs to no live session: a test run as root on a developer machine
+// that is a live Node would end that node's kept desktops. A test that
+// exercises the sweep points desktopKeeperDir at a directory of its own and
+// restores it when it ends.
 func TestMain(m *testing.M) {
 	meshDNSRegistrar = func(*slog.Logger) meshdns.Registrar { return nil }
 	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return nil }
 	newUplinkDiscoverer = func(*agent.AgentConfig, bool, *slog.Logger) api.Discoverer { return nil }
 	newUplinkAnnouncer = func(*agent.AgentConfig, string, *slog.Logger) uplink.Announcer { return nil }
-	os.Exit(m.Run())
+	keeperDir, err := os.MkdirTemp("", "plexd-cmd-desktops")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "TestMain:", err)
+		os.Exit(1)
+	}
+	desktopKeeperDir = keeperDir
+	code := m.Run()
+	os.RemoveAll(keeperDir)
+	os.Exit(code)
 }
 
 // TestMain_KeepsTestsOffTheSystemBus pins the guard TestMain installs: a test
@@ -74,5 +93,19 @@ func TestMain_KeepsTestsOffTheLocalLink(t *testing.T) {
 	}
 	if a := newUplinkAnnouncer(cfg, "plexd0", slog.Default()); a != nil {
 		t.Errorf("newUplinkAnnouncer() = %T, want nil: a test without a recording announcer must not answer on the host's links", a)
+	}
+}
+
+// TestMain_KeepsTestsOffKeptDesktops pins the keeper directory TestMain
+// installs: a test that does not set desktopKeeperDir sweeps an empty
+// directory of the test run and never the host's, so it ends no kept desktop
+// of the node it runs on.
+func TestMain_KeepsTestsOffKeptDesktops(t *testing.T) {
+	if desktopKeeperDir == tunnel.DefaultDesktopKeeperDir || !strings.HasPrefix(desktopKeeperDir, os.TempDir()) {
+		t.Fatalf("desktopKeeperDir = %q, want a directory of the test run: a test must not reach the host's %s", desktopKeeperDir, tunnel.DefaultDesktopKeeperDir)
+	}
+	entries, err := os.ReadDir(desktopKeeperDir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("desktopKeeperDir holds %d entries (%v), want an empty directory", len(entries), err)
 	}
 }

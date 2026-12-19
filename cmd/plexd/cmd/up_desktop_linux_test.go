@@ -6,15 +6,20 @@ import (
 	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/desktop"
@@ -35,20 +40,110 @@ func testVerifier(t *testing.T) *api.Ed25519Verifier {
 	return api.NewEd25519Verifier("kid", pub)
 }
 
+// plexdTempKeeperDir returns a fresh keeper directory under /tmp, where the
+// path of a keeper socket stays within sun_path.
+func plexdTempKeeperDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "plexd-k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// plexdUseKeeperDir points desktopKeeperDir at dir until the test ends.
+func plexdUseKeeperDir(t *testing.T, dir string) {
+	t.Helper()
+	prev := desktopKeeperDir
+	t.Cleanup(func() { desktopKeeperDir = prev })
+	desktopKeeperDir = dir
+}
+
+// plexdKeeperSocketOf is where the keeper of sessionID's new desktop listens in
+// dir: the first 32 hex characters of the id's SHA-256, and .sock.
+func plexdKeeperSocketOf(dir, sessionID string) string {
+	sum := sha256.Sum256([]byte(sessionID))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".sock")
+}
+
+// plexdServeKeeper listens on path as the keeper of a new desktop. It reads the
+// request line of each connection, publishes it, and closes the connection, as
+// a keeper does once the desktop an end request asked for is gone.
+func plexdServeKeeper(t *testing.T, path string) <-chan tunnel.LaunchRequest {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan tunnel.LaunchRequest, 8)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, err := bufio.NewReader(conn).ReadBytes('\n')
+			var req tunnel.LaunchRequest
+			if err != nil || json.Unmarshal(line, &req) != nil {
+				t.Errorf("the keeper read the request line %q: %v", line, err)
+			} else {
+				requests <- req
+			}
+			_ = conn.Close()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return requests
+}
+
 // A node that serves desktop sessions gets everything an attach needs. One
-// whose operator turned them off gets the reporter alone, which posts the
-// turned_off rows, and nothing that could open the screen.
+// whose operator turned them off gets the reporter, which posts the turned_off
+// rows, the keeper, which ends the new desktops an earlier start kept, and
+// nothing that could open the screen. Both keepers look in desktopKeeperDir.
 func TestDesktopSessionDeps(t *testing.T) {
 	useSessionHelperSocket(t, filepath.Join(t.TempDir(), "helper.sock"))
 	t.Setenv("INVOCATION_ID", "")
+	dir := plexdTempKeeperDir(t)
+	plexdUseKeeperDir(t, dir)
 	verifier := testVerifier(t)
 	reporter := &controlPlaneSessionReporter{nodeID: upTestNodeID}
 	servers := []string{"stun.example:3478"}
 	stunServers := func() []string { return servers }
 	logger := slog.New(slog.DiscardHandler)
 
-	if off := desktopSessionDeps(false, verifier, reporter, stunServers, logger); !reporterAlone(off, reporter) {
-		t.Errorf("deps of a node that turned desktop sessions off = %+v, want the reporter alone", off)
+	// keepsInDir ends the desktop of sess-1 through keeper, whose keeper
+	// listens in dir.
+	keepsInDir := func(name string, keeper desktop.Keeper) {
+		t.Helper()
+		requests := plexdServeKeeper(t, plexdKeeperSocketOf(dir, "sess-1"))
+		if err := keeper.End(t.Context(), "sess-1"); err != nil {
+			t.Errorf("%s: End() = %v, want nil", name, err)
+		}
+		want := tunnel.LaunchRequest{Version: 1, SessionID: "sess-1", Mode: tunnel.LaunchModeDesktopEnd}
+		select {
+		case req := <-requests:
+			if req != want {
+				t.Errorf("%s: the keeper read %+v, want %+v", name, req, want)
+			}
+		default:
+			t.Errorf("%s: the keeper in desktopKeeperDir read nothing", name)
+		}
+		_ = os.Remove(plexdKeeperSocketOf(dir, "sess-1"))
+	}
+
+	off := desktopSessionDeps(false, verifier, reporter, stunServers, logger)
+	if !reporterAlone(off, reporter) {
+		t.Errorf("deps of a node that turned desktop sessions off = %+v, want the reporter and the keeper alone", off)
+	}
+	if keeper, ok := off.Keeper.(helperDesktopOpener); !ok || keeper.client == nil {
+		t.Errorf("Keeper of a node that turned desktop sessions off = %#v, want the session helper", off.Keeper)
+	} else {
+		keepsInDir("off", keeper)
 	}
 
 	on := desktopSessionDeps(true, verifier, reporter, stunServers, logger)
@@ -57,6 +152,11 @@ func TestDesktopSessionDeps(t *testing.T) {
 	}
 	if opener, ok := on.Opener.(helperDesktopOpener); !ok || opener.client == nil {
 		t.Errorf("Opener = %#v, want the session helper", on.Opener)
+	}
+	if on.Keeper == nil || any(on.Keeper) != any(on.Opener) {
+		t.Errorf("Keeper = %#v, want the opener", on.Keeper)
+	} else {
+		keepsInDir("on", on.Keeper)
 	}
 	if on.Connect == nil || reflect.ValueOf(on.Connect).Pointer() != reflect.ValueOf(desktop.Connect).Pointer() {
 		t.Error("Connect is not desktop.Connect")
@@ -83,8 +183,8 @@ func TestNewDesktopOpener_WarnsWithoutSocketUnderSystemd(t *testing.T) {
 			useSessionHelperSocket(t, tc.socket)
 			t.Setenv("INVOCATION_ID", tc.invocationID)
 			logs := newRecordingHandler()
-			if newDesktopOpener(verifier, slog.New(logs)) == nil {
-				t.Fatal("newDesktopOpener() = nil, want the session helper")
+			if newDesktopOpener(verifier, slog.New(logs)).client == nil {
+				t.Fatal("newDesktopOpener() has no client, want the session helper")
 			}
 			want := 0
 			if tc.warns {
@@ -95,6 +195,118 @@ func TestNewDesktopOpener_WarnsWithoutSocketUnderSystemd(t *testing.T) {
 			}
 			if n := logs.countAt(slog.LevelWarn); n != want {
 				t.Errorf("%d warnings in all, want %d", n, want)
+			}
+		})
+	}
+}
+
+// A node that turned desktop sessions off gets its keeper without a warning
+// about the helper's socket: the warning is for a node that serves desktop
+// sessions, and ending a kept desktop needs no helper.
+func TestDesktopSessionDeps_KeeperWarnsNothing(t *testing.T) {
+	verifier := testVerifier(t)
+	reporter := &controlPlaneSessionReporter{nodeID: upTestNodeID}
+	for _, tc := range helperSocketCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			useSessionHelperSocket(t, tc.socket)
+			t.Setenv("INVOCATION_ID", tc.invocationID)
+			logs := newRecordingHandler()
+			if deps := desktopSessionDeps(false, verifier, reporter, nil, slog.New(logs)); deps.Keeper == nil {
+				t.Fatal("Keeper = nil, want the session helper")
+			}
+			if n := logs.countAt(slog.LevelWarn); n != 0 {
+				t.Errorf("%d warnings, want none", n)
+			}
+		})
+	}
+}
+
+// sweepKeptDesktops ends every desktop kept in desktopKeeperDir from a
+// goroutine wg tracks, and a node without the directory has nothing to end.
+func TestSweepKeptDesktops(t *testing.T) {
+	const ended = "ended a kept desktop without a live session"
+
+	t.Run("a kept desktop", func(t *testing.T) {
+		dir := plexdTempKeeperDir(t)
+		plexdUseKeeperDir(t, dir)
+		requests := plexdServeKeeper(t, plexdKeeperSocketOf(dir, "sess-1"))
+		logs := newRecordingHandler()
+		var wg sync.WaitGroup
+		sweepKeptDesktops(t.Context(), &wg, slog.New(logs))
+		wg.Wait()
+
+		want := tunnel.LaunchRequest{Version: 1, Mode: tunnel.LaunchModeDesktopEnd}
+		select {
+		case req := <-requests:
+			if req != want {
+				t.Errorf("the keeper read %+v, want %+v", req, want)
+			}
+		default:
+			t.Error("the keeper read nothing")
+		}
+		if n := logs.count(slog.LevelInfo, ended); n != 1 {
+			t.Errorf("logged %d ends, want 1", n)
+		}
+		if n := logs.countAt(slog.LevelWarn); n != 0 {
+			t.Errorf("%d warnings, want none", n)
+		}
+	})
+
+	t.Run("no keeper directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "plexd-desktops")
+		plexdUseKeeperDir(t, dir)
+		logs := newRecordingHandler()
+		var wg sync.WaitGroup
+		sweepKeptDesktops(t.Context(), &wg, slog.New(logs))
+		wg.Wait()
+		if n := logs.countAt(slog.LevelWarn) + logs.countAt(slog.LevelInfo); n != 0 {
+			t.Errorf("%d warnings and ends, want none", n)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the sweep left %s behind: %v", dir, err)
+		}
+	})
+}
+
+// A start that does not serve desktop sessions ends what an earlier start kept
+// before the first pull that carries a sessions block. A start that serves them
+// leaves that to the session dispatcher. The control plane's state has no
+// sessions block, so the dispatcher sweeps nothing.
+func TestRunUp_SweepsKeptDesktopsWhenDesktopSessionsAreOff(t *testing.T) {
+	for _, tc := range []struct {
+		name, tunnel string
+		sweeps       bool
+	}{
+		{"desktop sessions served", "", false},
+		{"desktop_sessions_enabled false", "tunnel:\n  desktop_sessions_enabled: false\n", true},
+		{"tunnel enabled false", "tunnel:\n  enabled: false\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useSessionHelperSocket(t, filepath.Join(t.TempDir(), "helper.sock"))
+			dir := plexdTempKeeperDir(t)
+			plexdUseKeeperDir(t, dir)
+			requests := plexdServeKeeper(t, plexdKeeperSocketOf(dir, "sess-kept"))
+			rig := newAgentSettingsRigWithTunnel(t, "{}", tc.tunnel, "")
+			shutdown := startRunUp(t)
+			defer shutdown()
+
+			if !tc.sweeps {
+				pulls := rig.cp.pullsVia(viaDirect)
+				waitUntil(t, "two more state pulls", func() bool { return rig.cp.pullsVia(viaDirect) >= pulls+2 })
+				select {
+				case req := <-requests:
+					t.Errorf("the keeper read %+v, want nothing", req)
+				default:
+				}
+				return
+			}
+			select {
+			case req := <-requests:
+				if want := (tunnel.LaunchRequest{Version: 1, Mode: tunnel.LaunchModeDesktopEnd}); req != want {
+					t.Errorf("the keeper read %+v, want %+v", req, want)
+				}
+			case <-time.After(30 * time.Second):
+				t.Error("the kept desktop was not ended")
 			}
 		})
 	}
