@@ -4,8 +4,8 @@
 # Dockerfile.dockerignore beside this file replaces the root's .dockerignore,
 # which leaves out the tests and the units this image needs.
 #
-#   node   Ubuntu with systemd, logind, GNOME Shell and Xvfb, with plexd, its
-#          units, the window the pictures show and the gated tests
+#   node   Ubuntu with systemd, logind, GNOME Shell, Xvfb and XFCE, with plexd,
+#          its units, the window the pictures show and the gated tests
 #   peers  the mock API and the viewer
 
 # test.sh passes the Go version of go.mod; the default is for a build by hand.
@@ -29,7 +29,9 @@ COPY --from=build /out/bin/mockapi /out/bin/viewer /usr/local/bin/
 FROM ubuntu:26.04 AS node
 ENV DEBIAN_FRONTEND=noninteractive
 # gnome-shell brings gjs, GTK 4 and Python along, and no Xwayland, so an X
-# client of the suite can only be one of an Xvfb. eatmydata turns the fsync of
+# client of the suite can only be one of an Xvfb. The four XFCE packages are the
+# X session a new desktop starts: xfce4-session brings the session file
+# xfce.desktop and startxfce4. eatmydata turns the fsync of
 # every unpacked package off: the 500 packages take minutes more with it, and a
 # layer that broke is built again anyway.
 RUN apt-get update -qq && \
@@ -38,16 +40,20 @@ RUN apt-get update -qq && \
         systemd systemd-sysv libpam-systemd dbus dbus-user-session \
         gnome-shell pipewire wireplumber \
         xvfb xauth xdotool xclip x11-utils x11-xserver-utils \
+        xfce4-session xfwm4 xfce4-panel xfdesktop4 \
         ca-certificates curl iproute2 jq procps >/dev/null && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # The people at the screen. The image brings a user ubuntu with uid 1000.
 # mallory owns an X authority file that is not the screen user's. greeter is
-# what a display manager runs its sign-in screen as.
+# what a display manager runs its sign-in screen as. locked has a locked
+# password and an account that expired in 1970, which PAM's login service
+# refuses a session.
 RUN userdel -r ubuntu 2>/dev/null; \
     useradd -m -u 1000 -s /bin/bash alice && \
     useradd -m -u 1001 -s /bin/bash bob && \
     useradd -m -u 1002 -s /bin/bash mallory && \
+    useradd -m -u 1003 -s /bin/bash locked && usermod -L -e 1970-01-02 locked && \
     useradd -r -m -d /var/lib/greeter greeter
 
 # What has no business in a container: nothing here may touch the devices, the

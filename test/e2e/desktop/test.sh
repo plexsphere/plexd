@@ -73,7 +73,8 @@ BOOTSTRAP_TOKEN="psb_test_e2eproject_node_e2ee2ee2ee2ee2ee2ee2e22"
 
 PHASES="status opt-out x11-picture x11-notice x11-input x11-clipboard x11-resize
 takeover endings viewer-killed privileges x11-greeter unreadable approval
-approval-switch gnome-session gnome-approval gnome-idle real journals"
+approval-switch gnome-session gnome-approval gnome-idle new-x11 new-keep new-restart
+new-endings new-refusals new-gnome new-privileges real journals"
 
 # The sentences of the screen agent.
 NOTICE="This screen is being shared through plexsphere"
@@ -137,8 +138,13 @@ collect_logs() {
         docker exec "${NODE}" journalctl --no-pager -o short-precise >"${LOG_DIR}/journal.log"
         docker exec "${NODE}" journalctl --no-pager -o short-precise -u plexd \
             -u 'plexd-session-helper@*' >"${LOG_DIR}/journal-plexd.log"
+        # A new desktop logs under the identifier of its unit. PAM moved its
+        # processes into the session's scope, so the unit's name finds few.
+        docker exec "${NODE}" journalctl --no-pager -o short-precise -t plexd-desktop \
+            >"${LOG_DIR}/journal-desktop.log"
         docker exec "${NODE}" sh -c \
-            'loginctl list-sessions --no-pager; loginctl seat-status seat0 --no-pager; ps axfo pid,user,group,args' \
+            'loginctl list-sessions --no-pager; loginctl seat-status seat0 --no-pager; ls -la /run/plexd-desktops
+             ps axfo pid,user,group,args' \
             >"${LOG_DIR}/sessions.log"
         docker exec "${NODE}" sh -c 'tail -n +1 /run/e2e/*.log' >"${LOG_DIR}/windows.log"
         for name in a b; do
@@ -272,14 +278,17 @@ expect_rows() {
     pass "the rows of $1: $2"
 }
 
-# mint_token <session> [approval] prints a session token, and notes pieces of
-# it in TOKENS for the searches: every 24 characters of its claims and of its
-# signature, the parts that differ from token to token. Whatever shows 47
-# characters of either in a row holds one of them.
+# mint_token <session> [approval] [user] prints a session token, and notes
+# pieces of it in TOKENS for the searches: every 24 characters of its claims and
+# of its signature, the parts that differ from token to token. Whatever shows 47
+# characters of either in a row holds one of them. A token that names a user is
+# one of the mode new_desktop, which starts a desktop for that user; any other is
+# one of the mode current_screen.
 mint_token() {
     local token part i
-    token=$(mock POST /test/session-token "$(jq -cn --arg id "$1" --argjson approval "${2:-false}" \
-        '{session_id: $id, kind: "desktop", mode: "current_screen", ttl_seconds: 600} +
+    token=$(mock POST /test/session-token "$(jq -cn --arg id "$1" --argjson approval "${2:-false}" --arg user "${3:-}" \
+        '{session_id: $id, kind: "desktop", ttl_seconds: 600} +
+         if $user == "" then {mode: "current_screen"} else {mode: "new_desktop", user: $user} end +
          if $approval then {approval_required: true} else {} end')" | jq -er .token) || return 1
     for part in "$(cut -d. -f2 <<<"${token}")" "${token##*.}"; do
         for ((i = 0; i + 24 <= ${#part}; i += 24)); do
@@ -291,11 +300,12 @@ mint_token() {
 
 # --- The viewer ---
 
-# attach <stream> <session> [approval] attaches the viewer under the name of the
-# stream. VIEWER_URL says which viewer.
+# attach <stream> <session> [approval] [user] attaches the viewer under the name
+# of the stream, to a new desktop of the user when it names one. VIEWER_URL says
+# which viewer.
 attach() {
     local name=$1 session=$2 token port
-    token=$(mint_token "${session}" "${3:-false}") || fail "could not mint a token for ${session}"
+    token=$(mint_token "${session}" "${3:-false}" "${4:-}") || fail "could not mint a token for ${session}"
     port=$(mock POST /test/session-connect "{\"session_id\": \"${session}\"}" | jq -er .port) \
         || fail "the mock opened no relay for ${session}"
     jq -cn --arg address "mock-api:${port}" --arg token "${token}" '{address: $address, token: $token}' |
@@ -326,9 +336,10 @@ wait_stream() {
     [ "${state}" = "$2" ] || fail "the viewer gives no report about $1"
 }
 
-# watch <stream> <session> attaches and waits for the first picture.
+# watch <stream> <session> [user] attaches and waits for the first picture, of a
+# new desktop of the user when it names one.
 watch() {
-    attach "$1" "$2"
+    attach "$1" "$2" false "${3:-}"
     wait_stream "$1" connected
     wait_until 15 "the viewer decodes a picture" stream_is "$1" ".frames > 0"
 }
@@ -495,7 +506,7 @@ activate() {
 # stop_sessions ends every session on the seat.
 stop_sessions() {
     local unit
-    for unit in x11-alice x11-bob x11-greeter gnome-alice stand-in; do
+    for unit in x11-alice x11-bob x11-greeter gnome-alice gnome-bob stand-in; do
         node systemctl stop "${unit}.service" 2>/dev/null || true
     done
     wait_until 10 "no session is active" no_session
@@ -1003,9 +1014,10 @@ phase_x11_greeter() {
     leave a
 }
 
-# expect_decline <session> <reason> <detail> attaches and expects a refusal.
+# expect_decline <session> <reason> <detail> [approval] [user] attaches and
+# expects a refusal.
 expect_decline() {
-    attach a "$1" "${4:-false}"
+    attach a "$1" "${4:-false}" "${5:-}"
     wait_stream a declined
     [ "$(stream a '"\(.decline_reason): \(.decline_detail)"')" = "$2: $3" ] \
         || fail "the attach was declined with $(stream a '"\(.decline_reason): \(.decline_detail)"'), want $2: $3"
@@ -1281,6 +1293,464 @@ phase_gnome_idle() {
 agent_ticks() {
     node_sh 'pid=$(pgrep -f "^(/proc/self/exe|/usr/local/bin/plexd) desktop-agent"); [ "$(getconf CLK_TCK)" = 100 ]
         sed "s/.*) //" "/proc/${pid}/stat" | awk "{print \$12 + \$13}"' || fail "could not read the agent's CPU time"
+}
+
+# --- New desktops ---
+
+# The size of a new desktop, and the place of the window on it: low on the
+# right, away from XFCE's panels and the icons of its desktop.
+NEW_WIDTH=1920
+NEW_HEIGHT=1080
+NEW_X=1200
+NEW_Y=600
+
+# new_entry <user> prints the jq filter of a session whose viewers get a new
+# desktop of the user. plexd takes the mode and the user from the token, as the
+# control plane signs them alike.
+new_entry() { echo ".target.desktop = {mode: \"new_desktop\", user: \"$1\"}"; }
+
+# desktop_units prints the desktop units systemd knows, one per new desktop.
+desktop_units() { node systemctl list-units --plain --no-legend 'plexd-desktop-*.service' | awk '{print $1}'; }
+
+# new_unit prints the one desktop unit, without .service.
+new_unit() {
+    local units
+    units=$(desktop_units) && [ "$(wc -w <<<"${units}")" = 1 ] || return 1
+    echo "${units%.service}"
+}
+
+# new_pid <user> <name> prints the oldest process of that name the user runs.
+new_pid() { node pgrep -u "$1" -o -x "$2"; }
+
+same_pid() { [ "$(new_pid "$1" "$2")" = "$3" ]; }
+
+# in_session <pid> <logind session> succeeds when the process belongs to the
+# scope of that session.
+in_session() { node grep -q "/session-$2\.scope\$" "/proc/$1/cgroup"; }
+
+# desktop_left <user> succeeds while a process of a new desktop of the user
+# runs: the agent, the X server or GNOME Shell, or a program of XFCE.
+desktop_left() {
+    processes 'desktop-agent --new-desktop' ||
+        node pgrep -u "$1" -x 'Xvfb|xfce4-session|xfwm4|xfce4-panel|xfdesktop|gnome-shell' >/dev/null
+}
+
+no_new_desktop() { [ -z "$(desktop_units)" ] && ! processes 'desktop-agent --new-desktop'; }
+
+# new_desktops_drained waits until the desktops of earlier sessions are gone:
+# open_session served the new session alone, and plexd ended the others.
+new_desktops_drained() { wait_until 15 "no new desktop is left of an earlier session" no_new_desktop; }
+
+# keeper_socket <session> prints the path of the socket a keeper of the
+# session's desktop listens on.
+keeper_socket() { echo "/run/plexd-desktops/$(printf %s "$1" | sha256sum | cut -c1-32).sock"; }
+
+# new_gone <user> <logind session> <session> succeeds once nothing is left of
+# a new desktop: no process, no unit, no logind session and no keeper socket.
+new_gone() {
+    ! desktop_left "$1" && no_new_desktop && ! node loginctl show-session "$2" >/dev/null 2>&1 &&
+        ! node test -e "$(keeper_socket "$3")"
+}
+
+expect_new_gone() {
+    wait_until "${4:-10}" "nothing is left of the new desktop of $3" new_gone "$@"
+    pass "no process, no logind session and no keeper socket is left of the desktop of $3"
+}
+
+# xfce_settled <user> succeeds once the window manager, the panel and the
+# desktop of XFCE run.
+xfce_settled() {
+    local name
+    for name in xfwm4 xfce4-panel xfdesktop; do
+        new_pid "$1" "${name}" >/dev/null || return 1
+    done
+}
+
+# new_x11 <user> sets NEW_DISPLAY and NEW_AUTH to the display and the authority
+# file of the user's new X desktop, from the environment of its session
+# manager.
+new_x11() {
+    local pid environment
+    pid=$(new_pid "$1" xfce4-session) || fail "no xfce4-session of $1 runs"
+    environment=$(node_sh 'tr "\0" "\n" <"/proc/$1/environ"' "${pid}") || fail "could not read the environment of ${pid}"
+    NEW_DISPLAY=$(sed -n 's/^DISPLAY=//p' <<<"${environment}")
+    NEW_AUTH=$(sed -n 's/^XAUTHORITY=//p' <<<"${environment}")
+    [[ "${NEW_DISPLAY}" =~ ^:[0-9]+$ ]] || fail "the session of $1 has the display '${NEW_DISPLAY}'"
+    [[ "${NEW_AUTH}" =~ ^/run/user/[0-9]+/plexd-desktop-.*\.xauth$ ]] || fail "the session of $1 has the authority file '${NEW_AUTH}'"
+}
+
+# on_new <command...> runs a program as root on the new desktop of new_x11.
+on_new() { docker exec -e DISPLAY="${NEW_DISPLAY}" -e XAUTHORITY="${NEW_AUTH}" "${NODE}" "$@"; }
+
+# new_window starts the suite's window on the new desktop of new_x11. It is a
+# window no window manager places, and it takes the keyboard when it shows.
+new_window() {
+    node rm -f /run/e2e/new-alice.log
+    docker exec -d -e DISPLAY="${NEW_DISPLAY}" -e XAUTHORITY="${NEW_AUTH}" "${NODE}" \
+        sh -c 'exec xwindow -geometry "$0" >/run/e2e/new-alice.log 2>&1' "640x400+${NEW_X}+${NEW_Y}"
+    wait_until 10 "the window on the new desktop is there" window_got new-alice ready
+}
+
+new_window_shown() {
+    shows "$1" $((NEW_X + 160)) $((NEW_Y + 100)) ff0000 && shows "$1" $((NEW_X + 480)) $((NEW_Y + 100)) 00ff00 &&
+        shows "$1" $((NEW_X + 160)) $((NEW_Y + 300)) 0000ff && shows "$1" $((NEW_X + 550)) $((NEW_Y + 350)) ffffff
+}
+
+expect_new_window() {
+    poll 10 new_window_shown "$1" || fail "the picture of $1 does not show the window: $(colour "$1" $((NEW_X + 160)) \
+        $((NEW_Y + 100))) where its red field is, $(colour "$1" $((NEW_X + 550)) $((NEW_Y + 350))) where its white one is"
+}
+
+# new_desktop <session> [filter] serves a session of new desktops of alice,
+# watches one with the viewer a, and puts the window on it once XFCE started.
+new_desktop() {
+    open_session "$1" "$(new_entry alice)${2:+ | $2}"
+    new_desktops_drained
+    watch a "$1" alice
+    wait_until 20 "XFCE has started" xfce_settled alice
+    new_x11 alice
+    new_window
+    expect_new_window a
+}
+
+phase_new_x11() {
+    local session="desktop-new-x11" unit logind name pid
+    stop_sessions
+    open_session "${session}" "$(new_entry alice) | .target.desktop.approval_required = true"
+    new_desktops_drained
+    # The token asks for an approval, which a new desktop does not: nobody sits
+    # at it.
+    attach a "${session}" true alice
+    wait_stream a connected
+    wait_until 15 "the viewer decodes a picture" stream_is a ".frames > 0"
+    stream_is a ".width == ${NEW_WIDTH} and .height == ${NEW_HEIGHT}" \
+        || fail "the picture is $(stream a '"\(.width)x\(.height)"'), want ${NEW_WIDTH}x${NEW_HEIGHT}"
+    stream_is a '.messages == ["ready", "offer", "connected"]' || fail "the node sent $(stream a '.messages | tojson')"
+    no_session || fail "the session $(active_session) became the active one on seat0"
+    pass "with nobody signed in, an attach for alice shows a ${NEW_WIDTH}x${NEW_HEIGHT} picture, and nobody was asked"
+
+    unit=$(new_unit) || fail "want one desktop unit, systemd lists: $(desktop_units | xargs)"
+    logind=$(session_of "${unit}") || fail "the desktop unit ${unit} holds no logind session"
+    [ "$(node loginctl show-session "${logind}" -P Name)" = alice ] || fail "the session ${logind} is not alice's"
+    [ -z "$(node loginctl show-session "${logind}" -P Seat)" ] || fail "the session ${logind} has a seat"
+    [ "$(node loginctl show-session "${logind}" -P Class)" = user ] || fail "the session ${logind} is not of the class user"
+    pass "logind lists the session ${logind} of alice, without a seat"
+    wait_until 20 "XFCE has started" xfce_settled alice
+    for name in Xvfb xfce4-session; do
+        pid=$(new_pid alice "${name}") || fail "no ${name} of alice runs"
+        in_session "${pid}" "${logind}" || fail "the ${name} of alice is not in the session ${logind}"
+    done
+    pass "Xvfb and xfce4-session run as alice, in that session"
+
+    new_x11 alice
+    new_window
+    expect_new_window a
+    pass "the window started on ${NEW_DISPLAY} is in the picture"
+    point a $((NEW_X + 220)) $((NEW_Y + 110))
+    click a 0
+    expect_click new-alice 1 down $((NEW_X + 220)) $((NEW_Y + 110))
+    expect_click new-alice 1 up $((NEW_X + 220)) $((NEW_Y + 110))
+    # shellcheck disable=SC2086 # one argument per key
+    keys a ${HALLO}
+    expect_window new-alice "text Hallo Welt"
+    expect_rows "${session}" "session_started stream_started"
+    leave a
+}
+
+phase_new_keep() {
+    local session="desktop-new-keep" server
+    new_desktop "${session}"
+    server=$(new_pid alice Xvfb) || fail "no Xvfb of alice runs"
+    leave a
+    expect_rows "${session}" "session_started stream_started stream_ended"
+    stays 5 "the X server ${server} runs after the viewer left" same_pid alice Xvfb "${server}"
+    watch a "${session}" alice
+    same_pid alice Xvfb "${server}" || fail "the X server is $(new_pid alice Xvfb) at the second attach, want ${server}"
+    expect_new_window a
+    pass "after the viewer left the X server ${server} ran on, and a second attach shows the same window"
+
+    watch b "${session}" alice
+    poll 5 stream_is a '.ended_reasons == ["taken_over"]' || fail "the first viewer was told $(stream a '.ended_reasons | tojson')"
+    wait_stream a ended 15
+    expect_new_window b
+    same_pid alice Xvfb "${server}" || fail "the X server is $(new_pid alice Xvfb) after the takeover, want ${server}"
+    pass "an attach took over the running stream, the first viewer was told taken_over, and the second one sees the window"
+    expect_rows "${session}" "session_started stream_started stream_ended stream_started stream_started"
+    leave b
+    expect_rows "${session}" "session_started stream_started stream_ended stream_started stream_started stream_ended"
+}
+
+# served_again <session> succeeds once plexd serves a session again after it
+# ended it on its way out.
+served_again() { [[ "$(rows "$1")" == *"session_ended(plexd_close) session_started" ]]; }
+
+phase_new_restart() {
+    local session="desktop-new-restart" server
+    new_desktop "${session}"
+    server=$(new_pid alice Xvfb) || fail "no Xvfb of alice runs"
+    leave a
+    restart_plexd
+    wait_until 30 "plexd serves ${session} again" served_again "${session}"
+    same_pid alice Xvfb "${server}" || fail "the X server is $(new_pid alice Xvfb) after the restart of plexd, want ${server}"
+    watch a "${session}" alice
+    same_pid alice Xvfb "${server}" || fail "the X server is $(new_pid alice Xvfb) at the attach, want ${server}"
+    expect_new_window a
+    pass "after the restart of plexd the X server ${server} runs, and the next attach shows the same window"
+    leave a
+}
+
+# sd_pam_of <unit> prints the process id of the unit's (sd-pam): systemd forks
+# it from the unit's main process, the shell that runs the agent, and it closes
+# the unit's PAM session once the shell ended.
+sd_pam_of() {
+    local agent
+    agent=$(node systemctl show -P MainPID "$1.service") && [ "${agent}" != 0 ] || return 1
+    node pgrep -P "${agent}" -x '\(sd-pam\)'
+}
+
+# pam_closed <pid> <user> succeeds once the (sd-pam) <pid> logged the close of
+# the user's PAM session.
+pam_closed() {
+    [[ "$(node journalctl --no-pager -o cat "_PID=$1")" == *"pam_unix(login:session): session closed for user $2"* ]]
+}
+
+# expect_pam_closed <pid> <user> <session> waits until the (sd-pam) <pid> of
+# the session's desktop closed the user's PAM session.
+expect_pam_closed() {
+    wait_until 10 "PAM closed the session of the desktop of $3" pam_closed "$1" "$2"
+    pass "the (sd-pam) $1 of the desktop of $3 closed the PAM session of $2"
+}
+
+# new_watch <session> [filter] serves a session of new desktops of alice,
+# watches one with the viewer a, and sets NEW_LOGIND to its logind session and
+# NEW_SD_PAM to the (sd-pam) of its unit.
+new_watch() {
+    local unit
+    open_session "$1" "$(new_entry alice)${2:+ | $2}"
+    new_desktops_drained
+    watch a "$1" alice
+    unit=$(new_unit) || fail "want one desktop unit, systemd lists: $(desktop_units | xargs)"
+    NEW_LOGIND=$(session_of "${unit}") || fail "the desktop unit ${unit} holds no logind session"
+    NEW_SD_PAM=$(sd_pam_of "${unit}") || fail "the desktop unit ${unit} has no (sd-pam)"
+}
+
+# busy_node pins the Node to its first CPU and keeps that CPU busy; idle_node
+# undoes it.
+busy_node() {
+    docker update --cpuset-cpus 0 "${NODE}" >/dev/null || fail "could not pin the Node to one CPU"
+    docker exec -d "${NODE}" sh -c ': plexd-e2e-busy; while :; do :; done' || fail "could not start a busy loop on the Node"
+}
+
+idle_node() {
+    node pkill -f 'plexd-e2e-busy' || fail "no busy loop runs on the Node"
+    docker update --cpuset-cpus "$(cat /sys/devices/system/cpu/online)" "${NODE}" >/dev/null ||
+        fail "could not give the Node its CPUs back"
+}
+
+phase_new_endings() {
+    local server started before pid
+    new_watch desktop-new-expiry '.expires_at = (now + 30 | floor | todate)'
+    expect_ending desktop-new-expiry ttl_expired 40
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-expiry
+    expect_pam_closed "${NEW_SD_PAM}" alice desktop-new-expiry
+
+    new_watch desktop-new-idle '.idle_timeout_seconds = 12'
+    expect_ending desktop-new-idle idle_timeout 30
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-idle
+
+    new_watch desktop-new-revoked
+    mock POST /test/inject-event "$(jq -cn '{id: "evt-desktop-new-revoke", type: "session_revoked", scope: "node", payload: {
+        session_id: "desktop-new-revoked", jti: "desktop-new-revoked", revoked_at: (now | floor | todate),
+        revoke_reason: "operator_request"}}')" >/dev/null || fail "could not publish session_revoked"
+    expect_ending desktop-new-revoked operator_revoke 10
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-revoked
+
+    # plexd keeps a desktop when it stops. The control plane leaves a session it
+    # revoked out of the pull, which plexd reads when it is back.
+    new_watch desktop-new-offline
+    server=$(new_pid alice Xvfb) || fail "no Xvfb of alice runs"
+    leave a
+    node systemctl stop plexd.service || fail "plexd did not stop"
+    stays 3 "the desktop is kept while plexd is stopped" same_pid alice Xvfb "${server}"
+    configure_sessions "[]"
+    node systemctl reset-failed plexd.service || fail "could not reset the start limit of plexd"
+    before=$(counter desktop_status_count)
+    started=${SECONDS}
+    node systemctl start plexd.service || fail "plexd did not start"
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-offline 30
+    pass "the desktop of the session revoked while plexd was stopped ended $((SECONDS - started))s after plexd's start"
+    wait_until 60 "plexd reports its desktop status after its start" counter_above desktop_status_count "${before}"
+
+    new_watch desktop-new-keeper-killed
+    node pkill -KILL -f '^/usr/local/bin/plexd session-helper' || fail "no keeper runs"
+    wait_until 10 "no process of the desktop is left after its keeper was killed" not desktop_left alice
+    pass "no process of the desktop is left after a SIGKILL of its keeper"
+    # The agent ends without a failure, so systemd forgets its unit with nobody
+    # left to reset it.
+    wait_until 10 "no desktop unit is left after its keeper was killed" no_new_desktop
+    pass "no desktop unit is left after a SIGKILL of its keeper"
+    expect_pam_closed "${NEW_SD_PAM}" alice desktop-new-keeper-killed
+
+    new_watch desktop-new-session-killed
+    wait_until 20 "XFCE has started" xfce_settled alice
+    server=$(new_pid alice Xvfb) || fail "no Xvfb of alice runs"
+    node pkill -KILL -u alice -x xfce4-session || fail "no xfce4-session of alice runs"
+    wait_stream a ended 15
+    expect_rows desktop-new-session-killed "session_started stream_started stream_ended"
+    wait_until 10 "no process of the ended desktop is left" not desktop_left alice
+    watch a desktop-new-session-killed alice
+    pid=$(new_pid alice Xvfb) || fail "no Xvfb of alice runs after the next attach"
+    [ "${pid}" != "${server}" ] || fail "the next attach got the old X server ${server}"
+    pass "a kill of xfce4-session ended the stream, and the next attach got the new X server ${pid}"
+    leave a
+    configure_sessions "[]"
+    new_endings_on_a_busy_node
+}
+
+# new_endings_on_a_busy_node ends two desktops on one busy CPU: one whose
+# session left the pull, and one whose unit was stopped. When a process of many
+# threads forked (sd-pam), the kernel may hand (sd-pam) to another of its
+# threads, and (sd-pam) then skips the close. On one busy CPU every end did,
+# while the agent was the unit's main process.
+new_endings_on_a_busy_node() {
+    local unit
+    busy_node
+    new_watch desktop-new-busy
+    leave a
+    configure_sessions "[]"
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-busy 30
+    expect_pam_closed "${NEW_SD_PAM}" alice desktop-new-busy
+
+    # A stop of the unit reaches the shell alone, and the agent ends with it.
+    new_watch desktop-new-unit-stopped
+    unit=$(new_unit) || fail "want one desktop unit, systemd lists: $(desktop_units | xargs)"
+    node systemctl stop "${unit}.service" || fail "the desktop unit ${unit} did not stop"
+    wait_stream a ended 30
+    expect_new_gone alice "${NEW_LOGIND}" desktop-new-unit-stopped 30
+    expect_pam_closed "${NEW_SD_PAM}" alice desktop-new-unit-stopped
+    idle_node
+    leave a
+    configure_sessions "[]"
+}
+
+phase_new_refusals() {
+    local session="desktop-new-refusals"
+    open_session "${session}" "$(new_entry alice)"
+    new_desktops_drained
+    expect_decline "${session}" user_unknown 'user "nosuch" does not exist on this node' false nosuch
+    expect_decline "${session}" new_desktop_unavailable "PAM's login service refused a session for user \"locked\"" false locked
+    # Each connection of the helper reads the configuration anew.
+    write_config "new_desktop_session: kde"
+    expect_decline "${session}" new_desktop_unavailable 'the X session "kde" is not installed' false alice
+    write_config
+    # The unit's shell runs plexd's binary after the unit started.
+    node chmod 0750 /usr/local/bin/plexd || fail "could not take the execute permission of others"
+    expect_decline "${session}" new_desktop_unavailable 'the session helper could not start the desktop' false alice
+    node chmod 0755 /usr/local/bin/plexd || fail "could not give the execute permission back"
+    [[ "$(node journalctl --no-pager -o cat -t plexd-desktop)" == *"/usr/local/bin/plexd: 1: /usr/local/bin/plexd: Permission denied"* ]] ||
+        fail "the desktop's journal does not say that alice cannot run plexd"
+    pass "the desktop's journal says that alice cannot run plexd"
+    node systemctl stop plexd-session-helper.socket 2>/dev/null
+    node rm -f /run/plexd-session-helper.sock
+    expect_decline "${session}" new_desktop_unavailable \
+        "the session helper is not installed; run plexd install and restart plexd" false alice
+    node systemctl start plexd-session-helper.socket || fail "the helper's socket did not start again"
+    watch a "${session}" alice
+    pass "with the socket back, the attach gets a new desktop"
+    leave a
+    configure_sessions "[]"
+}
+
+# bob_mutter_answers succeeds when a GNOME Shell answers on bob's session bus.
+bob_mutter_answers() {
+    docker exec -u bob -e HOME=/home/bob -e XDG_RUNTIME_DIR=/run/user/1001 \
+        -e DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus "${NODE}" \
+        gdbus call --session -d org.gnome.Mutter.ScreenCast -o /org/gnome/Mutter/ScreenCast \
+        -m org.freedesktop.DBus.Properties.Get org.gnome.Mutter.ScreenCast Version >/dev/null 2>&1
+}
+
+phase_new_gnome() {
+    local session="desktop-new-gnome" unit logind pid
+    stop_sessions
+    write_config "new_desktop_session: gnome"
+    open_session "${session}" "$(new_entry bob)"
+    new_desktops_drained
+    attach a "${session}" false bob
+    # GNOME Shell may take up to 30 s to offer its screen.
+    wait_stream a connected 70
+    wait_until 15 "the viewer decodes a picture" stream_is a ".frames > 0"
+    stream_is a ".width == ${NEW_WIDTH} and .height == ${NEW_HEIGHT}" \
+        || fail "the picture is $(stream a '"\(.width)x\(.height)"'), want ${NEW_WIDTH}x${NEW_HEIGHT}"
+    unit=$(new_unit) || fail "want one desktop unit, systemd lists: $(desktop_units | xargs)"
+    logind=$(session_of "${unit}") || fail "the desktop unit ${unit} holds no logind session"
+    pid=$(new_pid bob gnome-shell) || fail "no GNOME Shell of bob runs"
+    in_session "${pid}" "${logind}" || fail "the GNOME Shell of bob is not in the session ${logind}"
+    node_sh 'tr "\0" " " <"/proc/$1/cmdline" | grep -q -- "--headless --wayland --virtual-monitor 1920x1080"' "${pid}" \
+        || fail "GNOME Shell runs as: $(node_sh 'tr "\0" " " <"/proc/$1/cmdline"' "${pid}")"
+    [ -z "$(node loginctl show-session "${logind}" -P Seat)" ] || fail "the session ${logind} has a seat"
+    pass "an attach for bob shows a ${NEW_WIDTH}x${NEW_HEIGHT} picture of a headless GNOME Shell of bob, without a seat"
+    leave a
+    configure_sessions "[]"
+    expect_new_gone bob "${logind}" "${session}" 15
+
+    # bob signs in on seat0 instead, and his GNOME Shell holds his bus.
+    start_session gnome-bob bob wayland user ubuntu \
+        -E XDG_CURRENT_DESKTOP=ubuntu:GNOME -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus \
+        gnome-shell --headless --wayland --virtual-monitor 1280x720
+    wait_until 60 "bob's GNOME Shell answers" bob_mutter_answers
+    open_session desktop-new-gnome-busy "$(new_entry bob)"
+    expect_decline desktop-new-gnome-busy new_desktop_unavailable \
+        'user "bob" already runs GNOME Shell, which runs once per user' false bob
+    stream_is a '.frames == 0' || fail "$(stream a .frames) frames reached the viewer"
+    pass "no frame of bob's screen on seat0 reached the viewer"
+    configure_sessions "[]"
+    stop_sessions
+    write_config
+}
+
+phase_new_privileges() {
+    local session="desktop-new-privileges" cookie found logind
+    new_desktop "${session}"
+    logind=$(session_of "$(new_unit)") || fail "the desktop unit holds no logind session"
+    cookie=$(on_new xauth -q -f "${NEW_AUTH}" list | awk '{print $NF}')
+    [ "${#cookie}" -eq 32 ] || fail "could not read the cookie of the new desktop"
+    [ "$(node stat -c '%a %U' "${NEW_AUTH}")" = "600 alice" ] || fail "the authority file is $(node stat -c '%a %U' "${NEW_AUTH}")"
+    [ "$(node stat -c '%a %U' /run/plexd-desktops)" = "700 root" ] || fail "the keeper directory is $(node stat -c '%a %U' /run/plexd-desktops)"
+    pass "the authority file has mode 0600 and belongs to alice, the keeper directory has mode 0700 and belongs to root"
+
+    on_new xdpyinfo >/dev/null 2>&1 || fail "xdpyinfo with the authority file is refused, so the refusals below would prove nothing"
+    ! docker exec -u bob -e DISPLAY="${NEW_DISPLAY}" -e XAUTHORITY="${NEW_AUTH}" "${NODE}" xdpyinfo >/dev/null 2>&1 \
+        || fail "bob reaches the new desktop of alice"
+    ! docker exec -e DISPLAY="${NEW_DISPLAY}" -e XAUTHORITY=/dev/null "${NODE}" xdpyinfo >/dev/null 2>&1 \
+        || fail "root reaches the new desktop without the authority file"
+    pass "xdpyinfo reaches ${NEW_DISPLAY} with the authority file, and neither as bob nor without the file"
+
+    # The secrets go in over stdin: on a command line the search would find
+    # itself.
+    found=$({ cat "${TOKENS}"; echo "${cookie}"; } | docker exec -i "${NODE}" bash -c '
+        set -uo pipefail
+        agents=$(pgrep -f "^(/proc/self/exe|/usr/local/bin/plexd) desktop-agent --new-desktop")
+        [ "$(wc -w <<<"${agents}")" = 1 ] || { echo "want one agent of a new desktop, found: ${agents}"; exit; }
+        status=$(grep -E "^(Uid|Gid|CapEff):" "/proc/${agents}/status" | tr -s "\t " " " | sort)
+        want=$(printf "CapEff: 0000000000000000\nGid: 1000 1000 1000 1000\nUid: 1000 1000 1000 1000")
+        [ "${status}" = "${want}" ] || echo "the agent runs with: ${status}"
+        cgroup=$(cut -d: -f3 "/proc/${agents}/cgroup")
+        [ "${cgroup}" = "/user.slice/user-1000.slice/session-$1.scope" ] || echo "the agent is in ${cgroup}"
+        for pid in $(cat "/sys/fs/cgroup${cgroup}/cgroup.procs"); do
+            uids=$(awk "/^Uid:/ {print \$2, \$3, \$4, \$5}" "/proc/${pid}/status" 2>/dev/null) || continue
+            [ "${uids}" = "1000 1000 1000 1000" ] || echo "$(cat "/proc/${pid}/comm") (${pid}) runs with the uids ${uids}"
+        done
+        cat >/run/e2e/secrets
+        hits=$(grep -l -a -F -f /run/e2e/secrets /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null)
+        [ -z "${hits}" ] || echo "a secret is in ${hits}"
+        journalctl --sync
+        lines=$(journalctl --no-pager -a -o verbose | grep -c -a -F -f /run/e2e/secrets)
+        [ "${lines}" = 0 ] || echo "${lines} lines of the journal hold a secret"
+        rm /run/e2e/secrets' bash "${logind}") || fail "could not look at the desktop"
+    [ -z "${found}" ] || fail "${found}"
+    pass "the agent and every process of the desktop run as alice, and no command line and no journal line holds a secret"
+    leave a
+    configure_sessions "[]"
 }
 
 phase_real() {
