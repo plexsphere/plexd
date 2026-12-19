@@ -90,8 +90,8 @@ type desktopUnitSpec struct {
 
 // desktopUnit is a desktop unit that started.
 type desktopUnit struct {
-	// Name is the service unit, and PID its main process, the agent, or 0 when
-	// systemd did not tell.
+	// Name is the service unit, and PID its main process, the shell that runs
+	// the agent and exits with it, or 0 when systemd did not tell.
 	Name string
 	PID  uint32
 	// Session is the id of the logind session the unit's PAM session opened,
@@ -374,11 +374,12 @@ func (s desktopUnits) session(ctx context.Context, b unitBus, pid uint32) (id, s
 // may still (AddRef).
 //
 // DECISION: the unit is killed first, and the scope gets scopeGrace to empty
-// before what is left in it is killed. The agent, the unit's main process, runs
-// in the scope, and so does its child (sd-pam), which closes the PAM session
-// once the agent ended. A kill of the scope at once would cut that close, and
-// the session's close steps would never run. Killing the agent first gives
-// (sd-pam) its close also when the agent did not stop.
+// before what is left in it is killed. The unit's main process, the shell that
+// runs the agent, runs in the scope, and so do the agent and the shell's child
+// (sd-pam), which closes the PAM session once the shell ended. A kill of the
+// scope at once would cut that close, and the session's close steps would
+// never run. Killing the shell first gives (sd-pam) its close also when the
+// agent did not stop, and the agent ends with its shell.
 func (s desktopUnits) cleanup(name, scope string) {
 	bound := s.killTimeout
 	if scope != "" {

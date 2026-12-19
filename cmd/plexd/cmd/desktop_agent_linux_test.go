@@ -1123,6 +1123,116 @@ func (c *newdesktopGoneKeeper) Close() error {
 	return nil
 }
 
+// The unit of a new desktop runs the agent from a shell, its main process, so
+// a stop or a kill of the unit reaches the shell alone. The agent ends with
+// the shell all the same: it ends its desktop and closes its connection once
+// the shell was killed, while the keeper's end of the connection stays open.
+func TestDesktopAgent_NewDesktopEndsWithItsShell(t *testing.T) {
+	const recordEnv = "PLEXD_TEST_NEWDESKTOP_SHELL_RECORD"
+	record := func(line string) {
+		f, err := os.OpenFile(os.Getenv(recordEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		if _, err := fmt.Fprintln(f, line); err != nil {
+			t.Error(err)
+		}
+	}
+	newdesktopUseFakes(t,
+		func(_ context.Context, session string) (startedDesktop, error) {
+			record("start " + session)
+			return &newdesktopRecordingDesktop{newdesktopFakeDesktop: newdesktopNewFake(nil), record: record}, nil
+		},
+		func(frame.SetupMessage, *screen.Notifier) (screen.Backend, error) {
+			return screen.NewCard("a new desktop")
+		})
+	if runAsDesktopAgentChild(t) {
+		return
+	}
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := os.NewFile(uintptr(fds[0]), "keeper")
+	theirs := os.NewFile(uintptr(fds[1]), "agent")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "record")
+	// The agent writes into a file, not into a pipe the test copies from: the
+	// agent holds the pipe, and the wait for the shell would wait for the
+	// agent too. A failure shows what it wrote.
+	outFile, err := os.Create(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = outFile.Close() }()
+	t.Cleanup(func() {
+		if output, _ := os.ReadFile(outFile.Name()); t.Failed() {
+			t.Logf("the agent wrote:\n%s", output)
+		}
+	})
+	argv := desktopUnitShell(os.Args[0], "-test.run=^"+t.Name()+"$")
+	shell := exec.Command(argv[0], argv[1:]...)
+	shell.Env = []string{desktopAgentChild + "=desktop-agent --new-desktop", recordEnv + "=" + path}
+	shell.Stdin = theirs
+	shell.Stdout, shell.Stderr = outFile, outFile
+	err = shell.Start()
+	_ = theirs.Close()
+	if err != nil {
+		_ = mine.Close()
+		t.Fatal(err)
+	}
+	c, err := net.FileConn(mine)
+	_ = mine.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := c.(*net.UnixConn)
+	// Closing the keeper's end ends an agent that outlived its shell.
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = shell.Process.Kill()
+		_ = shell.Wait()
+	})
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	w := frame.NewWriter(conn)
+	if err := w.WriteJSON(frame.Setup, frame.SetupMessage{Display: frame.DisplayNew, Session: "xfce"}); err != nil {
+		t.Fatal(err)
+	}
+	expectMessage(t, conn, frame.Opened, &lockedBuffer{})
+	if err := w.Write(frame.Start, nil); err != nil {
+		t.Fatal(err)
+	}
+	expectKeyFrame(t, conn, &lockedBuffer{})
+
+	if err := shell.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = shell.Wait()
+	// The agent holds the other end of the connection now, and nothing else
+	// does: the end of the stream is the end of the agent.
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatalf("the agent did not end with its shell: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The screen's end closes the desktop, and the agent's end closes it again.
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 || lines[0] != "start xfce" || slices.ContainsFunc(lines[1:], func(l string) bool { return !strings.HasPrefix(l, "close ") }) {
+		t.Errorf("the agent did %q, want the start of xfce and the close of the desktop", lines)
+	}
+}
+
 // A write to a keeper that is gone fails with EPIPE, which is the agent's stop
 // as the end of the keeper's connection is: the agent ends the desktop and
 // returns nil.

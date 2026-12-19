@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -416,9 +417,35 @@ func TestDesktopAgentCommand(t *testing.T) {
 	}
 }
 
+// The shell of a desktop unit runs its arguments as its child, with their
+// arguments as they are, and exits with their status: it stays the unit's
+// main process and does not replace itself with them. The script runs under
+// bash too, the /bin/sh of some distributions, which replaces itself with
+// the only command of a script.
+func TestDesktopUnitShell(t *testing.T) {
+	argv := desktopUnitShell("/bin/sh", "-c", `echo "$PPID" "$1"; exit 7`, "sh", "an argument with spaces")
+	shells := []string{argv[0]}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		shells = append(shells, bash)
+	}
+	for _, shell := range shells {
+		t.Run(shell, func(t *testing.T) {
+			cmd := exec.Command(shell, argv[1:]...)
+			out, err := cmd.Output()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 7 {
+				t.Fatalf("the shell ended with %v, want status 7", err)
+			}
+			if got, want := strings.TrimSpace(string(out)), strconv.Itoa(cmd.Process.Pid)+" an argument with spaces"; got != want {
+				t.Errorf("the command printed %q, want %q: its parent is the shell", got, want)
+			}
+		})
+	}
+}
+
 // The socket-activated helper keeps new desktops: it passes on the configured
-// desktop and starts the unit from the path of its own binary, also after an
-// upgrade replaced it. A child helper keeps none.
+// desktop and starts the unit from the path of its own binary, from a shell,
+// also after an upgrade replaced it. A child helper keeps none.
 func TestSessionHelperTrust_NewDesktop(t *testing.T) {
 	prevFile, prevChild, prevKeys, prevExe := cfgFile, sessionHelperChild, sessionHelperTrustedKeys, desktopUnitExecutable
 	t.Cleanup(func() {
@@ -435,7 +462,7 @@ func TestSessionHelperTrust_NewDesktop(t *testing.T) {
 		t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
 		t.Setenv("LISTEN_FDS", "1")
 	}
-	want := []string{"/usr/bin/plexd", "desktop-agent", "--new-desktop"}
+	want := []string{"/bin/sh", "-c", `"$0" "$@"; exit $?`, "/usr/bin/plexd", "desktop-agent", "--new-desktop"}
 
 	for _, exe := range []string{"/usr/bin/plexd", "/usr/bin/plexd (deleted)"} {
 		t.Run(exe, func(t *testing.T) {

@@ -2,9 +2,9 @@
 
 // Package newdesktop starts a desktop for the user the process runs as: an X
 // session on an Xvfb server, or GNOME Shell in headless mode. `plexd
-// desktop-agent --new-desktop` runs it as the main process of a desktop unit,
-// inside a logind session of the user without a seat, and streams the desktop
-// through the X11 or the GNOME backend of package screen.
+// desktop-agent --new-desktop` runs it from the shell that is the main process
+// of a desktop unit, inside a logind session of the user without a seat, and
+// streams the desktop through the X11 or the GNOME backend of package screen.
 package newdesktop
 
 import (
@@ -51,8 +51,11 @@ type options struct {
 	// userName returns the name of the user the agent runs as.
 	userName func() string
 	// procRoot is where proc is mounted. Close finds the agent's cgroup, the
-	// mount of the cgroup2 hierarchy and the agent's (sd-pam) through it.
+	// mount of the cgroup2 hierarchy and the (sd-pam) of the unit through it.
 	procRoot string
+	// parent returns the process id of the agent's parent, the shell that is
+	// the unit's main process.
+	parent func() int
 
 	// displayWait bounds the wait for the number of Xvfb's display.
 	displayWait time.Duration
@@ -76,6 +79,7 @@ func defaultOptions() options {
 		lookPath:      exec.LookPath,
 		userName:      currentUserName,
 		procRoot:      "/proc",
+		parent:        os.Getppid,
 		displayWait:   10 * time.Second,
 		sessionSettle: time.Second,
 		shellWait:     30 * time.Second,
@@ -312,11 +316,11 @@ func (d *Desktop) removeAuthority() error {
 
 // Close ends the desktop. It sends SIGTERM to the program of the X session and
 // to the X server, or to GNOME Shell, and waits for them for at most a second.
-// Then it sends SIGKILL to every process of the agent's cgroup but the agent
-// and the agent's (sd-pam), which closes the unit's PAM session after the agent
-// exited, in three passes at most, so that nothing the desktop started
-// outlives it, and removes the authority file. A second Close waits for the
-// first and returns its error.
+// Then it sends SIGKILL to every process of the agent's cgroup but the agent,
+// the shell that runs it and their (sd-pam), which closes the unit's PAM
+// session after the shell exited, in three passes at most, so that nothing the
+// desktop started outlives it, and removes the authority file. A second Close
+// waits for the first and returns its error.
 func (d *Desktop) Close() error {
 	d.closeOnce.Do(func() { d.closeErr = d.close() })
 	return d.closeErr
