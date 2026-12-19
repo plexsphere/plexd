@@ -637,7 +637,7 @@ screen_gnome() {
 # --- Phases ---
 
 phase_status() {
-    expect_status '{"modes":["current_screen"],"state":"enabled"}'
+    expect_status '{"modes":["current_screen","new_desktop"],"state":"enabled"}'
     write_config "desktop_sessions_enabled: false"
     restart_plexd
     expect_status '{"state":"opted_out"}'
@@ -646,7 +646,7 @@ phase_status() {
     expect_status '{"state":"opted_out"}'
     write_config
     restart_plexd
-    expect_status '{"modes":["current_screen"],"state":"enabled"}'
+    expect_status '{"modes":["current_screen","new_desktop"],"state":"enabled"}'
 }
 
 phase_opt_out() {

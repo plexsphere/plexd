@@ -2136,12 +2136,13 @@ func runAgent(ctx context.Context) error {
 	}()
 
 	// 17k. Report whether this node serves desktop sessions: enabled with the
-	// mode current_screen, or opted_out when tunnel.desktop_sessions_enabled or
-	// tunnel.enabled is false. The control plane issues no desktop session
-	// before it has the report. It is sent once per start, and only by the
-	// builds that serve desktop sessions, from a goroutine of its own that
-	// resends it after a 5xx or a failed request until the control plane takes
-	// or refuses it. It follows no heartbeat interval.
+	// modes current_screen and new_desktop, or opted_out when
+	// tunnel.desktop_sessions_enabled or tunnel.enabled is false. The control
+	// plane issues no desktop session before it has the report. It is sent
+	// once per start, and only by the builds that serve desktop sessions, from
+	// a goroutine of its own that resends it after a 5xx or a failed request
+	// until the control plane takes or refuses it. It follows no heartbeat
+	// interval.
 	startDesktopStatusReporter(ctx, &wg, client, identity.NodeID, cfg.Tunnel.DesktopSessionsAllowed(), logger)
 
 	// 18. Start reconciler. The state stored by the last successful pull is
