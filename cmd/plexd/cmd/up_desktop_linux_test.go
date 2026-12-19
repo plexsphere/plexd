@@ -148,13 +148,13 @@ func TestHelperDesktopOpener_AsksTheHelper(t *testing.T) {
 }
 
 // TestRunUp_ReportsDesktopStatus pins the one desktop status report of a
-// start: enabled with the mode current_screen without the keys, and opted_out
+// start: enabled with both modes without the keys, and opted_out
 // without modes when either key turns desktop sessions off.
 func TestRunUp_ReportsDesktopStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name, tunnel, want string
 	}{
-		{"without the keys", "", `{"state":"enabled","modes":["current_screen"]}`},
+		{"without the keys", "", `{"state":"enabled","modes":["current_screen","new_desktop"]}`},
 		{"desktop_sessions_enabled false", "tunnel:\n  desktop_sessions_enabled: false\n", `{"state":"opted_out"}`},
 		{"tunnel enabled false", "tunnel:\n  enabled: false\n", `{"state":"opted_out"}`},
 	} {

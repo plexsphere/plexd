@@ -42,13 +42,15 @@ type StatusReporter struct {
 }
 
 // NewStatusReporter creates a StatusReporter for nodeID. enabled is false when
-// the node's operator turned desktop sessions off.
+// the node's operator turned desktop sessions off. An enabled node serves both
+// modes: what it lacks to start a new desktop is a decline of the attach, with
+// a detail that names it.
 func NewStatusReporter(client StatusClient, nodeID string, enabled bool, logger *slog.Logger) *StatusReporter {
 	report := api.DesktopStatusRequest{State: api.DesktopStateOptedOut}
 	if enabled {
 		report = api.DesktopStatusRequest{
 			State: api.DesktopStateEnabled,
-			Modes: []string{api.DesktopModeCurrentScreen},
+			Modes: []string{api.DesktopModeCurrentScreen, api.DesktopModeNewDesktop},
 		}
 	}
 	return &StatusReporter{

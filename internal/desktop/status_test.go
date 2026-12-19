@@ -262,9 +262,9 @@ func TestStatusReporter_OnTheWire(t *testing.T) {
 		body    string
 		want    string
 	}{
-		{"enabled", true, 200, `{"accepted_at":"2026-12-17T08:00:00Z"}`, `{"state":"enabled","modes":["current_screen"]}`},
+		{"enabled", true, 200, `{"accepted_at":"2026-12-17T08:00:00Z"}`, `{"state":"enabled","modes":["current_screen","new_desktop"]}`},
 		{"opted out", false, 200, `{"accepted_at":"2026-12-17T08:00:00Z"}`, `{"state":"opted_out"}`},
-		{"empty 404", true, 404, "", `{"state":"enabled","modes":["current_screen"]}`},
+		{"empty 404", true, 404, "", `{"state":"enabled","modes":["current_screen","new_desktop"]}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
