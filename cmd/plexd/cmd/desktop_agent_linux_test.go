@@ -4,20 +4,28 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -158,6 +166,9 @@ func TestDesktopAgentCmd_IsHidden(t *testing.T) {
 	}
 	if cmd.Flags().Lookup("card") == nil {
 		t.Error("desktop-agent has no --card")
+	}
+	if cmd.Flags().Lookup("new-desktop") == nil {
+		t.Error("desktop-agent has no --new-desktop")
 	}
 	if err := cmd.Args(cmd, []string{"x11"}); err == nil {
 		t.Error("desktop-agent takes an argument; what to open travels on fd 3")
@@ -655,5 +666,703 @@ func TestDesktopAgentOpener_Notifier_Real(t *testing.T) {
 			t.Fatalf("connections to the bus after the refusal: %v, want %v", names, before)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// errNewdesktopNoRealDesktop is what startNewDesktop returns in a test that put
+// no stand-in in its place.
+var errNewdesktopNoRealDesktop = errors.New("desktop agent: a test starts no real desktop")
+
+// No test starts a real desktop: its Close kills every process of the cgroup
+// the test runs in, a shell of the user on a developer's machine included. A
+// test that needs a desktop puts a stand-in in place of startNewDesktop, and
+// copies of the test binary that run the agent start from here as well.
+func init() {
+	startNewDesktop = func(context.Context, string, *slog.Logger) (startedDesktop, error) {
+		return nil, errNewdesktopNoRealDesktop
+	}
+}
+
+// TestDesktopAgent_TestsStartNoRealDesktop pins the guard above.
+func TestDesktopAgent_TestsStartNoRealDesktop(t *testing.T) {
+	if d, err := startNewDesktop(t.Context(), "auto", slog.New(slog.DiscardHandler)); d != nil || !errors.Is(err, errNewdesktopNoRealDesktop) {
+		t.Fatalf("startNewDesktop = %v, %v; want the refusal of a test", d, err)
+	}
+}
+
+// newdesktopFakeDesktop is a desktop the agent's tests start in place of one
+// of package newdesktop.
+type newdesktopFakeDesktop struct {
+	setup frame.SetupMessage
+	done  chan struct{}
+	// err is set before done is closed.
+	err      error
+	order    *closeOrder
+	closeErr error
+	closed   atomic.Int32
+}
+
+func newdesktopNewFake(order *closeOrder) *newdesktopFakeDesktop {
+	return &newdesktopFakeDesktop{
+		setup: frame.SetupMessage{Display: frame.DisplayX11, XDisplay: 42, XCookie: []byte("0123456789abcdef")},
+		done:  make(chan struct{}),
+		order: order,
+	}
+}
+
+func (d *newdesktopFakeDesktop) Setup() frame.SetupMessage { return d.setup }
+func (d *newdesktopFakeDesktop) Done() <-chan struct{}     { return d.done }
+
+func (d *newdesktopFakeDesktop) Err() error {
+	select {
+	case <-d.done:
+		return d.err
+	default:
+		return nil
+	}
+}
+
+func (d *newdesktopFakeDesktop) end(err error) {
+	d.err = err
+	close(d.done)
+}
+
+func (d *newdesktopFakeDesktop) Close() error {
+	d.closed.Add(1)
+	if d.order != nil {
+		d.order.add("desktop")
+	}
+	return d.closeErr
+}
+
+// newdesktopFakeScreen is the screen of a new desktop in a test: a card, or
+// nothing, that counts the notices and the questions asked of it, and ends
+// when the test says so.
+type newdesktopFakeScreen struct {
+	screen.Backend
+	notices, asks atomic.Int32
+	done          chan struct{}
+	// err is set before done is closed.
+	err      error
+	order    *closeOrder
+	closeErr error
+}
+
+func newdesktopNewFakeScreen(backend screen.Backend, order *closeOrder) *newdesktopFakeScreen {
+	return &newdesktopFakeScreen{Backend: backend, done: make(chan struct{}), order: order}
+}
+
+func (s *newdesktopFakeScreen) ShowNotice() error {
+	s.notices.Add(1)
+	return nil
+}
+
+func (s *newdesktopFakeScreen) Ask(context.Context, func()) (bool, error) {
+	s.asks.Add(1)
+	return false, screen.ErrCannotAsk
+}
+
+func (s *newdesktopFakeScreen) Done() <-chan struct{} { return s.done }
+
+func (s *newdesktopFakeScreen) Err() error {
+	select {
+	case <-s.done:
+		return s.err
+	default:
+		return nil
+	}
+}
+
+func (s *newdesktopFakeScreen) end(err error) {
+	s.err = err
+	close(s.done)
+}
+
+func (s *newdesktopFakeScreen) Close() error {
+	s.order.add("screen")
+	if s.Backend != nil {
+		_ = s.Backend.Close()
+	}
+	return s.closeErr
+}
+
+// newdesktopUseFakes puts start in place of startNewDesktop and connect in
+// place of connectX11 for the test.
+func newdesktopUseFakes(t *testing.T, start func(ctx context.Context, session string) (startedDesktop, error), connect func(setup frame.SetupMessage, notifier *screen.Notifier) (screen.Backend, error)) {
+	t.Helper()
+	oldStart, oldX11 := startNewDesktop, connectX11
+	t.Cleanup(func() { startNewDesktop, connectX11 = oldStart, oldX11 })
+	startNewDesktop = func(ctx context.Context, session string, _ *slog.Logger) (startedDesktop, error) {
+		return start(ctx, session)
+	}
+	connectX11 = func(_ context.Context, setup frame.SetupMessage, notifier *screen.Notifier, _ *slog.Logger) (screen.Backend, error) {
+		return connect(setup, notifier)
+	}
+}
+
+// newdesktopSocketpair returns the two ends of a connection between a keeper
+// and its agent.
+func newdesktopSocketpair(t *testing.T) (keeper, agent *net.UnixConn) {
+	t.Helper()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns []*net.UnixConn
+	for i, fd := range fds {
+		f := os.NewFile(uintptr(fd), "end"+strconv.Itoa(i))
+		c, err := net.FileConn(f)
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := c.(*net.UnixConn)
+		t.Cleanup(func() { _ = conn.Close() })
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+	}
+	return conns[0], conns[1]
+}
+
+// newdesktopServe runs the agent of a new desktop on agent and returns what it
+// returned.
+func newdesktopServe(t *testing.T, agent net.Conn) <-chan error {
+	t.Helper()
+	served := make(chan error, 1)
+	go func() { served <- serveNewDesktop(t.Context(), agent, "", slog.New(slog.DiscardHandler)) }()
+	return served
+}
+
+func newdesktopAwait(t *testing.T, served <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-served:
+		return err
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the agent did not end")
+		return nil
+	}
+}
+
+// expectKeyFrame reads the next message and fails unless it is a key frame.
+func expectKeyFrame(t *testing.T, conn net.Conn, out *lockedBuffer) {
+	t.Helper()
+	keyFrame, _, data, err := frame.DecodeFrame(expectMessage(t, conn, frame.Frame, out))
+	if err != nil || !keyFrame || len(data) == 0 {
+		t.Fatalf("a frame: key frame %v with %d bytes, %v; want a key frame", keyFrame, len(data), err)
+	}
+}
+
+// Nobody sits at a new desktop, so its screen shows no notice and asks
+// nothing, at the first Start and at one after a Pause, and the stream goes on.
+// A setup that asks for approval, which the keeper never sends, opens the
+// desktop all the same: approval_required does not apply to a new desktop.
+func TestDesktopAgent_NewDesktopShowsNoNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup frame.SetupMessage
+		// before are the messages the agent sends before Opened.
+		before []frame.Type
+	}{
+		{name: "the keeper's setup", setup: frame.SetupMessage{Display: frame.DisplayNew, Session: "xfce"}},
+		// The screen's agent answers an approval it was not asked for with
+		// Allowed, which plexd skips before Opened. It never sends Approval,
+		// which would tell the viewer to wait for somebody.
+		{name: "a setup that asks for approval", setup: frame.SetupMessage{Display: frame.DisplayNew, Session: "xfce", ApprovalRequired: true},
+			before: []frame.Type{frame.Allowed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			order := &closeOrder{}
+			d := newdesktopNewFake(order)
+			var (
+				mu       sync.Mutex
+				sessions []string
+				setups   []frame.SetupMessage
+				fake     *newdesktopFakeScreen
+			)
+			newdesktopUseFakes(t,
+				func(_ context.Context, session string) (startedDesktop, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					sessions = append(sessions, session)
+					return d, nil
+				},
+				func(setup frame.SetupMessage, notifier *screen.Notifier) (screen.Backend, error) {
+					if notifier != nil {
+						t.Error("the screen of a new desktop got a notifier")
+					}
+					card, err := screen.NewCard("a new desktop")
+					if err != nil {
+						return nil, err
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					setups = append(setups, setup)
+					fake = newdesktopNewFakeScreen(card, order)
+					return fake, nil
+				})
+
+			keeper, agent := newdesktopSocketpair(t)
+			served := newdesktopServe(t, agent)
+			out := &lockedBuffer{}
+			w := frame.NewWriter(keeper)
+			if err := w.WriteJSON(frame.Setup, tc.setup); err != nil {
+				t.Fatal(err)
+			}
+			for _, msg := range tc.before {
+				expectMessage(t, keeper, msg, out)
+			}
+			expectMessage(t, keeper, frame.Opened, out)
+			if err := w.Write(frame.Start, nil); err != nil {
+				t.Fatal(err)
+			}
+			expectKeyFrame(t, keeper, out)
+			// The keeper pauses the agent when the viewer leaves, and starts it
+			// again for the next one, which asks for a key frame.
+			for _, msg := range []frame.Type{frame.Pause, frame.Start, frame.KeyFrame} {
+				if err := w.Write(msg, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expectKeyFrame(t, keeper, out)
+			if err := keeper.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := frame.Read(keeper); !errors.Is(err, io.EOF) {
+				t.Errorf("after the stop the agent sent %q, %v; want io.EOF", byte(got), err)
+			}
+			if err := newdesktopAwait(t, served); err != nil {
+				t.Errorf("the agent returned %v, want nil", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(sessions, []string{"xfce"}) {
+				t.Errorf("started the desktops %q, want xfce once", sessions)
+			}
+			if len(setups) != 1 || !reflect.DeepEqual(setups[0], d.setup) {
+				t.Errorf("the screen connected to %+v, want the desktop's %+v", setups, d.setup)
+			}
+			if n, m := fake.notices.Load(), fake.asks.Load(); n != 0 || m != 0 {
+				t.Errorf("the screen was asked to show the notice %d times and to ask %d times, want neither", n, m)
+			}
+			if got := order.take(); len(got) < 2 || got[0] != "screen" || got[1] != "desktop" {
+				t.Errorf("closed %v, want the screen and then the desktop", got)
+			}
+		})
+	}
+}
+
+// newdesktopAwaitUnread waits until a message of the agent is in conn's receive
+// queue, and leaves it there.
+func newdesktopAwaitUnread(t *testing.T, conn *net.UnixConn) {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var peekErr error
+	err = raw.Read(func(fd uintptr) bool {
+		var b [1]byte
+		n, _, peekErr = syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK)
+		return !errors.Is(peekErr, syscall.EAGAIN)
+	})
+	if err != nil || peekErr != nil || n != 1 {
+		t.Fatalf("waiting for a message of the agent: %d bytes, %v, %v", n, err, peekErr)
+	}
+}
+
+// The agent of a new desktop takes its connection from fd 0, as the unit
+// passes it, and bounds its threads itself. A connection that ends, as the
+// keeper's does when it is killed, ends the desktop too. A keeper killed while
+// a message of the agent is still unread resets the connection instead of
+// closing it, which is the agent's stop all the same: it exits with status 0,
+// so that its unit does not fail.
+func TestDesktopAgent_NewDesktopOnFd0(t *testing.T) {
+	const recordEnv = "PLEXD_TEST_NEWDESKTOP_AGENT_RECORD"
+	record := func(line string) {
+		f, err := os.OpenFile(os.Getenv(recordEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		if _, err := fmt.Fprintln(f, line); err != nil {
+			t.Error(err)
+		}
+	}
+	newdesktopUseFakes(t,
+		func(_ context.Context, session string) (startedDesktop, error) {
+			record("start " + session)
+			return &newdesktopRecordingDesktop{newdesktopFakeDesktop: newdesktopNewFake(nil), record: record}, nil
+		},
+		func(frame.SetupMessage, *screen.Notifier) (screen.Backend, error) {
+			return screen.NewCard("a new desktop")
+		})
+	if runAsDesktopAgentChild(t) {
+		return
+	}
+
+	for _, tc := range []struct {
+		name string
+		// unread leaves the agent's key frame unread when the keeper goes
+		// away, so that the agent reads ECONNRESET instead of EOF.
+		unread bool
+	}{
+		{name: "the keeper read every message"},
+		{name: "a message of the agent is unread", unread: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mine := os.NewFile(uintptr(fds[0]), "keeper")
+			theirs := os.NewFile(uintptr(fds[1]), "agent")
+			path := filepath.Join(t.TempDir(), "record")
+			out := &lockedBuffer{}
+			cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+			// GOMAXPROCS=7 is what the child runs with unless the agent bounds
+			// its threads itself. Without it the child would take the default
+			// of the host, which is 2 on a host with two CPUs, and prove
+			// nothing there.
+			cmd.Env = []string{desktopAgentChild + "=desktop-agent --new-desktop", recordEnv + "=" + path, "GOMAXPROCS=7"}
+			cmd.Stdin = theirs
+			cmd.Stdout, cmd.Stderr = out, out
+			err = cmd.Start()
+			_ = theirs.Close()
+			if err != nil {
+				_ = mine.Close()
+				t.Fatal(err)
+			}
+			c, err := net.FileConn(mine)
+			_ = mine.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn := c.(*net.UnixConn)
+			t.Cleanup(func() {
+				_ = conn.Close()
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			})
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+
+			w := frame.NewWriter(conn)
+			if err := w.WriteJSON(frame.Setup, frame.SetupMessage{Display: frame.DisplayNew, Session: "xfce"}); err != nil {
+				t.Fatal(err)
+			}
+			expectMessage(t, conn, frame.Opened, out)
+			if err := w.Write(frame.Start, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.unread {
+				newdesktopAwaitUnread(t, conn)
+			} else {
+				expectKeyFrame(t, conn, out)
+			}
+			// The keeper goes away without a word.
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("the agent exited with %v, want status 0\n%s", err, out)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if len(lines) < 2 || lines[0] != "start xfce" || slices.ContainsFunc(lines[1:], func(l string) bool { return l != "close with GOMAXPROCS 2" }) {
+				t.Errorf("the agent did %q, want the start of xfce and the close of the desktop with GOMAXPROCS 2\n%s", lines, out)
+			}
+		})
+	}
+}
+
+// newdesktopGoneKeeper is the agent's end of the connection to a keeper that
+// went away after its setup: a write fails with EPIPE, and a read waits until
+// the agent closes the connection.
+type newdesktopGoneKeeper struct {
+	setup     bytes.Reader
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newdesktopNewGoneKeeper(t *testing.T, setup frame.SetupMessage) *newdesktopGoneKeeper {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := frame.NewWriter(&buf).WriteJSON(frame.Setup, setup); err != nil {
+		t.Fatal(err)
+	}
+	c := &newdesktopGoneKeeper{closed: make(chan struct{})}
+	c.setup.Reset(buf.Bytes())
+	return c
+}
+
+// Read is called by the agent's reader alone.
+func (c *newdesktopGoneKeeper) Read(p []byte) (int, error) {
+	if c.setup.Len() > 0 {
+		return c.setup.Read(p)
+	}
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *newdesktopGoneKeeper) Write([]byte) (int, error) {
+	return 0, &net.OpError{Op: "write", Net: "unix", Err: os.NewSyscallError("write", syscall.EPIPE)}
+}
+
+func (c *newdesktopGoneKeeper) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+// A write to a keeper that is gone fails with EPIPE, which is the agent's stop
+// as the end of the keeper's connection is: the agent ends the desktop and
+// returns nil.
+func TestDesktopAgent_NewDesktopBrokenPipeIsAStop(t *testing.T) {
+	d := newdesktopNewFake(nil)
+	newdesktopUseFakes(t,
+		func(context.Context, string) (startedDesktop, error) { return d, nil },
+		func(frame.SetupMessage, *screen.Notifier) (screen.Backend, error) {
+			return screen.NewCard("a new desktop")
+		})
+	conn := newdesktopNewGoneKeeper(t, frame.SetupMessage{Display: frame.DisplayNew, Session: "xfce"})
+	served := make(chan error, 1)
+	go func() { served <- serveNewDesktop(t.Context(), conn, "", slog.New(slog.DiscardHandler)) }()
+	if err := newdesktopAwait(t, served); err != nil {
+		t.Errorf("the agent returned %v, want nil", err)
+	}
+	if n := d.closed.Load(); n == 0 {
+		t.Error("the desktop was not closed")
+	}
+}
+
+// newdesktopRecordingDesktop is a fake desktop that writes down its Close, in
+// a copy of the test binary where the test cannot look.
+type newdesktopRecordingDesktop struct {
+	*newdesktopFakeDesktop
+	record func(string)
+}
+
+func (d *newdesktopRecordingDesktop) Close() error {
+	d.record("close with GOMAXPROCS " + strconv.Itoa(runtime.GOMAXPROCS(0)))
+	return d.newdesktopFakeDesktop.Close()
+}
+
+// A desktop that does not start, a screen that does not open on it and a
+// setup of another display each end the agent with a refusal, and a desktop
+// that started is ended.
+func TestDesktopAgent_NewDesktopRefusals(t *testing.T) {
+	declined := &desktop.DeclineError{Reason: api.DesktopDeclineNewDesktopUnavailable, Detail: "Xvfb is not installed"}
+	for _, tc := range []struct {
+		name    string
+		setup   frame.SetupMessage
+		start   error
+		connect error
+		want    frame.End
+		// started is whether a desktop started, which has to end.
+		started bool
+	}{
+		{name: "the desktop does not start", setup: frame.SetupMessage{Display: frame.DisplayNew, Session: "auto"}, start: declined,
+			want: frame.End{Kind: frame.EndDeclined, Reason: api.DesktopDeclineNewDesktopUnavailable, Detail: "Xvfb is not installed"}},
+		{name: "the screen does not open", setup: frame.SetupMessage{Display: frame.DisplayNew, Session: "auto"}, connect: errors.New("no X server"),
+			want:    frame.End{Kind: frame.EndDeclined, Reason: api.DesktopDeclineScreenUnavailable, Detail: "the session helper could not open the screen"},
+			started: true},
+		{name: "the setup names an X screen", setup: frame.SetupMessage{Display: frame.DisplayX11, XDisplay: 0},
+			want: frame.End{Kind: frame.EndDeclined, Reason: api.DesktopDeclineScreenUnavailable, Detail: "the session helper could not open the screen"}},
+		{name: "the setup names a card", setup: frame.SetupMessage{Display: frame.DisplayCard, Card: "the screen is locked"},
+			want: frame.End{Kind: frame.EndDeclined, Reason: api.DesktopDeclineScreenUnavailable, Detail: "the session helper could not open the screen"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newdesktopNewFake(nil)
+			var starts atomic.Int32
+			newdesktopUseFakes(t,
+				func(context.Context, string) (startedDesktop, error) {
+					starts.Add(1)
+					if tc.start != nil {
+						return nil, tc.start
+					}
+					return d, nil
+				},
+				func(frame.SetupMessage, *screen.Notifier) (screen.Backend, error) {
+					return nil, tc.connect
+				})
+			keeper, agent := newdesktopSocketpair(t)
+			served := newdesktopServe(t, agent)
+			out := &lockedBuffer{}
+			if err := frame.NewWriter(keeper).WriteJSON(frame.Setup, tc.setup); err != nil {
+				t.Fatal(err)
+			}
+			var end frame.End
+			if err := json.Unmarshal(expectMessage(t, keeper, frame.Ended, out), &end); err != nil {
+				t.Fatal(err)
+			}
+			if end != tc.want {
+				t.Errorf("the agent ended with %+v, want %+v", end, tc.want)
+			}
+			if err := newdesktopAwait(t, served); err != nil {
+				t.Errorf("the agent returned %v, want nil", err)
+			}
+			if tc.setup.Display != frame.DisplayNew && starts.Load() != 0 {
+				t.Error("a desktop started for another display")
+			}
+			if n := d.closed.Load(); tc.started != (n > 0) {
+				t.Errorf("the desktop was closed %d times; started %v", n, tc.started)
+			}
+		})
+	}
+}
+
+// The screen of a new desktop ends when the desktop does, and with its reason,
+// also when the X11 backend learns first that its server went away.
+func TestDesktopAgent_NewDesktopEndsWithTheDesktop(t *testing.T) {
+	desktopEnded := errors.New("the X session xfce ended (status 0)")
+	screenEnded := &desktop.DeclineError{Reason: api.DesktopDeclineScreenUnavailable, Detail: "the X server of display :42 closed the connection"}
+	for _, tc := range []struct {
+		name string
+		// desktopAfter and screenAfter are when each ends, negative for never.
+		desktopAfter, screenAfter time.Duration
+		want                      error
+		// ended is how long after the start the screen ends.
+		ended time.Duration
+	}{
+		{"the desktop ends", time.Second, -1, desktopEnded, time.Second},
+		{"the desktop ends first", time.Second, 2 * time.Second, desktopEnded, time.Second},
+		{"the screen ends, and the desktop within the grace", time.Second + newDesktopEndGrace/2, time.Second, desktopEnded, time.Second + newDesktopEndGrace/2},
+		{"the screen ends alone", -1, time.Second, screenEnded, time.Second + newDesktopEndGrace},
+		{"the desktop ends after the grace", time.Second + 2*newDesktopEndGrace, time.Second, screenEnded, time.Second + newDesktopEndGrace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				order := &closeOrder{}
+				d := newdesktopNewFake(order)
+				fake := newdesktopNewFakeScreen(nil, order)
+				s := newNewDesktopScreen(fake, d)
+				began := time.Now()
+				if tc.desktopAfter >= 0 {
+					time.AfterFunc(tc.desktopAfter, func() { d.end(desktopEnded) })
+				}
+				if tc.screenAfter >= 0 {
+					time.AfterFunc(tc.screenAfter, func() { fake.end(screenEnded) })
+				}
+				done := s.Done()
+				if s.Done() != done {
+					t.Error("Done returned two channels")
+				}
+				if s.Err() != nil {
+					t.Errorf("Err = %v before the end", s.Err())
+				}
+				<-done
+				if took := time.Since(began); took != tc.ended {
+					t.Errorf("the screen ended after %v, want %v", took, tc.ended)
+				}
+				if err := s.Err(); err != tc.want {
+					t.Errorf("Err = %v, want %v", err, tc.want)
+				}
+				// Let the later end happen before the bubble ends.
+				time.Sleep(3 * time.Second)
+				if err := s.Close(); err != nil {
+					t.Errorf("Close = %v", err)
+				}
+			})
+		})
+	}
+}
+
+// Close closes the screen and then the desktop, and returns the errors of
+// both. A screen closed before it ended leaves nothing running.
+func TestDesktopAgent_NewDesktopClosesTheScreenFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		order := &closeOrder{}
+		d := newdesktopNewFake(order)
+		d.closeErr = errors.New("desktop")
+		fake := newdesktopNewFakeScreen(nil, order)
+		fake.closeErr = errors.New("screen")
+		s := newNewDesktopScreen(fake, d)
+		err := s.Close()
+		if got := order.take(); !slices.Equal(got, []string{"screen", "desktop"}) {
+			t.Errorf("closed %v, want the screen and then the desktop", got)
+		}
+		if !errors.Is(err, fake.closeErr) || !errors.Is(err, d.closeErr) {
+			t.Errorf("Close = %v, want both errors", err)
+		}
+		// The agent may close a screen twice.
+		_ = s.Close()
+		synctest.Wait()
+		select {
+		case <-s.Done():
+			t.Error("a screen that was closed ended on its own")
+		default:
+		}
+	})
+}
+
+// The agent ends a desktop that a start brought up after the agent gave up
+// waiting for it, and starts none once it ends.
+func TestDesktopAgent_NewDesktopStartedLateIsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newdesktopNewFake(nil)
+		release := make(chan struct{})
+		var starts atomic.Int32
+		oldStart := startNewDesktop
+		defer func() { startNewDesktop = oldStart }()
+		startNewDesktop = func(context.Context, string, *slog.Logger) (startedDesktop, error) {
+			starts.Add(1)
+			<-release
+			return d, nil
+		}
+		kept := &keptDesktop{}
+		started := make(chan struct{})
+		go func() {
+			defer close(started)
+			if _, err := kept.start(context.Background(), "xfce", slog.New(slog.DiscardHandler)); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		closed := make(chan error, 1)
+		go func() { closed <- kept.close() }()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			t.Fatalf("close returned %v while a start was under way", err)
+		default:
+		}
+		close(release)
+		if err := <-closed; err != nil {
+			t.Errorf("close = %v", err)
+		}
+		<-started
+		if n := d.closed.Load(); n != 1 {
+			t.Errorf("the desktop that came late was closed %d times, want once", n)
+		}
+		if late, err := kept.start(context.Background(), "xfce", slog.New(slog.DiscardHandler)); late != nil || err == nil {
+			t.Errorf("a start after the end = %v, %v; want a refusal", late, err)
+		}
+		if n := starts.Load(); n != 1 {
+			t.Errorf("started %d desktops, want 1", n)
+		}
+	})
+}
+
+// --card and --new-desktop name two agents of their own.
+func TestDesktopAgent_CardAndNewDesktopExcludeEachOther(t *testing.T) {
+	t.Cleanup(func() {
+		for _, name := range []string{"card", "new-desktop"} {
+			f := desktopAgentCmd.Flags().Lookup(name)
+			_ = f.Value.Set("false")
+			f.Changed = false
+		}
+	})
+	_, err := executeCmd(t, "desktop-agent", "--card", "--new-desktop")
+	if err == nil || err.Error() != "desktop agent: --card and --new-desktop exclude each other" {
+		t.Fatalf("desktop-agent --card --new-desktop = %v, want the refusal", err)
 	}
 }
