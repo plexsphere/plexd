@@ -5,7 +5,7 @@ package: test/e2e/desktop
 
 # Desktop E2E Test
 
-Runs plexd, its session helper and its screen agent the way a Node with a screen runs them, and checks the [desktop sessions](../desktop/desktop-sessions.md) of plexsphere/plexd#289 criterion by criterion. The Node is an Ubuntu 26.04 container with systemd and logind, in which real sessions on `seat0` hold the screen: an Xvfb, or a headless GNOME Shell on Wayland. The [mock API](mock-api-server.md) is the control plane. A viewer in a container of its own attaches through the mock's relay, receives the stream over WebRTC and decodes it.
+Runs plexd, its session helper and its screen agent the way a Node with a screen runs them, and checks the [desktop sessions](../desktop/desktop-sessions.md) of plexsphere/plexd#289 and the [new desktops](../desktop/desktop-sessions.md#new-desktops) of plexsphere/plexd#291 criterion by criterion. The Node is an Ubuntu 26.04 container with systemd and logind, in which real sessions on `seat0` hold the screen: an Xvfb, or a headless GNOME Shell on Wayland. New desktops start there as plexd starts them on a Node: XFCE on Xvfb, or a headless GNOME Shell, in a logind session without a seat. The [mock API](mock-api-server.md) is the control plane. A viewer in a container of its own attaches through the mock's relay, receives the stream over WebRTC and decodes it.
 
 ## Running it
 
@@ -26,7 +26,7 @@ The script needs `docker`, `curl` and `jq` on the host, and no Go: everything bu
 |---|---|---|
 | `build` | `golang:${GO_VERSION}-alpine` | Builds plexd, the mock API, the viewer and the X11 test window statically, and compiles the tests of `./internal/desktop/...`, `./internal/tunnel` and `./cmd/plexd/cmd` with `go test -c` |
 | `peers`, tagged `plexd-desktop-peers:e2e` | `gcr.io/distroless/static-debian12` | The mock API and the viewer |
-| `node`, tagged `plexd-desktop-node:e2e` | `ubuntu:26.04` | systemd and logind, `dbus-user-session`, GNOME Shell 50.1, PipeWire and WirePlumber, Xvfb, `xdotool`, `xclip`, `x11-utils` and `x11-xserver-utils`; the users `alice` (1000), `bob` (1001), `mallory` (1002) and `greeter`; plexd's units from `deploy/systemd`; the compiled tests in `/opt/tests` |
+| `node`, tagged `plexd-desktop-node:e2e` | `ubuntu:26.04` | systemd and logind, `libpam-systemd`, `dbus-user-session`, GNOME Shell 50.1, PipeWire and WirePlumber, Xvfb, `xdotool`, `xclip`, `x11-utils` and `x11-xserver-utils`, and XFCE for new desktops: `xfce4-session`, `xfwm4`, `xfce4-panel` and `xfdesktop4`; the users `alice` (1000), `bob` (1001), `mallory` (1002), `locked` (1003), whose password is locked and whose account expired in 1970, so that PAM's `login` service refuses it a session, and `greeter`; plexd's units from `deploy/systemd`; the compiled tests in `/opt/tests` |
 
 The node image masks the units of udev, sysctl, kernel modules, timers and getty. logind is not masked.
 
@@ -52,7 +52,7 @@ A safety run with `--network none` listed the host's `/dev` and compared the che
 
 ### Sessions on seat0
 
-The suite starts each session as a display manager does: a `systemd-run` unit with `PAMName=login`, which logind takes as a session of the user and activates. The commands are Xvfb for X11 user and sign-in screens, `gnome-shell --headless --wayland` for GNOME, and `sleep` stand-ins for a text console, a KDE Wayland session and a Wayland sign-in screen, whose `Type`, `Class` and `Desktop` the unit sets. Every X screen is 1600x900. The suite drives the lock screen of GNOME with logind's `SetLockedHint`, because GNOME's real lock screen does not run without GDM.
+The suite starts each session as a display manager does: a `systemd-run` unit with `PAMName=login`, which logind takes as a session of the user and activates. The commands are Xvfb for X11 user and sign-in screens, `gnome-shell --headless --wayland` for GNOME, and `sleep` stand-ins for a text console, a KDE Wayland session and a Wayland sign-in screen, whose `Type`, `Class` and `Desktop` the unit sets. Every X screen on `seat0` is 1600x900; a new desktop is 1920x1080. The suite drives the lock screen of GNOME with logind's `SetLockedHint`, because GNOME's real lock screen does not run without GDM.
 
 ## The viewer and the test windows
 
@@ -77,7 +77,7 @@ The suite starts each session as a display manager does: a `systemd-run` unit wi
 
 | Phase | What it checks |
 |---|---|
-| `status` | The status report's body after a plain start, `{"modes":["current_screen"],"state":"enabled"}`, and `{"state":"opted_out"}` with `desktop_sessions_enabled: false` and with `tunnel.enabled: false` |
+| `status` | The status report's body after a plain start, `{"modes":["current_screen","new_desktop"],"state":"enabled"}`, and `{"state":"opted_out"}` with `desktop_sessions_enabled: false` and with `tunnel.enabled: false` |
 | `opt-out` | One `session_declined` row with `turned_off` for an entry across repeated pulls, and `turned_off` for an attach, with a row of its own |
 | `x11-picture` | The colours of the window at their places, the cursor drawn in and following, no frame in 5 s while nothing changes, and no candidate on loopback, the mesh interface or `docker0` |
 | `x11-notice` | No notice before the attach; the notice window at the top while streaming, in the picture and not focused; gone after the end |
@@ -95,6 +95,13 @@ The suite starts each session as a display manager does: a `systemd-run` unit wi
 | `gnome-session` | GNOME Shell's picture, typing, clicking, text both ways, no consent prompt of GNOME, and the card while the screen is locked |
 | `gnome-approval` | The question as a notification of GNOME Shell: nothing but `awaiting_approval` reaches the viewer before the answer; the phase opens the list with Super+V, unfolds the question and clicks `Allow`, the viewer decodes a picture, and Escape closes the list again |
 | `gnome-idle` | The agent's CPU time on a still GNOME screen: fewer than 50 ticks of 1/100 s in 10 s, that is below 0.05 core |
+| `new-x11` | With nobody signed in, an attach for `alice` whose token carries `approval_required` shows a 1920x1080 picture, the viewer reads exactly `ready`, `offer` and `connected`, and no session takes `seat0`; one desktop unit holds a logind session of `alice` without a seat and of the class `user`, in which Xvfb and `xfce4-session` run as `alice`; a window started on the desktop is in the picture and takes a click and typed text; the rows are `session_started` and `stream_started` |
+| `new-keep` | The X server runs on with the same pid after the viewer left, and a second attach shows the same window; a third attach takes the stream over, the first viewer reads `taken_over`, and the X server stays the same |
+| `new-restart` | After a restart of plexd the X server runs on with the same pid, and once plexd serves the session again the next attach shows the same window |
+| `new-endings` | `ttl_expired`, `idle_timeout` (12 s) and `operator_revoke` each leave no process, no unit, no logind session and no keeper socket of the desktop, and the desktop's `(sd-pam)` logs the close of the PAM session after `ttl_expired`; a desktop stays while plexd is stopped, and when its session left the pull meanwhile it ends within 30 s of plexd's start; after a `SIGKILL` of the keeper no process and no unit of the desktop is left within 10 s, and its `(sd-pam)` closed the PAM session; a `SIGKILL` of `xfce4-session` ends the stream with a `stream_ended` row, and the next attach gets a new X server; with the Node pinned to one CPU that a loop keeps busy, a desktop whose session left the pull and one whose unit `systemctl stop` stopped leave nothing within 30 s, and their `(sd-pam)` closed the PAM session |
+| `new-refusals` | The viewer's detail and the last `session_declined` row for a user that does not exist (`user_unknown`), for `locked`, whom PAM refuses, for `new_desktop_session: kde` written without a restart of plexd, for a plexd binary that `alice` cannot execute, whose shell line the desktop's journal has, and for a stopped `plexd-session-helper.socket` with its socket file removed; with the socket back the attach gets a desktop |
+| `new-gnome` | With `new_desktop_session: gnome` an attach for `bob` connects within 70 s and shows a 1920x1080 picture of `gnome-shell --headless --wayland --virtual-monitor 1920x1080` in the unit's logind session, without a seat, and nothing is left of it within 15 s after its session left the pull; with `bob`'s GNOME Shell on `seat0` an attach is declined with `user "bob" already runs GNOME Shell, which runs once per user`, and no frame reaches the viewer |
+| `new-privileges` | The X authority file has mode 0600 and belongs to `alice`, `/run/plexd-desktops` has mode 0700 and belongs to root; `xdpyinfo` reaches the display with the file and neither as `bob` nor as root without it; the agent's uid and gid are 1000 with no effective capabilities, its cgroup is the scope of its logind session, and every process there runs as `alice`; no token piece and not the cookie on any command line, in any environment or in any journal line |
 | `real` | The gated Go tests that need an X server, a D-Bus daemon, GNOME or root, run inside the Node |
 | `journals` | No 24-character piece of any session token's claims or signature in any journal, read with `journalctl -o verbose`, and no crash. It needs an earlier phase that minted a token, so it fails on purpose when it runs alone |
 
@@ -111,8 +118,10 @@ The suite notes pieces of every token it mints in a file outside `LOG_DIR`, whic
 | `pipewire` | `alice` | `TestPipeWire_Real` |
 | `gnome` | `alice` | `TestGNOME_Real` |
 | `x11` | `root` | `TestConnect_Real`, `TestConnect_Depth_Real`, `TestPicture_Real`, `TestMonitors_Real`, `TestInput_Real`, `TestClipboard_Real`, `TestClipboard_SlowOwner_Real`, `TestNotice_Real`, `TestNotice_FollowsTheMonitor_Real`, `TestApprovalDialog_Real`, `TestApprovalDialog_Focus_Real`, `TestClose_HungServer_Real` |
-| `tunnel` | `root` | `TestDesktopAgentCommand_Real` |
+| `tunnel` | `root` | `TestDesktopAgentCommand_Real`, `TestStartDesktopUnit_Real` |
 | `cmd` | `alice` | `TestDesktopAgentOpener_Notifier_Real` |
+
+`TestStartDesktopUnit_Real` asks the Node's systemd for a desktop unit of `bob` that runs two `sleep`s on a socketpair, as the keeper does, and checks that the main process runs as `bob` with the socket on fd 0, that the scope of its logind session holds both processes, and that the kill leaves the scope's cgroup empty and neither the logind session nor the unit behind. For the user `plexd-nosuch` it checks the decline `systemd does not know user "plexd-nosuch"` and that systemd forgot the unit.
 
 ## Logs
 
@@ -123,7 +132,8 @@ An exit trap writes what every container knows to `LOG_DIR` on every way out, th
 | `<container>.log` | `docker logs` of the mock, the viewers and the Node |
 | `journal.log` | The Node's whole journal |
 | `journal-plexd.log` | The journal of `plexd` and of `plexd-session-helper@*` |
-| `sessions.log` | logind's sessions, `seat0`'s status and the Node's processes |
+| `journal-desktop.log` | The journal of the new desktops under the identifier `plexd-desktop`: their agents and the desktops' programs |
+| `sessions.log` | logind's sessions, `seat0`'s status, the keeper sockets in `/run/plexd-desktops` and the Node's processes |
 | `windows.log` | What the test windows printed |
 | `real-tests.log` | The output of the gated tests of the phase `real` |
 | `viewer-a.json`, `viewer-b.json`, `viewer-a.png`, `viewer-b.png` | The reports and the last pictures of the attaches `a` and `b` |
@@ -132,17 +142,17 @@ On a failure the script prints the last 60 lines of plexd's and the helper's jou
 
 ## CI
 
-The job `desktop-e2e` of `.github/workflows/e2e.yml` runs `make test-e2e-desktop` on `ubuntu-latest` within 30 minutes, with `LOG_DIR` set to `desktop-e2e-logs` in the runner's temporary directory (`runner.temp`), and uploads that directory as the artifact `desktop-e2e-logs` on failure. It sets up no Go. See [E2E Workflow](e2e-workflow.md#desktop-e2e).
+The job `desktop-e2e` of `.github/workflows/e2e.yml` runs `make test-e2e-desktop` on `ubuntu-latest` within 45 minutes, with `LOG_DIR` set to `desktop-e2e-logs` in the runner's temporary directory (`runner.temp`), and uploads that directory as the artifact `desktop-e2e-logs` on failure. It sets up no Go. See [E2E Workflow](e2e-workflow.md#desktop-e2e).
 
 ## Measured times
 
-Measured on the development host while other work loaded it. The image builds were measured on a merge of the branch with a provisional wiring of the screen agent's command, whose image differs from the committed one only in plexd's own code; the full run is of the committed suite.
+Measured on the development host while other work loaded it, at a load average of 7 to 10.
 
-- A cold build of the Node image took 12 min 18 s: 405 s for the apt layer, 144 s for the Go build stage and 87 s to export. With the apt layer cached and Go changed, a build took 104 to 503 s; fully cached, 2 to 25 s.
-- The Node image is 1.65 GB on disk and 450 MB compressed; the peers image is 37.5 MB.
-- A full run of the committed suite with both images built took 266 s. The longest phases were `approval` (66 s), `real` (49 s), `unreadable` (35 s) and `endings` (34 s).
+- A cold build of the Node image (`docker build --no-cache`) took 440 s: 176 s for the apt layer, 78 s to download the Go modules and build, 34 s for the test users and 198 s to export. With the apt layer cached and Go changed, a build took 57 to 101 s; fully cached, 9 s.
+- The Node image is 1.75 GB on disk and 471 MB compressed with gzip; the peers image is 37.5 MB.
+- A full run of the suite took 520 s, 419 s of it after the images were built. The longest phases were `new-endings` (77 s), `approval` (65 s), `real` (53 s), `unreadable` (36 s) and `endings` (34 s).
 
-A cold CI run is estimated at about 17 minutes from these numbers.
+A cold CI run is estimated at about 15 minutes from these numbers; the job's timeout is 45 minutes.
 
 ## Limits
 

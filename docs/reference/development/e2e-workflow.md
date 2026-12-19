@@ -27,7 +27,7 @@ Changes to `docs/`, `README.md`, `.planwerk/`, or other non-runtime files do **n
 
 ## Jobs
 
-All four jobs run in parallel on `ubuntu-latest`. `docker-e2e`, `kubernetes-e2e` and `desktop-e2e` have `timeout-minutes: 30`, and `systemd-e2e` has `timeout-minutes: 45`, because its agent settings phase waits for a 30-second trial, five starts of the unit and pulls paced by 30-second heartbeats. No `needs:` dependencies exist between them.
+All four jobs run in parallel on `ubuntu-latest`. `docker-e2e` and `kubernetes-e2e` have `timeout-minutes: 30`. `systemd-e2e` has `timeout-minutes: 45`, because its agent settings phase waits for a 30-second trial, five starts of the unit and pulls paced by 30-second heartbeats. `desktop-e2e` has `timeout-minutes: 45` too, since it runs the phases of new desktops as well. No `needs:` dependencies exist between them.
 
 ### docker-e2e
 
@@ -68,7 +68,7 @@ Runs the systemd-in-Docker E2E test.
 
 ### desktop-e2e
 
-Runs the [desktop sessions](../desktop/desktop-sessions.md) suite in an Ubuntu container with systemd, logind and real sessions on `seat0`. It sets up no Go, because every binary and test builds in Docker.
+Runs the [desktop sessions](../desktop/desktop-sessions.md) suite in an Ubuntu container with systemd, logind and real sessions on `seat0`, and the new desktops plexd starts there. It sets up no Go, because every binary and test builds in Docker.
 
 | Step | Action |
 |------|--------|
@@ -87,7 +87,7 @@ Each job but `desktop-e2e` captures logs with `if: failure()` before uploading v
 | docker-e2e | `docker-e2e-logs` | Docker Compose service logs |
 | kubernetes-e2e | `kubernetes-e2e-logs` | plexd pod logs, mock-api logs, DaemonSet description, pod status |
 | systemd-e2e | `systemd-e2e-logs` | mock-api container logs, systemd container logs |
-| desktop-e2e | `desktop-e2e-logs` | the containers' logs, the Node's journals, logind's sessions, the test windows' output, the viewer's reports and pictures, and the output of the gated tests |
+| desktop-e2e | `desktop-e2e-logs` | the containers' logs, the Node's journals, the new desktops' journal included, logind's sessions, the test windows' output, the viewer's reports and pictures, and the output of the gated tests |
 
 To download artifacts from a failed run, navigate to the workflow run in the Actions tab and find the artifacts listed at the bottom of the run summary page.
 
