@@ -2394,8 +2394,8 @@ of this and sends the request as passed.
 |----------------------------|--------------------|------------------------------------------------|
 | `DesktopStateEnabled`      | `"enabled"`        | The node serves desktop sessions in the modes the report lists |
 | `DesktopStateOptedOut`     | `"opted_out"`      | The node's operator turned desktop sessions off: `tunnel.enabled` or `tunnel.desktop_sessions_enabled` is `false` |
-| `DesktopModeCurrentScreen` | `"current_screen"` | The session shares the screen of whoever sits at the node. The only mode plexd reports |
-| `DesktopModeNewDesktop`    | `"new_desktop"`    | The session starts a desktop of its own for the operating system user its target names |
+| `DesktopModeCurrentScreen` | `"current_screen"` | The session shares the screen of whoever sits at the node. plexd reports it beside `new_desktop` |
+| `DesktopModeNewDesktop`    | `"new_desktop"`    | The session starts a desktop of its own for the operating system user its target names. plexd reports it beside `current_screen` |
 
 The mode constants are also the values of `SessionTargetDesktop.Mode` (see
 [Sessions](#sessions)).
@@ -2499,7 +2499,7 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 |--------------------|----------|---------------------------------|------------------------------------------|
 | `Mode`             | `string` | `"mode"`                        | One of the `DesktopMode*` values (see [Desktop Status](#desktop-status)) |
 | `User`             | `string` | `"user,omitempty"`              | The operating system user the new desktop is started for; always present for `new_desktop`, never for `current_screen` |
-| `ApprovalRequired` | `bool`   | `"approval_required,omitempty"` | The person at the node approves the session before the node streams its screen. The control plane sends the member only when it is `true` |
+| `ApprovalRequired` | `bool`   | `"approval_required,omitempty"` | The person at the node approves a `current_screen` session before the node streams its screen; a new desktop asks nobody. The control plane sends the member only when it is `true` |
 
 The session token carries the same target, signed, and plexd reads the mode, the
 user and the need for approval from the token it verified.
@@ -2640,8 +2640,8 @@ sends the viewer during the negotiation.
 | `DesktopDeclineScreenCaptureNotGranted` | `screen_capture_not_granted` | the operating system does not let the agent capture the screen |
 | `DesktopDeclineInputControlNotGranted`  | `input_control_not_granted`  | the operating system does not let the agent inject input |
 | `DesktopDeclineScreenUnavailable`       | `screen_unavailable`         | it has no screen to share |
-| `DesktopDeclineUserUnknown`             | `user_unknown`               | the target's `user` is no operating system user of the node |
-| `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`; plexd answers every `new_desktop` target with it |
+| `DesktopDeclineUserUnknown`             | `user_unknown`               | the token of a `new_desktop` session names no `user`, or `/etc/passwd` does not list it |
+| `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`, with a detail that names what it lacks, or the token names a mode it does not serve |
 
 `MaxDesktopDeclineDetailChars` (`256`) is the contract's limit on the detail of a
 decline, counted in characters and not in bytes.

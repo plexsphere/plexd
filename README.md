@@ -25,7 +25,7 @@ local state against the desired state.
 - **Remote Actions & Hooks** with SHA-256 integrity verification
 - **Local Node API** exposing node state via a local endpoint (Unix socket, named pipe on Windows) or CRD (Kubernetes)
 - **Secure Access** for platform-mediated SSH and Kubernetes API tunneling through the mesh
-- **Desktop Sessions** that stream a Linux Node's screen to the browser over WebRTC, with keyboard, pointer and clipboard
+- **Desktop Sessions** that stream a Linux Node's screen, or a new desktop it starts for a user, to the browser over WebRTC, with keyboard, pointer and clipboard
 
 Runs on bare-metal servers, VMs, Kubernetes clusters, OpenWRT routers, and as
 bridge/gateway. Linux (amd64, arm64, mipsle), macOS (amd64, arm64) and Windows
