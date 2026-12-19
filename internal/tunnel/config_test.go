@@ -3,6 +3,7 @@ package tunnel
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -241,5 +242,55 @@ func TestConfig_ValidateSessionSigningPublicKey(t *testing.T) {
 				t.Errorf("Validate() error = %v, want prefix %q", err, prefix)
 			}
 		})
+	}
+}
+
+func TestConfig_NewDesktopSession(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		for _, doc := range []string{"{}", "new_desktop_session: \"\"\n", "enabled: false\n"} {
+			var cfg Config
+			if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
+				t.Fatalf("unmarshal %q: %v", doc, err)
+			}
+			cfg.ApplyDefaults()
+			if cfg.NewDesktopSession != NewDesktopSessionAuto {
+				t.Errorf("%q: NewDesktopSession = %q, want %q", doc, cfg.NewDesktopSession, NewDesktopSessionAuto)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("%q: Validate() = %v, want nil", doc, err)
+			}
+		}
+	})
+
+	const want = "tunnel: config: new_desktop_session: want auto, gnome or the name of an X session"
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"empty", "", true},
+		{"auto", "auto", true},
+		{"gnome", "gnome", true},
+		{"an X session", "xfce", true},
+		{"dots, plus and dash", "ubuntu-xorg.2+x_y", true},
+		{"64 characters", strings.Repeat("a", 64), true},
+		{"a path", "../x", false},
+		{"65 characters", strings.Repeat("a", 65), false},
+		{"a space", "my session", false},
+		{"a leading dot", ".hidden", false},
+		{"a slash", "x/y", false},
+	} {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s enabled=%v", tc.name, enabled), func(t *testing.T) {
+				cfg := Config{Enabled: enabled, MaxSessions: 1, DefaultTimeout: time.Minute, NewDesktopSession: tc.value}
+				err := cfg.Validate()
+				switch {
+				case tc.ok && err != nil:
+					t.Errorf("Validate() = %v, want nil", err)
+				case !tc.ok && (err == nil || err.Error() != want):
+					t.Errorf("Validate() = %v, want %q", err, want)
+				}
+			})
+		}
 	}
 }

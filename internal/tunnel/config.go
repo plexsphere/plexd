@@ -4,6 +4,7 @@ package tunnel
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -56,7 +57,24 @@ type Config struct {
 	// helper verifies session tokens against. When set it wins over the
 	// key the helper pins from identity.json on its first run.
 	SessionSigningPublicKey string `yaml:"session_signing_public_key"`
+
+	// NewDesktopSession is the desktop a desktop session of the mode
+	// new_desktop starts: auto, gnome or the name of an X session. auto takes
+	// an X session when the node has Xvfb, and GNOME Shell otherwise.
+	// Default: auto (set by ApplyDefaults). The session helper reads it, and a
+	// change counts for the desktops started after it.
+	NewDesktopSession string `yaml:"new_desktop_session"`
 }
+
+// The values of NewDesktopSession that name no X session.
+const (
+	NewDesktopSessionAuto  = "auto"
+	NewDesktopSessionGNOME = "gnome"
+)
+
+// xSessionName is what an X session's name may be: the base name of its
+// desktop entry, which never leaves the directory it is looked up in.
+var xSessionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
 
 // SSHSessionsAllowed reports whether the node serves mediated ssh sessions:
 // true unless ssh_sessions_enabled is explicitly false.
@@ -102,6 +120,9 @@ func (c *Config) ApplyDefaults() {
 	if c.DefaultTimeout == 0 {
 		c.DefaultTimeout = DefaultTimeout
 	}
+	if c.NewDesktopSession == "" {
+		c.NewDesktopSession = NewDesktopSessionAuto
+	}
 }
 
 // Validate checks that configuration values are within acceptable ranges.
@@ -112,6 +133,11 @@ func (c *Config) Validate() error {
 		if _, err := ParseSessionSigningPublicKey(c.SessionSigningPublicKey); err != nil {
 			return fmt.Errorf("tunnel: config: session_signing_public_key: %w", err)
 		}
+	}
+	// The helper reads this key too. An empty value is auto, and auto and gnome
+	// match the pattern of an X session's name.
+	if s := c.NewDesktopSession; s != "" && !xSessionName.MatchString(s) {
+		return errors.New("tunnel: config: new_desktop_session: want auto, gnome or the name of an X session")
 	}
 	if !c.Enabled {
 		return nil
