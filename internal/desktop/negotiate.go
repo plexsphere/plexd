@@ -53,6 +53,7 @@ var (
 	errNoHello      = errors.New("desktop: negotiation: no hello in time")
 	errViewerGone   = errors.New("desktop: negotiation: the viewer closed the connection")
 	errClosed       = errors.New("desktop: negotiation: closed")
+	errWritesCut    = errors.New("desktop: negotiation: the time to set up the stream ran out")
 )
 
 // Hello is the viewer's first message.
@@ -86,7 +87,12 @@ type Negotiation struct {
 	gone     chan struct{} // closed when nothing more is read
 	readErr  error         // why, set before gone is closed
 
-	writeMu   sync.Mutex
+	writeMu sync.Mutex
+	// deadlineMu orders cutWrites against the deadline a write sets, which a
+	// write in progress holds writeMu through.
+	deadlineMu sync.Mutex
+	cut        bool // set by cutWrites under deadlineMu
+
 	closed    chan struct{}
 	closeOnce sync.Once
 }
@@ -221,13 +227,14 @@ func (n *Negotiation) AwaitingApproval() error {
 
 // Decline tells the viewer that the node serves no stream for this attach, and
 // closes the connection once the viewer read it. reason is one of the
-// api.DesktopDecline* values.
+// api.DesktopDecline* values. It works after ready too, also once Connect ran
+// out of time: a stream that found no path is declined there.
 func (n *Negotiation) Decline(reason, detail string) error {
-	err := n.send(struct {
+	err := n.write(struct {
 		Type   string `json:"type"`
 		Reason string `json:"reason"`
 		Detail string `json:"detail,omitempty"`
-	}{messageDeclined, reason, CleanDetail(detail)})
+	}{messageDeclined, reason, CleanDetail(detail)}, true)
 	if err == nil {
 		n.linger()
 	}
@@ -236,24 +243,45 @@ func (n *Negotiation) Decline(reason, detail string) error {
 }
 
 // iceServer is one entry of ready's ice_servers, as WebRTC's RTCIceServer
-// describes it.
+// describes it. A STUN server has no username and no credential.
 type iceServer struct {
-	URLs []string `json:"urls"`
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
 }
 
-// ready sends the ready message. urls are the STUN URLs of the node, and none
-// of them make an empty list, never null.
-func (n *Negotiation) ready(urls []string) error {
-	servers := make([]iceServer, 0, len(urls))
+// ready sends the ready message. urls are the STUN URLs of the node, which
+// come first, and relays the bridges of the offer, one TURN server each with
+// its URLs as the offer has them. Neither makes an empty list, never null.
+// paths are the paths the node offers, in the contract's order.
+func (n *Negotiation) ready(urls []string, relays []Relay, paths []string) error {
+	servers := make([]iceServer, 0, len(urls)+len(relays))
 	for _, u := range urls {
 		servers = append(servers, iceServer{URLs: []string{u}})
+	}
+	for _, r := range relays {
+		servers = append(servers, iceServer{URLs: r.URLs, Username: r.Username, Credential: r.Credential})
 	}
 	return n.send(struct {
 		Type       string      `json:"type"`
 		Protocol   int         `json:"protocol"`
 		ICEServers []iceServer `json:"ice_servers"`
 		Paths      []string    `json:"paths"`
-	}{messageReady, ProtocolVersion, servers, []string{api.DesktopPathDirect}})
+	}{messageReady, ProtocolVersion, servers, paths})
+}
+
+// readyPaths are the paths ready offers: relay with an offered bridge, and
+// direct unless the target turned it off. A target without either gets no
+// ready at all.
+func readyPaths(relays []Relay, directPathDisabled bool) []string {
+	switch {
+	case len(relays) == 0:
+		return []string{api.DesktopPathDirect}
+	case directPathDisabled:
+		return []string{api.DesktopPathRelay}
+	default:
+		return []string{api.DesktopPathDirect, api.DesktopPathRelay}
+	}
 }
 
 func (n *Negotiation) offer(sdp string) error {
@@ -276,16 +304,23 @@ func (n *Negotiation) candidate(candidate string, sdpMid *string, sdpMLineIndex 
 	}{messageCandidate, candidate, sdpMid, sdpMLineIndex})
 }
 
-func (n *Negotiation) connected() error {
+// connected tells the viewer that the stream is up over path, one of the
+// api.DesktopPath* values.
+func (n *Negotiation) connected(path string) error {
 	return n.send(struct {
 		Type string `json:"type"`
 		Path string `json:"path"`
-	}{messageConnected, api.DesktopPathDirect})
+	}{messageConnected, path})
 }
 
 // send writes one message as one line, in one Write and so in one WebSocket
-// message.
+// message. Once cutWrites ran it writes nothing.
 func (n *Negotiation) send(v any) error {
+	return n.write(v, false)
+}
+
+// write is send, and with afterCut it writes after cutWrites as well.
+func (n *Negotiation) write(v any, afterCut bool) error {
 	line, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("desktop: negotiation: encode: %w", err)
@@ -296,13 +331,40 @@ func (n *Negotiation) send(v any) error {
 	}
 	n.writeMu.Lock()
 	defer n.writeMu.Unlock()
-	if err := n.conn.SetWriteDeadline(time.Now().Add(lineWriteTimeout)); err != nil {
-		return fmt.Errorf("desktop: negotiation: write: %w", err)
+	if err := n.armWrite(afterCut); err != nil {
+		return err
 	}
 	if _, err := n.conn.Write(line); err != nil {
 		return fmt.Errorf("desktop: negotiation: write: %w", err)
 	}
 	return nil
+}
+
+// armWrite gives the write that follows its own deadline, unless cutWrites
+// ran and afterCut is false.
+func (n *Negotiation) armWrite(afterCut bool) error {
+	n.deadlineMu.Lock()
+	defer n.deadlineMu.Unlock()
+	if n.cut && !afterCut {
+		return errWritesCut
+	}
+	if err := n.conn.SetWriteDeadline(time.Now().Add(lineWriteTimeout)); err != nil {
+		return fmt.Errorf("desktop: negotiation: write: %w", err)
+	}
+	return nil
+}
+
+// cutWrites ends a write that is under way and refuses every later one but a
+// Decline. Unlike Close it leaves the connection open: a viewer that reads
+// nothing cannot hold Connect past its time, and the caller can still tell a
+// viewer that reads why the attach ends.
+func (n *Negotiation) cutWrites() {
+	n.deadlineMu.Lock()
+	defer n.deadlineMu.Unlock()
+	n.cut = true
+	// A deadline in the past ends the write that waits. A connection that has
+	// none under way sets its next deadline afresh.
+	_ = n.conn.SetWriteDeadline(time.Unix(1, 0))
 }
 
 // linger reads on until the viewer closes, for at most lingerTimeout. A close
