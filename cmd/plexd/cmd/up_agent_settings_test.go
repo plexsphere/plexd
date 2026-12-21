@@ -113,19 +113,21 @@ const (
 
 // agentSettingsControlPlane is a control plane whose state pull answers the
 // state a test sets. It counts the pulls of each listener it serves, keeps
-// the body of every agent settings report and desktop status report and the
-// time of every heartbeat, and holds the event stream open as a real control
-// plane does: an empty object would end each stream at once, and the
-// reconnect engine dials again without a wait after a clean close. Every
-// other route, the heartbeat's included, answers an empty object.
+// the body of every agent settings report, desktop status report and desktop
+// relay status report and the time of every heartbeat, and holds the event
+// stream open as a real control plane does: an empty object would end each
+// stream at once, and the reconnect engine dials again without a wait after a
+// clean close. Every other route, the heartbeat's included, answers an empty
+// object.
 type agentSettingsControlPlane struct {
 	state atomic.Pointer[string]
 
-	mu            sync.Mutex
-	pulls         map[string]int
-	reports       [][]byte
-	desktopStatus []string
-	heartbeats    []time.Time
+	mu                 sync.Mutex
+	pulls              map[string]int
+	reports            [][]byte
+	desktopStatus      []string
+	desktopRelayStatus []string
+	heartbeats         []time.Time
 }
 
 func newAgentSettingsControlPlane(state string) *agentSettingsControlPlane {
@@ -168,6 +170,13 @@ func (cp *agentSettingsControlPlane) handler(via string) http.Handler {
 			cp.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-17T00:00:00Z"}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/desktop-relay-status"):
+			body, _ := io.ReadAll(r.Body)
+			cp.mu.Lock()
+			cp.desktopRelayStatus = append(cp.desktopRelayStatus, strings.TrimSpace(string(body)))
+			cp.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-21T00:00:00Z"}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			cp.mu.Lock()
 			cp.heartbeats = append(cp.heartbeats, time.Now())
@@ -187,6 +196,14 @@ func (cp *agentSettingsControlPlane) desktopStatusReports() []string {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	return slices.Clone(cp.desktopStatus)
+}
+
+// desktopRelayStatusReports returns the body of every desktop relay status
+// report received so far.
+func (cp *agentSettingsControlPlane) desktopRelayStatusReports() []string {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return slices.Clone(cp.desktopRelayStatus)
 }
 
 // heartbeatTimes returns when each heartbeat received so far arrived.
@@ -662,10 +679,10 @@ func TestRunUp_RestoresDeliveredHeartbeatInterval(t *testing.T) {
 // round-trip probe register beside the heartbeat, the status reports, the
 // policy status reporter and the uplink status reporter.
 //
-// The relay, ingress, user access and site-to-site status reporters
-// register only in bridge mode. No runUp test reaches bridge mode: the
-// bridge managers it builds and the relay it starts have no fakes in this
-// harness. Their four registrations are therefore not pinned here.
+// The relay, ingress, user access, site-to-site and desktop relay status
+// reporters register only in bridge mode. No runUp test reaches bridge
+// mode: the bridge managers it builds and the relays it starts have no fakes
+// in this harness. Their five registrations are therefore not pinned here.
 func TestRunUp_RegistersTheHeartbeatLoops(t *testing.T) {
 	var fanout atomic.Pointer[intervalFanout]
 	build := newIntervalFanout
