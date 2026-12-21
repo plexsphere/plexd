@@ -22,10 +22,18 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -o /build/mockapi \
     ./test/e2e/mockapi/cmd/mockapi
 
+# The TURN client the systemd suite runs against the bridge's desktop relay
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    -ldflags "-s -w" \
+    -o /build/turnprobe \
+    ./test/e2e/turnprobe
+
 # Runtime stage — minimal distroless image (no shell, no package manager)
 FROM gcr.io/distroless/static-debian12
 
 COPY --from=builder --chown=65534:65534 /build/mockapi /usr/local/bin/mockapi
+# The systemd suite runs it with docker exec <mock container> /turnprobe
+COPY --from=builder --chown=65534:65534 /build/turnprobe /turnprobe
 
 # Run as non-root (nobody)
 USER 65534:65534
