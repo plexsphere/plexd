@@ -1,11 +1,16 @@
 package bridge
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -426,6 +431,400 @@ func TestACMEManager_TeardownWaitIsBounded(t *testing.T) {
 	if mgr.Active() {
 		t.Error("Active = true after Teardown, want false")
 	}
+}
+
+// requestedHosts is a getCertificate hook that records the server name of
+// every hello and answers each with err.
+type requestedHosts struct {
+	mu    sync.Mutex
+	names []string
+	err   error
+}
+
+func (r *requestedHosts) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.names = append(r.names, hello.ServerName)
+	return nil, r.err
+}
+
+// count returns how many hellos named host.
+func (r *requestedHosts) count(host string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, name := range r.names {
+		if name == host {
+			n++
+		}
+	}
+	return n
+}
+
+// waitObtained waits up to 2 s until no obtain goroutine and no Obtain call of
+// the manager runs. Configure counts its goroutines before it returns, so the
+// wait covers every goroutine the calls before it started.
+func waitObtained(t *testing.T, m *ACMEManager) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		n := m.obtaining
+		m.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d certificate requests still running after 2s", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestACMEManager_ConfigureDrivenHost configures the desktop relay's host as a
+// driven host: the account admits it as it admits an acme rule's host, but
+// obtains no certificate for it ahead of the first client. A host in both
+// lists is driven, and obtained once it stays among the hosts alone. A driven
+// host that leaves the set leaves the account, as an acme rule's host does.
+func TestACMEManager_ConfigureDrivenHost(t *testing.T) {
+	mgr, transport, logs := newTestACMEManager(t)
+	hook := &requestedHosts{err: errNoNetwork}
+	mgr.getCertificate = hook.get
+	settings := &api.IngressACME{DirectoryURL: "https://ca.example/dir"}
+	const relay, rule = "relay.example.com", "a.example.com"
+
+	mgr.Configure(settings, nil, "Relay.example.com")
+	waitObtained(t, mgr)
+	if !mgr.Active() || !mgr.HasHost(relay) {
+		t.Fatalf("Active, HasHost(%s) = %v, %v with a driven host alone, want true, true", relay, mgr.Active(), mgr.HasHost(relay))
+	}
+	if err := activeAccount(mgr).manager.HostPolicy(t.Context(), "RELAY.example.com"); err != nil {
+		t.Errorf("HostPolicy(RELAY.example.com) = %v, want nil", err)
+	}
+	if n := hook.count(relay); n != 0 {
+		t.Errorf("%d certificate requests for the driven host, want none", n)
+	}
+	first := activeAccount(mgr)
+
+	mgr.Configure(settings, []string{rule}, relay)
+	waitObtained(t, mgr)
+	if activeAccount(mgr) != first {
+		t.Error("a joining acme rule host replaced the account, want it kept")
+	}
+	if hook.count(rule) != 1 || hook.count(relay) != 0 {
+		t.Errorf("certificate requests for %s, %s = %d, %d, want 1, 0", rule, relay, hook.count(rule), hook.count(relay))
+	}
+
+	// The relay's host also names an acme rule: it stays driven.
+	mgr.Configure(settings, []string{rule, relay}, relay)
+	waitObtained(t, mgr)
+	if activeAccount(mgr) != first || hook.count(relay) != 0 {
+		t.Errorf("account kept, requests for %s = %v, %d, want true, 0", relay, activeAccount(mgr) == first, hook.count(relay))
+	}
+
+	// The claim ends and the acme rule keeps the host: the account obtains it.
+	mgr.Configure(settings, []string{rule, relay})
+	waitObtained(t, mgr)
+	if activeAccount(mgr) != first || hook.count(relay) != 1 || hook.count(rule) != 1 {
+		t.Errorf("account kept, requests for %s, %s = %v, %d, %d, want true, 1, 1",
+			relay, rule, activeAccount(mgr) == first, hook.count(relay), hook.count(rule))
+	}
+
+	// The relay's host leaves: a new account, without it.
+	mgr.Configure(settings, []string{rule}, relay)
+	waitObtained(t, mgr)
+	mgr.Configure(settings, []string{rule})
+	waitObtained(t, mgr)
+	if cur := activeAccount(mgr); cur == nil || cur == first {
+		t.Fatal("the driven host left and the account was kept, want it replaced")
+	}
+	if !first.gate.retired() {
+		t.Error("the replaced account's gate is open, want it retired")
+	}
+	if mgr.HasHost(relay) || !mgr.HasHost(rule) {
+		t.Errorf("HasHost(%s), HasHost(%s) = %v, %v, want false, true", relay, rule, mgr.HasHost(relay), mgr.HasHost(rule))
+	}
+	if err := activeAccount(mgr).manager.HostPolicy(t.Context(), relay); err == nil {
+		t.Errorf("HostPolicy(%s) after it left = nil, want an error", relay)
+	}
+
+	// nil settings retire the account, also with a driven host.
+	mgr.Configure(nil, nil, relay)
+	if mgr.Active() || mgr.HasHost(relay) {
+		t.Error("the account is active with nil settings, want it retired")
+	}
+	if err := mgr.Teardown(); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if n := hook.count(relay); n != 1 {
+		t.Errorf("%d certificate requests for %s in all, want the 1 after the claim ended", n, relay)
+	}
+	if got := transport.requests(); len(got) != 0 {
+		t.Errorf("requests = %v, want none past the hook", got)
+	}
+	if got := logLines(logs, `msg="bridge: acme: obtain certificate failed"`, "sni_host="+relay); got != 1 {
+		t.Errorf("%d 'obtain certificate failed' lines for %s, want 1:\n%s", got, relay, logs.String())
+	}
+}
+
+// TestACMEManager_Obtain orders a driven host's certificate on demand: each
+// call makes one attempt and returns its error without a log line, a success
+// marks the host issued and signals the change, a host the account does not
+// hold and a manager without an account are refused, a retired account's
+// result reads errACMERetired, and the call counts as a request Teardown
+// waits for.
+func TestACMEManager_Obtain(t *testing.T) {
+	const relay, rule = "relay.example.com", "a.example.com"
+	settings := &api.IngressACME{DirectoryURL: "https://ca.example/dir"}
+
+	t.Run("one attempt per call", func(t *testing.T) {
+		mgr, _, logs := newTestACMEManager(t)
+		cert := selfSignedCert(t, relay)
+		orderErr := errors.New("acme: order failed")
+		var calls atomic.Int64
+		var fail atomic.Bool
+		fail.Store(true)
+		mgr.getCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			calls.Add(1)
+			if fail.Load() {
+				return nil, orderErr
+			}
+			return &cert, nil
+		}
+		changed := make(chan struct{}, 8)
+		mgr.OnIssuedChange(func() { changed <- struct{}{} })
+
+		const want = "bridge: acme: no account is configured"
+		if err := mgr.Obtain(relay); err == nil || err.Error() != want {
+			t.Errorf("Obtain without an account = %v, want %q", err, want)
+		}
+
+		mgr.Configure(settings, []string{rule}, relay)
+		waitObtained(t, mgr)
+		before := calls.Load()
+		if err := mgr.Obtain(relay); !errors.Is(err, orderErr) {
+			t.Errorf("Obtain = %v, want the order's error", err)
+		}
+		if n := calls.Load() - before; n != 1 {
+			t.Errorf("Obtain asked %d times, want 1", n)
+		}
+		if mgr.Issued(relay) {
+			t.Error("Issued after a failed Obtain = true, want false")
+		}
+
+		fail.Store(false)
+		if err := mgr.Obtain("RELAY.example.com"); err != nil {
+			t.Fatalf("Obtain: %v", err)
+		}
+		requireSignal(t, changed, "Obtain succeeded")
+		if !mgr.Issued(relay) {
+			t.Error("Issued after Obtain succeeded = false, want true")
+		}
+		// An acme rule's host is a host of the account too.
+		if err := mgr.Obtain(rule); err != nil {
+			t.Errorf("Obtain(%s) = %v, want nil", rule, err)
+		}
+
+		before = calls.Load()
+		const unknown = `bridge: acme: "x.example.com" is not a host of the account`
+		if err := mgr.Obtain("x.example.com"); err == nil || err.Error() != unknown {
+			t.Errorf("Obtain(x.example.com) = %v, want %q", err, unknown)
+		}
+		if err := mgr.Obtain(""); err == nil {
+			t.Error("Obtain(\"\") = nil, want an error")
+		}
+		if n := calls.Load() - before; n != 0 {
+			t.Errorf("a refused Obtain asked %d times, want none", n)
+		}
+		if got := logLines(logs, "level=ERROR"); got != 1 {
+			t.Errorf("%d Error lines, want only the obtain of %s ahead of the first client:\n%s", got, rule, logs.String())
+		}
+	})
+
+	t.Run("through autocert", func(t *testing.T) {
+		mgr, transport, logs := newTestACMEManager(t)
+		mgr.Configure(settings, nil, relay)
+		err := mgr.Obtain(relay)
+		if err == nil || !strings.Contains(err.Error(), errNoNetwork.Error()) {
+			t.Fatalf("Obtain = %v, want the transport's error", err)
+		}
+		if got := transport.requests(); len(got) == 0 || got[0] != settings.DirectoryURL {
+			t.Errorf("requests = %v, want the first to the directory %s", got, settings.DirectoryURL)
+		}
+		if got := logLines(logs, `msg="bridge: acme: obtain certificate failed"`); got != 0 {
+			t.Errorf("Obtain logged %d 'obtain certificate failed' lines, want none:\n%s", got, logs.String())
+		}
+	})
+
+	t.Run("retired while it runs", func(t *testing.T) {
+		mgr, _, _ := newTestACMEManager(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		mgr.getCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			once.Do(func() { close(entered) })
+			<-release
+			return nil, errNoNetwork
+		}
+		mgr.Configure(settings, nil, relay)
+		done := make(chan error, 1)
+		go func() { done <- mgr.Obtain(relay) }()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Obtain did not ask for the certificate within 2s")
+		}
+		mgr.mu.Lock()
+		n := mgr.obtaining
+		mgr.mu.Unlock()
+		if n != 1 {
+			t.Errorf("%d requests counted while Obtain runs, want 1, so Teardown waits for it", n)
+		}
+
+		mgr.Configure(&api.IngressACME{DirectoryURL: "https://other.example/dir"}, nil, relay)
+		close(release)
+		select {
+		case err := <-done:
+			if !errors.Is(err, errACMERetired) {
+				t.Errorf("Obtain on a replaced account = %v, want errACMERetired", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Obtain did not return within 2s")
+		}
+		waitObtained(t, mgr)
+	})
+}
+
+// cacheCertificate writes a certificate for host and its ECDSA key into dir
+// as autocert.DirCache keeps an ECDSA certificate, so an account over dir
+// finds it without a CA, and returns it.
+func cacheCertificate(t *testing.T, dir, host string) *tls.Certificate {
+	t.Helper()
+	cert := selfSignedCert(t, host)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})...)
+	if err := os.WriteFile(filepath.Join(dir, host), data, 0o600); err != nil {
+		t.Fatalf("write the cached certificate: %v", err)
+	}
+	return &cert
+}
+
+// rsaOnlyHello is the hello of a client that offers no ECDSA, for which
+// autocert looks up, and orders, an RSA certificate.
+func rsaOnlyHello(host string) *tls.ClientHelloInfo {
+	return &tls.ClientHelloInfo{
+		ServerName:   host,
+		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+	}
+}
+
+// TestACMEManager_DrivenHostIssuedByObtainAlone marks a driven host issued or
+// not by Obtain alone: a client's request, failed or not, leaves the mark, a
+// host that becomes driven forgets a client's mark, and one that stops being
+// driven is marked by its clients again. issuedCertificate hands out the
+// certificate Obtain got, whatever a client offers, without a request to the
+// CA, and refuses a host that is not driven or not issued.
+func TestACMEManager_DrivenHostIssuedByObtainAlone(t *testing.T) {
+	const relay = "relay.example.com"
+	settings := &api.IngressACME{DirectoryURL: "https://ca.example/dir"}
+
+	t.Run("through autocert", func(t *testing.T) {
+		mgr, transport, _ := newTestACMEManager(t)
+		changed := make(chan struct{}, 8)
+		mgr.OnIssuedChange(func() { changed <- struct{}{} })
+		mgr.Configure(settings, nil, relay)
+		if _, err := mgr.issuedCertificate(relay); err == nil {
+			t.Error("issuedCertificate before Obtain = nil error, want one")
+		}
+
+		cert := cacheCertificate(t, mgr.cfg.CacheDir, relay)
+		if err := mgr.Obtain(relay); err != nil {
+			t.Fatalf("Obtain from the cache: %v", err)
+		}
+		requireSignal(t, changed, "Obtain succeeded")
+		if got := transport.requests(); len(got) != 0 {
+			t.Fatalf("requests = %v after Obtain from the cache, want none", got)
+		}
+
+		// A client that offers no ECDSA asks autocert for an RSA certificate,
+		// which it orders and fails to get.
+		if _, err := mgr.GetCertificate(rsaOnlyHello(relay)); err == nil {
+			t.Fatal("GetCertificate for an RSA-only hello = nil error, want the failed order's")
+		}
+		ordered := len(transport.requests())
+		if ordered == 0 {
+			t.Fatal("the RSA-only hello made no request, want autocert's order")
+		}
+		if !mgr.Issued(relay) {
+			t.Error("Issued after a client's failed request = false, want true: Obtain alone marks a driven host")
+		}
+		requireNoSignal(t, changed, "a client's failed request")
+
+		for _, host := range []string{relay, "RELAY.example.com"} {
+			got, err := mgr.issuedCertificate(host)
+			if err != nil {
+				t.Fatalf("issuedCertificate(%s): %v", host, err)
+			}
+			if !bytes.Equal(got.Certificate[0], cert.Certificate[0]) {
+				t.Errorf("issuedCertificate(%s) returned a certificate other than the one Obtain got", host)
+			}
+		}
+		if got := len(transport.requests()); got != ordered {
+			t.Errorf("issuedCertificate made %d requests, want none", got-ordered)
+		}
+	})
+
+	t.Run("a host that becomes driven", func(t *testing.T) {
+		mgr, _, _ := newTestACMEManager(t)
+		cert := selfSignedCert(t, relay)
+		var fail atomic.Bool
+		mgr.getCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if fail.Load() {
+				return nil, errNoNetwork
+			}
+			return &cert, nil
+		}
+		client := func(wantIssued bool, what string) {
+			t.Helper()
+			_, _ = mgr.GetCertificate(rsaOnlyHello(relay))
+			if got := mgr.Issued(relay); got != wantIssued {
+				t.Errorf("Issued after %s = %v, want %v", what, got, wantIssued)
+			}
+		}
+
+		mgr.Configure(settings, []string{relay})
+		waitObtained(t, mgr)
+		if !mgr.Issued(relay) {
+			t.Fatal("Issued after the obtain of an acme rule's host = false, want true")
+		}
+		if _, err := mgr.issuedCertificate(relay); err == nil {
+			t.Error("issuedCertificate for a host that is not driven = nil error, want one")
+		}
+		acct := activeAccount(mgr)
+
+		mgr.Configure(settings, []string{relay}, relay)
+		if activeAccount(mgr) != acct {
+			t.Fatal("a host that became driven replaced the account, want it kept")
+		}
+		if mgr.Issued(relay) {
+			t.Error("Issued once the host became driven = true, want false until Obtain")
+		}
+		client(false, "a client's successful request")
+		if err := mgr.Obtain(relay); err != nil {
+			t.Fatalf("Obtain: %v", err)
+		}
+		fail.Store(true)
+		client(true, "a client's failed request")
+
+		// The claim ends and the acme rule keeps the host: its clients mark it
+		// again.
+		mgr.Configure(settings, []string{relay})
+		waitObtained(t, mgr)
+		client(false, "a client's failed request once the host is not driven")
+	})
 }
 
 // TestACMEManager_Issued records the outcome of every certificate request
