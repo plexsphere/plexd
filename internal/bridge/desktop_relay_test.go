@@ -151,6 +151,13 @@ type desktopRelayEnv struct {
 // before Start. The relay closes when the test ends.
 func newDesktopRelayEnv(t *testing.T, tweak func(*desktopRelayEnv)) *desktopRelayEnv {
 	t.Helper()
+	return newDesktopRelayEnvWith(t, nil, tweak)
+}
+
+// newDesktopRelayEnvWith starts a relay env as newDesktopRelayEnv does, and
+// deps, when set, changes the relay's deps before NewDesktopRelay.
+func newDesktopRelayEnvWith(t *testing.T, deps func(*DesktopRelayDeps), tweak func(*desktopRelayEnv)) *desktopRelayEnv {
+	t.Helper()
 	logger, logs := newRelayLogger()
 	e := &desktopRelayEnv{
 		clock:    &relayClock{now: relayStart},
@@ -159,14 +166,18 @@ func newDesktopRelayEnv(t *testing.T, tweak func(*desktopRelayEnv)) *desktopRela
 		status:   NewDesktopRelayStatusTracker(),
 		logs:     logs,
 	}
-	r, err := NewDesktopRelay(DesktopRelayDeps{
+	d := DesktopRelayDeps{
 		NodeID:   desktopRelayVectorBridge,
 		NSK:      desktopRelayVectorNSK(),
 		UDPPort:  DefaultDesktopRelayUDPPort,
 		MeshIP:   e.mesh.get,
 		Pinholes: e.pinholes,
 		Status:   e.status,
-	}, logger)
+	}
+	if deps != nil {
+		deps(&d)
+	}
+	r, err := NewDesktopRelay(d, logger)
 	if err != nil {
 		t.Fatalf("NewDesktopRelay: %v", err)
 	}
@@ -560,6 +571,12 @@ func desktopRelaySecondLoopback(t *testing.T) netip.Addr {
 func TestNewDesktopRelay_Refuses(t *testing.T) {
 	mesh := func() netip.Addr { return loopback }
 	valid := DesktopRelayDeps{NodeID: desktopRelayVectorBridge, NSK: desktopRelayVectorNSK(), UDPPort: 3478, MeshIP: mesh}
+	ingress := buildIngressFixture(t, &mockIngressController{}, ingressTestConfig(true))
+	withIngress := func(port int) func(*DesktopRelayDeps) {
+		return func(d *DesktopRelayDeps) {
+			d.TLSPort, d.Ingress, d.ACME = port, ingress.mgr, ingress.acme
+		}
+	}
 	tests := []struct {
 		name   string
 		change func(*DesktopRelayDeps)
@@ -567,6 +584,9 @@ func TestNewDesktopRelay_Refuses(t *testing.T) {
 	}{
 		{"port 0", func(d *DesktopRelayDeps) { d.UDPPort = 0 }, "udp port 0 is not 1 to 65535"},
 		{"port 65536", func(d *DesktopRelayDeps) { d.UDPPort = 65536 }, "udp port 65536 is not 1 to 65535"},
+		{"a TLS port 0 with an ingress manager", withIngress(0), "tls port 0 is not 1 to 65535"},
+		{"a TLS port 65536 with an ingress manager", withIngress(65536), "tls port 65536 is not 1 to 65535"},
+		{"a negative TLS port with an ingress manager", withIngress(-1), "tls port -1 is not 1 to 65535"},
 		{"no mesh address source", func(d *DesktopRelayDeps) { d.MeshIP = nil }, "no mesh address source"},
 		{"an NSK of 31 bytes", func(d *DesktopRelayDeps) { d.NSK = d.NSK[:31] }, "node secret key has 31 bytes"},
 		{"an uppercase node id", func(d *DesktopRelayDeps) { d.NodeID = strings.ToUpper(d.NodeID) }, "no canonical lowercase UUID"},
@@ -2028,9 +2048,11 @@ func (c *desktopRelayScriptedConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 // The handler hands each pull's desktop_relay block and peers to the relay.
 // A nil snapshot changes nothing, and an opted-out bridge, a nil relay,
-// touches nothing whatever the pull carries.
+// touches nothing whatever the pull carries. Each relay serves TLS through a
+// fake ingress manager whose claim reads serving, so a block's host reaches
+// the claim and the tls member, and a pull without one clears the member.
 func TestDesktopRelayReconcileHandler(t *testing.T) {
-	newRelay := func(t *testing.T) (*DesktopRelay, *DesktopRelayStatusTracker) {
+	newRelay := func(t *testing.T) (*DesktopRelay, *DesktopRelayStatusTracker, *fakeDesktopRelayClaimer) {
 		t.Helper()
 		status := NewDesktopRelayStatusTracker()
 		r, err := NewDesktopRelay(DesktopRelayDeps{
@@ -2043,10 +2065,23 @@ func TestDesktopRelayReconcileHandler(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewDesktopRelay: %v", err)
 		}
+		claims := newFakeDesktopRelayClaimer(api.DesktopRelayTLSServing, "")
+		r.tls = newDesktopRelayTLS(r, claims, &fakeDesktopRelayCertificates{}, DefaultDesktopRelayTLSPort)
 		t.Cleanup(func() { _ = r.Close() })
 		status.SetUDP(api.DesktopRelayServing, DefaultDesktopRelayUDPPort)
 		status.SetTLS(&api.DesktopRelayStatusTLS{Host: "relay.example.com", Port: 443, State: api.DesktopRelayTLSServing})
-		return r, status
+		return r, status, claims
+	}
+	claimedHosts := func(claims *fakeDesktopRelayClaimer) []string {
+		var hosts []string
+		for _, c := range claims.recorded() {
+			if c == nil {
+				hosts = append(hosts, "")
+				continue
+			}
+			hosts = append(hosts, fmt.Sprintf("%s:%d", c.Host, c.Port))
+		}
+		return hosts
 	}
 	peers := []api.SnapshotPeer{targetPeer("10.99.0.7"), {NodeID: testDesktopOther, MeshIP: "10.99.0.8"}}
 	wantPeers := map[string]netip.Addr{
@@ -2062,7 +2097,7 @@ func TestDesktopRelayReconcileHandler(t *testing.T) {
 	withoutTLS := `{"state":"serving","udp_port":3478}`
 
 	t.Run("a nil snapshot", func(t *testing.T) {
-		r, status := newRelay(t)
+		r, status, claims := newRelay(t)
 		if err := runHandler(t, DesktopRelayReconcileHandler(r, discardLogger()), nil); err != nil {
 			t.Fatalf("handler(nil) = %v, want nil", err)
 		}
@@ -2071,6 +2106,9 @@ func TestDesktopRelayReconcileHandler(t *testing.T) {
 		}
 		if got := mustJSON(t, status.Request()); got != withTLS {
 			t.Errorf("status = %s, want %s", got, withTLS)
+		}
+		if got := claimedHosts(claims); len(got) != 0 {
+			t.Errorf("claims = %q, want none", got)
 		}
 	})
 
@@ -2085,14 +2123,15 @@ func TestDesktopRelayReconcileHandler(t *testing.T) {
 		name     string
 		snapshot *api.NodeStateSnapshot
 		want     string
+		claims   []string
 	}{
-		{"no bridge block", &api.NodeStateSnapshot{Peers: peers}, withoutTLS},
-		{"no desktop_relay block", &api.NodeStateSnapshot{Peers: peers, Bridge: &api.BridgeSnapshot{}}, withoutTLS},
-		{"a desktop_relay block", &api.NodeStateSnapshot{Peers: peers, Bridge: &api.BridgeSnapshot{DesktopRelay: &api.DesktopRelayConfig{Host: "relay.example.com"}}}, withTLS},
+		{"no bridge block", &api.NodeStateSnapshot{Peers: peers}, withoutTLS, nil},
+		{"no desktop_relay block", &api.NodeStateSnapshot{Peers: peers, Bridge: &api.BridgeSnapshot{}}, withoutTLS, nil},
+		{"a desktop_relay block", &api.NodeStateSnapshot{Peers: peers, Bridge: &api.BridgeSnapshot{DesktopRelay: &api.DesktopRelayConfig{Host: "relay.example.com"}}}, withTLS, []string{"relay.example.com:443"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, status := newRelay(t)
+			r, status, claims := newRelay(t)
 			if err := runHandler(t, DesktopRelayReconcileHandler(r, discardLogger()), tt.snapshot); err != nil {
 				t.Fatalf("handler = %v, want nil", err)
 			}
@@ -2101,6 +2140,9 @@ func TestDesktopRelayReconcileHandler(t *testing.T) {
 			}
 			if got := mustJSON(t, status.Request()); got != tt.want {
 				t.Errorf("status = %s, want %s", got, tt.want)
+			}
+			if got := claimedHosts(claims); !slices.Equal(got, tt.claims) {
+				t.Errorf("claims = %q, want %q", got, tt.claims)
 			}
 		})
 	}
