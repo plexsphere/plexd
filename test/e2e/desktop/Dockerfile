@@ -7,6 +7,9 @@
 #   node   Ubuntu with systemd, logind, GNOME Shell, Xvfb and XFCE, with plexd,
 #          its units, the window the pictures show and the gated tests
 #   peers  the mock API and the viewer
+#   bridge Alpine with relaybridge, the stand-in bridge of the relay phases,
+#          and wg, ip, nft and openssl, which also read the node's WireGuard
+#          and nftables state from its network namespace
 
 # test.sh passes the Go version of go.mod; the default is for a build by hand.
 ARG GO_VERSION=1.27.5
@@ -20,11 +23,19 @@ RUN go build -ldflags "-s -w" -o /out/bin/ \
         ./cmd/plexd \
         ./test/e2e/mockapi/cmd/mockapi \
         ./test/e2e/desktop/viewer \
+        ./test/e2e/desktop/relaybridge \
         ./test/e2e/desktop/xwindow && \
     go test -c -ldflags "-s -w" -o /out/tests/ ./internal/desktop/... ./internal/tunnel ./cmd/plexd/cmd
 
 FROM gcr.io/distroless/static-debian12 AS peers
 COPY --from=build /out/bin/mockapi /out/bin/viewer /usr/local/bin/
+
+# The node image has neither wg nor nft, so this image reads the node's state
+# as well, from a container in the node's network namespace. openssl derives
+# the edge PSK of the bridge's wg0, as the systemd suite's mesh setup does.
+FROM alpine:3.22 AS bridge
+RUN apk add --no-cache wireguard-tools iproute2 nftables openssl
+COPY --from=build /out/bin/relaybridge /usr/local/bin/
 
 FROM ubuntu:26.04 AS node
 ENV DEBIAN_FRONTEND=noninteractive
