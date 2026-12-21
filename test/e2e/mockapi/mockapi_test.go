@@ -17134,18 +17134,6 @@ func mintDesktopToken(t *testing.T, baseURL, body string) string {
 	return answer.Token
 }
 
-// withDirectPathDisabled returns claims with DirectPathDisabled set once
-// tunnel.DesktopTokenClaims has that field, and claims unchanged while it has
-// not. The mock mints target.direct_path_disabled whether or not this plexd
-// reads it yet, and the case that carries it compares the whole claims either
-// way.
-func withDirectPathDisabled(claims tunnel.DesktopTokenClaims) tunnel.DesktopTokenClaims {
-	if field := reflect.ValueOf(&claims).Elem().FieldByName("DirectPathDisabled"); field.IsValid() {
-		field.SetBool(true)
-	}
-	return claims
-}
-
 // TestSessionToken_Desktop reads the claims of a desktop token, whose target
 // carries user, approval_required and direct_path_disabled only where the
 // contract has them, and shows that the mock's key signed it and that it opens
@@ -17170,10 +17158,10 @@ func TestSessionToken_Desktop(t *testing.T) {
 			`{"kind":"desktop","mode":"current_screen"}`, tunnel.DesktopTokenClaims{Mode: "current_screen"}},
 		{"direct_path_disabled", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","direct_path_disabled":true,"ttl_seconds":600}`,
 			`{"direct_path_disabled":true,"kind":"desktop","mode":"current_screen"}`,
-			withDirectPathDisabled(tunnel.DesktopTokenClaims{Mode: "current_screen"})},
+			tunnel.DesktopTokenClaims{Mode: "current_screen", DirectPathDisabled: true}},
 		{"every member", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true,"ttl_seconds":600}`,
 			`{"approval_required":true,"direct_path_disabled":true,"kind":"desktop","mode":"new_desktop","user":"alice"}`,
-			withDirectPathDisabled(tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true})},
+			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, ts := newTestServer(t)

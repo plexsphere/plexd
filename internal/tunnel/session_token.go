@@ -45,6 +45,9 @@ type DesktopTokenClaims struct {
 	User string
 	// ApprovalRequired means that the person at the node has to agree first.
 	ApprovalRequired bool
+	// DirectPathDisabled means that the session's Domain turned the direct
+	// path off: the stream runs through a bridge's relay, or not at all.
+	DirectPathDisabled bool
 	// Expiry is the token's exp. A stream it opened ends there.
 	Expiry time.Time
 }
@@ -86,9 +89,12 @@ type sessionTokenPayload struct {
 		Kind            string   `json:"kind"`
 		User            string   `json:"user"`
 		AllowedCommands []string `json:"allowed_commands"`
-		// Mode and ApprovalRequired are members of a desktop target.
-		Mode             string `json:"mode"`
-		ApprovalRequired bool   `json:"approval_required"`
+		// Mode, ApprovalRequired and DirectPathDisabled are members of a
+		// desktop target. The control plane signs the last two only when they
+		// are true, so an absent one reads false.
+		Mode               string `json:"mode"`
+		ApprovalRequired   bool   `json:"approval_required"`
+		DirectPathDisabled bool   `json:"direct_path_disabled"`
 	} `json:"target"`
 	// nbf and exp are RFC 7519 NumericDates: JSON numbers of seconds, which
 	// may carry a fraction.
@@ -146,10 +152,11 @@ func VerifyDesktopSessionToken(token string, keys []ed25519.PublicKey, sessionID
 	// verifyTokenOfKind refused every date that does not convert.
 	exp, _ := numericDate(payload.Expiry)
 	return DesktopTokenClaims{
-		Mode:             payload.Target.Mode,
-		User:             payload.Target.User,
-		ApprovalRequired: payload.Target.ApprovalRequired,
-		Expiry:           exp,
+		Mode:               payload.Target.Mode,
+		User:               payload.Target.User,
+		ApprovalRequired:   payload.Target.ApprovalRequired,
+		DirectPathDisabled: payload.Target.DirectPathDisabled,
+		Expiry:             exp,
 	}, nil
 }
 
