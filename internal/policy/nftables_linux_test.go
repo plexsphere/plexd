@@ -22,6 +22,8 @@ import (
 	"github.com/mdlayher/netlink"
 	"github.com/mdlayher/netlink/nltest"
 	"golang.org/x/sys/unix"
+
+	"github.com/plexsphere/plexd/internal/api"
 )
 
 func discardLoggerNft() *slog.Logger {
@@ -1487,6 +1489,79 @@ func TestChainRuleExprsSets(t *testing.T) {
 				t.Errorf("hook %d: entry %d holds set %+v, want %+v", hook, i, entry.set, wantSet)
 			}
 		}
+	}
+}
+
+// The ruleset the Enforcer applies with a pinhole open writes, in all three
+// lists behind the guard and the opening, the policy's allow and the
+// pinhole's inbound allow as one set rule, then the outbound allow as a rule
+// of its own, whose source port compare reads the first two bytes of the
+// transport header, directly ahead of the default deny. Without sets the
+// four rules are written in the same order.
+func TestChainRuleExprsPinhole(t *testing.T) {
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	policy := &api.PolicySnapshot{
+		RevisionID:  "rev-1",
+		Fingerprint: "fp-1",
+		Rules: []api.PolicyRule{
+			{Protocol: "tcp", SourceCIDR: "10.99.0.0/24", DestinationCIDR: "10.99.0.1/32", Ports: &api.PortRange{From: 22, To: 22}},
+		},
+	}
+	if _, err := e.ApplyFirewallRules(policy, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	if _, err := e.OpenPinhole(Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("10.99.0.1:7201"), Remote: netip.MustParseAddr("10.99.0.2")}); err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	rules := fw.applyRulesCalls[len(fw.applyRulesCalls)-1].Rules
+	if len(rules) != 4 {
+		t.Fatalf("the Enforcer applied %d rules, want 4: %+v", len(rules), rules)
+	}
+	allow, in, out, deny := rules[0], rules[1], rules[2], rules[3]
+
+	outExprs := append(pinnedIfaceMatch("", expr.MetaKeyOIFNAME),
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{10, 99, 0, 1}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{10, 99, 0, 2}},
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{17}},
+		// udp sport 7201
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0x1c, 0x21}},
+		&expr.Counter{},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	)
+	denyExprs := []expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}}
+
+	for _, hook := range []chainHook{hookInput, hookForward, hookOutput} {
+		got := ruleEntries(t, rules, true, hook)
+		want := [][]expr.Any{pinnedGuard(guardKey(hook), "plexd0")}
+		want = append(want, pinnedChainOpening(hook, "")...)
+		want = append(want, pinnedSetLookup(familyIPv4, shapePort), outExprs, denyExprs)
+		assertNftRuleLists(t, entryExprs(got), want)
+
+		n := len(got)
+		wantSet := ruleSet{family: familyIPv4, shape: shapePort, elems: []nftables.SetElement{setElem(t, allow), setElem(t, in)}}
+		if set := got[n-3].set; set == nil || !reflect.DeepEqual(*set, wantSet) {
+			t.Errorf("hook %d: the set rule holds %+v, want the policy's allow and the pinhole's inbound allow %+v", hook, set, wantSet)
+		}
+		for i, entry := range got {
+			if entry.set != nil && i != n-3 {
+				t.Errorf("hook %d: entry %d holds a set, want only the one ahead of the outbound allow", hook, i)
+			}
+		}
+
+		t.Logf("hook %d without sets", hook)
+		list := ruleLists(t, rules, hook)
+		want = [][]expr.Any{pinnedGuard(guardKey(hook), "plexd0")}
+		want = append(want, pinnedChainOpening(hook, "")...)
+		want = append(want, builtRules(t, []FirewallRule{allow, in, out, deny}, dirNone)...)
+		assertNftRuleLists(t, list, want)
+		assertExprs(t, list[len(list)-2], outExprs)
 	}
 }
 

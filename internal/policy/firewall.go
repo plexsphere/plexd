@@ -124,7 +124,8 @@ const RTTProbePort = 7911
 // which the engine does not receive.
 //
 // SrcPort matches the source port, one port and never a range. The engine
-// sets none: a policy rule names the ports of its destination only.
+// sets none: a policy rule names the ports of its destination only. A
+// pinhole (Pinhole) sets it on its allow for what plexd's own socket sends.
 type FirewallRule struct {
 	Interface string // network interface name
 	SrcIP     string // source IP (CIDR or single IP); "" matches every address
@@ -137,6 +138,12 @@ type FirewallRule struct {
 	// LogTag, when set, asks the backend to report the connections this rule
 	// admits, carrying the tag. Only an allow carries one.
 	LogTag string
+
+	// pinhole marks one of the two allows of a Pinhole. Both name an address
+	// of the node's own on one side, so neither can match what the node
+	// forwards: a backend that counts the allows its forward path cannot
+	// enforce leaves them out of the count.
+	pinhole bool
 }
 
 // family returns the address family the rule's addresses select: familyAny
