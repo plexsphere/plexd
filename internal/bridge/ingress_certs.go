@@ -372,9 +372,10 @@ func (m *IngressManager) overlayCertificatesLocked() []IngressRuleState {
 // route's balancer, client authorities and refusal record, with a fresh proxy
 // for a route with conditions, and a fresh context for a host with conditions
 // that holds such a route, then cancels the old routes and host contexts. A
-// host's rules name one Secret, so its routes are affected together. proxy
-// and serveHTTP read a route's context without a lock, so the table is
-// replaced rather than changed. The caller holds mu.
+// host's rules name one Secret, so its routes are affected together. The copy
+// keeps the table's desktop relay host and its Accept. proxy and serveHTTP
+// read a route's context without a lock, so the table is replaced rather than
+// changed. The caller holds mu.
 func (m *IngressManager) renewRoutesLocked(affected func(api.IngressRule) bool) {
 	var old []*ingressRoute
 	var oldHosts []*ingressHost
@@ -411,9 +412,11 @@ func (m *IngressManager) renewRoutesLocked(affected func(api.IngressRule) bool) 
 			continue
 		}
 		nt := &ingressTable{
-			plain:    renew(t.plain),
-			exact:    make(map[string]*ingressHost, len(t.exact)),
-			wildcard: make(map[string]*ingressHost, len(t.wildcard)),
+			plain:       renew(t.plain),
+			exact:       make(map[string]*ingressHost, len(t.exact)),
+			wildcard:    make(map[string]*ingressHost, len(t.wildcard)),
+			relayHost:   t.relayHost,
+			relayAccept: t.relayAccept,
 		}
 		for k, h := range t.exact {
 			nt.exact[k] = renewHost(h)

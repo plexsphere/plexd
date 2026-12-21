@@ -8,8 +8,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/reconcile"
@@ -104,6 +106,116 @@ func logLines(logs *relayLog, needles ...string) int {
 		}
 	}
 	return n
+}
+
+// bothOptedOutConfig returns the config of a bridge that opts out of public
+// ingress and of the desktop relay.
+func bothOptedOutConfig() Config {
+	cfg := ingressTestConfig(false)
+	cfg.DesktopRelayEnabled = BoolPtr(false)
+	return cfg
+}
+
+// testRelayHost is the desktop relay's host in the tests.
+const testRelayHost = "relay.example.com"
+
+// relayClaim returns a claim of testRelayHost on port with the tests' acme
+// settings, handing its connections to accept.
+func relayClaim(port int, accept func(net.Conn)) *DesktopRelayClaim {
+	return &DesktopRelayClaim{Host: testRelayHost, Port: port, ACME: testACME, Accept: accept}
+}
+
+// discardRelayConn is an Accept that closes every connection.
+func discardRelayConn(conn net.Conn) { _ = conn.Close() }
+
+// relayAccepts is a claim's Accept that records each connection it receives
+// and echoes on it on the goroutine Accept runs on, until the test ends and
+// closes it.
+type relayAccepts struct {
+	conns chan net.Conn
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	open  []net.Conn
+}
+
+func newRelayAccepts(t *testing.T) *relayAccepts {
+	t.Helper()
+	a := &relayAccepts{conns: make(chan net.Conn, 16)}
+	t.Cleanup(func() {
+		a.mu.Lock()
+		for _, conn := range a.open {
+			_ = conn.Close()
+		}
+		a.mu.Unlock()
+		a.wg.Wait()
+	})
+	return a
+}
+
+func (a *relayAccepts) accept(conn net.Conn) {
+	a.wg.Add(1)
+	defer a.wg.Done()
+	a.mu.Lock()
+	a.open = append(a.open, conn)
+	a.mu.Unlock()
+	select {
+	case a.conns <- conn:
+	default:
+	}
+	echo(conn)
+}
+
+// next returns the next connection Accept received, waiting up to 2 s.
+func (a *relayAccepts) next(t *testing.T) net.Conn {
+	t.Helper()
+	select {
+	case conn := <-a.conns:
+		return conn
+	case <-time.After(2 * time.Second):
+		t.Fatal("the relay's Accept received no connection within 2s")
+		return nil
+	}
+}
+
+// none fails the test if Accept received a connection not yet read.
+func (a *relayAccepts) none(t *testing.T) {
+	t.Helper()
+	select {
+	case conn := <-a.conns:
+		t.Errorf("the relay's Accept received a connection from %s, want none", conn.RemoteAddr())
+	default:
+	}
+}
+
+// tableOf returns the table the listener of port holds, or nil without one.
+func tableOf(m *IngressManager, port int) *ingressTable {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.listeners[port]; l != nil {
+		return l.table.Load()
+	}
+	return nil
+}
+
+// issueRelayCertificate makes the fixture's ACME account answer every
+// certificate request with a certificate for testRelayHost, and obtains it,
+// so the account holds it.
+func issueRelayCertificate(t *testing.T, fx *ingressFixture) *tls.Certificate {
+	t.Helper()
+	cert, _ := hookCertificate(t, fx.acme, testRelayHost)
+	if err := fx.acme.Obtain(testRelayHost); err != nil {
+		t.Fatalf("Obtain(%s): %v", testRelayHost, err)
+	}
+	return cert
+}
+
+// requireRelayTLS fails the test unless DesktopRelayTLS reads state and
+// reason.
+func requireRelayTLS(t *testing.T, m *IngressManager, state, reason string) {
+	t.Helper()
+	if s, r := m.DesktopRelayTLS(); s != state || r != reason {
+		t.Errorf("DesktopRelayTLS = %q, %q, want %q, %q", s, r, state, reason)
+	}
 }
 
 // stateOf returns the state of the rule with the given slug.
@@ -327,9 +439,11 @@ func TestIngressManager_Apply_NotActive(t *testing.T) {
 		t.Errorf("Apply after Teardown = %v, want %q", err, want)
 	}
 
-	// An opted-out manager opens no UDP socket either.
+	// A manager of a bridge that opts out of public ingress and the desktop
+	// relay opens no UDP socket either. TestIngressManager_DesktopRelayClaim-
+	// WithIngressOptedOut covers a bridge that serves the relay alone.
 	ctrl := newLoopbackIngressController(t)
-	optedOut := buildIngressFixture(t, ctrl, ingressTestConfig(false)).mgr
+	optedOut := buildIngressFixture(t, ctrl, bothOptedOutConfig()).mgr
 	if err := optedOut.Setup(); err != nil {
 		t.Fatalf("Setup of the opted-out manager: %v", err)
 	}
@@ -882,5 +996,678 @@ func TestIngressManager_IngressStatus_CertificatesAndACME(t *testing.T) {
 	fx.mgr.SyncSecretInventory(t.Context(), []api.NodeStateSecret{})
 	if s := status(); s.RuleCount != 1 {
 		t.Errorf("after the Secret left the inventory: RuleCount = %d, want 1", s.RuleCount)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Desktop relay claim tests
+// ---------------------------------------------------------------------------
+
+// listenCalls counts the Listen calls for addr.
+func listenCalls(ctrl *loopbackIngressController, addr string) int {
+	n := 0
+	for _, a := range ctrl.listenAddrs() {
+		if a == addr {
+			n++
+		}
+	}
+	return n
+}
+
+// TestIngressManager_DesktopRelayTLSReasons reads the state of the relay over
+// TLS for each case the report names: no claim, each reason that keeps the
+// certificate back, bind_failed for a tcp rule without sni_host on the claim's
+// port and for a listen error, acme_not_issued until the account holds the
+// certificate, and serving after.
+func TestIngressManager_DesktopRelayTLSReasons(t *testing.T) {
+	const notReady, bindFailed = api.DesktopRelayTLSCertificateNotReady, api.DesktopRelayTLSBindFailed
+
+	t.Run("no claim", func(t *testing.T) {
+		fx := newIngressFixture(t, newLoopbackIngressController(t))
+		requireRelayTLS(t, fx.mgr, "", "")
+		if err := fx.mgr.SetDesktopRelayClaim(nil); err != nil {
+			t.Fatalf("SetDesktopRelayClaim(nil): %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, "", "")
+	})
+
+	withACME := func(settings *api.IngressACME) *DesktopRelayClaim {
+		c := relayClaim(8443, discardRelayConn)
+		c.ACME = settings
+		return c
+	}
+	for _, tc := range []struct {
+		name       string
+		allowed    []string
+		rules      []api.IngressRule
+		claim      *DesktopRelayClaim
+		wantState  string
+		wantReason string
+		wantListen []string // the Listen addresses, in order
+		wantHost   bool     // the account holds the relay's host
+	}{
+		{
+			name: "no acme settings", claim: withACME(nil),
+			wantState: notReady, wantReason: IngressReasonACMEDirectoryInvalid,
+			wantListen: []string{":8443"},
+		},
+		{
+			name: "an http directory", claim: withACME(&api.IngressACME{DirectoryURL: "http://ca.example/dir"}),
+			wantState: notReady, wantReason: IngressReasonACMEDirectoryInvalid,
+			wantListen: []string{":8443"},
+		},
+		{
+			name: "a directory outside bridge.acme_directory_urls", allowed: []string{"https://other.example/dir"},
+			claim:     relayClaim(8443, discardRelayConn),
+			wantState: notReady, wantReason: IngressReasonACMEDirectoryNotAllowed,
+			wantListen: []string{":8443"},
+		},
+		{
+			name: "a tcp rule without sni_host on 443", rules: []api.IngressRule{ingressRule("plain", 443, "", 9000)},
+			claim:     relayClaim(8443, discardRelayConn),
+			wantState: notReady, wantReason: IngressReasonACMEChallengePortTaken,
+			wantListen: []string{":443", ":8443"},
+		},
+		{
+			name: "a tcp rule without sni_host on the claim's port", rules: []api.IngressRule{ingressRule("plain", 8443, "", 9000)},
+			claim:      relayClaim(8443, discardRelayConn),
+			wantState:  bindFailed,
+			wantListen: []string{":8443"},
+		},
+		{
+			name: "not issued", claim: relayClaim(8443, discardRelayConn),
+			wantState: notReady, wantReason: IngressReasonACMENotIssued,
+			wantListen: []string{":443", ":8443"}, wantHost: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := newLoopbackIngressController(t)
+			cfg := ingressTestConfig(true)
+			cfg.ACMEDirectoryURLs = tc.allowed
+			fx := buildIngressFixture(t, ctrl, cfg)
+			if err := fx.mgr.Setup(); err != nil {
+				t.Fatalf("Setup: %v", err)
+			}
+			if err := fx.mgr.Apply(t.Context(), rulesBlock(tc.rules...)); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			drain(fx.mgr.DesktopRelayTLSChanged())
+			if err := fx.mgr.SetDesktopRelayClaim(tc.claim); err != nil {
+				t.Fatalf("SetDesktopRelayClaim: %v", err)
+			}
+			requireSignal(t, fx.mgr.DesktopRelayTLSChanged(), "SetDesktopRelayClaim")
+			requireRelayTLS(t, fx.mgr, tc.wantState, tc.wantReason)
+			if got := ctrl.listenAddrs(); !slices.Equal(got, tc.wantListen) {
+				t.Errorf("Listen addresses = %v, want %v", got, tc.wantListen)
+			}
+			if got := fx.acme.HasHost(testRelayHost); got != tc.wantHost {
+				t.Errorf("HasHost(%s) = %v, want %v", testRelayHost, got, tc.wantHost)
+			}
+			for _, r := range tc.rules {
+				if st := stateOf(t, fx.mgr, r.Slug); !st.Served {
+					t.Errorf("rule %s = %+v, want served", r.Slug, st)
+				}
+			}
+			if s := fx.mgr.IngressStatus(); s.ACMEEnabled {
+				t.Errorf("IngressStatus = %+v, want ACMEEnabled false: no acme rule", s)
+			}
+		})
+	}
+
+	t.Run("the ingress block's acme member first", func(t *testing.T) {
+		cfg := ingressTestConfig(true)
+		cfg.ACMEDirectoryURLs = []string{testACME.DirectoryURL}
+		fx := buildIngressFixture(t, newLoopbackIngressController(t), cfg)
+		if err := fx.mgr.Setup(); err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		other := &api.IngressACME{DirectoryURL: "https://other.example/dir"}
+		if err := fx.mgr.Apply(t.Context(), api.IngressConfig{ACME: other}); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim: %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, notReady, IngressReasonACMEDirectoryNotAllowed)
+		if fx.acme.Active() {
+			t.Error("the account is active for a directory outside bridge.acme_directory_urls")
+		}
+
+		// Without the block's member the claim's settings order.
+		if err := fx.mgr.Apply(t.Context(), api.IngressConfig{}); err != nil {
+			t.Fatalf("Apply without the acme member: %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, notReady, IngressReasonACMENotIssued)
+		if acct := activeAccount(fx.acme); acct == nil || acct.settings != *testACME {
+			t.Errorf("account = %+v, want one with the claim's settings", acct)
+		}
+	})
+
+	t.Run("a listen error", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		ctrl.failListen(8443, syscall.EADDRINUSE)
+		fx := newIngressFixture(t, ctrl)
+		err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn))
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("SetDesktopRelayClaim = %v, want an error that wraps EADDRINUSE", err)
+		}
+		if !strings.HasPrefix(err.Error(), "bridge: ingress: listen on :8443:") {
+			t.Errorf("SetDesktopRelayClaim = %q, want the prefix %q", err, "bridge: ingress: listen on :8443:")
+		}
+		requireRelayTLS(t, fx.mgr, bindFailed, "")
+		if got := logLines(fx.logs, "level=ERROR", `msg="bridge: ingress: listen failed"`, "listen_port=8443", "protocol=tcp"); got != 1 {
+			t.Errorf("%d 'listen failed' lines for 8443, want 1:\n%s", got, fx.logs.String())
+		}
+		if fx.acme.HasHost(testRelayHost) {
+			t.Error("the account holds the host of a claim whose port did not bind")
+		}
+	})
+
+	t.Run("serving", func(t *testing.T) {
+		fx := newIngressFixture(t, newLoopbackIngressController(t))
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim: %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, notReady, IngressReasonACMENotIssued)
+		drain(fx.mgr.DesktopRelayTLSChanged())
+		drain(fx.mgr.ReportChanged())
+
+		issueRelayCertificate(t, fx)
+		requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+		// The account signals one function; the manager's signals both.
+		requireSignal(t, fx.mgr.DesktopRelayTLSChanged(), "the certificate was issued")
+		requireSignal(t, fx.mgr.ReportChanged(), "the certificate was issued")
+	})
+}
+
+// TestIngressManager_CertificateLoadKeepsTheRelayClaim drops the certificate
+// of a terminate rule that shares 443 with the relay's claim: the table the
+// drop renews still carries the relay's host, and the relay's client still
+// reaches the relay.
+func TestIngressManager_CertificateLoadKeepsTheRelayClaim(t *testing.T) {
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	accepts := newRelayAccepts(t)
+	fx.certs.set("tls", 1, certPEM(t, "t.example.com", "v1"))
+	if err := fx.mgr.Apply(t.Context(), rulesBlock(terminateRule("term", 443, "t.example.com", "tls", 9442))); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	fx.mgr.SyncSecretInventory(t.Context(), []api.NodeStateSecret{{Name: "tls", Version: 1}})
+	if st := stateOf(t, fx.mgr, "term"); !st.Served {
+		t.Fatalf("terminate rule = %+v, want served", st)
+	}
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	before := tableOf(fx.mgr, 443)
+
+	fx.mgr.SyncSecretInventory(t.Context(), []api.NodeStateSecret{})
+	if got := logLines(fx.logs, `msg="ingress certificate dropped"`, "secret=tls"); got != 1 {
+		t.Fatalf("%d 'ingress certificate dropped' lines, want 1:\n%s", got, fx.logs.String())
+	}
+	after := tableOf(fx.mgr, 443)
+	if after == nil || after == before {
+		t.Fatal("the drop kept the table of 443, want it renewed")
+	}
+	if after.relayHost != testRelayHost || after.relayAccept == nil {
+		t.Errorf("renewed table carries the relay host %q and an Accept %v, want %q and one", after.relayHost, after.relayAccept != nil, testRelayHost)
+	}
+
+	issueRelayCertificate(t, fx)
+	conn, _ := dialTLS(t, ctrl.addr(443), testRelayHost)
+	accepts.next(t)
+	requireEcho(t, conn, "to the relay after the drop")
+}
+
+// TestIngressManager_DesktopRelayClaimEnds ends the claim: alone on its
+// ports, both close, the host leaves the account and a connection the relay
+// accepted stays open; on a port the rules hold, the listener stays and
+// serves them, and the account keeps the acme rule's host.
+func TestIngressManager_DesktopRelayClaimEnds(t *testing.T) {
+	t.Run("alone on its ports", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		fx := newIngressFixture(t, ctrl)
+		accepts := newRelayAccepts(t)
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, accepts.accept)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim: %v", err)
+		}
+		if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443", ":8443"}) {
+			t.Fatalf("Listen addresses = %v, want [:443 :8443]", got)
+		}
+		if !fx.acme.HasHost(testRelayHost) {
+			t.Fatal("the account does not hold the relay's host")
+		}
+		issueRelayCertificate(t, fx)
+		conn, _ := dialTLS(t, ctrl.addr(8443), testRelayHost)
+		accepts.next(t)
+		addrs := []string{ctrl.addr(443), ctrl.addr(8443)}
+		drain(fx.mgr.DesktopRelayTLSChanged())
+
+		if err := fx.mgr.SetDesktopRelayClaim(nil); err != nil {
+			t.Fatalf("SetDesktopRelayClaim(nil): %v", err)
+		}
+		requireSignal(t, fx.mgr.DesktopRelayTLSChanged(), "the claim ended")
+		requireRelayTLS(t, fx.mgr, "", "")
+		if got := len(ctrl.ingressCallsFor("Close")); got != 2 {
+			t.Errorf("Close calls = %d, want 2", got)
+		}
+		for _, addr := range addrs {
+			if c, err := net.Dial("tcp", addr); err == nil {
+				_ = c.Close()
+				t.Errorf("dial %s succeeded after the claim ended", addr)
+			}
+		}
+		for _, port := range []string{"443", "8443"} {
+			if got := logLines(fx.logs, `msg="ingress listener closed"`, "listen_port="+port); got != 1 {
+				t.Errorf("%d 'ingress listener closed' lines for %s, want 1", got, port)
+			}
+		}
+		if fx.acme.HasHost(testRelayHost) || fx.acme.Active() {
+			t.Errorf("HasHost, Active = %v, %v after the claim ended, want false, false", fx.acme.HasHost(testRelayHost), fx.acme.Active())
+		}
+		// The relay closes what it accepted, not the manager.
+		requireEcho(t, conn, "still the relay's")
+	})
+
+	t.Run("on a port the rules hold", func(t *testing.T) {
+		a := startTLSBackend(t, "a.example.com")
+		ctrl := newLoopbackIngressController(t)
+		fx := newIngressFixture(t, ctrl)
+		block := api.IngressConfig{
+			Rules: []api.IngressRule{backendRule(t, "a", 443, "a.example.com", a), acmeRule("acme", 8443, "acme.example.com", 9445)},
+			ACME:  testACME,
+		}
+		if err := fx.mgr.Apply(t.Context(), block); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim: %v", err)
+		}
+		acct := activeAccount(fx.acme)
+		if !fx.acme.HasHost(testRelayHost) || !fx.acme.HasHost("acme.example.com") {
+			t.Fatal("the account does not hold both hosts")
+		}
+
+		if err := fx.mgr.SetDesktopRelayClaim(nil); err != nil {
+			t.Fatalf("SetDesktopRelayClaim(nil): %v", err)
+		}
+		if got := len(ctrl.ingressCallsFor("Close")); got != 0 {
+			t.Errorf("Close calls = %d, want 0: the rules hold both ports", got)
+		}
+		if tbl := tableOf(fx.mgr, 443); tbl == nil || tbl.relayHost != "" || tbl.relayAccept != nil {
+			t.Errorf("table of 443 = %+v, want one without the relay host", tbl)
+		}
+		if fx.acme.HasHost(testRelayHost) || !fx.acme.HasHost("acme.example.com") {
+			t.Errorf("HasHost(relay), HasHost(acme) = %v, %v, want false, true", fx.acme.HasHost(testRelayHost), fx.acme.HasHost("acme.example.com"))
+		}
+		if cur := activeAccount(fx.acme); cur == acct || !acct.gate.retired() {
+			t.Error("the relay's host left and the account was kept, want a new one")
+		}
+		conn, cn := dialTLS(t, ctrl.addr(443), "a.example.com")
+		if cn != "a.example.com" {
+			t.Errorf("a.example.com got the certificate of %s", cn)
+		}
+		requireEcho(t, conn, "to the rule")
+	})
+}
+
+// TestIngressManager_DesktopRelayHostChange replaces the claim's host and
+// then its port: the old host leaves the account, which starts a new one for
+// the new host, the table names the new host, and a moved claim leaves 443
+// to the challenge and closes the port it left.
+func TestIngressManager_DesktopRelayHostChange(t *testing.T) {
+	const oldHost, newHost = "old.example.com", "new.example.com"
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	claim := func(host string, port int) *DesktopRelayClaim {
+		return &DesktopRelayClaim{Host: host, Port: port, ACME: testACME, Accept: discardRelayConn}
+	}
+	hookCertificate(t, fx.acme, oldHost)
+
+	if err := fx.mgr.SetDesktopRelayClaim(claim(oldHost, 443)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	if err := fx.acme.Obtain(oldHost); err != nil {
+		t.Fatalf("Obtain(%s): %v", oldHost, err)
+	}
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+	acct := activeAccount(fx.acme)
+	drain(fx.mgr.DesktopRelayTLSChanged())
+
+	if err := fx.mgr.SetDesktopRelayClaim(claim("NEW.example.com", 443)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim with a new host: %v", err)
+	}
+	requireSignal(t, fx.mgr.DesktopRelayTLSChanged(), "the host changed")
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSCertificateNotReady, IngressReasonACMENotIssued)
+	if fx.acme.HasHost(oldHost) || !fx.acme.HasHost(newHost) {
+		t.Errorf("HasHost(old), HasHost(new) = %v, %v, want false, true", fx.acme.HasHost(oldHost), fx.acme.HasHost(newHost))
+	}
+	if cur := activeAccount(fx.acme); cur == nil || cur == acct || !acct.gate.retired() {
+		t.Error("the old host left and the account was kept, want a new one")
+	}
+	if tbl := tableOf(fx.mgr, 443); tbl == nil || tbl.relayHost != newHost {
+		t.Errorf("table of 443 = %+v, want the relay host %s", tbl, newHost)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443"}) {
+		t.Errorf("Listen addresses = %v, want [:443]: the port stays", got)
+	}
+	if _, err := dialALPN(ctrl.addr(443), oldHost); err == nil {
+		t.Error("a client of the old host completed a handshake, want it closed")
+	}
+	fx.logs.waitFor(t, "server_name="+oldHost+" reason=no_matching_rule", 1)
+
+	// The claim moves to 8443: 443 keeps the host for the challenge.
+	if err := fx.mgr.SetDesktopRelayClaim(claim(newHost, 8443)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim on 8443: %v", err)
+	}
+	if tbl := tableOf(fx.mgr, 443); tbl == nil || tbl.relayHost != newHost || tbl.relayAccept != nil {
+		t.Errorf("table of 443 = %+v, want the relay host for the challenge alone", tbl)
+	}
+	if tbl := tableOf(fx.mgr, 8443); tbl == nil || tbl.relayHost != newHost || tbl.relayAccept == nil {
+		t.Errorf("table of 8443 = %+v, want the relay host and its Accept", tbl)
+	}
+	addr := ctrl.addr(8443)
+	if err := fx.mgr.SetDesktopRelayClaim(claim(newHost, 9443)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim on 9443: %v", err)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443", ":8443", ":9443"}) {
+		t.Errorf("Listen addresses = %v, want [:443 :8443 :9443]", got)
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Errorf("dial %s succeeded after the claim left 8443", addr)
+	}
+	if got := len(ctrl.ingressCallsFor("Close")); got != 1 {
+		t.Errorf("Close calls = %d, want 1", got)
+	}
+}
+
+// TestIngressManager_DesktopRelayClaimWithIngressOptedOut builds the manager
+// of a bridge that opts out of public ingress and serves the relay: it serves
+// no rule and reads as opted out in the ingress status, while the claim opens
+// its port and reaches the relay. A bridge that opts out of both starts no
+// manager, and refuses the claim.
+func TestIngressManager_DesktopRelayClaimWithIngressOptedOut(t *testing.T) {
+	ctrl := newLoopbackIngressController(t)
+	fx := buildIngressFixture(t, ctrl, ingressTestConfig(false))
+	accepts := newRelayAccepts(t)
+	if err := fx.mgr.Setup(); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if got := logLines(fx.logs, `msg="ingress manager started"`); got != 0 {
+		t.Errorf("%d 'ingress manager started' lines, want none:\n%s", got, fx.logs.String())
+	}
+	if got := logLines(fx.logs, "level=DEBUG", `msg="ingress manager started for the desktop relay alone"`, "component=bridge"); got != 1 {
+		t.Errorf("%d Debug lines that the manager started for the relay, want 1:\n%s", got, fx.logs.String())
+	}
+
+	block := api.IngressConfig{Enabled: true, Rules: fourRules(), ACME: testACME}
+	if err := fx.mgr.Apply(t.Context(), block); err != nil {
+		t.Fatalf("Apply = %v, want nil", err)
+	}
+	if got := logLines(fx.logs, "level=DEBUG", `msg="ingress: bridge.ingress_enabled is false, the block is not served"`, "rules=4"); got != 1 {
+		t.Errorf("%d Debug lines that the block is not served, want 1:\n%s", got, fx.logs.String())
+	}
+	if got := ctrl.listenAddrs(); len(got) != 0 {
+		t.Errorf("Listen addresses = %v, want none", got)
+	}
+	if states := fx.mgr.RuleStates(); len(states) != 0 {
+		t.Errorf("RuleStates = %+v, want none", states)
+	}
+
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443"}) {
+		t.Fatalf("Listen addresses = %v, want [:443]", got)
+	}
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSCertificateNotReady, IngressReasonACMENotIssued)
+	issueRelayCertificate(t, fx)
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+	conn, _ := dialTLS(t, ctrl.addr(443), testRelayHost)
+	accepts.next(t)
+	requireEcho(t, conn, "to the relay of an opted-out bridge")
+	if _, err := dialALPN(ctrl.addr(443), "a.example.com"); err == nil {
+		t.Error("a client of a rule's host completed a handshake, want it closed")
+	}
+	fx.logs.waitFor(t, "server_name=a.example.com reason=no_matching_rule", 1)
+
+	if err := fx.mgr.Apply(t.Context(), block); err != nil {
+		t.Fatalf("second Apply = %v, want nil", err)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443"}) {
+		t.Errorf("Listen addresses after another Apply = %v, want still [:443]", got)
+	}
+	if s := fx.mgr.IngressStatus(); s != nil {
+		t.Errorf("IngressStatus = %+v, want nil: the ingress status stays opted_out", s)
+	}
+	if r := fx.mgr.RuleReports(); r != nil {
+		t.Errorf("RuleReports = %+v, want nil", r)
+	}
+
+	addr := ctrl.addr(443)
+	if err := fx.mgr.Teardown(); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	// Accept still runs on the connection's goroutine; the connection is
+	// the relay's to close.
+	requireEcho(t, conn, "still the relay's after Teardown")
+	if got := len(ctrl.ingressCallsFor("Close")); got != 1 {
+		t.Errorf("Close calls = %d, want 1: Teardown closes the claim's listener", got)
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Errorf("dial %s succeeded after Teardown", addr)
+	}
+	requireRelayTLS(t, fx.mgr, "", "")
+	if got := logLines(fx.logs, "level=DEBUG", `msg="ingress manager stopped"`); got != 1 {
+		t.Errorf("%d Debug 'ingress manager stopped' lines, want 1:\n%s", got, fx.logs.String())
+	}
+
+	t.Run("both opted out", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		fx := buildIngressFixture(t, ctrl, bothOptedOutConfig())
+		if err := fx.mgr.Setup(); err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		const want = "bridge: ingress: manager is not active"
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn)); err == nil || err.Error() != want {
+			t.Errorf("SetDesktopRelayClaim = %v, want %q", err, want)
+		}
+		if err := fx.mgr.SetDesktopRelayClaim(nil); err != nil {
+			t.Errorf("SetDesktopRelayClaim(nil) = %v, want nil", err)
+		}
+		requireRelayTLS(t, fx.mgr, "", "")
+		if got := ctrl.listenAddrs(); len(got) != 0 {
+			t.Errorf("Listen addresses = %v, want none", got)
+		}
+		if got := fx.logs.String(); got != "" {
+			t.Errorf("logs = %q, want none", got)
+		}
+	})
+}
+
+// TestIngressManager_DesktopRelayBindFailedRetries fails the bind of the
+// claim's port: the claim stays and reads bind_failed, and its port binds
+// again. With public ingress off no Apply comes, so the same claim binds
+// again; with it on the same claim returns the last error without a bind,
+// and the next Apply binds again.
+func TestIngressManager_DesktopRelayBindFailedRetries(t *testing.T) {
+	const failedLine = `msg="bridge: ingress: listen failed"`
+
+	t.Run("ingress opted out", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		ctrl.failListen(8443, syscall.EADDRINUSE)
+		fx := buildIngressFixture(t, ctrl, ingressTestConfig(false))
+		if err := fx.mgr.Setup(); err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		for i := 1; i <= 2; i++ {
+			if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn)); !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("SetDesktopRelayClaim %d = %v, want an error that wraps EADDRINUSE", i, err)
+			}
+			requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSBindFailed, "")
+			if got := listenCalls(ctrl, ":8443"); got != i {
+				t.Errorf("after call %d: %d Listen calls for :8443, want %d", i, got, i)
+			}
+			if got := logLines(fx.logs, failedLine, "listen_port=8443"); got != i {
+				t.Errorf("after call %d: %d 'listen failed' lines, want %d:\n%s", i, got, i, fx.logs.String())
+			}
+		}
+		if fx.acme.HasHost(testRelayHost) {
+			t.Error("the account holds the host of a claim whose port did not bind")
+		}
+
+		ctrl.failListen(8443, nil)
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim after the port freed up: %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSCertificateNotReady, IngressReasonACMENotIssued)
+		if !fx.acme.HasHost(testRelayHost) {
+			t.Error("the account does not hold the relay's host once its port bound")
+		}
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim once bound: %v", err)
+		}
+		if got := listenCalls(ctrl, ":8443"); got != 3 {
+			t.Errorf("%d Listen calls for :8443, want 3: a bound claim binds no more", got)
+		}
+	})
+
+	t.Run("ingress on", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		ctrl.failListen(8443, syscall.EADDRINUSE)
+		fx := newIngressFixture(t, ctrl)
+		for i := 1; i <= 2; i++ {
+			if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn)); !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("SetDesktopRelayClaim %d = %v, want an error that wraps EADDRINUSE", i, err)
+			}
+		}
+		if got := listenCalls(ctrl, ":8443"); got != 1 {
+			t.Errorf("%d Listen calls for :8443, want 1: the same claim waits for the next Apply", got)
+		}
+		if got := logLines(fx.logs, failedLine, "listen_port=8443"); got != 1 {
+			t.Errorf("%d 'listen failed' lines, want 1:\n%s", got, fx.logs.String())
+		}
+
+		if err := fx.mgr.Apply(t.Context(), api.IngressConfig{}); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("Apply = %v, want the claim's bind error", err)
+		}
+		if got := listenCalls(ctrl, ":8443"); got != 2 {
+			t.Errorf("%d Listen calls for :8443 after Apply, want 2", got)
+		}
+		ctrl.failListen(8443, nil)
+		if err := fx.mgr.Apply(t.Context(), api.IngressConfig{}); err != nil {
+			t.Fatalf("Apply after the port freed up: %v", err)
+		}
+		if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, discardRelayConn)); err != nil {
+			t.Fatalf("SetDesktopRelayClaim after the Apply bound the port: %v", err)
+		}
+		requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSCertificateNotReady, IngressReasonACMENotIssued)
+	})
+
+	// A reconcile cycle runs Apply first: a changed claim after it keeps the
+	// failures of the ports Apply tried, the claim's shared port and a tcp
+	// and a udp rule's own, so each is logged once per cycle, and binds a
+	// port it newly needs.
+	t.Run("a changed claim after Apply", func(t *testing.T) {
+		ctrl := newLoopbackIngressController(t)
+		ctrl.failListen(443, syscall.EADDRINUSE)
+		ctrl.failListen(8080, syscall.EADDRINUSE)
+		ctrl.failListenUDP(7053, syscall.EADDRINUSE)
+		fx := newIngressFixture(t, ctrl)
+		block := rulesBlock(
+			ingressRule("a", 443, "a.example.com", 9000),
+			ingressRule("b", 8080, "b.example.com", 9001),
+			udpIngressRule("dns", 7053, 9053),
+		)
+		requireOnce := func(cycle int, what string) {
+			t.Helper()
+			for _, port := range []string{"443", "8080"} {
+				if got := listenCalls(ctrl, ":"+port); got != cycle {
+					t.Errorf("%s: %d Listen calls for :%s, want %d", what, got, port, cycle)
+				}
+				if got := logLines(fx.logs, failedLine, "listen_port="+port, "protocol=tcp"); got != cycle {
+					t.Errorf("%s: %d 'listen failed' lines for %s, want %d:\n%s", what, got, port, cycle, fx.logs.String())
+				}
+			}
+			if got := len(ctrl.listenUDPAddrs()); got != cycle {
+				t.Errorf("%s: %d ListenUDP calls, want %d", what, got, cycle)
+			}
+			if got := logLines(fx.logs, failedLine, "listen_port=7053", "protocol=udp"); got != cycle {
+				t.Errorf("%s: %d 'listen failed' lines for udp 7053, want %d:\n%s", what, got, cycle, fx.logs.String())
+			}
+		}
+
+		if err := fx.mgr.Apply(t.Context(), block); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("Apply = %v, want an error that wraps EADDRINUSE", err)
+		}
+		err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn))
+		if !errors.Is(err, syscall.EADDRINUSE) || !strings.HasPrefix(err.Error(), "bridge: ingress: listen on :443:") {
+			t.Fatalf("SetDesktopRelayClaim = %v, want the error of :443", err)
+		}
+		requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSBindFailed, "")
+		requireOnce(1, "a new claim on the shared port")
+
+		// The claim moves to 9443, which binds; 443 keeps the host for the
+		// challenge and its failure.
+		err = fx.mgr.SetDesktopRelayClaim(relayClaim(9443, discardRelayConn))
+		if err == nil || !strings.HasPrefix(err.Error(), "bridge: ingress: listen on :443:") {
+			t.Errorf("SetDesktopRelayClaim on 9443 = %v, want the error of the challenge port :443", err)
+		}
+		if got := listenCalls(ctrl, ":9443"); got != 1 {
+			t.Errorf("%d Listen calls for :9443, want 1", got)
+		}
+		requireOnce(1, "a claim moved to a port of its own")
+		for _, slug := range []string{"a", "b", "dns"} {
+			if st := stateOf(t, fx.mgr, slug); st.Served || st.Reason != IngressReasonListenFailed {
+				t.Errorf("rule %s = %+v, want listen_failed", slug, st)
+			}
+		}
+
+		// The next cycle's Apply binds again.
+		if err := fx.mgr.Apply(t.Context(), block); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("second Apply = %v, want an error that wraps EADDRINUSE", err)
+		}
+		requireOnce(2, "the next Apply")
+	})
+}
+
+// TestIngressManager_SetDesktopRelayClaimRefuses refuses a claim the manager
+// cannot serve, and keeps the claim before.
+func TestIngressManager_SetDesktopRelayClaimRefuses(t *testing.T) {
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, discardRelayConn)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	edit := func(f func(*DesktopRelayClaim)) *DesktopRelayClaim {
+		c := relayClaim(443, discardRelayConn)
+		f(c)
+		return c
+	}
+	for _, tc := range []struct {
+		name  string
+		claim *DesktopRelayClaim
+		want  string
+	}{
+		{"no host", edit(func(c *DesktopRelayClaim) { c.Host = "" }), `bridge: ingress: desktop relay host "" is no exact DNS name of two labels or more`},
+		{"a wildcard", edit(func(c *DesktopRelayClaim) { c.Host = "*.example.com" }), `bridge: ingress: desktop relay host "*.example.com" is no exact DNS name of two labels or more`},
+		{"one label", edit(func(c *DesktopRelayClaim) { c.Host = "relay" }), `bridge: ingress: desktop relay host "relay" is no exact DNS name of two labels or more`},
+		{"an empty label", edit(func(c *DesktopRelayClaim) { c.Host = "relay..example.com" }), `bridge: ingress: desktop relay host "relay..example.com" is no exact DNS name of two labels or more`},
+		{"too long", edit(func(c *DesktopRelayClaim) { c.Host = hostOfLen(254) }), `bridge: ingress: desktop relay host "` + hostOfLen(254) + `" is no exact DNS name of two labels or more`},
+		{"port 0", edit(func(c *DesktopRelayClaim) { c.Port = 0 }), "bridge: ingress: desktop relay port 0 is not 1 to 65535"},
+		{"port 65536", edit(func(c *DesktopRelayClaim) { c.Port = 65536 }), "bridge: ingress: desktop relay port 65536 is not 1 to 65535"},
+		{"no Accept", edit(func(c *DesktopRelayClaim) { c.Accept = nil }), "bridge: ingress: desktop relay claim without Accept"},
+	} {
+		if err := fx.mgr.SetDesktopRelayClaim(tc.claim); err == nil || err.Error() != tc.want {
+			t.Errorf("%s: SetDesktopRelayClaim = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	if tbl := tableOf(fx.mgr, 443); tbl == nil || tbl.relayHost != testRelayHost {
+		t.Errorf("table of 443 = %+v, want the claim before", tbl)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443"}) {
+		t.Errorf("Listen addresses = %v, want [:443]", got)
 	}
 }

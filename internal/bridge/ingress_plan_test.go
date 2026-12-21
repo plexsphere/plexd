@@ -2,7 +2,9 @@ package bridge
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1300,6 +1302,142 @@ func TestPlanIngress_ChallengePort(t *testing.T) {
 		}
 		if plan.tables[8443] == nil {
 			t.Error("no table for the held acme rule's port 8443")
+		}
+	})
+}
+
+// TestPlanDesktopRelay plans the desktop relay's claim with a block: alone on
+// 443, on 8443 with 443 opened for the challenge, on a port it shares with
+// SNI rules that cover its host, beside a tcp rule without sni_host on 443 or
+// on its own port, and with acme settings that keep the certificate back.
+func TestPlanDesktopRelay(t *testing.T) {
+	accepted := 0
+	accept := func(net.Conn) { accepted++ }
+	claim := func(port int) *DesktopRelayClaim {
+		return &DesktopRelayClaim{Host: "Relay.Example.com", Port: port, Accept: accept}
+	}
+	// requireRelayTable fails the test unless port's table carries the
+	// relay's host, and the claim's Accept when withAccept is set.
+	requireRelayTable := func(t *testing.T, plan ingressPlan, port int, withAccept bool) {
+		t.Helper()
+		tbl := plan.tables[port]
+		if tbl == nil {
+			t.Fatalf("no table for port %d", port)
+		}
+		if tbl.relayHost != "relay.example.com" {
+			t.Errorf("table of %d carries the relay host %q, want relay.example.com in lowercase", port, tbl.relayHost)
+		}
+		if got := tbl.relayAccept != nil; got != withAccept {
+			t.Errorf("table of %d carries an Accept: %v, want %v", port, got, withAccept)
+		}
+		if withAccept {
+			before := accepted
+			tbl.relayAccept(nil)
+			if accepted != before+1 {
+				t.Errorf("table of %d carries an Accept other than the claim's", port)
+			}
+		}
+	}
+
+	t.Run("no claim", func(t *testing.T) {
+		plan := planIngress([]api.IngressRule{planRule("a", 443, "a.example.com")}, 20, acmeAvailability{})
+		if p := planDesktopRelay(&plan, nil, acmeAvailability{}); !reflect.DeepEqual(p, desktopRelayPlan{}) || p.order() {
+			t.Errorf("plan = %+v, want the zero plan", p)
+		}
+		if len(plan.tables) != 1 || plan.tables[443].relayHost != "" {
+			t.Errorf("tables = %+v, want the rule's table alone, without the relay host", plan.tables)
+		}
+	})
+
+	t.Run("alone on 443", func(t *testing.T) {
+		plan := planIngress(nil, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(443), acmeAvailability{})
+		if !p.claimed || p.bindFailed || p.reason != "" || !slices.Equal(p.ports, []int{443}) || !p.order() {
+			t.Errorf("plan = %+v, want the claim on [443], ordered", p)
+		}
+		requireRelayTable(t, plan, 443, true)
+		if len(plan.tables) != 1 {
+			t.Errorf("%d tables, want 1", len(plan.tables))
+		}
+	})
+
+	t.Run("on 8443 with 443 for the challenge", func(t *testing.T) {
+		plan := planIngress(nil, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(8443), acmeAvailability{})
+		if !slices.Equal(p.ports, []int{8443, 443}) || !p.order() {
+			t.Errorf("plan = %+v, want the claim on [8443 443], ordered", p)
+		}
+		requireRelayTable(t, plan, 8443, true)
+		requireRelayTable(t, plan, 443, false)
+		if n := len(plan.tables[443].routes()); n != 0 {
+			t.Errorf("table of 443 has %d routes, want none", n)
+		}
+	})
+
+	t.Run("on a port shared with rules that cover its host", func(t *testing.T) {
+		rules := []api.IngressRule{
+			planRule("wild", 443, "*.example.com"),
+			planRule("exact", 443, "relay.example.com"),
+			planRule("a", 443, "a.example.com"),
+		}
+		plan := planIngress(rules, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(443), acmeAvailability{})
+		if !slices.Equal(p.ports, []int{443}) || !p.order() {
+			t.Errorf("plan = %+v, want the claim on [443], ordered", p)
+		}
+		requireRelayTable(t, plan, 443, true)
+		tbl := plan.tables[443]
+		if len(tbl.routes()) != 3 || tbl.exact["relay.example.com"] == nil || tbl.exact["a.example.com"] == nil || tbl.wildcard["example.com"] == nil {
+			t.Errorf("table of 443 = %+v, want the three rules' routes kept", tbl)
+		}
+		for _, st := range plan.states {
+			if !st.Served {
+				t.Errorf("rule %s = %+v, want served", st.Rule.Slug, st)
+			}
+		}
+	})
+
+	t.Run("a tcp rule without sni_host on 443 and the claim on 8443", func(t *testing.T) {
+		plan := planIngress([]api.IngressRule{planRule("plain", 443, "")}, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(8443), acmeAvailability{})
+		if p.bindFailed || p.reason != IngressReasonACMEChallengePortTaken || !slices.Equal(p.ports, []int{8443}) || p.order() {
+			t.Errorf("plan = %+v, want %s on [8443], not ordered", p, IngressReasonACMEChallengePortTaken)
+		}
+		requireRelayTable(t, plan, 8443, true)
+		if tbl := plan.tables[443]; tbl.plain == nil || tbl.relayHost != "" {
+			t.Errorf("table of 443 = %+v, want the plain rule's, without the relay host", tbl)
+		}
+		if !plan.states[0].Served {
+			t.Errorf("plain rule = %+v, want served", plan.states[0])
+		}
+	})
+
+	t.Run("a tcp rule without sni_host on the claim's port", func(t *testing.T) {
+		plan := planIngress([]api.IngressRule{planRule("plain", 8443, "")}, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(8443), acmeAvailability{})
+		if !p.claimed || !p.bindFailed || len(p.ports) != 0 || p.order() {
+			t.Errorf("plan = %+v, want bind_failed without ports, not ordered", p)
+		}
+		if tbl := plan.tables[8443]; tbl.plain == nil || tbl.relayHost != "" || tbl.relayAccept != nil {
+			t.Errorf("table of 8443 = %+v, want the plain rule's, without the relay", tbl)
+		}
+		if _, ok := plan.tables[443]; ok {
+			t.Error("port 443 has a table, want none")
+		}
+		if !plan.states[0].Served {
+			t.Errorf("plain rule = %+v, want served", plan.states[0])
+		}
+	})
+
+	t.Run("acme settings that keep the certificate back", func(t *testing.T) {
+		plan := planIngress(nil, 20, acmeAvailability{})
+		p := planDesktopRelay(&plan, claim(8443), acmeAvailability{Reason: IngressReasonACMEDirectoryNotAllowed})
+		if p.bindFailed || p.reason != IngressReasonACMEDirectoryNotAllowed || !slices.Equal(p.ports, []int{8443}) || p.order() {
+			t.Errorf("plan = %+v, want %s on [8443], not ordered", p, IngressReasonACMEDirectoryNotAllowed)
+		}
+		requireRelayTable(t, plan, 8443, true)
+		if _, ok := plan.tables[443]; ok {
+			t.Error("port 443 has a table, want none: no certificate is ordered")
 		}
 	})
 }

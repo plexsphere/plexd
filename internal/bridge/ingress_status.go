@@ -63,7 +63,7 @@ const ingressStatusChangeGap = 5 * time.Second
 // accepted report stays what it was, so the next tick, or the next change,
 // sends the state and the entries as they are then, at most one interval
 // later. An opt-out whose first send fails reaches the control plane at most
-// one interval late, and the bridge opens no public listener the whole time.
+// one interval late, and the bridge serves no ingress rule the whole time.
 //
 // DECISION: nothing is sent at shutdown. The control plane keeps the state and
 // never ages it, and a stopped bridge keeps the state its configuration gives
