@@ -703,6 +703,64 @@ func TestPFController_RenderRuleLines(t *testing.T) {
 	})
 }
 
+// A source port follows the source address, "from <addr> port <n>", on every
+// line that carries the rule's source as the source, and a reply mirror,
+// which swaps source and destination, carries it as the destination port.
+// The ICMP mirror carries no port.
+func TestPFController_RenderRuleSrcPort(t *testing.T) {
+	tests := []struct {
+		name string
+		rule FirewallRule
+		want []string
+	}{
+		{
+			name: "udp with a source port",
+			rule: FirewallRule{Interface: "utun4", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"},
+			want: []string{
+				"pass in quick on utun4 inet proto udp from 10.99.0.1 port 7201 to 10.99.0.2 no state",
+				"pass out quick on utun4 inet proto udp from 10.99.0.1 port 7201 to 10.99.0.2 no state",
+				"pass out quick on utun4 inet proto udp from 10.99.0.2 to 10.99.0.1 port 7201 no state",
+				"pass out quick on utun4 inet proto icmp from 10.99.0.2 to 10.99.0.1 icmp-type { echorep, unreach, timex, paramprob } no state",
+			},
+		},
+		{
+			name: "tcp with both ports",
+			rule: FirewallRule{Interface: "utun4", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Port: 443, Protocol: "tcp", Action: "allow"},
+			want: []string{
+				"pass in quick on utun4 inet proto tcp from 10.99.0.1 port 7201 to 10.99.0.2 port 443 no state",
+				"pass out quick on utun4 inet proto tcp from 10.99.0.1 port 7201 to 10.99.0.2 port 443 keep state",
+				"pass out quick on utun4 inet proto tcp from 10.99.0.2 port 443 to 10.99.0.1 port 7201 flags A/A no state",
+				"pass out quick on utun4 inet proto icmp from 10.99.0.2 to 10.99.0.1 icmp-type { echorep, unreach, timex, paramprob } no state",
+			},
+		},
+		{
+			name: "logged tcp",
+			rule: FirewallRule{Interface: "utun4", SrcIP: "fd00::1", DstIP: "fd00::2", SrcPort: 7201, Port: 443, Protocol: "tcp", Action: "allow", LogTag: "1/0"},
+			want: []string{
+				"pass in log quick on utun4 inet6 proto tcp from fd00::1 port 7201 to fd00::2 port 443 flags S/SA no state",
+				"pass in quick on utun4 inet6 proto tcp from fd00::1 port 7201 to fd00::2 port 443 no state",
+				"pass out log quick on utun4 inet6 proto tcp from fd00::1 port 7201 to fd00::2 port 443 keep state",
+				"pass out quick on utun4 inet6 proto tcp from fd00::2 port 443 to fd00::1 port 7201 flags A/A no state",
+				"pass out quick on utun4 inet6 proto icmp6 from fd00::2 to fd00::1 icmp6-type { echorep, unreach, toobig, timex, paramprob } no state",
+			},
+		},
+		{
+			name: "deny",
+			rule: FirewallRule{Interface: "utun4", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "deny"},
+			want: []string{
+				"block in quick on utun4 inet proto udp from any port 7201 to 10.99.0.2 label \"plexd-default-deny\"",
+				"block out quick on utun4 inet proto udp from (utun4) port 7201 to 10.99.0.2 label \"plexd-default-deny\"",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkRenderRule(t, tt.rule, tt.want)
+		})
+	}
+}
+
 // The relay probe line and the two round-trip probe lines open a chain once
 // per interface, in the order the rules first name each one, the round-trip
 // probe lines right after that interface's relay probe line. They are the
@@ -1305,6 +1363,15 @@ func TestPFController_RenderParses(t *testing.T) {
 		{Interface: "utun6", SrcIP: "fd00:3::/64", DstIP: "fd00:3::1", Protocol: "icmp", Action: "allow", LogTag: "1/3"},
 		{Interface: "utun6", Action: "deny"},
 	}
+	// The fourth chain carries the source port forms: after the source
+	// address of the pass lines and the block lines, and as the destination
+	// port of the udp and the flags A/A mirrors.
+	ctrl.chains["plexd-srcport"] = []FirewallRule{
+		{Interface: "utun8", SrcIP: "10.4.0.1", DstIP: "10.4.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"},
+		{Interface: "utun8", SrcIP: "10.4.0.1", DstIP: "10.4.0.2", SrcPort: 7202, Port: 443, Protocol: "tcp", Action: "allow"},
+		{Interface: "utun8", DstIP: "10.4.0.2", SrcPort: 7203, Protocol: "udp", Action: "deny"},
+		{Interface: "utun8", Action: "deny"},
+	}
 
 	// A mesh source rewrite adds a nat pass line with tagged and the two
 	// filter lines that keep state, one of them with tag.
@@ -1339,6 +1406,11 @@ func TestPFController_RenderParses(t *testing.T) {
 		"pass in log quick on utun6 inet from 10.2.0.9 to 10.3.0.0/24 no state",
 		"pass out log quick on utun6 inet from 10.2.0.9 to 10.3.0.0/24 no state",
 		"pass in log quick on utun6 inet6 proto icmp6 from fd00:3::/64 to fd00:3::1 no state",
+		"pass in quick on utun8 inet proto udp from 10.4.0.1 port 7201 to 10.4.0.2 no state",
+		"pass out quick on utun8 inet proto udp from 10.4.0.2 to 10.4.0.1 port 7201 no state",
+		"pass out quick on utun8 inet proto tcp from 10.4.0.1 port 7202 to 10.4.0.2 port 443 keep state",
+		"pass out quick on utun8 inet proto tcp from 10.4.0.2 port 443 to 10.4.0.1 port 7202 flags A/A no state",
+		"block out quick on utun8 inet proto udp from (utun8) port 7203 to 10.4.0.2 label \"plexd-default-deny\"",
 	} {
 		if !slices.Contains(lines, form) {
 			t.Errorf("rendered anchor misses %q:\n%s", form, text)

@@ -122,12 +122,16 @@ const RTTProbePort = 7911
 // DECISION: a rule carries no direction. The rejected alternative, the engine
 // tagging each rule inbound or outbound, needs the node's own mesh address,
 // which the engine does not receive.
+//
+// SrcPort matches the source port, one port and never a range. The engine
+// sets none: a policy rule names the ports of its destination only.
 type FirewallRule struct {
 	Interface string // network interface name
 	SrcIP     string // source IP (CIDR or single IP); "" matches every address
 	DstIP     string // destination IP (CIDR or single IP); "" matches every address
 	Port      int    // destination port (0 = any)
 	PortTo    int    // inclusive end of a destination port range, 0 means single-Port match
+	SrcPort   int    // source port (0 = any); tcp or udp only
 	Protocol  string // "tcp", "udp", "icmp", or "" (any)
 	Action    string // "allow" or "deny"
 	// LogTag, when set, asks the backend to report the connections this rule
@@ -193,6 +197,12 @@ func (r *FirewallRule) Validate() error {
 			return fmt.Errorf("policy: firewall rule: invalid port range end %d", r.PortTo)
 		}
 	}
+	if r.SrcPort < 0 || r.SrcPort > 65535 {
+		return fmt.Errorf("policy: firewall rule: invalid source port %d", r.SrcPort)
+	}
+	if r.SrcPort > 0 && r.Protocol != "tcp" && r.Protocol != "udp" {
+		return fmt.Errorf("policy: firewall rule: source port %d requires protocol tcp or udp", r.SrcPort)
+	}
 	fam, err := r.family()
 	if err != nil {
 		return fmt.Errorf("policy: firewall rule: %w", err)
@@ -210,9 +220,10 @@ func (r *FirewallRule) Validate() error {
 // either direction, and the backend that reported the event read it off the
 // interface already. An empty address matches every address and a zero-length
 // prefix every address of its family. Protocol "" matches every protocol, icmp
-// matches ICMP for an IPv4 event and ICMPv6 for an IPv6 one, and a port or port
-// range matches the event's destination port. The connection logger uses it to
-// drop an event a backend attributed to the wrong rule.
+// matches ICMP for an IPv4 event and ICMPv6 for an IPv6 one, a port or port
+// range matches the event's destination port, and a source port the event's
+// source port. The connection logger uses it to drop an event a backend
+// attributed to the wrong rule.
 func (r *FirewallRule) admits(ev ConnEvent) bool {
 	if !addrAdmits(r.SrcIP, ev.Src) || !addrAdmits(r.DstIP, ev.Dst) {
 		return false
@@ -246,6 +257,9 @@ func (r *FirewallRule) admits(ev ConnEvent) bool {
 		if int(ev.DstPort) < r.Port || int(ev.DstPort) > last {
 			return false
 		}
+	}
+	if r.SrcPort > 0 && int(ev.SrcPort) != r.SrcPort {
+		return false
 	}
 	return true
 }

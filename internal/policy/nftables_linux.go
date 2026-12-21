@@ -382,11 +382,12 @@ func (c *NftablesController) EnsureChain(chain string) error {
 // probe rule; the forward list adds none, so nothing the node forwards
 // passes an exemption.
 // Then each list holds the rules in the order given (segmentRules): a rule
-// with a LogTag, a deny and a rule without an address as an nftables rule
-// with its match expressions and verdict, behind its log rule when it
-// carries a LogTag, and every run of consecutive unlogged allows with an
-// address and the same Interface as set rules, each of which looks the
-// packet up in an anonymous set of the run's addresses, protocols and ports.
+// with a LogTag, a deny, a rule without an address and a rule with a source
+// port as an nftables rule with its match expressions and verdict, behind
+// its log rule when it carries a LogTag, and every run of consecutive
+// unlogged allows with an address, no source port and the same Interface as
+// set rules, each of which looks the packet up in an anonymous set of the
+// run's addresses, protocols and destination ports.
 // A mesh packet so costs a fixed number of lookups instead of a walk of the
 // list. It flushes the three chains, which drops the sets of their old
 // rules, and writes each list and its sets into its own chain in one batch,
@@ -818,12 +819,14 @@ type segment struct {
 }
 
 // segmentRules validates every rule, then cuts the rules into segments in
-// order. A rule joins a run when it is an allow, has no LogTag and names an
-// address family. A run is a maximal sequence of consecutive such rules with
-// the same Interface. Every other rule is a segment of its own and ends the
-// run before it: a log rule needs its rule's own match, and a deny or a rule
-// without an address has no place in an accept set. With sets false every
-// rule is a segment of its own.
+// order. A rule joins a run when it is an allow, has no LogTag and no
+// SrcPort, and names an address family. A run is a maximal sequence of
+// consecutive such rules with the same Interface. Every other rule is a
+// segment of its own and ends the run before it: a log rule needs its rule's
+// own match, a deny or a rule without an address has no place in an accept
+// set, and a set key holds no source port, so a rule with one would lose it
+// in a set and admit every source port. With sets false every rule is a
+// segment of its own.
 //
 // Consecutive allows commute, so a run may be reordered and merged without
 // changing a verdict; nothing moves across a logged rule or a deny. A run's
@@ -838,7 +841,7 @@ func segmentRules(rules []FirewallRule, sets bool) ([]segment, error) {
 	}
 	joins := func(rule FirewallRule) bool {
 		fam, err := rule.family()
-		return sets && err == nil && fam != familyAny && rule.Action == "allow" && rule.LogTag == ""
+		return sets && err == nil && fam != familyAny && rule.Action == "allow" && rule.LogTag == "" && rule.SrcPort == 0
 	}
 
 	var segments []segment
@@ -898,7 +901,8 @@ type ruleBox struct {
 // boxOf returns the box of a rule that names an address family, with that
 // family and the rule's shape. An absent address is the zero-length prefix
 // of the rule's family. last is PortTo when it is above Port, otherwise
-// Port.
+// Port. A rule with a source port has no box, since a box has no room for
+// one: segmentRules keeps such a rule out of every run.
 func boxOf(rule FirewallRule) (ruleBox, addrFamily, setShape, error) {
 	fam, err := rule.family()
 	if err != nil {
@@ -906,6 +910,9 @@ func boxOf(rule FirewallRule) (ruleBox, addrFamily, setShape, error) {
 	}
 	if fam == familyAny {
 		return ruleBox{}, familyAny, shapeAddrs, errors.New("a rule without an address has no box")
+	}
+	if rule.SrcPort != 0 {
+		return ruleBox{}, familyAny, shapeAddrs, fmt.Errorf("a rule with source port %d has no box", rule.SrcPort)
 	}
 	prefix := func(field string) (netip.Prefix, error) {
 		p, ok, err := parseRuleAddr(field)
@@ -1519,6 +1526,24 @@ func buildRuleExprs(rule FirewallRule, dir ifaceDir) ([]expr.Any, error) {
 				Op:       expr.CmpOpEq,
 				Register: 1,
 				Data:     []byte{proto},
+			},
+		)
+	}
+
+	// Match the source port if specified: udp sport or tcp sport, the first
+	// two bytes of either header.
+	if rule.SrcPort > 0 {
+		exprs = append(exprs,
+			&expr.Payload{
+				DestRegister: 1,
+				Base:         expr.PayloadBaseTransportHeader,
+				Offset:       0, // TCP/UDP source port offset
+				Len:          2,
+			},
+			&expr.Cmp{
+				Op:       expr.CmpOpEq,
+				Register: 1,
+				Data:     portBytes(uint16(rule.SrcPort)),
 			},
 		)
 	}

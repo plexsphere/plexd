@@ -291,6 +291,10 @@ const (
 //     protocol, and for every allow the ICMP replies and errors of its
 //     family, both families for a rule without addresses.
 //
+// A rule's source port renders as "from <addr> port <n>" on the lines that
+// carry its source as the source and, swapped with it, as the destination
+// port of the tcp and udp mirrors. The ICMP mirrors carry no port.
+//
 // A rule with a LogTag puts log right after pass in or pass out on the lines
 // that see a connection's first packet, so pf hands that packet to pflog0:
 //
@@ -394,6 +398,13 @@ func renderRule(rule FirewallRule) ([]string, error) {
 	case rule.Port > 0:
 		port = fmt.Sprintf(" port %d", rule.Port)
 	}
+	// srcPort follows the source address as port follows the destination.
+	// Validate refuses it without tcp or udp, so the protocol-less lines and
+	// the ICMP mirrors never carry it.
+	srcPort := ""
+	if rule.SrcPort > 0 {
+		srcPort = fmt.Sprintf(" port %d", rule.SrcPort)
+	}
 
 	// pf's default block policy is drop, what the nftables backend expresses
 	// as VerdictDrop. Every block line carries pfDropLabel, not only the
@@ -406,8 +417,8 @@ func renderRule(rule FirewallRule) ([]string, error) {
 		}
 		label := fmt.Sprintf(" label %q", pfDropLabel)
 		return []string{
-			fmt.Sprintf("block in %s%s from %s to %s%s%s", on, proto, src, dst, port, label),
-			fmt.Sprintf("block out %s%s from %s to %s%s%s", on, proto, outSrc, dst, port, label),
+			fmt.Sprintf("block in %s%s from %s%s to %s%s%s", on, proto, src, srcPort, dst, port, label),
+			fmt.Sprintf("block out %s%s from %s%s to %s%s%s", on, proto, outSrc, srcPort, dst, port, label),
 		}, nil
 	}
 
@@ -421,16 +432,16 @@ func renderRule(rule FirewallRule) ([]string, error) {
 	switch rule.Protocol {
 	case "tcp":
 		if logged {
-			lines = append(lines, fmt.Sprintf("%s %s%s from %s to %s%s flags S/SA no state", in, on, proto, src, dst, port))
+			lines = append(lines, fmt.Sprintf("%s %s%s from %s%s to %s%s flags S/SA no state", in, on, proto, src, srcPort, dst, port))
 		}
 		lines = append(lines,
-			fmt.Sprintf("pass in %s%s from %s to %s%s no state", on, proto, src, dst, port),
-			fmt.Sprintf("%s %s proto tcp from %s to %s%s keep state", out, on, src, dst, port),
+			fmt.Sprintf("pass in %s%s from %s%s to %s%s no state", on, proto, src, srcPort, dst, port),
+			fmt.Sprintf("%s %s proto tcp from %s%s to %s%s keep state", out, on, src, srcPort, dst, port),
 		)
 	case "udp", "icmp":
 		lines = append(lines,
-			fmt.Sprintf("%s %s%s from %s to %s%s no state", in, on, proto, src, dst, port),
-			fmt.Sprintf("%s %s%s from %s to %s%s no state", out, on, proto, src, dst, port),
+			fmt.Sprintf("%s %s%s from %s%s to %s%s no state", in, on, proto, src, srcPort, dst, port),
+			fmt.Sprintf("%s %s%s from %s%s to %s%s no state", out, on, proto, src, srcPort, dst, port),
 		)
 	case "":
 		// Validate refuses a port without a protocol, so no line has one.
@@ -455,10 +466,10 @@ func renderRule(rule FirewallRule) ([]string, error) {
 	}
 
 	if rule.Protocol == "tcp" || rule.Protocol == "" {
-		lines = append(lines, fmt.Sprintf("pass out %s proto tcp from %s%s to %s flags A/A no state", on, dst, port, src))
+		lines = append(lines, fmt.Sprintf("pass out %s proto tcp from %s%s to %s%s flags A/A no state", on, dst, port, src, srcPort))
 	}
 	if rule.Protocol == "udp" || rule.Protocol == "" {
-		lines = append(lines, fmt.Sprintf("pass out %s proto udp from %s%s to %s no state", on, dst, port, src))
+		lines = append(lines, fmt.Sprintf("pass out %s proto udp from %s%s to %s%s no state", on, dst, port, src, srcPort))
 	}
 	if fam != familyIPv6 {
 		lines = append(lines, fmt.Sprintf("pass out quick on %s inet proto icmp from %s to %s %s no state", rule.Interface, dst, src, pfICMPReplies))
