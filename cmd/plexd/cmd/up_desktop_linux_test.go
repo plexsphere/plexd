@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -101,10 +102,11 @@ func plexdServeKeeper(t *testing.T, path string) <-chan tunnel.LaunchRequest {
 	return requests
 }
 
-// A node that serves desktop sessions gets everything an attach needs. One
-// whose operator turned them off gets the reporter, which posts the turned_off
-// rows, the keeper, which ends the new desktops an earlier start kept, and
-// nothing that could open the screen. Both keepers look in desktopKeeperDir.
+// A node that serves desktop sessions gets everything an attach needs, the
+// relayed path's wiring included. One whose operator turned them off gets the
+// reporter, which posts the turned_off rows, the keeper, which ends the new
+// desktops an earlier start kept, and nothing that could open the screen or
+// offer a relay. Both keepers look in desktopKeeperDir.
 func TestDesktopSessionDeps(t *testing.T) {
 	useSessionHelperSocket(t, filepath.Join(t.TempDir(), "helper.sock"))
 	t.Setenv("INVOCATION_ID", "")
@@ -114,6 +116,7 @@ func TestDesktopSessionDeps(t *testing.T) {
 	reporter := &controlPlaneSessionReporter{nodeID: upTestNodeID}
 	servers := []string{"stun.example:3478"}
 	stunServers := func() []string { return servers }
+	relay, pinholes := testDesktopRelayWiring(reporter)
 	logger := slog.New(slog.DiscardHandler)
 
 	// keepsInDir ends the desktop of sess-1 through keeper, whose keeper
@@ -136,7 +139,7 @@ func TestDesktopSessionDeps(t *testing.T) {
 		_ = os.Remove(plexdKeeperSocketOf(dir, "sess-1"))
 	}
 
-	off := desktopSessionDeps(false, verifier, reporter, stunServers, logger)
+	off := desktopSessionDeps(false, verifier, reporter, stunServers, relay, logger)
 	if !reporterAlone(off, reporter) {
 		t.Errorf("deps of a node that turned desktop sessions off = %+v, want the reporter and the keeper alone", off)
 	}
@@ -146,7 +149,7 @@ func TestDesktopSessionDeps(t *testing.T) {
 		keepsInDir("off", keeper)
 	}
 
-	on := desktopSessionDeps(true, verifier, reporter, stunServers, logger)
+	on := desktopSessionDeps(true, verifier, reporter, stunServers, relay, logger)
 	if on.Keys != tunnel.SigningKeySource(verifier) {
 		t.Errorf("Keys = %v, want the verifier", on.Keys)
 	}
@@ -170,6 +173,47 @@ func TestDesktopSessionDeps(t *testing.T) {
 	}
 	if on.Reporter != tunnel.DesktopReporter(reporter) {
 		t.Errorf("Reporter = %v, want the session reporter", on.Reporter)
+	}
+
+	// The relayed path's members are the wiring's, each told apart by what
+	// it answers.
+	if on.Relays != tunnel.DesktopRelayFetcher(reporter) {
+		t.Errorf("Relays = %v, want the session reporter", on.Relays)
+	}
+	if on.PeerMeshAddr == nil || on.MeshAddr == nil || on.OpenPinhole == nil {
+		t.Fatalf("PeerMeshAddr, MeshAddr or OpenPinhole is nil: %+v", on)
+	}
+	if got := on.PeerMeshAddr(wiredBridgeID); got != wiredBridgeMeshAddr {
+		t.Errorf("PeerMeshAddr(%s) = %v, want %v", wiredBridgeID, got, wiredBridgeMeshAddr)
+	}
+	if got := on.MeshAddr(); got != wiredNodeMeshAddr {
+		t.Errorf("MeshAddr() = %v, want %v", got, wiredNodeMeshAddr)
+	}
+	local := netip.AddrPortFrom(wiredNodeMeshAddr, 50000)
+	if _, err := on.OpenPinhole(local, wiredBridgeMeshAddr); err != nil {
+		t.Errorf("OpenPinhole() error = %v", err)
+	}
+	if got, want := pinholes(), []string{local.String() + ">" + wiredBridgeMeshAddr.String()}; !slices.Equal(got, want) {
+		t.Errorf("pinholes opened through the wiring = %q, want %q", got, want)
+	}
+}
+
+// desktop_relay is declared where desktop sessions are allowed and WireGuard
+// came up, and nowhere else: without the mesh address the relayed path has
+// nothing to gather on.
+func TestDesktopHeartbeatFeatures(t *testing.T) {
+	for _, tc := range []struct {
+		allowed, wgReady bool
+		want             []string
+	}{
+		{true, true, []string{api.FeatureDesktopRelay}},
+		{true, false, nil},
+		{false, true, nil},
+		{false, false, nil},
+	} {
+		if got := desktopHeartbeatFeatures(tc.allowed, tc.wgReady); !slices.Equal(got, tc.want) {
+			t.Errorf("desktopHeartbeatFeatures(%v, %v) = %q, want %q", tc.allowed, tc.wgReady, got, tc.want)
+		}
 	}
 }
 
@@ -211,7 +255,7 @@ func TestDesktopSessionDeps_KeeperWarnsNothing(t *testing.T) {
 			useSessionHelperSocket(t, tc.socket)
 			t.Setenv("INVOCATION_ID", tc.invocationID)
 			logs := newRecordingHandler()
-			if deps := desktopSessionDeps(false, verifier, reporter, nil, slog.New(logs)); deps.Keeper == nil {
+			if deps := desktopSessionDeps(false, verifier, reporter, nil, desktopRelayWiring{}, slog.New(logs)); deps.Keeper == nil {
 				t.Fatal("Keeper = nil, want the session helper")
 			}
 			if n := logs.countAt(slog.LevelWarn); n != 0 {

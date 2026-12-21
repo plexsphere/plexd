@@ -616,6 +616,16 @@ func runAgent(ctx context.Context) error {
 	// reconcile handler further down take one name everywhere.
 	policyIface := wgMgr.OSInterfaceName()
 
+	// openPinhole opens the mesh firewall between one of plexd's own UDP
+	// sockets and one peer, for as long as a desktop stream's relayed path
+	// needs it, through the Enforcer under the same interface name, so that
+	// every apply carries it. A target Node opens one from its mesh socket to
+	// each bridge a relay offer names. The desktop relay of a bridge (step 5e)
+	// opens its pinholes through the Enforcer itself, under the same name.
+	openPinhole := func(local netip.AddrPort, remote netip.Addr) (func(), error) {
+		return enforcer.OpenPinhole(policy.Pinhole{Interface: policyIface, Local: local, Remote: remote})
+	}
+
 	// 5c. Install the deny-by-default baseline immediately, independent of the
 	// reconcile diff. A nil policy yields a default-deny-only ruleset, so the
 	// node is never left unfiltered while waiting for the control plane to
@@ -757,14 +767,41 @@ func runAgent(ctx context.Context) error {
 		}
 	}
 
+	// The peer snapshot keeps the peers of the last pull: a reconcile handler
+	// registered with the others further down hands it each pull's peers, and
+	// the restore of step 18 the stored ones. The node API lists them (step
+	// 12), and desktop sessions look up in it the mesh address of each bridge
+	// a relay offer names.
+	peerSnap := &peerSnapshot{}
+	if wgReady {
+		peerSnap.mesh = wgMgr.MeshPrefix()
+	}
+
 	// Desktop sessions open the screen through the session helper too, and are
 	// served on Linux on amd64 and arm64 only; elsewhere desktop entries stay
 	// settled as unsupported. The ssh opt-out does not touch them. A node that
 	// refuses desktop sessions still gets the reporter, which posts the
 	// turned_off row of each of their entries and attaches, and nothing that
-	// could open the screen.
+	// could open the screen. A node that serves them also offers the relayed
+	// path once WireGuard came up, which is when the heartbeat declares
+	// desktop_relay (desktopHeartbeatFeatures, step 8): each attach fetches
+	// its relay offer through the session reporter, which binds this node's
+	// id, finds each offered bridge's mesh address in the peer snapshot,
+	// gathers on the node's current mesh address and opens a pinhole from its
+	// mesh socket to each bridge. A node whose WireGuard setup failed gets a
+	// zero wiring: it does not declare the feature, so it fetches no relay
+	// offer and offers no relayed path.
+	var desktopRelayPath desktopRelayWiring
+	if wgReady {
+		desktopRelayPath = desktopRelayWiring{
+			Relays:       sessionReporter,
+			PeerMeshAddr: peerSnap.MeshAddr,
+			MeshAddr:     wgMgr.MeshIP,
+			OpenPinhole:  openPinhole,
+		}
+	}
 	meshServer.SessionManager().SetDesktopSessionDeps(newDesktopSessionDeps(
-		cfg.Tunnel.DesktopSessionsAllowed(), verifier, sessionReporter, stunServers.Load, logger))
+		cfg.Tunnel.DesktopSessionsAllowed(), verifier, sessionReporter, stunServers.Load, desktopRelayPath, logger))
 
 	// 5d-1. Build the host firewall guard, before the bridge managers that
 	// hand it their paths. A forward base chain of another table, such as
@@ -1216,7 +1253,8 @@ func runAgent(ctx context.Context) error {
 
 	// The heartbeat declares these features, in this order. The list is
 	// fixed for the run, except area_forwarding, which follows the
-	// forwarding switch of the mesh interface on every heartbeat:
+	// forwarding switch of the mesh interface on every heartbeat and is
+	// therefore appended last:
 	//
 	//   - mesh_readdress when the node can follow a changed mesh address
 	//     while it runs: the interface came up and the WireGuard manager can
@@ -1226,6 +1264,13 @@ func runAgent(ctx context.Context) error {
 	//     interface came up on an IPv4 mesh address and the manager has a
 	//     peer router (wgMgr.CanRouteAreas), which routes the prefixes of an
 	//     Area route outside the mesh prefix through the mesh interface.
+	//   - desktop_relay when the node offers the relayed path of desktop
+	//     sessions: the build serves desktop sessions (Linux on amd64 and
+	//     arm64, see desktopHeartbeatFeatures), the node's operator allows
+	//     them (tunnel.enabled and tunnel.desktop_sessions_enabled), and the
+	//     interface came up, so the node has the mesh address its relayed
+	//     path gathers on. The control plane issues a desktop session whose
+	//     direct path is disabled only to a node that declared it.
 	//   - area_forwarding when the node also forwards as a border Node:
 	//     area_routes is declared, wireguard.area_forwarding is not false, the
 	//     platform has a forwarding switch (newAreaForwardingFlag, Linux
@@ -1287,6 +1332,7 @@ func runAgent(ctx context.Context) error {
 			areaDecl.check()
 		}
 	}
+	heartbeatFeatures = append(heartbeatFeatures, desktopHeartbeatFeatures(cfg.Tunnel.DesktopSessionsAllowed(), wgReady)...)
 	heartbeat.SetBuildRequest(func() api.HeartbeatRequest {
 		// The shared slice is never appended to: each heartbeat that
 		// declares area_forwarding gets a list of its own.
@@ -1526,13 +1572,9 @@ func runAgent(ctx context.Context) error {
 	nodeAPISrv.SetActionProvider(executor)
 	nodeAPISrv.SetHookReloader(hookDirs)
 
-	// Set up the peer snapshot and the policy view for the node API. The
+	// Hand the node API the peer snapshot of step 5d and the policy view. The
 	// policy view reads the Enforcer's record, so GET /v1/policies shows the
 	// applied ruleset rather than the block of the last pull.
-	peerSnap := &peerSnapshot{}
-	if wgReady {
-		peerSnap.mesh = wgMgr.MeshPrefix()
-	}
 	nodeAPISrv.SetPeerProvider(peerSnap)
 	nodeAPISrv.SetPolicyProvider(policyView{source: enforcer})
 
@@ -2870,6 +2912,41 @@ func (ps *peerSnapshot) update(apiPeers []api.SnapshotPeer) {
 	ps.mu.Unlock()
 }
 
+// MeshAddr returns the mesh address of the peer nodeID as the last pull
+// lists it, unmapped, and an invalid address for a node the pull does not
+// list or whose mesh_ip does not parse. Desktop sessions find the mesh
+// address of each bridge a relay offer names with it
+// (tunnel.DesktopSessionDeps.PeerMeshAddr).
+func (ps *peerSnapshot) MeshAddr(nodeID string) netip.Addr {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	for _, p := range ps.peers {
+		if p.ID != nodeID {
+			continue
+		}
+		addr, err := netip.ParseAddr(p.MeshIP)
+		if err != nil {
+			return netip.Addr{}
+		}
+		return addr.Unmap()
+	}
+	return netip.Addr{}
+}
+
+// desktopRelayWiring is what desktop sessions offer the relayed path with,
+// which desktopSessionDeps hands on to tunnel.DesktopSessionDeps where the
+// build serves desktop sessions and the node allows them: the fetch of each
+// attach's relay offer, the lookup of a bridge's mesh address in the last
+// pull, the node's own current mesh address, and the opening of a pinhole
+// from the node's mesh socket to a bridge. plexd up fills it in only when
+// WireGuard came up; the zero value offers no relayed path.
+type desktopRelayWiring struct {
+	Relays       tunnel.DesktopRelayFetcher
+	PeerMeshAddr func(nodeID string) netip.Addr
+	MeshAddr     func() netip.Addr
+	OpenPinhole  func(local netip.AddrPort, remote netip.Addr) (close func(), err error)
+}
+
 // rotationReconcileTrigger is the reconcile trigger the key rotator fires once a
 // rotation committed. It marks every edge PSK stale before it triggers the
 // reconcile, so the pull that follows fetches each peer's PSK again: this node's
@@ -3123,6 +3200,16 @@ func (r *controlPlaneSessionReporter) ReportSSHCommandExited(ctx context.Context
 func (r *controlPlaneSessionReporter) ReportDesktopActivity(ctx context.Context, sessionID string, activity api.DesktopActivity) error {
 	return r.cp.ReportSessionActivity(ctx, r.nodeID, sessionID, api.SessionActivityRequest{Desktop: &activity})
 }
+
+// FetchDesktopRelays fetches the relay offer of a desktop session's attach
+// under this node's id, as tunnel.DesktopRelayFetcher asks. The answer holds
+// credentials, so the error is returned unlogged and the offer is not logged
+// here either: the session decides from the answer whether it asks again.
+func (r *controlPlaneSessionReporter) FetchDesktopRelays(ctx context.Context, sessionID string) (*api.DesktopRelayOfferResponse, error) {
+	return r.cp.FetchDesktopRelays(ctx, r.nodeID, sessionID)
+}
+
+var _ tunnel.DesktopRelayFetcher = (*controlPlaneSessionReporter)(nil)
 
 // controlPlaneSessionConnector opens the connections session_connect events
 // ask for, to the control plane, under this node's id.

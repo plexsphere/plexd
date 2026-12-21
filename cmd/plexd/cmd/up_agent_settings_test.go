@@ -450,10 +450,12 @@ func TestRunUp_DeliveredSTUNServers(t *testing.T) {
 	}
 }
 
-// desktopDepsCapture keeps what plexd up wired desktop sessions with.
+// desktopDepsCapture keeps what plexd up wired desktop sessions with, and
+// the relay wiring it handed desktopSessionDeps.
 type desktopDepsCapture struct {
-	mu   sync.Mutex
-	deps *tunnel.DesktopSessionDeps
+	mu    sync.Mutex
+	deps  *tunnel.DesktopSessionDeps
+	relay desktopRelayWiring
 }
 
 // useDesktopSessionDeps records, for one test, what plexd up wires desktop
@@ -463,19 +465,22 @@ func useDesktopSessionDeps(t *testing.T) *desktopDepsCapture {
 	c := &desktopDepsCapture{}
 	build := newDesktopSessionDeps
 	t.Cleanup(func() { newDesktopSessionDeps = build })
-	newDesktopSessionDeps = func(allowed bool, verifier *api.Ed25519Verifier, reporter tunnel.DesktopReporter, stunServers func() []string, logger *slog.Logger) tunnel.DesktopSessionDeps {
-		deps := build(allowed, verifier, reporter, stunServers, logger)
+	newDesktopSessionDeps = func(allowed bool, verifier *api.Ed25519Verifier, reporter tunnel.DesktopReporter, stunServers func() []string, relay desktopRelayWiring, logger *slog.Logger) tunnel.DesktopSessionDeps {
+		deps := build(allowed, verifier, reporter, stunServers, relay, logger)
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.deps = &deps
+		c.relay = relay
 		return deps
 	}
 	return c
 }
 
-// reporterAlone reports whether deps hold reporter and nothing else.
+// reporterAlone reports whether deps hold reporter and nothing else: nothing
+// that serves a screen, and nothing of the relayed path.
 func reporterAlone(deps tunnel.DesktopSessionDeps, reporter tunnel.DesktopReporter) bool {
-	return deps.Reporter == reporter && deps.Keys == nil && deps.Opener == nil && deps.Connect == nil && deps.STUNServers == nil
+	return deps.Reporter == reporter && deps.Keys == nil && deps.Opener == nil && deps.Connect == nil && deps.STUNServers == nil &&
+		deps.Relays == nil && deps.PeerMeshAddr == nil && deps.MeshAddr == nil && deps.OpenPinhole == nil
 }
 
 // wired waits until plexd up wired desktop sessions, and returns with what.
@@ -489,6 +494,16 @@ func (c *desktopDepsCapture) wired(t *testing.T) tunnel.DesktopSessionDeps {
 		return deps != nil
 	})
 	return *deps
+}
+
+// wiredRelay waits until plexd up wired desktop sessions, and returns the
+// relay wiring it handed desktopSessionDeps, which every build gets.
+func (c *desktopDepsCapture) wiredRelay(t *testing.T) desktopRelayWiring {
+	t.Helper()
+	c.wired(t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.relay
 }
 
 // TestRunUp_DeliveredProxy pins that a delivered proxy carries the pulls

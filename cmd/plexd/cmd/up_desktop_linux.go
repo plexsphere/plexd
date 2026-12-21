@@ -36,8 +36,12 @@ const keptDesktopStartSweepTimeout = 10 * time.Second
 // desktops an earlier start kept, and nothing in plexd can open the screen.
 //
 // The STUN servers are read at every attach, because an agent setting can
-// change them while plexd runs.
-func desktopSessionDeps(allowed bool, verifier *api.Ed25519Verifier, reporter tunnel.DesktopReporter, stunServers func() []string, logger *slog.Logger) tunnel.DesktopSessionDeps {
+// change them while plexd runs. A node that serves desktop sessions also
+// gets relay, with which each attach fetches its relay offer and offers the
+// relayed path through a bridge; one that refuses them gets none of it. A
+// zero relay, which plexd up passes when WireGuard setup failed, fetches no
+// offer and offers no relayed path.
+func desktopSessionDeps(allowed bool, verifier *api.Ed25519Verifier, reporter tunnel.DesktopReporter, stunServers func() []string, relay desktopRelayWiring, logger *slog.Logger) tunnel.DesktopSessionDeps {
 	deps := tunnel.DesktopSessionDeps{Reporter: reporter}
 	if !allowed {
 		// Not through newDesktopOpener: its warning about the helper's socket
@@ -52,7 +56,24 @@ func desktopSessionDeps(allowed bool, verifier *api.Ed25519Verifier, reporter tu
 	deps.Keeper = opener
 	deps.Connect = desktop.Connect
 	deps.STUNServers = stunServers
+	deps.Relays = relay.Relays
+	deps.PeerMeshAddr = relay.PeerMeshAddr
+	deps.MeshAddr = relay.MeshAddr
+	deps.OpenPinhole = relay.OpenPinhole
 	return deps
+}
+
+// desktopHeartbeatFeatures returns the heartbeat features of desktop
+// sessions: desktop_relay when the node's operator allows desktop sessions
+// and WireGuard came up, so that the relayed path has the mesh address it
+// gathers on, and none otherwise. This build serves desktop sessions, and
+// plexd up wires their relayed path under the same two conditions, so the
+// node fetches a relay offer only when it declares desktop_relay.
+func desktopHeartbeatFeatures(allowed, wgReady bool) []string {
+	if !allowed || !wgReady {
+		return nil
+	}
+	return []string{api.FeatureDesktopRelay}
 }
 
 // newDesktopOpener returns the opener desktop sessions open the screen through:
