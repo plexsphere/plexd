@@ -283,12 +283,21 @@ func TestVerifyDesktopSessionToken(t *testing.T) {
 		target map[string]any
 		want   DesktopTokenClaims
 	}{
+		// The control plane signs approval_required and direct_path_disabled
+		// only when they are true, so their absence reads false.
 		{"current screen", map[string]any{"kind": "desktop", "mode": "current_screen"},
 			DesktopTokenClaims{Mode: "current_screen"}},
 		{"approval required", map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": true},
 			DesktopTokenClaims{Mode: "current_screen", ApprovalRequired: true}},
+		{"direct path disabled", map[string]any{"kind": "desktop", "mode": "current_screen", "direct_path_disabled": true},
+			DesktopTokenClaims{Mode: "current_screen", DirectPathDisabled: true}},
+		{"direct path not disabled", map[string]any{"kind": "desktop", "mode": "current_screen", "direct_path_disabled": false},
+			DesktopTokenClaims{Mode: "current_screen"}},
 		{"new desktop", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"},
 			DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"every member", map[string]any{
+			"kind": "desktop", "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true,
+		}, DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true}},
 		{"later mode", map[string]any{"kind": "desktop", "mode": "wall"}, DesktopTokenClaims{Mode: "wall"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,6 +335,9 @@ func TestVerifyDesktopSessionToken(t *testing.T) {
 		{"no target", priv, func(_, c map[string]any) { delete(c, "target") }, ErrSessionTokenKind},
 		{"approval as a string", priv, func(_, c map[string]any) {
 			c["target"] = map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": "true"}
+		}, ErrSessionTokenMalformed},
+		{"direct path disabled as a string", priv, func(_, c map[string]any) {
+			c["target"] = map[string]any{"kind": "desktop", "mode": "current_screen", "direct_path_disabled": "true"}
 		}, ErrSessionTokenMalformed},
 		{"another session", priv, func(_, c map[string]any) { c["jti"] = "sess-2" }, ErrSessionTokenSession},
 		{"not yet valid", priv, func(_, c map[string]any) { c["nbf"] = now.Add(time.Minute).Unix() }, ErrSessionTokenNotYetValid},
