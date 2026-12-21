@@ -47,8 +47,15 @@ type ACMEConfig struct {
 	HTTPTransport http.RoundTripper
 }
 
-// ACMEManager obtains and renews the certificates of the bridge's acme rules
-// through one autocert.Manager at a time.
+// ACMEManager obtains and renews the certificates of the bridge's acme rules,
+// and of the desktop relay's host, through one autocert.Manager at a time.
+//
+// The account obtains the certificate of each acme rule's host ahead of the
+// first client, once. A driven host, the desktop relay's, joins the account
+// without that: its caller orders the certificate through Obtain, and repeats
+// a failed order on a schedule of its own. Only Obtain changes whether a
+// driven host is issued, and issuedCertificate hands out the certificate
+// Obtain got, so no client's hello makes the account order for the host.
 //
 // autocert cannot change its directory or stop a renewal, so Configure builds
 // a new autocert.Manager when the account settings change or a host leaves,
@@ -70,15 +77,16 @@ type ACMEManager struct {
 	teardownWait time.Duration
 
 	mu      sync.Mutex
-	hosts   map[string]struct{} // the lowercase sni_host of every served acme rule
+	hosts   map[string]struct{} // the lowercase sni_host of every served acme rule, and every driven host
+	driven  map[string]struct{} // the lowercase driven hosts of the last Configure
 	account *acmeAccount        // nil while no account is configured
 	// onIssued is called, outside mu, when the issued hosts of the active
 	// account change; nil calls nothing.
 	onIssued func()
 
 	// obtaining counts the goroutines that obtain a certificate ahead of the
-	// first client. idle is made when the count leaves zero and closed when it
-	// drops back to zero.
+	// first client and the Obtain calls in flight. idle is made when the
+	// count leaves zero and closed when it drops back to zero.
 	obtaining int
 	idle      chan struct{}
 }
@@ -86,12 +94,14 @@ type ACMEManager struct {
 // acmeAccount is one autocert.Manager and the settings it was built for.
 type acmeAccount struct {
 	settings api.IngressACME
-	hosts    map[string]struct{} // the hosts a certificate was requested for
+	hosts    map[string]struct{} // the hosts the account was configured for, driven ones included
+	driven   map[string]struct{} // the hosts that joined as driven hosts, without an obtain goroutine
 	manager  *autocert.Manager
 	client   *acme.Client
 	gate     *acmeGate
 	// issued holds the lowercase hosts whose last certificate request
-	// succeeded; guarded by ACMEManager.mu.
+	// succeeded, for a driven host the last Obtain; guarded by
+	// ACMEManager.mu.
 	issued map[string]struct{}
 }
 
@@ -111,26 +121,40 @@ func NewACMEManager(cfg ACMEConfig, logger *slog.Logger) *ACMEManager {
 	}
 }
 
-// Configure sets the account and the hosts certificates may be requested for.
-// nil settings or no hosts retire the account.
+// Configure sets the account and the hosts certificates may be requested for:
+// hosts, the sni_host of each served acme rule, and driven, the hosts whose
+// caller orders their certificates through Obtain. nil settings, or neither
+// hosts nor driven hosts, retire the account.
 //
 // It builds an autocert.Manager when none is active, when DirectoryURL or
-// ContactEmail differ from the active one's, or when a host of the active one
-// left the set; a host that only joins keeps the manager. For each host new to
-// the active manager, a goroutine obtains the certificate ahead of the first
-// client.
-func (m *ACMEManager) Configure(settings *api.IngressACME, hosts []string) {
-	set := make(map[string]struct{}, len(hosts))
+// ContactEmail differ from the active one's, or when a host of the active one,
+// driven or not, left the set; a host that only joins keeps the manager. For
+// each host of hosts new to the active manager, a goroutine obtains the
+// certificate ahead of the first client. A driven host joins the host policy,
+// so a client handshake, a TLS-ALPN-01 challenge and Obtain may ask for its
+// certificate, but no goroutine starts for it. A host in both lists is
+// driven. A host that stops being driven and stays among hosts gets its
+// goroutine then, as a host new to the manager does. A host that becomes
+// driven reads as not issued until Obtain succeeds for it (see Issued).
+func (m *ACMEManager) Configure(settings *api.IngressACME, hosts []string, driven ...string) {
+	set := make(map[string]struct{}, len(hosts)+len(driven))
 	for _, h := range hosts {
 		if h != "" {
 			set[strings.ToLower(h)] = struct{}{}
+		}
+	}
+	drivenSet := make(map[string]struct{}, len(driven))
+	for _, h := range driven {
+		if h != "" {
+			set[strings.ToLower(h)] = struct{}{}
+			drivenSet[strings.ToLower(h)] = struct{}{}
 		}
 	}
 
 	m.mu.Lock()
 	if settings == nil || len(set) == 0 {
 		retired := m.account
-		m.account, m.hosts = nil, nil
+		m.account, m.hosts, m.driven = nil, nil, nil
 		m.mu.Unlock()
 		retired.retire()
 		return
@@ -150,11 +174,31 @@ func (m *ACMEManager) Configure(settings *api.IngressACME, hosts []string) {
 			"hosts", len(set),
 		)
 	}
+	// DECISION: a host that becomes driven forgets an issued mark a client
+	// handshake may have set, with a certificate of any key type, while it
+	// was an acme rule's host alone. Its mark then always comes from Obtain,
+	// whose ECDSA certificate issuedCertificate finds in memory.
+	for h := range drivenSet {
+		if _, was := m.driven[h]; !was {
+			delete(acct.issued, h)
+		}
+	}
+	m.driven = drivenSet
 	for _, h := range slices.Sorted(maps.Keys(set)) {
-		if _, ok := acct.hosts[h]; ok {
+		_, known := acct.hosts[h]
+		_, wasDriven := acct.driven[h]
+		if _, ok := drivenSet[h]; ok {
+			if !known {
+				acct.hosts[h] = struct{}{}
+				acct.driven[h] = struct{}{}
+			}
+			continue
+		}
+		if known && !wasDriven {
 			continue
 		}
 		acct.hosts[h] = struct{}{}
+		delete(acct.driven, h)
 		if m.obtaining == 0 {
 			m.idle = make(chan struct{})
 		}
@@ -201,6 +245,7 @@ func (m *ACMEManager) newAccount(settings api.IngressACME) *acmeAccount {
 	return &acmeAccount{
 		settings: settings,
 		hosts:    make(map[string]struct{}),
+		driven:   make(map[string]struct{}),
 		manager:  am,
 		client:   client,
 		gate:     gate,
@@ -215,9 +260,9 @@ func (m *ACMEManager) newAccount(settings api.IngressACME) *acmeAccount {
 //
 //   - once gate is retired, it returns -1, so the request is not repeated;
 //   - for a response whose Retry-After is longer than acmeMaxRetryWait, it
-//     returns -1 too: the attempt fails, the next client handshake asks
-//     again, and autocert waits a minute after a failed issuance before it
-//     orders again, so the CA's wait is respected;
+//     returns -1 too: the attempt fails, the next client handshake or Obtain
+//     asks again, and autocert waits a minute after a failed issuance before
+//     it orders again, so the CA's wait is respected;
 //   - for a shorter Retry-After, it returns the Retry-After;
 //   - otherwise the nth retry waits 1 s, doubling per retry up to
 //     acmeMaxRetryWait.
@@ -260,9 +305,9 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 	return t.Sub(now)
 }
 
-// hostPolicy admits the sni_host of a served acme rule and refuses every
-// other name, so a client cannot make the bridge order a certificate for a
-// name of its choosing.
+// hostPolicy admits the sni_host of a served acme rule and a driven host, and
+// refuses every other name, so a client cannot make the bridge order a
+// certificate for a name of its choosing.
 func (m *ACMEManager) hostPolicy(_ context.Context, host string) error {
 	if !m.HasHost(host) {
 		return fmt.Errorf("bridge: acme: %q is not the sni_host of an acme rule", host)
@@ -270,19 +315,24 @@ func (m *ACMEManager) hostPolicy(_ context.Context, host string) error {
 	return nil
 }
 
-// obtain asks the account for the certificate of host with a ClientHello that
-// offers ECDSA P-256, the variant autocert gives a current client, and logs
-// the outcome. A result that arrives after the account was retired is dropped.
-// There is no retry: the next client handshake asks autocert again.
-func (m *ACMEManager) obtain(acct *acmeAccount, host string) {
-	defer m.obtainDone()
-	hello := &tls.ClientHelloInfo{
+// obtainHello returns the ClientHello an order ahead of the first client asks
+// the account with: one that offers ECDSA P-256, the variant autocert gives a
+// current client.
+func obtainHello(host string) *tls.ClientHelloInfo {
+	return &tls.ClientHelloInfo{
 		ServerName:       host,
 		CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 		SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
 		SupportedCurves:  []tls.CurveID{tls.CurveP256},
 	}
-	cert, err := m.certificate(acct, hello)
+}
+
+// obtain asks the account for the certificate of host with obtainHello, and
+// logs the outcome. A result that arrives after the account was retired is
+// dropped. There is no retry: the next client handshake asks autocert again.
+func (m *ACMEManager) obtain(acct *acmeAccount, host string) {
+	defer m.obtainDone()
+	cert, err := m.certificate(acct, obtainHello(host))
 	if acct.gate.retired() {
 		return
 	}
@@ -301,7 +351,70 @@ func (m *ACMEManager) obtain(acct *acmeAccount, host string) {
 	)
 }
 
-// obtainDone counts an obtain goroutine out.
+// Obtain makes one attempt to obtain the certificate of host, in any case,
+// from the active account, with the hello of an order ahead of the first
+// client, and returns its error. It marks host issued or not, also a driven
+// host, whose mark nothing else changes, and Teardown waits for it as for an
+// obtain goroutine. It refuses a host that is not among the account's hosts,
+// and fails without an account. When the account is retired while it runs,
+// by a later Configure or by Teardown, it returns errACMERetired and the
+// result is dropped. It logs nothing; the caller, which repeats a failed
+// order, logs the outcome.
+//
+// autocert keeps a failed order's state for a minute and answers from it
+// meanwhile, so an attempt within a minute of a failed one reaches no CA.
+func (m *ACMEManager) Obtain(host string) error {
+	host = strings.ToLower(host)
+	m.mu.Lock()
+	acct := m.account
+	if acct == nil {
+		m.mu.Unlock()
+		return errors.New("bridge: acme: no account is configured")
+	}
+	if _, ok := m.hosts[host]; !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("bridge: acme: %q is not a host of the account", host)
+	}
+	if m.obtaining == 0 {
+		m.idle = make(chan struct{})
+	}
+	m.obtaining++
+	m.mu.Unlock()
+	defer m.obtainDone()
+
+	_, err := m.ask(acct, obtainHello(host))
+	m.recordIssued(acct, host, err == nil, true)
+	if acct.gate.retired() {
+		return errACMERetired
+	}
+	return err
+}
+
+// issuedCertificate returns the certificate of the driven host, in any case,
+// that the last Obtain got from the active account, for a client of the
+// host. It asks autocert with the hello of Obtain, whatever the client
+// offers: the key type is Obtain's, so autocert answers from memory, and a
+// client cannot make the account order, for a key type of its choosing or
+// any other. It records nothing. It fails without an account, for a host
+// that is not driven, and while the host is not issued; the caller checks
+// Issued first.
+func (m *ACMEManager) issuedCertificate(host string) (*tls.Certificate, error) {
+	host = strings.ToLower(host)
+	m.mu.Lock()
+	acct := m.account
+	_, driven := m.driven[host]
+	issued := false
+	if acct != nil {
+		_, issued = acct.issued[host]
+	}
+	m.mu.Unlock()
+	if !driven || !issued {
+		return nil, fmt.Errorf("bridge: acme: no certificate of the driven host %q is issued", host)
+	}
+	return m.ask(acct, obtainHello(host))
+}
+
+// obtainDone counts an obtain goroutine or an Obtain call out.
 func (m *ACMEManager) obtainDone() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -327,33 +440,42 @@ func certificateNotAfter(cert *tls.Certificate) time.Time {
 	return leaf.NotAfter
 }
 
+// ask asks acct's autocert.Manager, or the test hook, for the certificate of
+// hello, and records nothing.
+func (m *ACMEManager) ask(acct *acmeAccount, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if m.getCertificate != nil {
+		return m.getCertificate(hello)
+	}
+	return acct.manager.GetCertificate(hello)
+}
+
 // certificate asks acct's autocert.Manager, or the test hook, for a
 // certificate. For a hello that is no TLS-ALPN-01 challenge it records the
-// outcome: a certificate marks the lowercase server name issued, an error
-// unmarks it.
+// outcome, unless the server name is a driven host: a certificate marks the
+// lowercase server name issued, an error unmarks it.
 func (m *ACMEManager) certificate(acct *acmeAccount, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	var cert *tls.Certificate
-	var err error
-	if m.getCertificate != nil {
-		cert, err = m.getCertificate(hello)
-	} else {
-		cert, err = acct.manager.GetCertificate(hello)
-	}
+	cert, err := m.ask(acct, hello)
 	if !slices.Contains(hello.SupportedProtos, acme.ALPNProto) {
-		m.recordIssued(acct, hello.ServerName, err == nil)
+		m.recordIssued(acct, hello.ServerName, err == nil, false)
 	}
 	return cert, err
 }
 
-// recordIssued marks host issued or not on acct. When that changes the set
-// and acct is still the active account, it calls the function OnIssuedChange
-// registered, outside mu.
-func (m *ACMEManager) recordIssued(acct *acmeAccount, serverName string, issued bool) {
+// recordIssued marks host issued or not on acct. Obtain alone, byObtain,
+// marks a driven host: a client's hello that offers no ECDSA asks autocert
+// for a certificate of another key type, whose failed order must not lose
+// the one Obtain got. When the mark changes and acct is still the active
+// account, it calls the function OnIssuedChange registered, outside mu.
+func (m *ACMEManager) recordIssued(acct *acmeAccount, serverName string, issued, byObtain bool) {
 	host := strings.ToLower(serverName)
 	if host == "" {
 		return
 	}
 	m.mu.Lock()
+	if _, driven := m.driven[host]; driven && !byObtain {
+		m.mu.Unlock()
+		return
+	}
 	_, was := acct.issued[host]
 	if issued {
 		acct.issued[host] = struct{}{}
@@ -372,8 +494,9 @@ func (m *ACMEManager) recordIssued(acct *acmeAccount, serverName string, issued 
 
 // Issued reports whether an account is configured and the last certificate
 // request for host, in any case, succeeded: the obtain ahead of the first
-// client or a client handshake, not a TLS-ALPN-01 challenge. A new account
-// starts with no host issued.
+// client, Obtain or a client handshake, not a TLS-ALPN-01 challenge. For a
+// driven host only Obtain counts, from the Configure that made it driven on.
+// A new account starts with no host issued.
 func (m *ACMEManager) Issued(host string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -394,7 +517,7 @@ func (m *ACMEManager) OnIssuedChange(fn func()) {
 }
 
 // HasHost reports whether serverName, in any case, is the sni_host of a
-// served acme rule while an account is configured.
+// served acme rule or a driven host while an account is configured.
 func (m *ACMEManager) HasHost(serverName string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -426,15 +549,16 @@ func (m *ACMEManager) Active() bool {
 }
 
 // Teardown retires the active account and waits at most acmeTeardownWait for
-// the goroutines that obtain a certificate ahead of the first client. The
-// retired gate fails their next request and acmeRetryBackoff keeps every wait
-// between two requests within acmeMaxRetryWait, so they normally end within
-// the bound. When they do not, Teardown logs a warning and returns; they end
-// on their own later. It is idempotent and returns nil.
+// the goroutines that obtain a certificate ahead of the first client and the
+// Obtain calls in flight. The retired gate fails their next request and
+// acmeRetryBackoff keeps every wait between two requests within
+// acmeMaxRetryWait, so they normally end within the bound. When they do not,
+// Teardown logs a warning and returns; they end on their own later. It is
+// idempotent and returns nil.
 func (m *ACMEManager) Teardown() error {
 	m.mu.Lock()
 	acct := m.account
-	m.account, m.hosts = nil, nil
+	m.account, m.hosts, m.driven = nil, nil, nil
 	busy, idle := m.obtaining > 0, m.idle
 	m.mu.Unlock()
 	acct.retire()
