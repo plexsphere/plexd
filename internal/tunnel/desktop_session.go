@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +50,29 @@ type DesktopSessionDeps struct {
 	// node that refuses desktop sessions may have one, to end what an earlier
 	// start left. It is not part of complete.
 	Keeper desktop.Keeper
+	// Relays fetches the relay offer of each attach: the bridges whose relay
+	// may carry its stream. Nil fetches none, and the node offers no relayed
+	// path. This and the three members after it are not part of complete.
+	Relays DesktopRelayFetcher
+	// PeerMeshAddr returns the mesh address of a peer of the last pull, which
+	// is invalid for a node it does not know. Nil knows no peer.
+	PeerMeshAddr func(nodeID string) netip.Addr
+	// MeshAddr returns the node's own mesh address, which is invalid while it
+	// has none. Nil reads as none.
+	MeshAddr func() netip.Addr
+	// OpenPinhole opens the mesh firewall between the relayed path's socket
+	// and a bridge, as desktop.StreamConfig.OpenPinhole does. Nil opens none.
+	OpenPinhole func(local netip.AddrPort, remote netip.Addr) (close func(), err error)
+}
+
+// DesktopRelayFetcher fetches the relay offer of a desktop session, the
+// control plane's answer to
+// GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays. The node id is
+// the caller's own, which the implementation binds, as a DesktopReporter does.
+// A refusal is an *api.APIError. The offer holds credentials: neither the
+// implementation nor the session logs its entries.
+type DesktopRelayFetcher interface {
+	FetchDesktopRelays(ctx context.Context, sessionID string) (*api.DesktopRelayOfferResponse, error)
 }
 
 // complete reports whether every member an attach needs is set.
@@ -71,6 +96,13 @@ const (
 	// being posted. An attach makes two at most, so only a control plane that
 	// keeps asking for attaches and answers no row gets here.
 	maxWaitingDesktopRows = 64
+	// desktopRelayFetchTimeout bounds one request of the relay offer. Two
+	// requests at most hold the attach up before ready, which the viewer waits
+	// for.
+	desktopRelayFetchTimeout = 5 * time.Second
+	// desktopRelayFetchRequests is how many requests a fetch of the relay offer
+	// makes at most: one, and one more after a transport error or a 5xx.
+	desktopRelayFetchRequests = 2
 )
 
 // desktopOpenFailedDetail is the decline detail of a failure to open the screen
@@ -88,6 +120,10 @@ var (
 // errDesktopReporterUnwired stands in for the post's error while no
 // DesktopReporter is wired.
 var errDesktopReporterUnwired = errors.New("tunnel: no desktop reporter is wired")
+
+// errDesktopRelaysUnwired is why an attach has no relay offer while no
+// DesktopRelayFetcher is wired.
+var errDesktopRelaysUnwired = errors.New("tunnel: no desktop relay fetcher is wired")
 
 // desktopDecline is the error of an attach the node answers with declined and
 // a session_declined row.
@@ -327,6 +363,11 @@ func (s *desktopSession) serve(a *desktopAttach, raw net.Conn) {
 // negotiate takes an attach from the viewer's hello to its connected stream. On
 // success the attach still holds the screen's token, which serve gives back once
 // the stream runs. On an error step names where it ended.
+//
+// The relay offer is fetched once the screen is open, because the person at the
+// node approves the attach inside the opener and the contract places the fetch
+// after the approval. It comes before Connect, which sends ready, the message
+// that hands the offer on to the viewer.
 func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (stream desktop.Stream, step string, err error) {
 	hello, err := n.Hello(a.ctx)
 	if err != nil {
@@ -362,17 +403,193 @@ func (s *desktopSession) negotiate(a *desktopAttach, n *desktop.Negotiation) (st
 	if err != nil {
 		return nil, "screen", err
 	}
+	offer, err := s.fetchRelays(a, n)
+	if err != nil {
+		src.Close()
+		return nil, "relays", err
+	}
+	// Without the direct path an attach needs a relay, and the viewer reads
+	// declined in place of ready.
+	if claims.DirectPathDisabled && len(offer.relays) == 0 {
+		src.Close()
+		return nil, "relays", offer.noPath()
+	}
 	stream, err = s.deps.Connect(a.ctx, n, src, desktop.StreamConfig{
-		STUNServers:   s.deps.STUNServers(),
-		MeshInterface: s.meshIface,
-		OnInput:       s.viewerInput,
-		Logger:        s.logger.With("connection_id", a.connectionID),
+		STUNServers:        s.deps.STUNServers(),
+		MeshInterface:      s.meshIface,
+		Relays:             offer.relays,
+		DirectPathDisabled: claims.DirectPathDisabled,
+		MeshAddr:           s.meshAddr(),
+		OpenPinhole:        s.deps.OpenPinhole,
+		OnInput:            s.viewerInput,
+		Logger:             s.logger.With("connection_id", a.connectionID),
 	})
 	if err != nil {
 		src.Close()
+		// No candidate pair connected, though the viewer answered, or the relayed
+		// path the stream depends on could not be offered. Connect left n open
+		// to say so. An attach that a newer one replaced, or whose session
+		// closed, has nobody left to tell.
+		if errors.Is(err, desktop.ErrNoPath) && a.ctx.Err() == nil {
+			return nil, "stream", &desktopDecline{
+				reason: api.DesktopDeclineNoPath,
+				detail: api.DesktopNoPathNoCandidatePair,
+				cause:  err,
+			}
+		}
 		return nil, "stream", err
 	}
 	return stream, "", nil
+}
+
+// relayOffer is what the fetch of an attach's relay offer left it with.
+type relayOffer struct {
+	// relays are the entries the stream offers the viewer, in the order of the
+	// offer.
+	relays []desktop.Relay
+	// err is why the control plane did not answer with an offer, nil when it
+	// did. Without an offer, relays is empty.
+	err error
+}
+
+// noPath is the decline of an attach whose target turned the direct path off
+// and that has no relay to offer either. Its detail tells an offer without an
+// entry from none at all, as the contract has it.
+func (o relayOffer) noPath() *desktopDecline {
+	if o.err == nil {
+		return &desktopDecline{reason: api.DesktopDeclineNoPath, detail: api.DesktopNoPathNoBridgeRelays}
+	}
+	return &desktopDecline{reason: api.DesktopDeclineNoPath, detail: api.DesktopNoPathOfferUnavailable, cause: o.err}
+}
+
+// fetchRelays fetches the relay offer of attach a, once, and keeps the entries
+// a viewer can use. It watches the viewer, as openScreen does: one that leaves
+// withdraws the fetch. The error is the cause of a withdrawal alone. A fetch
+// that failed leaves the attach without an offer, and the attach goes on
+// without one, as the contract says.
+//
+// Each request ends after desktopRelayFetchTimeout. A transport error, the
+// timeout included, and a 5xx get one more request; every other answer stands
+// (retryRelayFetch). No entry is logged: each holds a credential.
+func (s *desktopSession) fetchRelays(a *desktopAttach, n *desktop.Negotiation) (relayOffer, error) {
+	if s.deps.Relays == nil {
+		return relayOffer{err: errDesktopRelaysUnwired}, nil
+	}
+	ctx, withdraw := context.WithCancelCause(a.ctx)
+	defer withdraw(nil)
+	s.wg.Go(func() {
+		select {
+		case <-n.Gone():
+			withdraw(errDesktopViewerLeft)
+		case <-ctx.Done():
+		}
+	})
+
+	var (
+		resp     *api.DesktopRelayOfferResponse
+		err      error
+		requests int
+	)
+	for requests < desktopRelayFetchRequests {
+		requests++
+		resp, err = s.fetchRelaysOnce(ctx)
+		if cause := context.Cause(ctx); cause != nil {
+			return relayOffer{}, cause
+		}
+		if err == nil || !retryRelayFetch(err) {
+			break
+		}
+	}
+	logger := s.logger.With("connection_id", a.connectionID)
+	if err != nil {
+		logger.Debug("desktop relay offer unavailable", "requests", requests, "error", err)
+		return relayOffer{err: err}, nil
+	}
+	var entries []api.DesktopRelayOffer
+	if resp != nil {
+		entries = resp.Relays
+	}
+	relays := s.usableRelays(entries, logger)
+	logger.Debug("desktop relay offer fetched", "requests", requests, "entries", len(entries), "kept", len(relays))
+	return relayOffer{relays: relays}, nil
+}
+
+// fetchRelaysOnce makes one request of the relay offer, within
+// desktopRelayFetchTimeout.
+func (s *desktopSession) fetchRelaysOnce(ctx context.Context) (*api.DesktopRelayOfferResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, desktopRelayFetchTimeout)
+	defer cancel()
+	return s.deps.Relays.FetchDesktopRelays(ctx, s.sessionID)
+}
+
+// retryRelayFetch reports whether a failed request of the relay offer is worth
+// one more: after a transport error, and after a 5xx answer but 501, which says
+// that the control plane does not serve the offer, though
+// errors.Is(err, api.ErrServer) holds for it.
+//
+// DECISION: the contract names 500 and a transport error. A 502, 503 or 504
+// comes from a gateway in front of the control plane, a transport fault of its
+// own, so it is tried again like a 500. api.ErrCredentialRefused is no
+// transport error: the client held the request back, and holds a second one
+// back as well.
+func retryRelayFetch(err error) bool {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 500 && apiErr.StatusCode <= 599 && apiErr.StatusCode != http.StatusNotImplemented
+	}
+	return !errors.Is(err, api.ErrCredentialRefused)
+}
+
+// usableRelays turns the entries of an offer into the relays the stream offers,
+// in their order, each with its bridge's mesh address as the last pull names
+// it. An entry without urls, a username or a credential admits no viewer, and
+// one without a node id names no bridge for the row, so each is dropped with a
+// Warn that names the member it lacks, never its credential.
+func (s *desktopSession) usableRelays(entries []api.DesktopRelayOffer, logger *slog.Logger) []desktop.Relay {
+	var relays []desktop.Relay
+	for _, entry := range entries {
+		if missing := missingRelayMember(entry); missing != "" {
+			logger.Warn("desktop relay offer entry dropped", "relay_node_id", entry.NodeID, "missing", missing)
+			continue
+		}
+		relay := desktop.Relay{
+			NodeID:     entry.NodeID,
+			URLs:       entry.URLs,
+			Username:   entry.Username,
+			Credential: entry.Credential,
+		}
+		if s.deps.PeerMeshAddr != nil {
+			relay.MeshAddr = s.deps.PeerMeshAddr(entry.NodeID)
+		}
+		relays = append(relays, relay)
+	}
+	return relays
+}
+
+// missingRelayMember names the first member an offer entry lacks, or returns
+// the empty string for an entry that has them all.
+func missingRelayMember(entry api.DesktopRelayOffer) string {
+	switch {
+	case entry.NodeID == "":
+		return "node_id"
+	case len(entry.URLs) == 0:
+		return "urls"
+	case entry.Username == "":
+		return "username"
+	case entry.Credential == "":
+		return "credential"
+	default:
+		return ""
+	}
+}
+
+// meshAddr is the node's mesh address, invalid while it has none or nothing
+// reads it.
+func (s *desktopSession) meshAddr() netip.Addr {
+	if s.deps.MeshAddr == nil {
+		return netip.Addr{}
+	}
+	return s.deps.MeshAddr()
 }
 
 // admit judges the viewer's hello: the protocol before the token, because
@@ -519,14 +736,21 @@ func (s *desktopSession) take(a *desktopAttach, stream desktop.Stream) {
 		old.End(desktop.EndedTakenOver)
 	}
 
+	// The row names the path the stream runs over, and for a relayed one the
+	// bridge that relays it.
+	path, relayNodeID := stream.Path()
 	s.mu.Lock()
 	closed = s.closed
-	s.queueRow(api.DesktopActivity{Phase: api.DesktopPhaseStreamStarted, Path: api.DesktopPathDirect})
+	s.queueRow(api.DesktopActivity{Phase: api.DesktopPhaseStreamStarted, Path: path, RelayNodeID: relayNodeID})
 	s.mu.Unlock()
 	if closed {
 		return // Close ended the stream.
 	}
-	s.logger.Info("desktop stream started", "connection_id", a.connectionID)
+	attrs := []any{"connection_id", a.connectionID, "path", path}
+	if relayNodeID != "" {
+		attrs = append(attrs, "relay_node_id", relayNodeID)
+	}
+	s.logger.Info("desktop stream started", attrs...)
 	stream.Start()
 	s.wg.Go(func() { s.watch(a, stream) })
 }

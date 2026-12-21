@@ -12,10 +12,14 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +28,7 @@ import (
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/desktop"
+	"github.com/plexsphere/plexd/internal/ifbind"
 )
 
 const desktopTestID = "sess-desktop"
@@ -84,6 +89,9 @@ func (r *desktopRows) ReportDesktopActivity(ctx context.Context, sessionID strin
 		if row.DeclineDetail != "" {
 			line += ": " + row.DeclineDetail
 		}
+	}
+	if row.RelayNodeID != "" {
+		line += " via " + row.RelayNodeID
 	}
 	if sessionID != desktopTestID {
 		line += " of " + sessionID
@@ -187,10 +195,13 @@ func (s *fakeSource) Close() error {
 
 // fakePeer stands in for desktop.Connect. connect, when set, runs first and
 // decides what Connect returns. endTakes is how long the End of a stream takes.
+// path and relayNodeID are the path its streams run over, the direct one when
+// path is empty.
 type fakePeer struct {
-	journal  *journal
-	connect  func(ctx context.Context, n *desktop.Negotiation) error
-	endTakes time.Duration
+	journal           *journal
+	connect           func(ctx context.Context, n *desktop.Negotiation) error
+	endTakes          time.Duration
+	path, relayNodeID string
 
 	mu      sync.Mutex
 	configs []desktop.StreamConfig
@@ -210,14 +221,16 @@ func (p *fakePeer) Connect(ctx context.Context, n *desktop.Negotiation, src desk
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := &fakeStream{
-		journal: p.journal,
-		name:    fmt.Sprintf("stream %d", len(p.streams)+1),
-		n:       n,
-		src:     src,
-		cfg:     cfg,
-		takes:   p.endTakes,
-		done:    make(chan struct{}),
-		closed:  make(chan struct{}),
+		journal:     p.journal,
+		name:        fmt.Sprintf("stream %d", len(p.streams)+1),
+		n:           n,
+		src:         src,
+		cfg:         cfg,
+		takes:       p.endTakes,
+		path:        p.path,
+		relayNodeID: p.relayNodeID,
+		done:        make(chan struct{}),
+		closed:      make(chan struct{}),
 	}
 	p.streams = append(p.streams, st)
 	return st, nil
@@ -237,12 +250,13 @@ func (p *fakePeer) stream(t *testing.T, i int) *fakeStream {
 // fakeStream is a connected stream that reads its source's events once started,
 // as the real one does.
 type fakeStream struct {
-	journal *journal
-	name    string
-	n       *desktop.Negotiation
-	src     desktop.Source
-	cfg     desktop.StreamConfig
-	takes   time.Duration
+	journal           *journal
+	name              string
+	n                 *desktop.Negotiation
+	src               desktop.Source
+	cfg               desktop.StreamConfig
+	takes             time.Duration
+	path, relayNodeID string
 
 	mu     sync.Mutex
 	ended  bool
@@ -297,8 +311,13 @@ func (s *fakeStream) End(reason string) {
 
 func (s *fakeStream) Done() <-chan struct{} { return s.done }
 
-// Path reports the direct path, the one every stream of these tests runs over.
-func (s *fakeStream) Path() (string, string) { return api.DesktopPathDirect, "" }
+// Path reports the path its peer set, the direct one unless a test set another.
+func (s *fakeStream) Path() (string, string) {
+	if s.path == "" {
+		return api.DesktopPathDirect, ""
+	}
+	return s.path, s.relayNodeID
+}
 
 func (s *fakeStream) Detail() string {
 	s.mu.Lock()
@@ -1819,4 +1838,1138 @@ func TestDispatcher_DesktopWithoutAnOpener(t *testing.T) {
 	if rows := h.journal.rows(); len(rows) != 0 {
 		t.Errorf("rows = %q, want none", rows)
 	}
+}
+
+// The relay offers of the tests below name bridges by these ids. The pull knows
+// the mesh address of relayBridgeA alone.
+const (
+	relayBridgeA  = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+	relayBridgeB  = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c2"
+	relayUsername = "1:1797689600:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0"
+	// relayCredentialMark starts every credential of these tests, so that one
+	// check finds any of them in a log or a message.
+	relayCredentialMark = "secret-"
+)
+
+var (
+	// relayNodeMeshAddr is the node's mesh address, relayBridgeAMeshAddr the one
+	// the pull names for relayBridgeA.
+	relayNodeMeshAddr    = netip.MustParseAddr("10.99.0.1")
+	relayBridgeAMeshAddr = netip.MustParseAddr("10.99.0.2")
+	relayURLs            = []string{"turn:203.0.113.50:3478?transport=udp", "turns:relay.example.com:443?transport=tcp"}
+	relayCredentials     = regexp.MustCompile(relayCredentialMark + `[0-9a-f-]*`)
+)
+
+// relayCredential is the credential of the entry for the bridge nodeID.
+func relayCredential(nodeID string) string { return relayCredentialMark + nodeID }
+
+// redacted is text with every credential of these tests hidden. A failure
+// message prints a log through it, because no message may print a credential.
+func redacted(text string) string { return relayCredentials.ReplaceAllString(text, "[credential]") }
+
+// relayEntry is a complete entry of a relay offer for the bridge nodeID.
+func relayEntry(nodeID string) api.DesktopRelayOffer {
+	return api.DesktopRelayOffer{NodeID: nodeID, URLs: relayURLs, Username: relayUsername, Credential: relayCredential(nodeID)}
+}
+
+// relayAnswer is what a fake fetch answers, given the number of the request
+// counted from 1.
+type relayAnswer func(ctx context.Context, request int) (*api.DesktopRelayOfferResponse, error)
+
+// relayOfferOf answers with an offer of entries.
+func relayOfferOf(entries ...api.DesktopRelayOffer) relayAnswer {
+	return func(context.Context, int) (*api.DesktopRelayOfferResponse, error) {
+		return &api.DesktopRelayOfferResponse{Relays: append([]api.DesktopRelayOffer{}, entries...)}, nil
+	}
+}
+
+// relayRefusal answers with the control plane's refusal status and code.
+func relayRefusal(status int, code string) relayAnswer {
+	return func(context.Context, int) (*api.DesktopRelayOfferResponse, error) {
+		return nil, &api.APIError{StatusCode: status, Code: code, Message: http.StatusText(status)}
+	}
+}
+
+// relayTransportError answers as a control plane that cannot be reached.
+func relayTransportError(context.Context, int) (*api.DesktopRelayOfferResponse, error) {
+	return nil, errors.New("dial tcp 192.0.2.10:443: connect: connection refused")
+}
+
+// relaySilence answers nothing until the request ends.
+func relaySilence(ctx context.Context, _ int) (*api.DesktopRelayOfferResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// relayFirstThen answers the first request with first and every later one
+// with then.
+func relayFirstThen(first, then relayAnswer) relayAnswer {
+	return func(ctx context.Context, request int) (*api.DesktopRelayOfferResponse, error) {
+		if request == 1 {
+			return first(ctx, request)
+		}
+		return then(ctx, request)
+	}
+}
+
+// fakeRelays is a DesktopRelayFetcher. It answers with answer, or with an offer
+// without an entry when answer is nil, and journals each request as "relays
+// fetched".
+type fakeRelays struct {
+	journal *journal
+	answer  relayAnswer
+
+	mu       sync.Mutex
+	sessions []string
+	// left is how long each request had when it began, and took how long it
+	// took.
+	left, took []time.Duration
+}
+
+func (f *fakeRelays) FetchDesktopRelays(ctx context.Context, sessionID string) (*api.DesktopRelayOfferResponse, error) {
+	start := time.Now()
+	f.mu.Lock()
+	f.sessions = append(f.sessions, sessionID)
+	request := len(f.sessions)
+	answer := f.answer
+	if deadline, ok := ctx.Deadline(); ok {
+		f.left = append(f.left, deadline.Sub(start))
+	} else {
+		f.left = append(f.left, -1)
+	}
+	f.mu.Unlock()
+	f.journal.add("relays fetched")
+
+	if answer == nil {
+		answer = relayOfferOf()
+	}
+	resp, err := answer(ctx, request)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.took = append(f.took, time.Since(start))
+	return resp, err
+}
+
+// requests returns the sessions of the requests made, in their order.
+func (f *fakeRelays) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sessions)
+}
+
+// times returns left and took of each request.
+func (f *fakeRelays) times() (left, took []time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.left), slices.Clone(f.took)
+}
+
+// pinholeRecorder is an OpenPinhole that records each pinhole as
+// "local -> remote" and counts its closes. fail refuses each one instead.
+type pinholeRecorder struct {
+	fail error
+
+	mu     sync.Mutex
+	asked  int
+	opened []string
+	locals []netip.AddrPort
+	closes map[string]int
+}
+
+func (p *pinholeRecorder) open(local netip.AddrPort, remote netip.Addr) (func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked++
+	if p.fail != nil {
+		return nil, p.fail
+	}
+	key := local.String() + " -> " + remote.String()
+	p.opened = append(p.opened, key)
+	p.locals = append(p.locals, local)
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.closes == nil {
+			p.closes = map[string]int{}
+		}
+		p.closes[key]++
+	}, nil
+}
+
+// state returns the pinholes opened, how often each closed, and the local
+// addresses they opened from.
+func (p *pinholeRecorder) state() (opened []string, closes []int, locals []netip.AddrPort) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, key := range p.opened {
+		closes = append(closes, p.closes[key])
+	}
+	return slices.Clone(p.opened), closes, slices.Clone(p.locals)
+}
+
+// only returns the recorded lines that are one of lines, in their order.
+func (j *journal) only(lines ...string) []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var got []string
+	for _, l := range j.lines {
+		if slices.Contains(lines, l) {
+			got = append(got, l)
+		}
+	}
+	return got
+}
+
+// logLines returns the log lines that carry msg.
+func (h *desktopHarness) logLines(msg string) []string {
+	var lines []string
+	for line := range strings.SplitSeq(h.logs.String(), "\n") {
+		if strings.Contains(line, fmt.Sprintf("msg=%q", msg)) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// relayOnlyTarget is the target of a token whose Domain turned the direct path
+// off.
+func relayOnlyTarget() map[string]any {
+	return map[string]any{"kind": "desktop", "mode": "current_screen", "direct_path_disabled": true}
+}
+
+// relayNodeIDs returns the node ids of relays.
+func relayNodeIDs(relays []desktop.Relay) []string {
+	var ids []string
+	for _, r := range relays {
+		ids = append(ids, r.NodeID)
+	}
+	return ids
+}
+
+// startRelayHarness is startDesktopHarness with relays as the fetcher of the
+// relay offer, none when it is nil, the pull knowing relayBridgeA's mesh
+// address alone, and the node at relayNodeMeshAddr. change, when set, changes
+// the deps last.
+func startRelayHarness(t *testing.T, relays *fakeRelays, change func(*DesktopSessionDeps)) *desktopHarness {
+	t.Helper()
+	h := newDesktopHarness(t, Config{})
+	deps := h.mgr.desktopDeps
+	if relays != nil {
+		relays.journal = h.journal
+		deps.Relays = relays
+	}
+	deps.PeerMeshAddr = func(nodeID string) netip.Addr {
+		if nodeID == relayBridgeA {
+			return relayBridgeAMeshAddr
+		}
+		return netip.Addr{}
+	}
+	deps.MeshAddr = func() netip.Addr { return relayNodeMeshAddr }
+	if change != nil {
+		change(&deps)
+	}
+	h.mgr.SetDesktopSessionDeps(deps)
+	h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(20*time.Minute))))
+	if h.mgr.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount() = %d, want 1\n%s", h.mgr.ActiveCount(), redacted(h.logs.String()))
+	}
+	return h
+}
+
+// The relay offer is fetched once per attach: after the token of hello was
+// accepted and the person at the node approved, and before Connect, which
+// sends ready. An attach declined before then fetches nothing.
+func TestDesktopSession_FetchesRelaysOnce(t *testing.T) {
+	t.Run("after the approval and before ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			relays := &fakeRelays{}
+			h := startRelayHarness(t, relays, nil)
+			answers := make(chan error)
+			ask := asking(answers, 0)
+			h.screen.open = func(ctx context.Context, onAwaiting func()) error {
+				err := ask(ctx, onAwaiting)
+				h.journal.add("approved")
+				return err
+			}
+			h.peer.connect = func(context.Context, *desktop.Negotiation) error {
+				h.journal.add("ready")
+				return nil
+			}
+			v := h.attach(t, "conn-1")
+			v.hello(t, 1, h.token(t, map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": true}))
+			v.requireRead(t, `{"type":"awaiting_approval"}`)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if got := relays.requests(); len(got) != 0 {
+				t.Errorf("the offer was fetched %d times before the approval, want none", len(got))
+			}
+
+			answers <- nil
+			h.requireRows(t, "stream_started direct")
+			if got, want := h.journal.only("approved", "relays fetched", "ready"), []string{"approved", "relays fetched", "ready"}; !slices.Equal(got, want) {
+				t.Errorf("journal = %q, want %q", got, want)
+			}
+			if got := relays.requests(); !slices.Equal(got, []string{desktopTestID}) {
+				t.Errorf("the offer was fetched for %q, want %q once", got, desktopTestID)
+			}
+
+			// The next attach fetches its own offer, once.
+			h.screen.open = nil
+			h.stream(t, "conn-2")
+			h.requireRows(t, "stream_started direct", "stream_started direct")
+			if got := relays.requests(); len(got) != 2 {
+				t.Errorf("two attaches fetched %d times, want 2", len(got))
+			}
+		})
+	})
+
+	expired := func(t *testing.T, h *desktopHarness) string {
+		now := time.Now()
+		claims := validDesktopClaims(desktopTestID, now)
+		claims["exp"] = now.Add(-time.Second).Unix()
+		return mintSessionToken(t, h.priv, sessionTokenHeaderFields(), claims)
+	}
+	valid := func(t *testing.T, h *desktopHarness) string { return h.token(t, relayOnlyTarget()) }
+	for _, tt := range []struct {
+		name     string
+		protocol int
+		token    func(*testing.T, *desktopHarness) string
+		open     func(context.Context, func()) error
+		row      string
+	}{
+		{name: "protocol 2", protocol: 2, token: valid,
+			row: "session_declined protocol_unsupported: this node speaks protocol 1"},
+		{name: "an expired token", protocol: 1, token: expired, row: "session_declined token_refused: expired"},
+		{name: "a new desktop without a user", protocol: 1,
+			token: func(t *testing.T, h *desktopHarness) string {
+				return h.token(t, map[string]any{"kind": "desktop", "mode": "new_desktop", "direct_path_disabled": true})
+			},
+			row: "session_declined user_unknown: the session token names no user"},
+		{name: "approval refused", protocol: 1, token: valid,
+			open: func(context.Context, func()) error {
+				return &desktop.DeclineError{Reason: api.DesktopDeclineApprovalRefused}
+			},
+			row: "session_declined approval_refused"},
+		{name: "no screen", protocol: 1, token: valid,
+			open: func(context.Context, func()) error { return errors.New("no screen") },
+			row:  "session_declined screen_unavailable: the session helper could not open the screen"},
+	} {
+		t.Run("not for "+tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relays := &fakeRelays{}
+				h := startRelayHarness(t, relays, nil)
+				h.screen.open = tt.open
+				h.attach(t, "conn-1").hello(t, tt.protocol, tt.token(t, h))
+				h.requireRows(t, tt.row)
+				if got := relays.requests(); len(got) != 0 {
+					t.Errorf("an attach declined earlier fetched the offer %d times, want none", len(got))
+				}
+			})
+		})
+	}
+
+	// A viewer that leaves while the question stands withdraws it, and the
+	// attach fetches nothing.
+	t.Run("not after the viewer left", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			relays := &fakeRelays{}
+			h := startRelayHarness(t, relays, nil)
+			h.screen.open = asking(nil, 0)
+			v := h.attach(t, "conn-1")
+			v.hello(t, 1, h.token(t, nil))
+			v.requireRead(t, `{"type":"awaiting_approval"}`)
+			v.conn.Close()
+			h.requireRows(t)
+			if got := relays.requests(); len(got) != 0 {
+				t.Errorf("an attach whose viewer left fetched the offer %d times, want none", len(got))
+			}
+		})
+	})
+}
+
+// A fetch of the relay offer that is withdrawn before an answer came, because
+// the viewer left, a newer attach took the place of its attach or the session
+// closed, ends the attach without a stream and without a row of its own. It
+// makes no second request, and the screen the attach opened is closed.
+func TestDesktopSession_RelayFetchWithdrawn(t *testing.T) {
+	// The first request, the withdrawn attach's, gets no answer; a later one, a
+	// newer attach's, gets an offer.
+	answer := relayFirstThen(relaySilence, relayOfferOf(relayEntry(relayBridgeA)))
+	for _, tt := range []struct {
+		name     string
+		withdraw func(t *testing.T, h *desktopHarness, v *desktopViewer)
+		// rows are the rows after the withdrawal, none of them the withdrawn
+		// attach's.
+		rows []string
+		// requests is how many requests were made in all, and keep how many
+		// sources still run a stream.
+		requests, keep int
+		cause          error
+	}{
+		{name: "the viewer leaves",
+			withdraw: func(_ *testing.T, _ *desktopHarness, v *desktopViewer) { v.conn.Close() },
+			requests: 1, cause: errDesktopViewerLeft},
+		{name: "a newer attach",
+			withdraw: func(t *testing.T, h *desktopHarness, _ *desktopViewer) {
+				h.attach(t, "conn-2").hello(t, 1, h.token(t, relayOnlyTarget()))
+			},
+			rows: []string{"stream_started direct"}, requests: 2, keep: 1, cause: errDesktopAttachReplaced},
+		{name: "the session closes",
+			withdraw: func(_ *testing.T, h *desktopHarness, _ *desktopViewer) {
+				h.mgr.CloseSession(desktopTestID, reasonRevoked)
+			},
+			rows: []string{"session_ended desktop operator_revoke"}, requests: 1, cause: errDesktopSessionClosed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relays := &fakeRelays{answer: answer}
+				h := startRelayHarness(t, relays, nil)
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, relayOnlyTarget()))
+				synctest.Wait()
+				if got := relays.requests(); len(got) != 1 {
+					t.Fatalf("%d requests in flight, want 1", len(got))
+				}
+
+				tt.withdraw(t, h, v)
+				h.requireRows(t, tt.rows...)
+				v.requireClosed(t)
+				h.screen.requireClosed(t, tt.keep)
+				if got := relays.requests(); len(got) != tt.requests {
+					t.Errorf("%d requests, want %d", len(got), tt.requests)
+				}
+				// In a bubble the clock stands while the test runs, so a request
+				// that ended at its timeout took desktopRelayFetchTimeout.
+				if _, took := relays.times(); len(took) == 0 || took[0] != 0 {
+					t.Errorf("the withdrawn request took %v, want it to end at the withdrawal", took)
+				}
+
+				logs := redacted(h.logs.String())
+				ended := h.logLines("desktop attach ended without a stream")
+				if len(ended) != 1 || !strings.Contains(ended[0], "connection_id=conn-1 step=relays") ||
+					!strings.Contains(ended[0], fmt.Sprintf("error=%q", tt.cause.Error())) {
+					t.Errorf("the log does not tell once that conn-1 ended at step relays for %q:\n%s", tt.cause, logs)
+				}
+				for _, msg := range []string{"desktop relay offer fetched", "desktop relay offer unavailable"} {
+					for _, line := range h.logLines(msg) {
+						if strings.Contains(line, "connection_id=conn-1 ") {
+							t.Errorf("the withdrawn fetch logs an outcome:\n%s", logs)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+// What the attach does with each answer of the fetch: an offer hands its
+// entries on, and every refusal leaves the attach without one after a single
+// request, but for a 5xx other than 501 and a transport error, which get exactly
+// one more. Each request ends after 5 s at the latest.
+func TestDesktopSession_RelayFetchAnswers(t *testing.T) {
+	offer := relayOfferOf(relayEntry(relayBridgeA), relayEntry(relayBridgeB))
+	both := []string{relayBridgeA, relayBridgeB}
+	for _, tt := range []struct {
+		name     string
+		answer   relayAnswer
+		requests int
+		// relays are the bridges Connect gets, and offered whether the attach
+		// had an offer, though one without an entry.
+		relays  []string
+		offered bool
+		// after is how long after the hello Connect began.
+		after time.Duration
+	}{
+		{name: "200", answer: offer, requests: 1, relays: both, offered: true},
+		{name: "relays []", answer: relayOfferOf(), requests: 1, offered: true},
+		{name: "400 invalid_session_id", answer: relayRefusal(400, "invalid_session_id"), requests: 1},
+		{name: "401 unauthorized", answer: relayRefusal(401, "unauthorized"), requests: 1},
+		{name: "403 node_id_mismatch", answer: relayRefusal(403, "node_id_mismatch"), requests: 1},
+		{name: "404 session_not_found", answer: relayRefusal(404, "session_not_found"), requests: 1},
+		{name: "404 with another code", answer: relayRefusal(404, "not_found"), requests: 1},
+		{name: "404 without a code", answer: relayRefusal(404, ""), requests: 1},
+		{name: "409 session_already_revoked", answer: relayRefusal(409, "session_already_revoked"), requests: 1},
+		{name: "501 desktop_relays_not_provisioned", answer: relayRefusal(501, "desktop_relays_not_provisioned"), requests: 1},
+		{name: "the credential refused before a request",
+			answer: func(context.Context, int) (*api.DesktopRelayOfferResponse, error) {
+				return nil, api.ErrCredentialRefused
+			}, requests: 1},
+		{name: "500 internal", answer: relayRefusal(500, "internal"), requests: 2},
+		{name: "503 from a gateway", answer: relayRefusal(503, ""), requests: 2},
+		{name: "a transport error", answer: relayTransportError, requests: 2},
+		{name: "500, then an offer", answer: relayFirstThen(relayRefusal(500, "internal"), offer), requests: 2, relays: both, offered: true},
+		{name: "a transport error, then 404", answer: relayFirstThen(relayTransportError, relayRefusal(404, "session_not_found")), requests: 2},
+		{name: "no answer", answer: relaySilence, requests: 2, after: 2 * desktopRelayFetchTimeout},
+		{name: "no answer, then an offer", answer: relayFirstThen(relaySilence, offer), requests: 2, relays: both, offered: true,
+			after: desktopRelayFetchTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relays := &fakeRelays{answer: tt.answer}
+				h := startRelayHarness(t, relays, nil)
+				start := time.Now()
+				var began atomic.Int64
+				h.peer.connect = func(context.Context, *desktop.Negotiation) error {
+					began.Store(int64(time.Since(start)))
+					return nil
+				}
+				h.stream(t, "conn-1")
+				// A request that gets no answer holds the attach up until it ends.
+				time.Sleep(tt.after)
+				h.requireRows(t, "stream_started direct")
+
+				if got := relays.requests(); len(got) != tt.requests {
+					t.Errorf("%d requests, want %d", len(got), tt.requests)
+				}
+				left, took := relays.times()
+				if len(left) != len(took) {
+					t.Fatalf("%d requests began and %d ended", len(left), len(took))
+				}
+				for i := range left {
+					if left[i] != desktopRelayFetchTimeout || took[i] > desktopRelayFetchTimeout {
+						t.Errorf("request %d had %v and took %v, want at most %v", i+1, left[i], took[i], desktopRelayFetchTimeout)
+					}
+				}
+				if got := time.Duration(began.Load()); got != tt.after {
+					t.Errorf("Connect began %v after the hello, want %v", got, tt.after)
+				}
+				if got := relayNodeIDs(h.peer.configs[0].Relays); !slices.Equal(got, tt.relays) {
+					t.Errorf("Connect got the relays of %q, want %q", got, tt.relays)
+				}
+
+				logs := h.logs.String()
+				msg := "desktop relay offer unavailable"
+				if tt.offered {
+					msg = "desktop relay offer fetched"
+				}
+				if lines := h.logLines(msg); len(lines) != 1 || !strings.Contains(lines[0], "level=DEBUG") ||
+					!strings.Contains(lines[0], fmt.Sprintf("requests=%d", tt.requests)) {
+					t.Errorf("the log does not tell the outcome once at Debug with requests=%d:\n%s", tt.requests, redacted(logs))
+				}
+				if strings.Contains(logs, relayCredentialMark) {
+					t.Errorf("the log holds a credential:\n%s", redacted(logs))
+				}
+			})
+		})
+	}
+}
+
+// An attach whose token turned the direct path off and that has no relay to
+// offer either is declined with no_path before ready: "no bridge relays" when
+// the control plane offered no entry, "relay offer unavailable" when the node
+// has no offer. The screen it opened is closed, and one row tells it.
+func TestDesktopSession_DirectPathDisabledWithoutRelays(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// relays is the fetcher, none when nil.
+		relays   *fakeRelays
+		detail   string
+		requests int
+		// cause is what the Warn of the decline names, empty for an Info line.
+		cause string
+	}{
+		{name: "an offer without an entry", relays: &fakeRelays{answer: relayOfferOf()},
+			detail: api.DesktopNoPathNoBridgeRelays, requests: 1},
+		{name: "500 twice", relays: &fakeRelays{answer: relayRefusal(500, "internal")},
+			detail: api.DesktopNoPathOfferUnavailable, requests: 2, cause: "HTTP 500 (internal)"},
+		{name: "404 session_not_found", relays: &fakeRelays{answer: relayRefusal(404, "session_not_found")},
+			detail: api.DesktopNoPathOfferUnavailable, requests: 1, cause: "HTTP 404 (session_not_found)"},
+		{name: "a transport error twice", relays: &fakeRelays{answer: relayTransportError},
+			detail: api.DesktopNoPathOfferUnavailable, requests: 2, cause: "connection refused"},
+		{name: "no fetcher", detail: api.DesktopNoPathOfferUnavailable, cause: errDesktopRelaysUnwired.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startRelayHarness(t, tt.relays, nil)
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, relayOnlyTarget()))
+
+				// declined is the first message: no ready came before it.
+				v.requireRead(t, declinedMessage(api.DesktopDeclineNoPath, tt.detail))
+				v.requireClosed(t)
+				row := "session_declined no_path: " + tt.detail
+				h.requireRows(t, row)
+				if len(h.peer.configs) != 0 {
+					t.Error("Connect was called, which sends ready")
+				}
+				if h.screen.calls != 1 {
+					t.Errorf("the screen was opened %d times, want once", h.screen.calls)
+				}
+				h.screen.requireClosed(t, 0)
+				if tt.relays != nil {
+					if got := tt.relays.requests(); len(got) != tt.requests {
+						t.Errorf("%d requests, want %d", len(got), tt.requests)
+					}
+				}
+
+				lines := h.logLines("desktop attach declined")
+				level := "level=INFO"
+				if tt.cause != "" {
+					level = "level=WARN"
+				}
+				if len(lines) != 1 || !strings.Contains(lines[0], level) || !strings.Contains(lines[0], "reason=no_path") ||
+					!strings.Contains(lines[0], tt.cause) {
+					t.Errorf("the log does not tell the decline once at %s with %q:\n%s", level, tt.cause, redacted(h.logs.String()))
+				}
+
+				// A token that allows the direct path gets a stream.
+				h.stream(t, "conn-2")
+				h.requireRows(t, row, "stream_started direct")
+			})
+		})
+	}
+}
+
+// An offer entry without urls, a username or a credential admits no viewer,
+// and one without a node id names no bridge: each is dropped with one Warn that
+// names what it lacks and holds no credential. An offer left without an entry
+// counts as one the control plane sent without.
+func TestDesktopSession_RelayEntries(t *testing.T) {
+	lacking := func(nodeID string, drop func(*api.DesktopRelayOffer)) api.DesktopRelayOffer {
+		e := relayEntry(nodeID)
+		drop(&e)
+		return e
+	}
+	dropped := []api.DesktopRelayOffer{
+		lacking("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c3", func(e *api.DesktopRelayOffer) { e.URLs = nil }),
+		lacking("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c4", func(e *api.DesktopRelayOffer) { e.URLs = []string{} }),
+		lacking("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c5", func(e *api.DesktopRelayOffer) { e.Username = "" }),
+		lacking("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c6", func(e *api.DesktopRelayOffer) { e.Credential = "" }),
+		lacking("", func(*api.DesktopRelayOffer) {}),
+	}
+	missing := []string{
+		"relay_node_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c3 missing=urls",
+		"relay_node_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c4 missing=urls",
+		"relay_node_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c5 missing=username",
+		"relay_node_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c6 missing=credential",
+		`relay_node_id="" missing=node_id`,
+	}
+	const droppedMsg = "desktop relay offer entry dropped"
+
+	t.Run("dropped with a Warn each", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			entries := slices.Concat([]api.DesktopRelayOffer{relayEntry(relayBridgeA)}, dropped, []api.DesktopRelayOffer{relayEntry(relayBridgeB)})
+			h := startRelayHarness(t, &fakeRelays{answer: relayOfferOf(entries...)}, nil)
+			h.stream(t, "conn-1")
+			h.requireRows(t, "stream_started direct")
+
+			if got := relayNodeIDs(h.peer.configs[0].Relays); !slices.Equal(got, []string{relayBridgeA, relayBridgeB}) {
+				t.Errorf("Connect got the relays of %q, want %q", got, []string{relayBridgeA, relayBridgeB})
+			}
+			logs := h.logs.String()
+			lines := h.logLines(droppedMsg)
+			if len(lines) != len(missing) {
+				t.Fatalf("%d entries were dropped with a Warn, want %d:\n%s", len(lines), len(missing), redacted(logs))
+			}
+			for i, line := range lines {
+				if !strings.Contains(line, "level=WARN") || !strings.Contains(line, missing[i]) {
+					t.Errorf("Warn %d = %s, want one with %s", i+1, redacted(line), missing[i])
+				}
+			}
+			if lines := h.logLines("desktop relay offer fetched"); len(lines) != 1 || !strings.Contains(lines[0], "entries=7 kept=2") {
+				t.Errorf("the log does not count the entries kept:\n%s", redacted(logs))
+			}
+			if strings.Contains(logs, relayCredentialMark) {
+				t.Errorf("the log holds a credential:\n%s", redacted(logs))
+			}
+		})
+	})
+
+	for _, tt := range []struct {
+		name   string
+		target map[string]any
+		rows   []string
+	}{
+		{"every entry dropped, the direct path on", nil, []string{"stream_started direct"}},
+		{"every entry dropped, the direct path off", relayOnlyTarget(), []string{"session_declined no_path: " + api.DesktopNoPathNoBridgeRelays}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startRelayHarness(t, &fakeRelays{answer: relayOfferOf(dropped...)}, nil)
+				h.attach(t, "conn-1").hello(t, 1, h.token(t, tt.target))
+				h.requireRows(t, tt.rows...)
+				for _, cfg := range h.peer.configs {
+					if len(cfg.Relays) != 0 {
+						t.Errorf("Connect got the relays of %q, want none", relayNodeIDs(cfg.Relays))
+					}
+				}
+				if n := len(h.logLines(droppedMsg)); n != len(dropped) {
+					t.Errorf("%d entries were dropped with a Warn, want %d", n, len(dropped))
+				}
+				if strings.Contains(h.logs.String(), relayCredentialMark) {
+					t.Errorf("the log holds a credential:\n%s", redacted(h.logs.String()))
+				}
+			})
+		})
+	}
+}
+
+// Connect gets what the relayed path takes: the relays in the offer's order
+// with the mesh addresses the pull names, whether the direct path is off, the
+// node's mesh address and the deps' OpenPinhole itself.
+func TestDesktopSession_PassesRelaysToConnect(t *testing.T) {
+	offer := relayOfferOf(relayEntry(relayBridgeA), relayEntry(relayBridgeB))
+	for _, tt := range []struct {
+		name               string
+		target             map[string]any
+		directPathDisabled bool
+	}{
+		{"the direct path off", relayOnlyTarget(), true},
+		{"the direct path on", nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pinholes := &pinholeRecorder{}
+				h := startRelayHarness(t, &fakeRelays{answer: offer}, func(d *DesktopSessionDeps) { d.OpenPinhole = pinholes.open })
+				h.stun = []string{"stun.example.net:3478"}
+				h.attach(t, "conn-1").hello(t, 1, h.token(t, tt.target))
+				h.requireRows(t, "stream_started direct")
+
+				cfg := h.peer.configs[0]
+				want := []desktop.Relay{
+					{NodeID: relayBridgeA, MeshAddr: relayBridgeAMeshAddr, URLs: relayURLs, Username: relayUsername, Credential: relayCredential(relayBridgeA)},
+					{NodeID: relayBridgeB, URLs: relayURLs, Username: relayUsername, Credential: relayCredential(relayBridgeB)},
+				}
+				if !relaysEqual(cfg.Relays, want) {
+					// desktop.Relay prints without its credential.
+					t.Errorf("Connect got the relays %v, want %v, or a credential differs", cfg.Relays, want)
+				}
+				if cfg.DirectPathDisabled != tt.directPathDisabled || cfg.MeshAddr != relayNodeMeshAddr ||
+					cfg.MeshInterface != "plexd0" || !slices.Equal(cfg.STUNServers, h.stun) {
+					t.Errorf("Connect got DirectPathDisabled %v, MeshAddr %v, MeshInterface %q and the STUN servers %q, want %v, %v, plexd0 and %q",
+						cfg.DirectPathDisabled, cfg.MeshAddr, cfg.MeshInterface, cfg.STUNServers, tt.directPathDisabled, relayNodeMeshAddr, h.stun)
+				}
+
+				// The OpenPinhole Connect got is the deps' own.
+				if cfg.OpenPinhole == nil {
+					t.Fatal("Connect got no OpenPinhole")
+				}
+				closePinhole, err := cfg.OpenPinhole(netip.MustParseAddrPort("10.99.0.1:40000"), relayBridgeAMeshAddr)
+				if err != nil {
+					t.Fatalf("OpenPinhole = %v", err)
+				}
+				closePinhole()
+				if opened, closes, _ := pinholes.state(); !slices.Equal(opened, []string{"10.99.0.1:40000 -> 10.99.0.2"}) || !slices.Equal(closes, []int{1}) {
+					t.Errorf("the deps' OpenPinhole opened %q and closed them %v times, want the one Connect asked for, closed once", opened, closes)
+				}
+			})
+		})
+	}
+
+	// Without the lookups the relays have no mesh address, and neither has the
+	// node: the stream offers no pinhole and, with the direct path on, no
+	// relayed path either.
+	t.Run("without the lookups", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startRelayHarness(t, &fakeRelays{answer: offer}, func(d *DesktopSessionDeps) {
+				d.PeerMeshAddr, d.MeshAddr, d.OpenPinhole = nil, nil, nil
+			})
+			h.stream(t, "conn-1")
+			h.requireRows(t, "stream_started direct")
+			cfg := h.peer.configs[0]
+			if got := relayNodeIDs(cfg.Relays); !slices.Equal(got, []string{relayBridgeA, relayBridgeB}) {
+				t.Errorf("Connect got the relays of %q, want both", got)
+			}
+			for _, r := range cfg.Relays {
+				if r.MeshAddr.IsValid() {
+					t.Errorf("the relay of %s has the mesh address %v, want none", r.NodeID, r.MeshAddr)
+				}
+			}
+			if cfg.MeshAddr.IsValid() || cfg.OpenPinhole != nil {
+				t.Errorf("Connect got MeshAddr %v and an OpenPinhole %v, want neither", cfg.MeshAddr, cfg.OpenPinhole != nil)
+			}
+		})
+	})
+}
+
+// relaysEqual reports whether got and want hold the same relays, credentials
+// included, without printing a credential.
+func relaysEqual(got, want []desktop.Relay) bool {
+	return slices.EqualFunc(got, want, func(a, b desktop.Relay) bool {
+		return a.NodeID == b.NodeID && a.MeshAddr == b.MeshAddr && slices.Equal(a.URLs, b.URLs) &&
+			a.Username == b.Username && a.Credential == b.Credential
+	})
+}
+
+// The stream_started row names the path the stream runs over: relay with the
+// bridge's node id, direct without one.
+func TestDesktopSession_StreamStartedNamesThePath(t *testing.T) {
+	for _, tt := range []struct {
+		name, path, relayNodeID string
+		row, logs               string
+	}{
+		{"relay", api.DesktopPathRelay, relayBridgeA, "stream_started relay via " + relayBridgeA, "path=relay relay_node_id=" + relayBridgeA},
+		{"direct", api.DesktopPathDirect, "", "stream_started direct", "path=direct"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.peer.path, h.peer.relayNodeID = tt.path, tt.relayNodeID
+				h.stream(t, "conn-1")
+				h.requireRows(t, tt.row)
+				lines := h.logLines("desktop stream started")
+				if len(lines) != 1 || !strings.Contains(lines[0], tt.logs) ||
+					(tt.relayNodeID == "" && strings.Contains(lines[0], "relay_node_id")) {
+					t.Errorf("the log does not name the path as %q:\n%s", tt.logs, h.logs)
+				}
+			})
+		})
+	}
+}
+
+// An attach whose stream found no path, because ICE failed after the answer or
+// was still checking at the limit, or because the relayed path it depends on
+// could not be offered, is declined with no_path and one row. One that ended
+// meanwhile posts no row, as a viewer that left or never answered does not.
+func TestDesktopSession_NoPath(t *testing.T) {
+	failed := func(after time.Duration, step string, cause error) func(context.Context, *desktop.Negotiation) error {
+		return func(context.Context, *desktop.Negotiation) error {
+			time.Sleep(after)
+			return fmt.Errorf("%w: %s: %w", desktop.ErrNoPath, step, cause)
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		connect func(context.Context, *desktop.Negotiation) error
+		after   time.Duration
+		step    string
+	}{
+		{"ICE failed", failed(15*time.Second, "waiting for ICE", errors.New("the connection to the viewer failed")),
+			15 * time.Second, "waiting for ICE"},
+		{"still checking at the limit", failed(30*time.Second, "waiting for ICE", errors.New("no connection within 30s")),
+			30 * time.Second, "waiting for ICE"},
+		{"no mesh socket", failed(0, "mesh socket", errors.New("the node has no mesh address")), 0, "mesh socket"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := startDesktopHarness(t, nil)
+				h.peer.connect = tt.connect
+				start := time.Now()
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, nil))
+
+				v.requireRead(t, declinedMessage(api.DesktopDeclineNoPath, api.DesktopNoPathNoCandidatePair))
+				if got := time.Since(start); got != tt.after {
+					t.Errorf("declined after %v, want %v", got, tt.after)
+				}
+				v.requireClosed(t)
+				row := "session_declined no_path: " + api.DesktopNoPathNoCandidatePair
+				h.requireRows(t, row)
+				h.screen.requireClosed(t, 0)
+				lines := h.logLines("desktop attach declined")
+				if len(lines) != 1 || !strings.Contains(lines[0], "level=WARN") || !strings.Contains(lines[0], "reason=no_path") ||
+					!strings.Contains(lines[0], tt.step) || h.logged("desktop attach ended without a stream") != 0 {
+					t.Errorf("the log does not tell the decline once with its step %q:\n%s", tt.step, h.logs)
+				}
+
+				// The session serves the next attach.
+				h.peer.connect = nil
+				h.stream(t, "conn-2")
+				h.requireRows(t, row, "stream_started direct")
+			})
+		})
+	}
+
+	noPath := fmt.Errorf("%w: waiting for ICE: %w", desktop.ErrNoPath, context.Canceled)
+	t.Run("the session closed meanwhile", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			h.peer.connect = func(ctx context.Context, _ *desktop.Negotiation) error { <-ctx.Done(); return noPath }
+			v := h.stream(t, "conn-1")
+			h.mgr.CloseSession(desktopTestID, reasonRevoked)
+			h.requireRows(t, "session_ended desktop operator_revoke")
+			for line := range v.lines {
+				t.Errorf("the viewer of a closed session read %s", line)
+			}
+		})
+	})
+	t.Run("a newer attach took its place", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := startDesktopHarness(t, nil)
+			var calls atomic.Int32
+			h.peer.connect = func(ctx context.Context, _ *desktop.Negotiation) error {
+				if calls.Add(1) == 1 {
+					<-ctx.Done()
+					return noPath
+				}
+				return nil
+			}
+			first := h.stream(t, "conn-1")
+			h.stream(t, "conn-2")
+			h.requireRows(t, "stream_started direct")
+			for line := range first.lines {
+				t.Errorf("the viewer of the replaced attach read %s", line)
+			}
+			if h.logged("desktop attach declined") != 0 {
+				t.Errorf("the replaced attach was declined:\n%s", h.logs)
+			}
+		})
+	})
+}
+
+// A no_path row the control plane refuses is logged once and not posted
+// again, whether the attach was declined before ready or after it.
+func TestDesktopSession_NoPathRowRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		detail string
+		setup  func(t *testing.T) (*desktopHarness, map[string]any)
+	}{
+		{"after ready", api.DesktopNoPathNoCandidatePair, func(t *testing.T) (*desktopHarness, map[string]any) {
+			h := startDesktopHarness(t, nil)
+			h.peer.connect = func(context.Context, *desktop.Negotiation) error {
+				return fmt.Errorf("%w: waiting for ICE: the connection to the viewer failed", desktop.ErrNoPath)
+			}
+			return h, nil
+		}},
+		{"before ready", api.DesktopNoPathNoBridgeRelays, func(t *testing.T) (*desktopHarness, map[string]any) {
+			return startRelayHarness(t, &fakeRelays{answer: relayOfferOf()}, nil), relayOnlyTarget()
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, target := tt.setup(t)
+				h.rows.answer = func(_ context.Context, row api.DesktopActivity) error {
+					if row.Phase == api.DesktopPhaseSessionDeclined {
+						return &api.APIError{StatusCode: 400, Code: "invalid_session_activity", Message: "decline_reason is not one of the reasons"}
+					}
+					return nil
+				}
+				v := h.attach(t, "conn-1")
+				v.hello(t, 1, h.token(t, target))
+				v.requireRead(t, declinedMessage(api.DesktopDeclineNoPath, tt.detail))
+				row := "session_declined no_path: " + tt.detail
+				h.requireRows(t, row)
+				time.Sleep(time.Minute)
+				h.requireRows(t, row)
+
+				const failed = "desktop session row failed; it is not posted again"
+				lines := h.logLines(failed)
+				if len(lines) != 1 || !strings.Contains(lines[0], "level=WARN") || !strings.Contains(lines[0], "phase=session_declined") ||
+					!strings.Contains(lines[0], "invalid_session_activity") {
+					t.Errorf("the refusal is not logged once at Warn:\n%s", redacted(h.logs.String()))
+				}
+				if h.mgr.ActiveCount() != 1 {
+					t.Error("the refused row ended the session")
+				}
+			})
+		})
+	}
+}
+
+// loopbackMeshInterface returns lo once a socket bound to it opened, as the
+// mesh socket of the relayed path is bound to the mesh interface. A Linux
+// kernel before 5.7 asks for CAP_NET_RAW for that, and the test is skipped.
+func loopbackMeshInterface(t *testing.T) string {
+	t.Helper()
+	lc := net.ListenConfig{Control: ifbind.Control("lo")}
+	socket, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	if errors.Is(err, syscall.EPERM) {
+		t.Skipf("bind a socket to lo: %v; a Linux kernel before 5.7 asks for CAP_NET_RAW", err)
+	}
+	if err != nil {
+		t.Fatalf("bind a socket to lo: %v", err)
+	}
+	_ = socket.Close()
+	return "lo"
+}
+
+// realConnectHarness is a desktop harness whose streams desktop.Connect sets
+// up, with lo as the mesh interface and meshAddr as the node's mesh address. Its
+// relay offer names relayBridgeA at 127.0.0.2, and pinholes opens the pinholes.
+// It runs in real time: pion's sockets never leave a synctest bubble idle.
+func realConnectHarness(t *testing.T, pinholes *pinholeRecorder, meshAddr netip.Addr) *desktopHarness {
+	t.Helper()
+	iface := loopbackMeshInterface(t)
+	h := newDesktopHarness(t, Config{})
+	h.mgr.meshIface = iface
+	deps := h.mgr.desktopDeps
+	deps.Connect = desktop.Connect
+	deps.Relays = &fakeRelays{journal: h.journal, answer: relayOfferOf(relayEntry(relayBridgeA))}
+	deps.PeerMeshAddr = func(nodeID string) netip.Addr {
+		if nodeID == relayBridgeA {
+			return netip.MustParseAddr("127.0.0.2")
+		}
+		return netip.Addr{}
+	}
+	deps.MeshAddr = func() netip.Addr { return meshAddr }
+	deps.OpenPinhole = pinholes.open
+	h.mgr.SetDesktopSessionDeps(deps)
+	h.d.Handle(context.Background(), sessionsSnapshot(desktopEntry(desktopTestID, time.Now().Add(20*time.Minute))))
+	if h.mgr.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount() = %d, want 1\n%s", h.mgr.ActiveCount(), redacted(h.logs.String()))
+	}
+	return h
+}
+
+// next returns the next message the node sent, and its type, "closed" when the
+// node closed the connection. It prints neither: a ready holds the credentials
+// of the relay offer.
+func (v *desktopViewer) next(t *testing.T) (typ, line string) {
+	t.Helper()
+	select {
+	case line, ok := <-v.lines:
+		if !ok {
+			return "closed", ""
+		}
+		var msg struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			t.Fatalf("the node sent a line that is no message: %v", err)
+		}
+		return msg.Type, line
+	case <-time.After(30 * time.Second):
+		t.Fatal("the node sent nothing for 30s")
+		return "", ""
+	}
+}
+
+// requireReadyOfRelay fails the test unless line is the ready of the real
+// harness's offer: the relayed path alone, through relayBridgeA's TURN server.
+// It prints no credential.
+func requireReadyOfRelay(t *testing.T, line string) {
+	t.Helper()
+	var ready struct {
+		ICEServers []struct {
+			URLs       []string `json:"urls"`
+			Username   string   `json:"username"`
+			Credential string   `json:"credential"`
+		} `json:"ice_servers"`
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(line), &ready); err != nil {
+		t.Fatalf("decode ready: %v", err)
+	}
+	if !slices.Equal(ready.Paths, []string{api.DesktopPathRelay}) {
+		t.Errorf("ready offers the paths %q, want %q", ready.Paths, []string{api.DesktopPathRelay})
+	}
+	if len(ready.ICEServers) != 1 || !slices.Equal(ready.ICEServers[0].URLs, relayURLs) ||
+		ready.ICEServers[0].Username != relayUsername || ready.ICEServers[0].Credential != relayCredential(relayBridgeA) {
+		t.Errorf("ready names %d ICE servers, want relayBridgeA's TURN server alone with its username and credential", len(ready.ICEServers))
+	}
+}
+
+// The pinholes of the relayed path, with the real desktop.Connect: the one
+// toward the offered bridge is open before the viewer reads ready, and closed
+// when the attach ends without a stream. The decline of an attach that found no
+// path leaves none open. desktop's TestPeer_Pinholes and TestPeer_NoPath pin
+// the closes at the end of a stream and before a no_path decline after ready,
+// which need a viewer that answers.
+func TestDesktopSession_PinholesOpenBeforeReadyAndCloseAtEveryEnd(t *testing.T) {
+	nodeAddr := netip.MustParseAddr("127.0.0.1")
+
+	// requireOpenAtReady reads ready and fails the test unless exactly one
+	// pinhole, toward the bridge, was open by then.
+	requireOpenAtReady := func(t *testing.T, h *desktopHarness, v *desktopViewer, pinholes *pinholeRecorder) {
+		t.Helper()
+		typ, line := v.next(t)
+		opened, closes, _ := pinholes.state()
+		if typ != "ready" {
+			t.Fatalf("the viewer read %s first, want ready:\n%s", typ, redacted(h.logs.String()))
+		}
+		if len(opened) != 1 || !strings.HasSuffix(opened[0], " -> 127.0.0.2") || closes[0] != 0 {
+			t.Fatalf("pinholes when the viewer read ready = %q, closed %v times, want one open toward 127.0.0.2", opened, closes)
+		}
+		requireReadyOfRelay(t, line)
+	}
+	// requireClosedOnce fails the test unless the one pinhole closed once, and
+	// its socket with it.
+	requireClosedOnce := func(t *testing.T, pinholes *pinholeRecorder) {
+		t.Helper()
+		opened, closes, locals := pinholes.state()
+		if len(opened) != 1 || closes[0] != 1 {
+			t.Fatalf("pinholes = %q, closed %v times, want one, closed once", opened, closes)
+		}
+		// The mesh socket closed with the pinhole: its port binds again.
+		again, err := net.ListenPacket("udp4", locals[0].String())
+		if err != nil {
+			t.Errorf("the mesh socket %s is still open: %v", locals[0], err)
+			return
+		}
+		_ = again.Close()
+	}
+
+	t.Run("opened before ready, closed when the viewer leaves", func(t *testing.T) {
+		pinholes := &pinholeRecorder{}
+		h := realConnectHarness(t, pinholes, nodeAddr)
+		v := h.attach(t, "conn-1")
+		v.hello(t, 1, h.token(t, relayOnlyTarget()))
+		requireOpenAtReady(t, h, v, pinholes)
+
+		v.conn.Close()
+		waitForCondition(t, 30*time.Second, func() bool { return h.logged("desktop attach ended without a stream") == 1 })
+		requireClosedOnce(t, pinholes)
+		if rows := h.journal.rows(); len(rows) != 0 {
+			t.Errorf("rows = %q, want none", rows)
+		}
+		h.screen.requireClosed(t, 0)
+		if strings.Contains(h.logs.String(), relayCredentialMark) {
+			t.Errorf("the log holds a credential:\n%s", redacted(h.logs.String()))
+		}
+	})
+
+	t.Run("opened before ready, closed when the session closes", func(t *testing.T) {
+		pinholes := &pinholeRecorder{}
+		h := realConnectHarness(t, pinholes, nodeAddr)
+		v := h.attach(t, "conn-1")
+		v.hello(t, 1, h.token(t, relayOnlyTarget()))
+		requireOpenAtReady(t, h, v, pinholes)
+
+		// The close waits for the attach, which let go of its pinhole first.
+		h.mgr.CloseSession(desktopTestID, reasonRevoked)
+		requireClosedOnce(t, pinholes)
+		if rows := h.journal.rows(); !slices.Equal(rows, []string{"session_ended desktop operator_revoke"}) {
+			t.Errorf("rows = %q, want the session_ended one alone", rows)
+		}
+		h.screen.requireClosed(t, 0)
+	})
+
+	// Without a mesh address the relay-only attach has no socket to offer: it
+	// is declined before ready, and no pinhole was ever opened.
+	t.Run("none when declined for want of a mesh socket", func(t *testing.T) {
+		pinholes := &pinholeRecorder{}
+		h := realConnectHarness(t, pinholes, netip.Addr{})
+		v := h.attach(t, "conn-1")
+		v.hello(t, 1, h.token(t, relayOnlyTarget()))
+		if typ, line := v.next(t); line != declinedMessage(api.DesktopDeclineNoPath, api.DesktopNoPathNoCandidatePair) {
+			t.Errorf("the viewer read a %s first, want the no_path decline", typ)
+		}
+		if typ, _ := v.next(t); typ != "closed" {
+			t.Errorf("after the decline the viewer read a %s, want the connection closed", typ)
+		}
+		row := "session_declined no_path: " + api.DesktopNoPathNoCandidatePair
+		waitForCondition(t, 30*time.Second, func() bool { return slices.Equal(h.journal.rows(), []string{row}) })
+		if opened, _, _ := pinholes.state(); pinholes.asked != 0 || len(opened) != 0 {
+			t.Errorf("pinholes = %q, want none", opened)
+		}
+		h.screen.requireClosed(t, 0)
+	})
+}
+
+// A pinhole the firewall refuses costs a Warn that names the bridge's address,
+// and the attach goes on to ready all the same.
+func TestDesktopSession_FailedPinholeWarnsAndGoesOn(t *testing.T) {
+	pinholes := &pinholeRecorder{fail: errors.New("policy: pinhole: the backend refused the rules")}
+	h := realConnectHarness(t, pinholes, netip.MustParseAddr("127.0.0.1"))
+	v := h.attach(t, "conn-1")
+	v.hello(t, 1, h.token(t, relayOnlyTarget()))
+	typ, line := v.next(t)
+	if typ != "ready" {
+		t.Fatalf("the viewer read %s first, want ready:\n%s", typ, redacted(h.logs.String()))
+	}
+	requireReadyOfRelay(t, line)
+
+	var warnings []string
+	for l := range strings.SplitSeq(h.logs.String(), "\n") {
+		if strings.Contains(l, "level=WARN") {
+			warnings = append(warnings, l)
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "opened no pinhole toward a bridge") ||
+		!strings.Contains(warnings[0], "remote=127.0.0.2") || !strings.Contains(warnings[0], "the backend refused the rules") {
+		t.Errorf("warnings = %q, want one that names the remote address 127.0.0.2", redacted(strings.Join(warnings, "\n")))
+	}
+	v.conn.Close()
+	waitForCondition(t, 30*time.Second, func() bool { return h.logged("desktop attach ended without a stream") == 1 })
 }
