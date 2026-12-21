@@ -768,6 +768,57 @@ func TestPeer_TimeoutCutsAWriteShort(t *testing.T) {
 	})
 }
 
+// TestWhenDone pins the stop of whenDone, with which Connect cuts the writes
+// of the negotiation at its limit: once the limit started the cut, stop waits
+// for it, so no cut lands on a decline that follows Connect; before the limit,
+// stop keeps the cut from running at all.
+func TestWhenDone(t *testing.T) {
+	t.Run("started", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			release := make(chan struct{})
+			var ran atomic.Bool
+			stop := whenDone(ctx, func() {
+				<-release
+				ran.Store(true)
+			})
+			cancel()
+			synctest.Wait()
+			stopped := make(chan struct{})
+			go func() {
+				stop()
+				close(stopped)
+			}()
+			synctest.Wait()
+			select {
+			case <-stopped:
+				t.Fatal("stop returned while f still ran")
+			default:
+			}
+			close(release)
+			<-stopped
+			if !ran.Load() {
+				t.Error("f did not run to its end before stop returned")
+			}
+			stop()
+		})
+	})
+	t.Run("stopped before", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var ran atomic.Bool
+			stop := whenDone(ctx, func() { ran.Store(true) })
+			stop()
+			cancel()
+			synctest.Wait()
+			if ran.Load() {
+				t.Error("f ran after stop")
+			}
+			stop()
+		})
+	})
+}
+
 // TestPeer_LeavesBeforeConnected has a viewer that answered, so ICE runs, and
 // left before the stream was up.
 func TestPeer_LeavesBeforeConnected(t *testing.T) {

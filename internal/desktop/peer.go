@@ -197,8 +197,11 @@ func Connect(ctx context.Context, n *Negotiation, src Source, cfg StreamConfig) 
 func connect(ctx context.Context, n *Negotiation, src Source, cfg StreamConfig, nw network) (Stream, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, connectTimeout, errConnectTimeout)
 	defer cancel()
-	// A write to a viewer that reads nothing would outlast ctx.
-	defer context.AfterFunc(ctx, n.Close)()
+	// A write to a viewer that reads nothing would outlast ctx. Only the writes
+	// end with ctx, so a viewer that does read can still be told why. A cut
+	// that began ends before Connect returns: late, it would cut the caller's
+	// decline short.
+	defer whenDone(ctx, n.cutWrites)()
 
 	urls := stunURLs(cfg.STUNServers, cfg.Logger)
 	s, err := newStream(n, src, cfg, urls, nw)
@@ -208,6 +211,7 @@ func connect(ctx context.Context, n *Negotiation, src Source, cfg StreamConfig, 
 	if step, err := s.negotiate(ctx, urls); err != nil {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
+			n.Close()
 		}
 		s.abandon()
 		return nil, fmt.Errorf("desktop: stream: %s: %w", step, err)
@@ -528,7 +532,7 @@ func (s *stream) lose(why string) {
 // negotiate runs the negotiation from ready to connected. step names what it was
 // at when it failed.
 func (s *stream) negotiate(ctx context.Context, urls []string) (step string, err error) {
-	if err := s.n.ready(urls); err != nil {
+	if err := s.n.ready(urls, nil, readyPaths(nil, false)); err != nil {
 		return "ready", err
 	}
 	if err := s.offer(); err != nil {
@@ -537,7 +541,7 @@ func (s *stream) negotiate(ctx context.Context, urls []string) (step string, err
 	for {
 		select {
 		case <-s.up:
-			if err := s.n.connected(); err != nil {
+			if err := s.n.connected(api.DesktopPathDirect); err != nil {
 				return "connected", err
 			}
 			return "", nil
@@ -1041,6 +1045,23 @@ func signal(c chan<- struct{}) {
 	case c <- struct{}{}:
 	default:
 	}
+}
+
+// whenDone runs f in a goroutine of its own once ctx is done, as
+// context.AfterFunc does. The stop it returns waits for an f that ctx started
+// already, so that after stop f has run to its end or never runs. A second stop
+// returns at once.
+func whenDone(ctx context.Context, f func()) (stop func()) {
+	ran := make(chan struct{})
+	stopRun := context.AfterFunc(ctx, func() {
+		defer close(ran)
+		f()
+	})
+	return sync.OnceFunc(func() {
+		if !stopRun() {
+			<-ran
+		}
+	})
 }
 
 // pionLogs passes pion's log lines on at Debug, whatever pion thinks of them: it

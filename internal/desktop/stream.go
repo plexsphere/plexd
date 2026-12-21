@@ -1,6 +1,10 @@
 package desktop
 
-import "log/slog"
+import (
+	"fmt"
+	"log/slog"
+	"net/netip"
+)
 
 // StreamConfig is what Connect builds a stream from.
 type StreamConfig struct {
@@ -14,6 +18,50 @@ type StreamConfig struct {
 	// session_active row reports. It must not block.
 	OnInput func()
 	Logger  *slog.Logger
+}
+
+// Relay is one bridge of the control plane's relay offer: its TURN server's
+// URLs and what admits the stream there. The node hands URLs, Username and
+// Credential on to the viewer as they are and never uses them itself.
+type Relay struct {
+	// NodeID is the bridge's node id, which a relayed stream names.
+	NodeID string
+	// MeshAddr is the bridge's mesh address, where its relay sends from. It is
+	// invalid when the node does not know it.
+	MeshAddr netip.Addr
+	URLs     []string
+	Username string
+	// Credential is a bearer secret until the session ends. It is never
+	// logged.
+	Credential string
+}
+
+// LogValue renders the relay for a log line without its credential.
+func (r Relay) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("node_id", r.NodeID),
+		slog.String("mesh_address", r.meshAddress()),
+		slog.Any("urls", r.URLs),
+	)
+}
+
+// String renders the relay for %v, %+v and %s without its credential.
+func (r Relay) String() string {
+	return fmt.Sprintf("{NodeID:%s MeshAddr:%s URLs:%v}", r.NodeID, r.meshAddress(), r.URLs)
+}
+
+// GoString renders the relay for %#v without its credential.
+func (r Relay) GoString() string {
+	return fmt.Sprintf("desktop.Relay{NodeID:%#v, MeshAddr:%#v, URLs:%#v}", r.NodeID, r.meshAddress(), r.URLs)
+}
+
+// meshAddress is the bridge's mesh address as a log line shows it, empty when
+// it is unknown.
+func (r Relay) meshAddress() string {
+	if !r.MeshAddr.IsValid() {
+		return ""
+	}
+	return r.MeshAddr.String()
 }
 
 // Stream is a connected stream to one viewer. It owns its Source.
