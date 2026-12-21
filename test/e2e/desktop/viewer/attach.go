@@ -66,11 +66,43 @@ type report struct {
 	Ready json.RawMessage `json:"ready,omitempty"`
 	// Candidates are the addresses of the node's ICE candidates.
 	Candidates []string `json:"candidates"`
+	// NodeCandidates are the type and address of each candidate the node
+	// trickled, in the order they came.
+	NodeCandidates []candidateReport `json:"node_candidates"`
+	// Selected is the candidate pair ICE selected, read when the peer
+	// connection connected. It stays after the stream ended.
+	Selected *selectedPair `json:"selected,omitempty"`
 	// EndedReasons are the reasons of the messages on the control channel.
 	EndedReasons []string `json:"ended_reasons"`
 	// Clipboard holds every text the node sent.
 	Clipboard []string `json:"clipboard"`
 	videoReport
+}
+
+// candidateReport is the type and the address of one candidate: host, srflx,
+// prflx or relay.
+type candidateReport struct {
+	Type    string `json:"type"`
+	Address string `json:"address"`
+}
+
+// pairEnd is one candidate of the selected pair.
+type pairEnd struct {
+	candidateReport
+	Port uint16 `json:"port"`
+}
+
+// selectedPair is the candidate pair a stream runs on. Local is the viewer's
+// candidate and Remote the node's. When the stream runs through a TURN
+// server, Local is a relay candidate at the server's relayed address.
+type selectedPair struct {
+	Local  pairEnd `json:"local"`
+	Remote pairEnd `json:"remote"`
+}
+
+// newPairEnd returns the type, address and port of a candidate of the pair.
+func newPairEnd(c *webrtc.ICECandidate) pairEnd {
+	return pairEnd{candidateReport: candidateReport{Type: c.Typ.String(), Address: c.Address}, Port: c.Port}
 }
 
 // message is a negotiation message of either side.
@@ -89,6 +121,8 @@ type message struct {
 // attach is one attach to a session and the stream that comes of it.
 type attach struct {
 	video *video
+	// policy is the ICE transport policy of the peer connection.
+	policy webrtc.ICETransportPolicy
 	// closed is closed by close and ends run.
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -103,15 +137,16 @@ type attach struct {
 	seen     report
 }
 
-func newAttach() *attach {
+func newAttach(policy webrtc.ICETransportPolicy) *attach {
 	return &attach{
 		video:    newVideo(),
+		policy:   policy,
 		closed:   make(chan struct{}),
 		channels: make(map[string]*webrtc.DataChannel),
 		// Empty lists, so that the suite never compares with null.
 		seen: report{
 			State: stateNegotiating, Messages: []string{}, Candidates: []string{},
-			EndedReasons: []string{}, Clipboard: []string{},
+			NodeCandidates: []candidateReport{}, EndedReasons: []string{}, Clipboard: []string{},
 		},
 	}
 }
@@ -122,6 +157,7 @@ func (a *attach) report() report {
 	r := a.seen
 	r.Messages = slices.Clone(r.Messages)
 	r.Candidates = slices.Clone(r.Candidates)
+	r.NodeCandidates = slices.Clone(r.NodeCandidates)
 	r.EndedReasons = slices.Clone(r.EndedReasons)
 	r.Clipboard = slices.Clone(r.Clipboard)
 	r.videoReport = a.video.report()
@@ -212,17 +248,9 @@ func (a *attach) take(line []byte) error {
 
 // prepare creates the peer connection with the servers of the ready message.
 func (a *attach) prepare(ready []byte) error {
-	var servers struct {
-		ICEServers []struct {
-			URLs []string `json:"urls"`
-		} `json:"ice_servers"`
-	}
-	if err := json.Unmarshal(ready, &servers); err != nil {
+	config, err := configuration(ready, a.policy)
+	if err != nil {
 		return err
-	}
-	var config webrtc.Configuration
-	for _, s := range servers.ICEServers {
-		config.ICEServers = append(config.ICEServers, webrtc.ICEServer{URLs: s.URLs})
 	}
 	pc, err := newPeerConnection(config)
 	if err != nil {
@@ -233,7 +261,10 @@ func (a *attach) prepare(ready []byte) error {
 	pc.OnDataChannel(a.addChannel)
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("peer connection: %s", state)
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			a.noteSelectedPair(pc)
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			a.end("the peer connection is " + state.String())
 		}
 	})
@@ -241,6 +272,50 @@ func (a *attach) prepare(ready []byte) error {
 	a.pc = pc
 	a.mu.Unlock()
 	return nil
+}
+
+// configuration returns the configuration of the peer connection for a ready
+// message: one ICE server per entry of its ice_servers, with the entry's
+// username and credential, and the ICE transport policy of the viewer.
+func configuration(ready []byte, policy webrtc.ICETransportPolicy) (webrtc.Configuration, error) {
+	var servers struct {
+		ICEServers []struct {
+			URLs     []string `json:"urls"`
+			Username string   `json:"username"`
+			// Credential is nil when the entry has none, as a browser's
+			// RTCIceServer leaves it undefined.
+			Credential *string `json:"credential"`
+		} `json:"ice_servers"`
+	}
+	if err := json.Unmarshal(ready, &servers); err != nil {
+		return webrtc.Configuration{}, err
+	}
+	config := webrtc.Configuration{ICETransportPolicy: policy}
+	for _, s := range servers.ICEServers {
+		server := webrtc.ICEServer{URLs: s.URLs, Username: s.Username}
+		// The contract's credential is a password. pion checks the entry as a
+		// browser does: a turn: or turns: URL without a username or without a
+		// credential fails the peer connection.
+		if s.Credential != nil {
+			server.Credential, server.CredentialType = *s.Credential, webrtc.ICECredentialTypePassword
+		}
+		config.ICEServers = append(config.ICEServers, server)
+	}
+	return config, nil
+}
+
+// noteSelectedPair keeps the candidate pair ICE selected for the report.
+func (a *attach) noteSelectedPair(pc *webrtc.PeerConnection) {
+	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		log.Printf("the selected candidate pair is unknown: %v", err)
+		return
+	}
+	log.Printf("selected candidate pair: %s", pair)
+	selected := &selectedPair{Local: newPairEnd(pair.Local), Remote: newPairEnd(pair.Remote)}
+	a.mu.Lock()
+	a.seen.Selected = selected
+	a.mu.Unlock()
 }
 
 // newPeerConnection returns a connection that receives VP9 and nothing else, as
@@ -305,10 +380,11 @@ func (a *attach) addCandidate(m message) error {
 		return err
 	}
 	if *m.Candidate != "" {
-		address := candidateAddress(*m.Candidate)
-		log.Printf("node: candidate %s", address)
+		c := candidateReport{Type: candidateType(*m.Candidate), Address: candidateAddress(*m.Candidate)}
+		log.Printf("node: candidate %s %s", c.Type, c.Address)
 		a.mu.Lock()
-		a.seen.Candidates = append(a.seen.Candidates, address)
+		a.seen.Candidates = append(a.seen.Candidates, c.Address)
+		a.seen.NodeCandidates = append(a.seen.NodeCandidates, c)
 		a.mu.Unlock()
 	}
 	return pc.AddICECandidate(webrtc.ICECandidateInit{
@@ -324,6 +400,16 @@ func candidateAddress(candidate string) string {
 		return candidate
 	}
 	return fields[4]
+}
+
+// candidateType returns the type in a candidate attribute, its eighth field,
+// which follows the keyword typ, or "" when the attribute names no type.
+func candidateType(candidate string) string {
+	fields := strings.Fields(candidate)
+	if len(fields) < 8 || fields[6] != "typ" {
+		return ""
+	}
+	return fields[7]
 }
 
 func (a *attach) peer() (*webrtc.PeerConnection, error) {
