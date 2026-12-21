@@ -49,9 +49,11 @@ func newTunTestHarness(t *testing.T) tunHarness {
 	if !ok {
 		t.Fatalf("tun.CreateTUN returned a %T, want a *tun.NativeTun", dev)
 	}
+	// A /29 holds P's address and Q's, which the pinhole checks send from:
+	// in a /30, Q's would be the broadcast address.
 	luid := winipcfg.LUID(nt.LUID())
-	if err := luid.SetIPAddresses([]netip.Prefix{netip.PrefixFrom(tunNodeAddr, 30)}); err != nil {
-		t.Fatalf("assign %s/30 to %s: %v", tunNodeAddr, name, err)
+	if err := luid.SetIPAddresses([]netip.Prefix{netip.PrefixFrom(tunNodeAddr, 29)}); err != nil {
+		t.Fatalf("assign %s/29 to %s: %v", tunNodeAddr, name, err)
 	}
 
 	return tunHarness{
@@ -67,6 +69,12 @@ func newTunTestHarness(t *testing.T) tunHarness {
 // alone, so nothing else on the machine running the test is filtered. The
 // Windows Firewall blocks the unsolicited packets the test injects on its
 // own, so the CI step turns its profiles off first.
+//
+// The rules subtest runs the checks of a ruleset, and the pinholes subtest
+// the checks of a pinhole the Enforcer opens under the default deny alone.
+// The adapter's name is fixed, so each subtest creates its own and closes it
+// when it ends, before the next one creates it again. Both are subtests, so
+// the CI step that selects this test by its name runs them.
 func TestWFPController_RealTraffic(t *testing.T) {
 	// Gated like TestWFPController_Real: the CI runner is already elevated,
 	// and without the variable the ordinary test step would create an
@@ -78,7 +86,8 @@ func TestWFPController_RealTraffic(t *testing.T) {
 		t.Skip("creating a Wintun adapter and programming the filter engine need Administrator")
 	}
 
-	runTunTrafficChecks(t, newTunTestHarness(t))
+	t.Run("rules", func(t *testing.T) { runTunTrafficChecks(t, newTunTestHarness(t)) })
+	t.Run("pinholes", func(t *testing.T) { runTunPinholeChecks(t, newTunTestHarness(t)) })
 }
 
 // TestWFPController_RealConnLog runs the connection-log checks through a

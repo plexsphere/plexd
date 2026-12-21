@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -98,6 +99,11 @@ type WFPController struct {
 	chains map[string][]wf.RuleID // chain -> filters installed for it
 	epoch  uint32                 // bumped per ApplyRules; the high half of every weight
 
+	// narrowed holds, per chain, the counts of the forward path's two
+	// warnings that the chain's last build logged, so a build with the same
+	// count logs it at Debug (see buildFilters). Guarded by mu.
+	narrowed map[string]wfpNarrowing
+
 	// stateDir holds wfpAllowEventsFile. netEvents is open while allow-event
 	// collection is on or a restore is pending, and subscribed tells whether
 	// it delivers events to onAllowEvent. All three are guarded by mu.
@@ -110,6 +116,22 @@ type WFPController struct {
 	logMu    sync.RWMutex
 	sink     ConnSink
 	connLogs map[string]*wfpChainLog // chain -> its logged filters by runtime id
+}
+
+// wfpNarrowing is what a build of a chain counted for the forward path: the
+// allow rules narrowed away there and the deny rules widened there.
+type wfpNarrowing struct {
+	unenforceable, widened int
+}
+
+// narrowingLevel is the level of a forward path warning whose count is n
+// after a build of the same chain counted last: Warn when the count changed,
+// Debug when it is the same.
+func narrowingLevel(n, last int) slog.Level {
+	if n == last {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
 }
 
 // wfpLogFilter is what a logged filter reports a connection as: the tag of the
@@ -538,7 +560,18 @@ func rttProbeFilters(chain string, ids ifaceIDs, epoch uint32, n int) ([]*wf.Rul
 // is therefore installed without them, which blocks a superset of what the
 // rule asked for, and such an allow gets no forward filter, which leaves its
 // traffic to the rules below, at worst the default deny. Both directions
-// fail closed.
+// fail closed. The Warn that counts such allows leaves out the allows of a
+// pinhole (Pinhole): each names an address of the node's own, so no packet
+// the node forwards could match it, and nothing it opens is narrowed.
+//
+// DECISION: each of the two counts logs at Warn only when it differs from
+// the one the chain's previous build logged, and at Debug when it is the
+// same. A count names a property of the policy's rules, which a repeat does
+// not change, and the Enforcer applies the whole chain again for every
+// pinhole it opens or closes, so a Warn per apply would log two per relayed
+// stream on a node whose policy holds an allow with a protocol or a port.
+// The first build of a chain, after the controller starts or the chain was
+// flushed or deleted, logs a count at Warn.
 //
 // The map holds the inbound filter, as ConnIn, and the outbound filter, as
 // ConnOut, of every rule with a LogTag, in each family the rule is installed
@@ -556,8 +589,8 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 	resolved := make(map[string]ifaceIDs)
 
 	// unenforceable counts the allow rules the forward layer cannot express,
-	// widened the deny rules it can only express without their protocol and
-	// port.
+	// but for a pinhole's, widened the deny rules it can only express
+	// without their protocol and port.
 	unenforceable := 0
 	widened := 0
 
@@ -635,7 +668,9 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 		hasForward := true
 		if rule.Protocol != "" || rule.Port > 0 || rule.SrcPort > 0 {
 			if rule.Action != "deny" {
-				unenforceable++
+				if !rule.pinhole {
+					unenforceable++
+				}
 				hasForward = false
 			} else {
 				widened++
@@ -745,12 +780,19 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 		}
 	}
 
+	last := c.narrowed[chain]
+	if c.narrowed == nil {
+		c.narrowed = make(map[string]wfpNarrowing)
+	}
+	c.narrowed[chain] = wfpNarrowing{unenforceable: unenforceable, widened: widened}
+
 	if unenforceable > 0 {
 		// A bridge or relay node forwards mesh traffic, and traffic these
 		// rules meant to allow is blocked on that path by the rules below
 		// them. Without this line an operator sees transit connections the
 		// policy permits fail to arrive and reads it as a routing fault.
-		c.logger.Warn("wfp forward path cannot enforce a protocol or port, allow rules narrowed away",
+		c.logger.Log(context.Background(), narrowingLevel(unenforceable, last.unenforceable),
+			"wfp forward path cannot enforce a protocol or port, allow rules narrowed away",
 			"component", "policy",
 			"chain", chain,
 			"count", unenforceable,
@@ -764,7 +806,8 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 		// addresses, not just the ones it asked for. Without this line an
 		// operator sees transit connections the policy permits fail to arrive
 		// and reads it as a routing fault.
-		c.logger.Warn("wfp forward path cannot enforce a protocol or port, deny rules widened to every protocol and port",
+		c.logger.Log(context.Background(), narrowingLevel(widened, last.widened),
+			"wfp forward path cannot enforce a protocol or port, deny rules widened to every protocol and port",
 			"component", "policy",
 			"chain", chain,
 			"count", widened,
@@ -1002,6 +1045,8 @@ func (c *WFPController) FlushChain(chain string) error {
 	if err != nil {
 		return fmt.Errorf("policy: wfp: flush chain %q: %w", chain, err)
 	}
+	// The chain holds no rule any more, so the next build is its first.
+	delete(c.narrowed, chain)
 
 	// The chain holds no logged filter any more. An event the engine still
 	// delivers for one of them finds it among the previous ones.
@@ -1047,6 +1092,7 @@ func (c *WFPController) DeleteChain(chain string) error {
 		return fmt.Errorf("policy: wfp: delete chain %q: %w", chain, err)
 	}
 	delete(c.chains, chain)
+	delete(c.narrowed, chain)
 	c.forgetLogFilters(chain)
 
 	if len(c.chains) == 0 {

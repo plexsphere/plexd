@@ -19,6 +19,11 @@ const tunUDPLogsEveryPacket = true
 // newTunTestHarness creates a utun that carries N's address, with P's as its
 // peer, and a pf controller. The rules the checks apply name that utun alone,
 // so nothing else on the machine running the test is filtered.
+//
+// The utun is point to point, so Q's address is on no prefix of it. XNU
+// takes a datagram for N's address whatever its source, as far as is known,
+// and the pinhole checks show it first: their control step fails the test
+// when a datagram from Q is not delivered without plexd's filters.
 func newTunTestHarness(t *testing.T) tunHarness {
 	t.Helper()
 
@@ -53,7 +58,10 @@ func newTunTestHarness(t *testing.T) tunHarness {
 }
 
 // TestPFController_RealTraffic drives the host's pf with traffic through a
-// utun the test creates.
+// utun the test creates: the rules subtest the checks of a ruleset, and the
+// pinholes subtest the checks of a pinhole the Enforcer opens under the
+// default deny alone, each through a utun of its own. Both are subtests, so
+// the CI step that selects this test by its name runs them.
 func TestPFController_RealTraffic(t *testing.T) {
 	// Gated like TestPFController_Real: sudo go test ./... on a developer's
 	// Mac should not enable pf and load an anchor unasked.
@@ -64,7 +72,8 @@ func TestPFController_RealTraffic(t *testing.T) {
 		t.Skip("creating a utun and loading a pf anchor need root; run with sudo")
 	}
 
-	runTunTrafficChecks(t, newTunTestHarness(t))
+	t.Run("rules", func(t *testing.T) { runTunTrafficChecks(t, newTunTestHarness(t)) })
+	t.Run("pinholes", func(t *testing.T) { runTunPinholeChecks(t, newTunTestHarness(t)) })
 }
 
 // TestPFController_RealConnLog runs the connection-log checks through a utun

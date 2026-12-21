@@ -1,8 +1,10 @@
 package policy
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -943,5 +945,708 @@ func TestEnforcer_WithdrawAndSyncKeepTheTransitMode(t *testing.T) {
 	}
 	if got := heldTransit(e, "plexd0"); got != TransitForward {
 		t.Errorf("held mode = %d, want TransitForward", got)
+	}
+}
+
+// testPinhole is the pinhole the Enforcer tests open: plexd's socket on
+// 10.99.0.1:7201 toward the peer 10.99.0.2, on plexd0.
+func testPinhole() Pinhole {
+	return Pinhole{
+		Interface: "plexd0",
+		Local:     netip.MustParseAddrPort("10.99.0.1:7201"),
+		Remote:    netip.MustParseAddr("10.99.0.2"),
+	}
+}
+
+// pinholeAllows writes out by hand the two allows the Enforcer inserts for a
+// pinhole on plexd0 from local toward remote: in, from remote to the
+// socket's port, and out, from the socket's port to remote.
+func pinholeAllows(local, remote string) (in, out FirewallRule) {
+	addrPort := netip.MustParseAddrPort(local)
+	addr, port := addrPort.Addr().String(), int(addrPort.Port())
+	in = FirewallRule{Interface: "plexd0", SrcIP: remote, DstIP: addr, Port: port, Protocol: "udp", Action: "allow", pinhole: true}
+	out = FirewallRule{Interface: "plexd0", SrcIP: addr, DstIP: remote, SrcPort: port, Protocol: "udp", Action: "allow", pinhole: true}
+	return in, out
+}
+
+// withPinholes returns rules with allows inserted ahead of its last rule, the
+// default deny, where the Enforcer inserts the allows of its pinholes.
+func withPinholes(rules []FirewallRule, allows ...FirewallRule) []FirewallRule {
+	return slices.Insert(slices.Clone(rules), len(rules)-1, allows...)
+}
+
+// lastRules returns the rules of the last ApplyRules call.
+func lastRules(t *testing.T, fw *mockFirewallController) []FirewallRule {
+	t.Helper()
+	if len(fw.applyRulesCalls) == 0 {
+		t.Fatal("ApplyRules was never called")
+	}
+	return fw.applyRulesCalls[len(fw.applyRulesCalls)-1].Rules
+}
+
+// heldPinholes returns the pinholes the Enforcer holds, in the order they
+// were opened.
+func heldPinholes(e *Enforcer) []Pinhole {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var held []Pinhole
+	for _, id := range slices.Sorted(maps.Keys(e.pinholes)) {
+		held = append(held, e.pinholes[id].Pinhole)
+	}
+	return held
+}
+
+// OpenPinhole applies the installed ruleset once more, with the pinhole's
+// two UDP allows between the policy's rule and the default deny: from the
+// peer to the socket's port, and from the socket's port to the peer. The
+// apply is an install of its own, so the drops counted before it are not
+// reported for it, and Status stays as it was. The close applies the ruleset
+// without them, as it was before the opening.
+func TestEnforcer_OpenPinholeAppliesTwoAllowsAheadOfTheDefaultDeny(t *testing.T) {
+	fw := &dropCountingFirewall{packets: 5, bytes: 500}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != 1 {
+		t.Fatalf("Sync made %d ApplyRules calls, want 1", len(fw.applyRulesCalls))
+	}
+	before := fw.applyRulesCalls[0].Rules
+	status := e.Status()
+	if packets, bytes, ok := e.DropCounts(); !ok || packets != 5 || bytes != 500 {
+		t.Fatalf("DropCounts() = %d, %d, %v; want 5, 500, true", packets, bytes, ok)
+	}
+
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v, want nil", err)
+	}
+	if len(fw.ensureChainCalls) != 2 || len(fw.applyRulesCalls) != 2 {
+		t.Fatalf("OpenPinhole: %d EnsureChain and %d ApplyRules calls in all, want 2 and 2", len(fw.ensureChainCalls), len(fw.applyRulesCalls))
+	}
+	in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	want := withPinholes(before, in, out)
+	if got := fw.applyRulesCalls[1]; got.Chain != DefaultChainName || !slices.Equal(got.Rules, want) {
+		t.Errorf("OpenPinhole applied %+v to %q, want %+v to %q", got.Rules, got.Chain, want, DefaultChainName)
+	}
+	if after := e.Status(); !after.sameReportedState(status) {
+		t.Errorf("Status changed from %+v to %+v", status, after)
+	}
+
+	fw.dropErr = errors.New("netlink: busy")
+	if packets, bytes, ok := e.DropCounts(); ok {
+		t.Errorf("DropCounts() after the opening = %d, %d, true; want no counts: the counts read before belong to the install before it", packets, bytes)
+	}
+
+	closePinhole()
+	if len(fw.applyRulesCalls) != 3 {
+		t.Fatalf("close made %d ApplyRules calls in all, want 3", len(fw.applyRulesCalls))
+	}
+	if got := fw.applyRulesCalls[2].Rules; !slices.Equal(got, before) {
+		t.Errorf("close applied %+v, want the ruleset before the opening %+v", got, before)
+	}
+}
+
+// The close of a pinhole applies the installed ruleset without its allows,
+// once: a second call makes no backend call. Two pinholes list both inbound
+// allows in the order of their opening, then both outbound ones, and the
+// close of one keeps the other.
+func TestEnforcer_PinholeCloseAppliesWithoutItOnce(t *testing.T) {
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	deny := fw.applyRulesCalls[0].Rules
+
+	a := testPinhole()
+	b := Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("10.99.0.1:7202"), Remote: netip.MustParseAddr("10.99.0.3")}
+	closeA, err := e.OpenPinhole(a)
+	if err != nil {
+		t.Fatalf("OpenPinhole(a) error = %v", err)
+	}
+	closeB, err := e.OpenPinhole(b)
+	if err != nil {
+		t.Fatalf("OpenPinhole(b) error = %v", err)
+	}
+	inA, outA := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	inB, outB := pinholeAllows("10.99.0.1:7202", "10.99.0.3")
+	if got, want := lastRules(t, fw), withPinholes(deny, inA, inB, outA, outB); !slices.Equal(got, want) {
+		t.Errorf("with two pinholes ApplyRules got %+v, want %+v", got, want)
+	}
+
+	closeA()
+	if got, want := lastRules(t, fw), withPinholes(deny, inB, outB); !slices.Equal(got, want) {
+		t.Errorf("after closing a ApplyRules got %+v, want %+v", got, want)
+	}
+	calls := len(fw.applyRulesCalls)
+	closeA()
+	if len(fw.applyRulesCalls) != calls {
+		t.Errorf("a second close of a made %d more ApplyRules calls, want none", len(fw.applyRulesCalls)-calls)
+	}
+	if held := heldPinholes(e); !slices.Equal(held, []Pinhole{b}) {
+		t.Errorf("held pinholes = %+v, want b alone", held)
+	}
+
+	closeB()
+	closeB()
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Errorf("two closes of b made %d ApplyRules calls, want 1", len(fw.applyRulesCalls)-calls)
+	}
+	if got := lastRules(t, fw); !slices.Equal(got, deny) {
+		t.Errorf("after closing both ApplyRules got %+v, want the default deny alone %+v", got, deny)
+	}
+	if held := heldPinholes(e); len(held) != 0 {
+		t.Errorf("held pinholes = %+v, want none", held)
+	}
+}
+
+// Every apply carries the open pinholes: that of a Sync of a new block, of
+// ApplyFirewallRules, of Withdraw and of SetTransit, each with both allows
+// right ahead of the default deny. A Sync of the installed block makes no
+// backend call.
+func TestEnforcer_PinholesSurviveSyncApplyWithdrawAndSetTransit(t *testing.T) {
+	fw := &transitFirewall{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if _, err := e.OpenPinhole(testPinhole()); err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+
+	calls := len(fw.applyRulesCalls)
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls {
+		t.Fatalf("a Sync of the installed block made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls)
+	}
+
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"Sync of a new block", func() error { e.Sync(transitPolicy("fp-2"), "plexd0"); return nil }},
+		{"ApplyFirewallRules", func() error { _, err := e.ApplyFirewallRules(transitPolicy("fp-3"), "plexd0"); return err }},
+		{"Withdraw", func() error { return e.Withdraw("plexd0") }},
+		{"SetTransit", func() error { return e.SetTransit("plexd0", TransitForward) }},
+	} {
+		calls := len(fw.applyRulesCalls)
+		if err := step.run(); err != nil {
+			t.Fatalf("%s: error = %v", step.name, err)
+		}
+		if len(fw.applyRulesCalls) != calls+1 {
+			t.Fatalf("%s: %d ApplyRules calls, want 1", step.name, len(fw.applyRulesCalls)-calls)
+		}
+		rules := fw.applyRulesCalls[calls].Rules
+		if n := len(rules); n < 3 || !slices.Equal(rules[n-3:], []FirewallRule{in, out, deny}) {
+			t.Errorf("%s applied %+v, want it to end in the pinhole's allows and the default deny", step.name, rules)
+		}
+	}
+	if got := fw.applyRulesCalls[len(fw.applyRulesCalls)-2].Rules; !slices.Equal(got, []FirewallRule{in, out, deny}) {
+		t.Errorf("Withdraw applied %+v, want the pinhole's allows and the default deny alone", got)
+	}
+	if got := fw.modesAtApply[len(fw.modesAtApply)-1]; got["plexd0"] != TransitForward {
+		t.Errorf("SetTransit's apply carried the modes %v, want plexd0 at TransitForward", got)
+	}
+	if held := heldPinholes(e); !slices.Equal(held, []Pinhole{testPinhole()}) {
+		t.Errorf("held pinholes = %+v, want the one opened", held)
+	}
+}
+
+// With enforcement disabled, without a backend and on a closed Enforcer,
+// OpenPinhole makes no backend call, holds nothing, and returns a close that
+// does nothing and a nil error, for a valid pinhole and for one it would
+// refuse on an Enforcer that enforces. The close of a pinhole opened before
+// Teardown makes no backend call after it.
+func TestEnforcer_OpenPinholeWithoutABackendCall(t *testing.T) {
+	disabledFW := &mockFirewallController{}
+	disabled := NewEnforcer(NewPolicyEngine(testLogger()), disabledFW, Config{Enabled: boolPtr(false)}, testLogger())
+	noBackend := NewEnforcer(NewPolicyEngine(testLogger()), nil, Config{}, testLogger())
+	closedFW := &mockFirewallController{}
+	closed := NewEnforcer(NewPolicyEngine(testLogger()), closedFW, Config{}, testLogger())
+	if _, err := closed.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	if err := closed.Teardown(); err != nil {
+		t.Fatalf("Teardown() error = %v", err)
+	}
+
+	invalid := testPinhole()
+	invalid.Interface = ""
+	for name, e := range map[string]*Enforcer{
+		"enforcement disabled": disabled,
+		"no backend":           noBackend,
+		"closed":               closed,
+	} {
+		for _, p := range []Pinhole{testPinhole(), invalid} {
+			closePinhole, err := e.OpenPinhole(p)
+			if err != nil {
+				t.Errorf("%s: OpenPinhole(%+v) error = %v, want nil", name, p, err)
+			}
+			if closePinhole == nil {
+				t.Errorf("%s: OpenPinhole(%+v) returned a nil close", name, p)
+				continue
+			}
+			closePinhole()
+			closePinhole()
+		}
+		if held := heldPinholes(e); len(held) != 0 {
+			t.Errorf("%s: held pinholes = %+v, want none", name, held)
+		}
+	}
+	if len(disabledFW.ensureChainCalls) != 0 || len(disabledFW.applyRulesCalls) != 0 {
+		t.Errorf("enforcement disabled: %d EnsureChain and %d ApplyRules calls, want none", len(disabledFW.ensureChainCalls), len(disabledFW.applyRulesCalls))
+	}
+	if len(closedFW.ensureChainCalls) != 1 || len(closedFW.applyRulesCalls) != 1 {
+		t.Errorf("closed: %d EnsureChain and %d ApplyRules calls, want only the first apply's", len(closedFW.ensureChainCalls), len(closedFW.applyRulesCalls))
+	}
+
+	t.Log("a pinhole opened before Teardown")
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	if err := e.Teardown(); err != nil {
+		t.Fatalf("Teardown() error = %v", err)
+	}
+	if held := heldPinholes(e); len(held) != 0 {
+		t.Errorf("held pinholes after Teardown = %+v, want none", held)
+	}
+	ensures, applies := len(fw.ensureChainCalls), len(fw.applyRulesCalls)
+	closePinhole()
+	if len(fw.ensureChainCalls) != ensures || len(fw.applyRulesCalls) != applies {
+		t.Errorf("the close after Teardown made %d EnsureChain and %d ApplyRules calls, want none",
+			len(fw.ensureChainCalls)-ensures, len(fw.applyRulesCalls)-applies)
+	}
+}
+
+// A failed apply returns its error behind "policy: pinhole:", wrapping the
+// backend's, and leaves no pinhole held: the close it returns does nothing,
+// and the next apply carries no pinhole's allow.
+func TestEnforcer_OpenPinholeBackendErrorHoldsNoPinhole(t *testing.T) {
+	for name, fail := range map[string]func(fw *mockFirewallController, err error){
+		"EnsureChain": func(fw *mockFirewallController, err error) { fw.ensureChainErr = err },
+		"ApplyRules":  func(fw *mockFirewallController, err error) { fw.applyRulesErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fw := &mockFirewallController{}
+			e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+			if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+				t.Fatalf("ApplyFirewallRules() error = %v", err)
+			}
+			deny := fw.applyRulesCalls[0].Rules
+
+			cause := errors.New("netlink: busy")
+			fail(fw, cause)
+			closePinhole, err := e.OpenPinhole(testPinhole())
+			if err == nil || !errors.Is(err, cause) {
+				t.Fatalf("OpenPinhole() error = %v, want one wrapping %v", err, cause)
+			}
+			if want := "policy: pinhole: policy: enforce: netlink: busy"; err.Error() != want {
+				t.Errorf("OpenPinhole() error = %q, want %q", err.Error(), want)
+			}
+			if held := heldPinholes(e); len(held) != 0 {
+				t.Errorf("held pinholes = %+v, want none", held)
+			}
+
+			fw.ensureChainErr, fw.applyRulesErr = nil, nil
+			if closePinhole == nil {
+				t.Fatal("OpenPinhole() returned a nil close")
+			}
+			calls := len(fw.applyRulesCalls)
+			closePinhole()
+			if len(fw.applyRulesCalls) != calls {
+				t.Errorf("the close of a refused pinhole made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls)
+			}
+			if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+				t.Fatalf("ApplyFirewallRules() error = %v", err)
+			}
+			if got := lastRules(t, fw); !slices.Equal(got, deny) {
+				t.Errorf("the next apply got %+v, want the default deny alone %+v", got, deny)
+			}
+		})
+	}
+}
+
+// A failed opening may leave the pinhole's allows in the backend: WFP adds
+// the new filters before it deletes the old ones, and returns an error with
+// the new filters in place when the delete fails. The Enforcer holds no
+// pinhole then, so the next Sync applies even the installed block, once and
+// without the pinhole's allows, and rejects nothing; the Sync after it makes
+// no backend call again.
+func TestEnforcer_OpenPinholeFailureReappliesOnTheNextSync(t *testing.T) {
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	before := fw.applyRulesCalls[0].Rules
+
+	fw.applyRulesErr = errors.New("delete stale filters: access denied")
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err == nil {
+		t.Fatal("OpenPinhole() error = nil, want the apply's error")
+	}
+	in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	if got, want := lastRules(t, fw), withPinholes(before, in, out); !slices.Equal(got, want) {
+		t.Fatalf("the failed opening handed the backend %+v, want %+v", got, want)
+	}
+	if held := heldPinholes(e); len(held) != 0 {
+		t.Errorf("held pinholes = %+v, want none", held)
+	}
+
+	fw.applyRulesErr = nil
+	calls := len(fw.applyRulesCalls)
+	closePinhole()
+	if len(fw.applyRulesCalls) != calls {
+		t.Fatalf("the close of the failed opening made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls)
+	}
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Fatalf("the Sync after the failed opening made %d ApplyRules calls, want 1", len(fw.applyRulesCalls)-calls)
+	}
+	if got := lastRules(t, fw); !slices.Equal(got, before) {
+		t.Errorf("the Sync after the failed opening applied %+v, want the block without the pinhole %+v", got, before)
+	}
+	if st := e.Status(); !st.HasApplied || st.Applied == nil || st.Applied.Fingerprint != "fp-1" || st.Rejected != nil {
+		t.Errorf("Status = %+v, want fp-1 applied and nothing rejected", st)
+	}
+
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Errorf("the next Sync of the installed block made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls-1)
+	}
+}
+
+// Without an installed ruleset OpenPinhole holds the pinhole without a
+// backend call, and the first apply carries it. A close before any apply
+// makes no backend call either.
+func TestEnforcer_OpenPinholeBeforeAnyApply(t *testing.T) {
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+
+	closeEarly, err := e.OpenPinhole(Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("10.99.0.1:7202"), Remote: netip.MustParseAddr("10.99.0.3")})
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	closeEarly()
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	if len(fw.ensureChainCalls) != 0 || len(fw.applyRulesCalls) != 0 {
+		t.Fatalf("before any apply: %d EnsureChain and %d ApplyRules calls, want none", len(fw.ensureChainCalls), len(fw.applyRulesCalls))
+	}
+	if held := heldPinholes(e); !slices.Equal(held, []Pinhole{testPinhole()}) {
+		t.Errorf("held pinholes = %+v, want the one still open", held)
+	}
+
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+	if got := lastRules(t, fw); !slices.Equal(got, []FirewallRule{in, out, deny}) {
+		t.Errorf("the first apply got %+v, want the pinhole's allows and the default deny", got)
+	}
+
+	closePinhole()
+	if len(fw.applyRulesCalls) != 2 || !slices.Equal(lastRules(t, fw), []FirewallRule{deny}) {
+		t.Errorf("close: %d ApplyRules calls in all, last %+v; want 2 and the default deny alone", len(fw.applyRulesCalls), lastRules(t, fw))
+	}
+}
+
+// A pinhole opened before the first apply for another interface than the
+// one the apply builds the rules for stays out of that apply and of every
+// later one, with one Warn, so an interface no backend resolves never fails
+// the policy's applies. A pinhole on the apply's interface goes in, and the
+// close of the left-out pinhole makes no backend call.
+func TestEnforcer_PinholeOnAnotherInterfaceStaysOutOfTheApplies(t *testing.T) {
+	var logs bytes.Buffer
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, captureLogger(&logs))
+
+	other := Pinhole{Interface: "plexd1", Local: netip.MustParseAddrPort("10.99.0.1:7202"), Remote: netip.MustParseAddr("10.99.0.3")}
+	closeOther, err := e.OpenPinhole(other)
+	if err != nil {
+		t.Fatalf("OpenPinhole(%+v) error = %v", other, err)
+	}
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+
+	in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+	for i := range 2 {
+		if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+			t.Fatalf("apply %d: ApplyFirewallRules() error = %v", i, err)
+		}
+		if got := lastRules(t, fw); !slices.Equal(got, []FirewallRule{in, out, deny}) {
+			t.Errorf("apply %d got %+v, want the plexd0 pinhole's allows and the default deny", i, got)
+		}
+	}
+	var warns []string
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(line, "policy pinhole left out") {
+			warns = append(warns, line)
+		}
+	}
+	if len(warns) != 1 {
+		t.Fatalf("logged %d left-out pinholes, want 1:\n%s", len(warns), logs.String())
+	}
+	for _, field := range []string{"level=WARN", "interface=plexd1", "policy_interface=plexd0", "remote=10.99.0.3", "local=10.99.0.1:7202"} {
+		if !strings.Contains(warns[0], field) {
+			t.Errorf("the left-out pinhole %q lacks %q", warns[0], field)
+		}
+	}
+
+	calls := len(fw.applyRulesCalls)
+	closeOther()
+	if len(fw.applyRulesCalls) != calls {
+		t.Errorf("the close of the left-out pinhole made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls)
+	}
+	if held := heldPinholes(e); !slices.Equal(held, []Pinhole{testPinhole()}) {
+		t.Errorf("held pinholes = %+v, want the plexd0 pinhole alone", held)
+	}
+	closePinhole()
+	if len(fw.applyRulesCalls) != calls+1 || !slices.Equal(lastRules(t, fw), []FirewallRule{deny}) {
+		t.Errorf("the close of the plexd0 pinhole: %d ApplyRules calls, last %+v; want 1 and the default deny alone", len(fw.applyRulesCalls)-calls, lastRules(t, fw))
+	}
+}
+
+// OpenPinhole refuses a pinhole that would open more than one socket toward
+// one peer, and one for an interface the installed ruleset was not built
+// for, behind "policy: pinhole:" and without a backend call. An
+// IPv4-mapped address is unmapped first.
+func TestEnforcer_OpenPinholeRefusesInvalid(t *testing.T) {
+	local := netip.MustParseAddrPort("10.99.0.1:7201")
+	remote := netip.MustParseAddr("10.99.0.2")
+	for _, tc := range []struct {
+		name string
+		p    Pinhole
+		want string
+	}{
+		{"an empty interface", Pinhole{Local: local, Remote: remote}, "policy: pinhole: interface name is empty"},
+		{"local port 0", Pinhole{Interface: "plexd0", Local: netip.AddrPortFrom(local.Addr(), 0), Remote: remote}, "policy: pinhole: local port 0 would open every port"},
+		{"no local address", Pinhole{Interface: "plexd0", Remote: remote}, "policy: pinhole: invalid local address"},
+		{"no remote address", Pinhole{Interface: "plexd0", Local: local}, "policy: pinhole: invalid remote address"},
+		{"an unspecified local address", Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("0.0.0.0:7201"), Remote: remote}, "policy: pinhole: unspecified local address 0.0.0.0"},
+		{"an unspecified remote address", Pinhole{Interface: "plexd0", Local: local, Remote: netip.IPv4Unspecified()}, "policy: pinhole: unspecified remote address 0.0.0.0"},
+		{"two families", Pinhole{Interface: "plexd0", Local: local, Remote: netip.MustParseAddr("fd00::2")},
+			`policy: pinhole: policy: firewall rule: source "fd00::2" and destination "10.99.0.1" differ in address family`},
+		{"a zone", Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("[fe80::1]:7201"), Remote: netip.MustParseAddr("fe80::2%eth0")},
+			`policy: pinhole: policy: firewall rule: invalid IP address "fe80::2%eth0"`},
+		{"another interface", Pinhole{Interface: "plexd1", Local: local, Remote: remote},
+			`policy: pinhole: interface "plexd1" is not the policy's interface "plexd0"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &mockFirewallController{}
+			e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+			if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+				t.Fatalf("ApplyFirewallRules() error = %v", err)
+			}
+
+			closePinhole, err := e.OpenPinhole(tc.p)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("OpenPinhole(%+v) error = %v, want %q", tc.p, err, tc.want)
+			}
+			if closePinhole == nil {
+				t.Fatal("OpenPinhole() returned a nil close")
+			}
+			closePinhole()
+			if len(fw.ensureChainCalls) != 1 || len(fw.applyRulesCalls) != 1 {
+				t.Errorf("%d EnsureChain and %d ApplyRules calls in all, want only the first apply's", len(fw.ensureChainCalls), len(fw.applyRulesCalls))
+			}
+			if held := heldPinholes(e); len(held) != 0 {
+				t.Errorf("held pinholes = %+v, want none", held)
+			}
+		})
+	}
+
+	t.Run("IPv4-mapped addresses", func(t *testing.T) {
+		fw := &mockFirewallController{}
+		e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, testLogger())
+		if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+			t.Fatalf("ApplyFirewallRules() error = %v", err)
+		}
+		mapped := Pinhole{
+			Interface: "plexd0",
+			Local:     netip.MustParseAddrPort("[::ffff:10.99.0.1]:7201"),
+			Remote:    netip.MustParseAddr("::ffff:10.99.0.2"),
+		}
+		if _, err := e.OpenPinhole(mapped); err != nil {
+			t.Fatalf("OpenPinhole(%+v) error = %v, want nil", mapped, err)
+		}
+		in, out := pinholeAllows("10.99.0.1:7201", "10.99.0.2")
+		if got, want := lastRules(t, fw), []FirewallRule{in, out, {Interface: "plexd0", Action: "deny"}}; !slices.Equal(got, want) {
+			t.Errorf("ApplyRules got %+v, want %+v", got, want)
+		}
+		if held := heldPinholes(e); !slices.Equal(held, []Pinhole{testPinhole()}) {
+			t.Errorf("held pinholes = %+v, want the unmapped pinhole", held)
+		}
+	})
+}
+
+// A close whose apply fails logs one Warn that names the remote address and
+// forgets the pinhole. The backend may still hold its allows, so the next
+// Sync applies even the installed block, once and without them, and the
+// Sync after it makes no backend call again.
+func TestEnforcer_PinholeCloseFailureReappliesOnTheNextSync(t *testing.T) {
+	var logs bytes.Buffer
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, captureLogger(&logs))
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	before := fw.applyRulesCalls[0].Rules
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+
+	fw.applyRulesErr = errors.New("netlink: busy")
+	closePinhole()
+	closePinhole()
+	var warns []string
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(line, "policy pinhole close not applied") {
+			warns = append(warns, line)
+		}
+	}
+	if len(warns) != 1 {
+		t.Fatalf("logged %d close failures, want 1:\n%s", len(warns), logs.String())
+	}
+	for _, field := range []string{"level=WARN", "remote=10.99.0.2", "local=10.99.0.1:7201", "netlink: busy"} {
+		if !strings.Contains(warns[0], field) {
+			t.Errorf("the close failure %q lacks %q", warns[0], field)
+		}
+	}
+	if held := heldPinholes(e); len(held) != 0 {
+		t.Errorf("held pinholes = %+v, want none", held)
+	}
+
+	fw.applyRulesErr = nil
+	calls := len(fw.applyRulesCalls)
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Fatalf("the Sync after the failed close made %d ApplyRules calls, want 1", len(fw.applyRulesCalls)-calls)
+	}
+	if got := lastRules(t, fw); !slices.Equal(got, before) {
+		t.Errorf("the Sync after the failed close applied %+v, want the block without the pinhole %+v", got, before)
+	}
+	if st := e.Status(); !st.HasApplied || st.Applied.Fingerprint != "fp-1" || st.Rejected != nil {
+		t.Errorf("Status = %+v, want fp-1 applied and nothing rejected", st)
+	}
+
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Errorf("the next Sync of the installed block made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls-1)
+	}
+}
+
+// When the Sync that applies the installed block again after a failed close
+// fails as well, the backend still holds that block, so Status keeps it
+// applied, rejects nothing, and Changed carries no signal. The failure logs
+// one Warn and no Error, and its repeat on the next pull logs at Debug. The
+// Sync after the backend recovers applies once more, without the pinhole,
+// and the one after it makes no backend call.
+func TestEnforcer_PinholeCloseRetryFailureRejectsNothing(t *testing.T) {
+	var logs bytes.Buffer
+	fw := &mockFirewallController{}
+	e := NewEnforcer(NewPolicyEngine(testLogger()), fw, Config{}, debugLogger(&logs))
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	<-e.Changed()
+	before := fw.applyRulesCalls[0].Rules
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	fw.applyRulesErr = errors.New("netlink: busy")
+	closePinhole()
+
+	logs.Reset()
+	calls := len(fw.applyRulesCalls)
+	for i := range 2 {
+		e.Sync(transitPolicy("fp-1"), "plexd0")
+		if len(fw.applyRulesCalls) != calls+i+1 {
+			t.Fatalf("Sync %d after the failed close: %d ApplyRules calls in all since, want %d", i, len(fw.applyRulesCalls)-calls, i+1)
+		}
+		st := e.Status()
+		if !st.HasApplied || st.Applied == nil || st.Applied.Fingerprint != "fp-1" || st.Rejected != nil || st.Reason != "" || st.Attempts != 0 {
+			t.Errorf("Sync %d: Status = %+v, want fp-1 applied and nothing rejected", i, st)
+		}
+	}
+	select {
+	case <-e.Changed():
+		t.Error("the failed re-applies signalled Changed, want no signal: the reported state is the same")
+	default:
+	}
+
+	var levels []string
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(line, "level=ERROR") {
+			t.Errorf("a failed re-apply logged an Error: %s", line)
+		}
+		if !strings.Contains(line, "policy pinhole change still not applied") {
+			continue
+		}
+		for _, field := range []string{"fingerprint=fp-1", "netlink: busy"} {
+			if !strings.Contains(line, field) {
+				t.Errorf("the re-apply failure %q lacks %q", line, field)
+			}
+		}
+		for _, field := range strings.Fields(line) {
+			if level, ok := strings.CutPrefix(field, "level="); ok {
+				levels = append(levels, level)
+			}
+		}
+	}
+	if want := []string{"WARN", "DEBUG"}; !slices.Equal(levels, want) {
+		t.Errorf("the re-apply failures logged at %v, want %v:\n%s", levels, want, logs.String())
+	}
+
+	fw.applyRulesErr = nil
+	calls = len(fw.applyRulesCalls)
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 || !slices.Equal(lastRules(t, fw), before) {
+		t.Fatalf("the Sync after the recovery: %d ApplyRules calls, last %+v; want 1 and the block without the pinhole %+v", len(fw.applyRulesCalls)-calls, lastRules(t, fw), before)
+	}
+	e.Sync(transitPolicy("fp-1"), "plexd0")
+	if len(fw.applyRulesCalls) != calls+1 {
+		t.Errorf("the next Sync of the installed block made %d ApplyRules calls, want none", len(fw.applyRulesCalls)-calls-1)
+	}
+}
+
+// The apply a pinhole's opening or closing runs logs "applied firewall
+// rules" at Debug, so a stream adds no Info line; every other apply keeps
+// the line at Info.
+func TestEnforcer_PinholeAppliesLogAtDebug(t *testing.T) {
+	var logs bytes.Buffer
+	e := NewEnforcer(NewPolicyEngine(testLogger()), &mockFirewallController{}, Config{}, debugLogger(&logs))
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+	closePinhole, err := e.OpenPinhole(testPinhole())
+	if err != nil {
+		t.Fatalf("OpenPinhole() error = %v", err)
+	}
+	closePinhole()
+	if _, err := e.ApplyFirewallRules(nil, "plexd0"); err != nil {
+		t.Fatalf("ApplyFirewallRules() error = %v", err)
+	}
+
+	var levels []string
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if !strings.Contains(line, `msg="applied firewall rules"`) {
+			continue
+		}
+		for _, field := range strings.Fields(line) {
+			if level, ok := strings.CutPrefix(field, "level="); ok {
+				levels = append(levels, level)
+			}
+		}
+	}
+	if want := []string{"INFO", "DEBUG", "DEBUG", "INFO"}; !slices.Equal(levels, want) {
+		t.Errorf("the applies logged at %v, want %v:\n%s", levels, want, logs.String())
 	}
 }

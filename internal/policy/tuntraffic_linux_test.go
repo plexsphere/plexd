@@ -34,7 +34,10 @@ func newTunTestHarness(t *testing.T) tunHarness {
 	}
 	t.Cleanup(func() { _ = dev.Close() })
 
-	n.addAddr(t, "plexdtun0", tunNodeAddr.String()+"/30")
+	// A /29 holds P's address and Q's: in a /30, Q's would be the broadcast
+	// address, and the source check N inherits drops a datagram from an
+	// address that is not on the device's prefix before nftables sees it.
+	n.addAddr(t, "plexdtun0", tunNodeAddr.String()+"/29")
 	n.up(t, "lo", "plexdtun0")
 
 	// wireguard-go's Linux device writes a virtio header in front of each
@@ -49,7 +52,11 @@ func newTunTestHarness(t *testing.T) tunHarness {
 }
 
 // TestNftablesController_RealTraffic runs the traffic checks the macOS and
-// Windows backends run, through a TUN device in a fresh network namespace N.
+// Windows backends run, through a TUN device in a fresh network namespace N:
+// the rules subtest the checks of a ruleset, and the pinholes subtest the
+// checks of a pinhole the Enforcer opens under the default deny alone, each
+// in a namespace of its own. Both are subtests, so the CI step that selects
+// this test by its name runs them.
 func TestNftablesController_RealTraffic(t *testing.T) {
 	if os.Getenv("PLEXD_TEST_REAL_NFTABLES") != "1" {
 		t.Skip("set PLEXD_TEST_REAL_NFTABLES=1 to load real nftables rules in test network namespaces")
@@ -58,7 +65,8 @@ func TestNftablesController_RealTraffic(t *testing.T) {
 		t.Skip("creating network namespaces and loading nftables rules needs root; run with sudo")
 	}
 
-	runTunTrafficChecks(t, newTunTestHarness(t))
+	t.Run("rules", func(t *testing.T) { runTunTrafficChecks(t, newTunTestHarness(t)) })
+	t.Run("pinholes", func(t *testing.T) { runTunPinholeChecks(t, newTunTestHarness(t)) })
 }
 
 // TestNftablesController_RealConnLog runs the connection-log checks the macOS

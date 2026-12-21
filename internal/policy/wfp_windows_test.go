@@ -1471,6 +1471,134 @@ func TestWFPController_BuildFilters_SrcPort(t *testing.T) {
 	}
 }
 
+// The allows of a pinhole get no forward filter, as every allow with a port
+// gets none, but each names an address of the node's own, so nothing the
+// node forwards could match it: the Warn that counts the allows narrowed
+// away on the forward path leaves them out, and an apply whose only such
+// allows are a pinhole's logs none.
+func TestWFPController_BuildFilters_PinholesNarrowNothing(t *testing.T) {
+	in, out := Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("10.99.0.1:7201"), Remote: netip.MustParseAddr("10.99.0.2")}.rules()
+	allow := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.0/24", DstIP: "10.99.0.1", Port: 22, Protocol: "tcp", Action: "allow"}
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+
+	for _, tc := range []struct {
+		name    string
+		rules   []FirewallRule
+		pinhole []int  // the indexes of the pinhole's allows in rules
+		count   string // the count the Warn ends in; empty for no Warn
+	}{
+		{name: "a policy allow and a pinhole", rules: []FirewallRule{allow, in, out, deny}, pinhole: []int{1, 2}, count: " count=1"},
+		{name: "a pinhole alone", rules: []FirewallRule{in, out, deny}, pinhole: []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, _, _ := newTestWFPController(t)
+			var logs bytes.Buffer
+			ctrl.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+			filters, _, err := ctrl.buildFilters("plexd-mesh", tc.rules, 1)
+			if err != nil {
+				t.Fatalf("buildFilters() error = %v, want nil", err)
+			}
+			checkEngineTakes(t, filters)
+			for _, i := range tc.pinhole {
+				for _, name := range []string{fmt.Sprintf("plexd plexd-mesh #%d inbound", i), fmt.Sprintf("plexd plexd-mesh #%d outbound", i)} {
+					if !slices.ContainsFunc(filters, func(f *wf.Rule) bool { return f.Name == name }) {
+						t.Errorf("buildFilters() built no %q", name)
+					}
+				}
+				forward := fmt.Sprintf("plexd plexd-mesh #%d forward", i)
+				if slices.ContainsFunc(filters, func(f *wf.Rule) bool { return f.Name == forward }) {
+					t.Errorf("buildFilters() built %q, want no forward filter for a pinhole's allow", forward)
+				}
+			}
+
+			var narrowed []string
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				if strings.Contains(line, "allow rules narrowed away") {
+					narrowed = append(narrowed, line)
+				}
+			}
+			switch {
+			case tc.count == "" && len(narrowed) != 0:
+				t.Errorf("logged %q, want no narrowed-away warning for a pinhole's allows", narrowed)
+			case tc.count != "" && (len(narrowed) != 1 || !strings.HasSuffix(narrowed[0], tc.count)):
+				t.Errorf("logged %q, want one narrowed-away warning ending in %q", narrowed, tc.count)
+			}
+		})
+	}
+}
+
+// The forward path's two warnings log at Warn when their count differs from
+// the one the chain's previous build logged, and at Debug when it is the
+// same. Opening and closing a pinhole applies the chain again with the same
+// counts, so neither adds a Warn; a policy whose count changes logs that
+// count at Warn again, and so does the first build after a flush.
+func TestWFPController_ApplyRules_NarrowingWarnsWhenItsCountChanges(t *testing.T) {
+	ctrl, _, _ := newTestWFPController(t)
+	var logs bytes.Buffer
+	ctrl.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	in, out := Pinhole{Interface: "plexd0", Local: netip.MustParseAddrPort("10.99.0.1:7201"), Remote: netip.MustParseAddr("10.99.0.2")}.rules()
+	widen := FirewallRule{Interface: "plexd0", DstIP: "10.10.0.0/24", Port: 22, Protocol: "tcp", Action: "deny"}
+	ssh := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.0/24", DstIP: "10.99.0.1", Port: 22, Protocol: "tcp", Action: "allow"}
+	https := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.0/24", DstIP: "10.99.0.1", Port: 443, Protocol: "tcp", Action: "allow"}
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+
+	for _, step := range []struct {
+		name  string
+		flush bool
+		rules []FirewallRule
+		want  []string // each warning as "<level> <warning> <count>"
+	}{
+		{name: "the policy", rules: []FirewallRule{widen, ssh, deny},
+			want: []string{"WARN narrowed 1", "WARN widened 1"}},
+		{name: "a pinhole opened", rules: []FirewallRule{widen, ssh, in, out, deny},
+			want: []string{"DEBUG narrowed 1", "DEBUG widened 1"}},
+		{name: "the pinhole closed", rules: []FirewallRule{widen, ssh, deny},
+			want: []string{"DEBUG narrowed 1", "DEBUG widened 1"}},
+		{name: "a policy with another allow", rules: []FirewallRule{widen, ssh, https, deny},
+			want: []string{"WARN narrowed 2", "DEBUG widened 1"}},
+		{name: "the same policy after a flush", flush: true, rules: []FirewallRule{widen, ssh, https, deny},
+			want: []string{"WARN narrowed 2", "WARN widened 1"}},
+	} {
+		if step.flush {
+			if err := ctrl.FlushChain("plexd-mesh"); err != nil {
+				t.Fatalf("%s: FlushChain() error = %v, want nil", step.name, err)
+			}
+		}
+		logs.Reset()
+		if err := ctrl.ApplyRules("plexd-mesh", step.rules); err != nil {
+			t.Fatalf("%s: ApplyRules() error = %v, want nil", step.name, err)
+		}
+
+		var got []string
+		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			var warning string
+			switch {
+			case strings.Contains(line, "allow rules narrowed away"):
+				warning = "narrowed"
+			case strings.Contains(line, "deny rules widened to every protocol and port"):
+				warning = "widened"
+			default:
+				continue
+			}
+			var level, count string
+			for _, field := range strings.Fields(line) {
+				if v, ok := strings.CutPrefix(field, "level="); ok {
+					level = v
+				}
+				if v, ok := strings.CutPrefix(field, "count="); ok {
+					count = v
+				}
+			}
+			got = append(got, level+" "+warning+" "+count)
+		}
+		if !slices.Equal(got, step.want) {
+			t.Errorf("%s: logged %q, want %q:\n%s", step.name, got, step.want, logs.String())
+		}
+	}
+}
+
 // The relay probe permits and the round-trip probe permits come once per
 // interface the rules name, in the order the interfaces first appear, and
 // ahead of every rule filter. They outweigh rule 0, so a rule that denies UDP

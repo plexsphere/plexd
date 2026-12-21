@@ -5,8 +5,10 @@ package policy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"strconv"
 	"testing"
@@ -18,10 +20,12 @@ import (
 // The traffic tests put node N's address on a TUN device the test owns and
 // play peer P behind it: what the test writes into the device arrives at N
 // from P, and what N sends to P comes out of the device for the test to read.
-// No other test uses this prefix.
+// The pinhole checks play a second remote Q behind the device as well, which
+// no pinhole names. No other test uses this prefix.
 var (
-	tunNodeAddr = netip.MustParseAddr("10.255.247.1")
-	tunPeerAddr = netip.MustParseAddr("10.255.247.2")
+	tunNodeAddr  = netip.MustParseAddr("10.255.247.1")
+	tunPeerAddr  = netip.MustParseAddr("10.255.247.2")
+	tunOtherAddr = netip.MustParseAddr("10.255.247.3")
 )
 
 const (
@@ -163,6 +167,61 @@ func (h tunHarness) sendToPeer(port uint16, payload []byte) error {
 		_, err = c.Write(payload)
 		return err
 	})
+}
+
+// bindUDP opens a UDP socket on N's port, which the test closes when it ends.
+func (h tunHarness) bindUDP(t *testing.T, port uint16) *net.UDPConn {
+	t.Helper()
+	var c *net.UDPConn
+	if err := h.run(func() error {
+		var err error
+		c, err = net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(tunNodeAddr, port)))
+		return err
+	}); err != nil {
+		t.Fatalf("listen on udp %s:%d: %v", tunNodeAddr, port, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// readUDP waits up to wait for a datagram on c from from that carries
+// payload, skipping every other one, and reports whether one came.
+func readUDP(t *testing.T, c *net.UDPConn, from netip.AddrPort, payload []byte, wait time.Duration) bool {
+	t.Helper()
+	if err := c.SetReadDeadline(time.Now().Add(wait)); err != nil {
+		t.Fatalf("set a read deadline on %s: %v", c.LocalAddr(), err)
+	}
+	buf := make([]byte, 2048)
+	for {
+		n, src, err := c.ReadFromUDPAddrPort(buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false
+		}
+		if err != nil {
+			t.Fatalf("read on %s: %v", c.LocalAddr(), err)
+		}
+		if netip.AddrPortFrom(src.Addr().Unmap(), src.Port()) == from && bytes.Equal(buf[:n], payload) {
+			return true
+		}
+	}
+}
+
+// expectRead fails the test unless a datagram from from that carries
+// payload reaches c within tunAnswerWait.
+func expectRead(t *testing.T, c *net.UDPConn, from netip.AddrPort, payload []byte) {
+	t.Helper()
+	if !readUDP(t, c, from, payload, tunAnswerWait) {
+		t.Errorf("no datagram %q from %s reached %s within %s", payload, from, c.LocalAddr(), tunAnswerWait)
+	}
+}
+
+// expectNoRead fails the test if a datagram from from that carries payload
+// reaches c within tunSilenceWait.
+func expectNoRead(t *testing.T, c *net.UDPConn, from netip.AddrPort, payload []byte) {
+	t.Helper()
+	if readUDP(t, c, from, payload, tunSilenceWait) {
+		t.Errorf("the datagram %q from %s reached %s, want none within %s", payload, from, c.LocalAddr(), tunSilenceWait)
+	}
 }
 
 // dialPeer starts a TCP connection from N to P's port in the background.
@@ -465,4 +524,165 @@ func runTunTrafficChecks(t *testing.T, h tunHarness) {
 	reader.expectPacket(t, tunAnswerWait,
 		"round-trip probe answer from N:"+strconv.Itoa(RTTProbePort)+" to P:"+strconv.Itoa(RTTProbePort),
 		fromNodeUDP(RTTProbePort, RTTProbePort, []byte("plexd rtt answer")))
+}
+
+// runTunPinholeChecks proves with traffic through h's device that a pinhole
+// the Enforcer opens under the default deny alone passes UDP between its
+// local socket S on N:7201 and P, both ways, and nothing else: not from
+// another socket S2 on N:7202 to P, not from Q to S, and not from P to S2.
+// After the close neither direction passes. N's address must already be on
+// the device, on a prefix that holds Q's as well, so that the host takes a
+// datagram from Q at all.
+//
+// A control step first shows, without plexd's filters, that every datagram
+// a later check expects to be dropped is delivered: P's and Q's to S, P's to
+// S2, and S's and S2's to P. A drop can then not pass for the wrong reason,
+// such as a source check of the host.
+//
+// Every datagram has a port pair of its own, so the checks after the close
+// use 5-tuples no earlier datagram used. On Linux connection tracking passes
+// the reply direction of a flow that ran while the pinhole was open until it
+// forgets the flow, as after any removed rule, which a reused tuple would
+// show. pf keeps no state for UDP, and the Windows filter engine authorizes
+// the live flows again after every change, but fresh tuples keep the checks
+// the same on all three. When the test ends, the device is closed before
+// the Enforcer tears the chain down.
+func runTunPinholeChecks(t *testing.T, h tunHarness) {
+	h.waitForNodeAddr(t)
+
+	reader := startTunReader(t, h.dev, h.offset)
+	var enf *Enforcer
+	t.Cleanup(func() {
+		// The device goes first: closing it ends the reader, and the
+		// interface is gone before its filters are.
+		close(reader.stop)
+		if err := h.dev.Close(); err != nil {
+			t.Errorf("close the test device: %v", err)
+		}
+		<-reader.done
+		if enf == nil {
+			return
+		}
+		if err := h.run(enf.Teardown); err != nil {
+			t.Errorf("cleanup Teardown() error = %v", err)
+		}
+	})
+	// A device reports link events on a channel nothing else reads, and
+	// one that fills up stalls the device's own listener.
+	go func() {
+		for range h.dev.Events() {
+		}
+	}()
+
+	s := h.bindUDP(t, 7201)
+	s2 := h.bindUDP(t, 7202)
+	peer := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(tunPeerAddr, port) }
+	other := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(tunOtherAddr, port) }
+	// fromRemote writes a datagram into the device from src to N's port.
+	fromRemote := func(src netip.AddrPort, dstPort uint16, payload string) {
+		h.inject(t, buildIPv4UDP(src.Addr(), tunNodeAddr, src.Port(), dstPort, []byte(payload)))
+	}
+	// toPeer sends a datagram from c to P's port. A drop may surface as the
+	// error it returns, which the caller decides about.
+	toPeer := func(c *net.UDPConn, port uint16, payload string) error {
+		_, err := c.WriteToUDPAddrPort([]byte(payload), peer(port))
+		return err
+	}
+
+	t.Log("control: without plexd's filters P's and Q's datagrams reach S, P's reaches S2, and S's and S2's leave for P")
+	fromRemote(peer(40201), 7201, "pinhole control P to S")
+	if !readUDP(t, s, peer(40201), []byte("pinhole control P to S"), tunAnswerWait) {
+		t.Fatal("P's datagram does not reach S without plexd's filters")
+	}
+	fromRemote(other(40202), 7201, "pinhole control Q to S")
+	if !readUDP(t, s, other(40202), []byte("pinhole control Q to S"), tunAnswerWait) {
+		t.Fatal("Q's datagram does not reach S without plexd's filters, so the check that the pinhole drops it would prove nothing")
+	}
+	fromRemote(peer(40203), 7202, "pinhole control P to S2")
+	if !readUDP(t, s2, peer(40203), []byte("pinhole control P to S2"), tunAnswerWait) {
+		t.Fatal("P's datagram does not reach S2 without plexd's filters")
+	}
+	if err := toPeer(s, 40204, "pinhole control S to P"); err != nil {
+		t.Fatalf("send from S to P:40204 without plexd's filters: %v", err)
+	}
+	if _, ok := reader.nextPacket(tunAnswerWait, fromNodeUDP(7201, 40204, []byte("pinhole control S to P"))); !ok {
+		t.Fatal("S's datagram to P does not leave without plexd's filters")
+	}
+	if err := toPeer(s2, 40205, "pinhole control S2 to P"); err != nil {
+		t.Fatalf("send from S2 to P:40205 without plexd's filters: %v", err)
+	}
+	if _, ok := reader.nextPacket(tunAnswerWait, fromNodeUDP(7202, 40205, []byte("pinhole control S2 to P"))); !ok {
+		t.Fatal("S2's datagram to P does not leave without plexd's filters")
+	}
+
+	logger := tunTestLogger(t)
+	enf = NewEnforcer(NewPolicyEngine(logger), h.ctrl, Config{ChainName: tunTrafficChain}, logger)
+	if err := h.run(func() error {
+		_, err := enf.ApplyFirewallRules(nil, h.iface)
+		return err
+	}); err != nil {
+		t.Fatalf("ApplyFirewallRules(nil) error = %v, want nil", err)
+	}
+
+	t.Log("under the default deny alone S's datagram to P does not leave, and P's does not reach S; a send error is accepted")
+	_ = toPeer(s, 40206, "deny S to P")
+	reader.expectNoPacket(t, tunSilenceWait, "a datagram from S to P:40206", fromNodeUDP(7201, 40206, []byte("deny S to P")))
+	fromRemote(peer(40207), 7201, "deny P to S")
+	expectNoRead(t, s, peer(40207), []byte("deny P to S"))
+
+	var closePinhole func()
+	if err := h.run(func() error {
+		var err error
+		closePinhole, err = enf.OpenPinhole(Pinhole{Interface: h.iface, Local: netip.AddrPortFrom(tunNodeAddr, 7201), Remote: tunPeerAddr})
+		return err
+	}); err != nil {
+		t.Fatalf("OpenPinhole() error = %v, want nil", err)
+	}
+
+	t.Log("the pinhole lets S's datagram leave for P")
+	if err := toPeer(s, 40208, "open S to P"); err != nil {
+		t.Errorf("send from S to P:40208: %v", err)
+	}
+	reader.expectPacket(t, tunAnswerWait, "datagram from S to P:40208", fromNodeUDP(7201, 40208, []byte("open S to P")))
+
+	t.Log("the pinhole lets P's datagram reach S")
+	fromRemote(peer(40209), 7201, "open P to S")
+	expectRead(t, s, peer(40209), []byte("open P to S"))
+
+	t.Log("the pinhole lets nothing from S2 leave for P; a send error is accepted")
+	_ = toPeer(s2, 40210, "open S2 to P")
+	reader.expectNoPacket(t, tunSilenceWait, "a datagram from S2 to P:40210", fromNodeUDP(7202, 40210, []byte("open S2 to P")))
+
+	t.Log("the pinhole lets nothing from Q reach S")
+	fromRemote(other(40211), 7201, "open Q to S")
+	expectNoRead(t, s, other(40211), []byte("open Q to S"))
+
+	t.Log("the pinhole lets nothing from P reach S2")
+	fromRemote(peer(40212), 7202, "open P to S2")
+	expectNoRead(t, s2, peer(40212), []byte("open P to S2"))
+
+	if err := h.run(func() error {
+		closePinhole()
+		return nil
+	}); err != nil {
+		t.Fatalf("close the pinhole: %v", err)
+	}
+
+	t.Log("after the close S's datagram to P does not leave, on a 5-tuple no earlier datagram used; a send error is accepted")
+	_ = toPeer(s, 40213, "closed S to P")
+	reader.expectNoPacket(t, tunSilenceWait, "a datagram from S to P:40213", fromNodeUDP(7201, 40213, []byte("closed S to P")))
+
+	t.Log("after the close P's datagram does not reach S")
+	fromRemote(peer(40214), 7201, "closed P to S")
+	expectNoRead(t, s, peer(40214), []byte("closed P to S"))
+
+	t.Log("a second close leaves the default deny alone in place")
+	if err := h.run(func() error {
+		closePinhole()
+		return nil
+	}); err != nil {
+		t.Fatalf("close the pinhole again: %v", err)
+	}
+	fromRemote(peer(40215), 7201, "closed twice P to S")
+	expectNoRead(t, s, peer(40215), []byte("closed twice P to S"))
 }

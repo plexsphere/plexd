@@ -1,8 +1,10 @@
 package policy
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -89,7 +91,12 @@ func sameBlock(installed, desired *api.PolicySnapshot) bool {
 //     the same non-empty fingerprint), it makes no kernel call and adopts
 //     desired as applied: a first pull with policy: null applies over the
 //     startup baseline, and a pull that changes only revision_id or
-//     revisions under an unchanged fingerprint is taken as it is.
+//     revisions under an unchanged fingerprint is taken as it is. After a
+//     pinhole's opening or close failed to apply, the backend may hold its
+//     allows, so the same block is applied again first, on every pull until
+//     an apply succeeds (removeStalePinholesLocked). The backend holds the
+//     block's rules whatever that apply's outcome, so it is adopted either
+//     way, and a failure there neither rejects it nor logs at Error.
 //  4. With nothing installed and a nil desired, it does nothing: the node
 //     whose startup skipped the baseline stays as it was.
 //  5. Otherwise it applies desired. On success desired is applied and the
@@ -148,6 +155,9 @@ func (e *Enforcer) Sync(desired *api.PolicySnapshot, iface string) {
 // enforces.
 func (e *Enforcer) syncLocked(desired *api.PolicySnapshot, iface string) {
 	if e.hasInstalled && sameBlock(e.installed, desired) {
+		if e.pinholesStale {
+			e.removeStalePinholesLocked(desired, iface)
+		}
 		e.installed = desired.Clone()
 		e.adoptLocked(desired)
 		return
@@ -178,6 +188,36 @@ func (e *Enforcer) syncLocked(desired *api.PolicySnapshot, iface string) {
 		"revision_id", revisionID,
 		"fingerprint", fingerprint,
 		"rules", ruleCount,
+	)
+}
+
+// removeStalePinholesLocked applies desired, the block the backend holds,
+// again for iface, so the backend drops the allows of a pinhole whose
+// opening or close failed to apply. Its "applied firewall rules" line is at
+// Debug, as the opening's and the close's are.
+//
+// The backend keeps desired's rules whatever the outcome, because every
+// backend replaces a chain whole or leaves it, so a failure is no rejection
+// of desired: it leaves Status to the caller and the pinholes stale, so the
+// next pull applies again. The first failure in a row logs at Warn, a
+// repeat at Debug, and the next successful apply ends the row.
+func (e *Enforcer) removeStalePinholesLocked(desired *api.PolicySnapshot, iface string) {
+	_, err := e.applyAtLocked(desired, iface, slog.LevelDebug)
+	if err == nil {
+		return
+	}
+	level := slog.LevelWarn
+	if e.pinholesRetryFailing {
+		level = slog.LevelDebug
+	}
+	e.pinholesRetryFailing = true
+	fingerprint := ""
+	if desired != nil {
+		fingerprint = desired.Fingerprint
+	}
+	e.logger.Log(context.Background(), level, "policy pinhole change still not applied, the next pull applies again",
+		"fingerprint", fingerprint,
+		"error", err,
 	)
 }
 
