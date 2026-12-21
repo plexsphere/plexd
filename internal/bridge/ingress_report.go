@@ -51,10 +51,12 @@ type IngressTargetReport struct {
 }
 
 // RuleReports returns one report per rule of the last Apply, in block order,
-// and nil while the manager is not active. It skips a rule whose id is no
-// UUID in canonical form or the zero UUID, and a rule whose id an earlier rule
-// carried, compared without case, since the control plane refuses a whole
-// report for one such entry; the Warn "ingress rule not served" names both.
+// and nil while the manager is not active, and while it serves no rule
+// because the node opts out of public ingress (see IngressManager). It skips
+// a rule whose id is no UUID in canonical form or the zero UUID, and a rule
+// whose id an earlier rule carried, compared without case, since the control
+// plane refuses a whole report for one such entry; the Warn "ingress rule not
+// served" names both.
 //
 // A rule that is not held does not listen, for its reason: invalid_rule,
 // listener_conflict or max_rules. A held rule listens when its port is bound
@@ -93,7 +95,7 @@ type IngressTargetReport struct {
 func (m *IngressManager) RuleReports() []IngressRuleReport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.active {
+	if !m.active || m.rulesOff {
 		return nil
 	}
 	states := m.overlayCertificatesLocked()

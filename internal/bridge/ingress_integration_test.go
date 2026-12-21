@@ -2284,3 +2284,211 @@ func TestIngressIntegration_ClientSessionIsNotResumed(t *testing.T) {
 		})
 	}
 }
+
+// TestIngressIntegration_DesktopRelayHostBeforeRules shares port 443 between
+// the desktop relay's claim and a wildcard and an exact rule that both cover
+// the relay's host: the relay's clients, in any case, complete the handshake
+// with the account's certificate and reach Accept, while every other name
+// reaches its rule. The ingress status counts the rules' connections alone.
+func TestIngressIntegration_DesktopRelayHostBeforeRules(t *testing.T) {
+	wild := startTLSBackend(t, "wild.example.com")
+	a := startTLSBackend(t, "a.example.com")
+	exact := startTLSBackend(t, "exact-backend")
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	accepts := newRelayAccepts(t)
+	block := rulesBlock(
+		backendRule(t, "wild", 443, "*.example.com", wild),
+		backendRule(t, "a", 443, "a.example.com", a),
+		backendRule(t, "exact", 443, testRelayHost, exact),
+	)
+	if err := fx.mgr.Apply(t.Context(), block); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	if got := ctrl.listenAddrs(); !slices.Equal(got, []string{":443"}) {
+		t.Fatalf("Listen addresses = %v, want [:443]: the claim shares the rules' listener", got)
+	}
+
+	// Before the account holds the certificate the relay's client is
+	// closed, not handed to the exact rule.
+	if conn, err := dialALPN(ctrl.addr(443), testRelayHost); err == nil {
+		_ = conn.Close()
+		t.Error("a client of the relay completed a handshake before the certificate was issued")
+	}
+	fx.logs.waitFor(t, "server_name="+testRelayHost+" reason=no_certificate", 1)
+
+	cert := issueRelayCertificate(t, fx)
+	for _, name := range []string{testRelayHost, "RELAY.Example.COM"} {
+		conn, _ := dialTLS(t, ctrl.addr(443), name)
+		if !bytes.Equal(conn.ConnectionState().PeerCertificates[0].Raw, cert.Certificate[0]) {
+			t.Errorf("%s got a certificate other than the account's", name)
+		}
+		accepts.next(t)
+		requireEcho(t, conn, "to the relay as "+name)
+	}
+
+	for _, tc := range []struct {
+		name, cn string
+		backend  *testBackend
+	}{
+		{"x.example.com", "wild.example.com", wild},
+		{"a.example.com", "a.example.com", a},
+	} {
+		conn, cn := dialTLS(t, ctrl.addr(443), tc.name)
+		if cn != tc.cn {
+			t.Errorf("%s got the certificate of %s, want %s", tc.name, cn, tc.cn)
+		}
+		requireEcho(t, conn, "to the rule of "+tc.name)
+		if n := tc.backend.accepted.Load(); n != 1 {
+			t.Errorf("backend of %s accepted %d connections, want 1", tc.name, n)
+		}
+	}
+	accepts.none(t)
+	if n := exact.accepted.Load(); n != 0 {
+		t.Errorf("the exact rule of the relay's host accepted %d connections, want none", n)
+	}
+	if s := fx.mgr.IngressStatus(); s.ConnectionCount != 2 {
+		t.Errorf("ConnectionCount = %d, want 2: the relay's connections are the relay's", s.ConnectionCount)
+	}
+	for _, slug := range []string{"wild", "a", "exact"} {
+		if st := stateOf(t, fx.mgr, slug); !st.Served {
+			t.Errorf("rule %s = %+v, want served", slug, st)
+		}
+	}
+}
+
+// TestIngressIntegration_DesktopRelayChallengeOn443 answers the CA's
+// TLS-ALPN-01 challenge for the relay's host on port 443 ahead of a wildcard
+// passthrough rule that covers the host: for a claim on 443, for a claim on
+// 8443 beside the rule, and for a claim on 8443 alone. With the claim on 8443
+// every other client of the host on 443 goes to the rules, and on 8443 to the
+// relay.
+func TestIngressIntegration_DesktopRelayChallengeOn443(t *testing.T) {
+	wild := startTLSBackend(t, "wild.example.com")
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	accepts := newRelayAccepts(t)
+	_, seen := hookCertificate(t, fx.acme, testRelayHost)
+	answered := 0
+	requireAnswered := func(what string) {
+		t.Helper()
+		before := wild.accepted.Load()
+		conn, err := dialALPN(ctrl.addr(acmeChallengePort), testRelayHost, "acme-tls/1")
+		if err != nil {
+			t.Fatalf("%s: challenge handshake: %v", what, err)
+		}
+		if p := conn.ConnectionState().NegotiatedProtocol; p != "acme-tls/1" {
+			t.Errorf("%s: challenge negotiated protocol %q, want acme-tls/1", what, p)
+		}
+		_ = conn.Close()
+		answered++
+		fx.logs.waitFor(t, `msg="ingress acme challenge answered" component=bridge server_name=`+testRelayHost, answered)
+		if !slices.ContainsFunc(seen(), func(protos []string) bool { return slices.Equal(protos, []string{"acme-tls/1"}) }) {
+			t.Errorf("%s: the hook saw the protocol lists %q, want one of [acme-tls/1]", what, seen())
+		}
+		accepts.none(t)
+		if n := wild.accepted.Load() - before; n != 0 {
+			t.Errorf("%s: the wildcard rule accepted %d connections, want none", what, n)
+		}
+	}
+	if err := fx.mgr.Apply(t.Context(), rulesBlock(backendRule(t, "wild", 443, "*.example.com", wild))); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim on 443: %v", err)
+	}
+	requireAnswered("a claim on 443")
+	if err := fx.acme.Obtain(testRelayHost); err != nil {
+		t.Fatalf("Obtain: %v", err)
+	}
+	conn, _ := dialTLS(t, ctrl.addr(443), testRelayHost)
+	accepts.next(t)
+	requireEcho(t, conn, "to the relay on 443")
+
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(8443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim on 8443: %v", err)
+	}
+	// The host and the settings stay, so the account and its certificate do.
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+	requireAnswered("a claim on 8443 beside a rule")
+	conn, cn := dialTLS(t, ctrl.addr(443), testRelayHost)
+	if cn != "wild.example.com" {
+		t.Errorf("a client of the relay's host on 443 got the certificate of %s, want the wildcard rule's", cn)
+	}
+	requireEcho(t, conn, "to the wildcard rule")
+	if n := wild.accepted.Load(); n != 1 {
+		t.Errorf("the wildcard rule accepted %d connections, want 1", n)
+	}
+	accepts.none(t)
+	conn, _ = dialTLS(t, ctrl.addr(8443), testRelayHost)
+	accepts.next(t)
+	requireEcho(t, conn, "to the relay on 8443")
+
+	if err := fx.mgr.Apply(t.Context(), rulesBlock()); err != nil {
+		t.Fatalf("Apply without rules: %v", err)
+	}
+	if tbl := tableOf(fx.mgr, 443); tbl == nil || tbl.relayHost != testRelayHost || tbl.relayAccept != nil {
+		t.Fatalf("table of 443 = %+v, want one that carries the relay's host for the challenge alone", tbl)
+	}
+	requireAnswered("a claim on 8443 alone")
+	if conn, err := dialALPN(ctrl.addr(443), testRelayHost); err == nil {
+		_ = conn.Close()
+		t.Error("a client of the relay's host on 443 completed a handshake, want it closed")
+	}
+	fx.logs.waitFor(t, "server_name="+testRelayHost+" reason=no_matching_rule", 1)
+}
+
+// TestIngressIntegration_DesktopRelayClientCannotOrder serves the relay's
+// certificate, which Obtain found in the account's cache, through autocert
+// itself: a client that offers no ECDSA fails its handshake without a request
+// to the CA, and the relay keeps serving, while every other client gets the
+// certificate Obtain got.
+func TestIngressIntegration_DesktopRelayClientCannotOrder(t *testing.T) {
+	ctrl := newLoopbackIngressController(t)
+	fx := newIngressFixture(t, ctrl)
+	accepts := newRelayAccepts(t)
+	if err := fx.mgr.SetDesktopRelayClaim(relayClaim(443, accepts.accept)); err != nil {
+		t.Fatalf("SetDesktopRelayClaim: %v", err)
+	}
+	cert := cacheCertificate(t, fx.acme.cfg.CacheDir, testRelayHost)
+	if err := fx.acme.Obtain(testRelayHost); err != nil {
+		t.Fatalf("Obtain from the cache: %v", err)
+	}
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+	drain(fx.mgr.DesktopRelayTLSChanged())
+
+	raw, err := net.DialTimeout("tcp", ctrl.addr(443), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	rsaOnly := tls.Client(raw, &tls.Config{
+		ServerName:         testRelayHost,
+		InsecureSkipVerify: true,
+		MaxVersion:         tls.VersionTLS12,
+		CipherSuites:       []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+	})
+	_ = rsaOnly.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := rsaOnly.Handshake(); err == nil {
+		t.Error("a client that offers no ECDSA completed a handshake, want it closed")
+	}
+	_ = rsaOnly.Close()
+	fx.logs.waitFor(t, "server_name="+testRelayHost+" reason=tls_handshake_failed", 1)
+
+	if got := fx.transport.requests(); len(got) != 0 {
+		t.Errorf("requests = %v, want none: a client cannot make the account order", got)
+	}
+	requireRelayTLS(t, fx.mgr, api.DesktopRelayTLSServing, "")
+	requireNoSignal(t, fx.mgr.DesktopRelayTLSChanged(), "a client that offers no ECDSA")
+	accepts.none(t)
+
+	conn, _ := dialTLS(t, ctrl.addr(443), testRelayHost)
+	if !bytes.Equal(conn.ConnectionState().PeerCertificates[0].Raw, cert.Certificate[0]) {
+		t.Error("a client of the relay got a certificate other than the one Obtain got")
+	}
+	accepts.next(t)
+	requireEcho(t, conn, "to the relay")
+}

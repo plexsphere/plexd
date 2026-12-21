@@ -3,6 +3,7 @@ package bridge
 import (
 	"cmp"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
@@ -39,18 +40,24 @@ const (
 	IngressReasonListenFailed = "listen_failed"
 	// IngressReasonACMEDirectoryInvalid: the block's acme member is missing,
 	// or its directory_url is not an absolute https URL; Detail is the URL.
+	// The desktop relay's tls report carries it too, for the acme settings
+	// it orders its certificate with.
 	IngressReasonACMEDirectoryInvalid = "acme_directory_invalid"
 	// IngressReasonACMEDirectoryNotAllowed: bridge.acme_directory_urls does
-	// not list the block's directory_url; Detail is the URL.
+	// not list the block's directory_url; Detail is the URL. The desktop
+	// relay's tls report carries it too.
 	IngressReasonACMEDirectoryNotAllowed = "acme_directory_not_allowed"
 	// IngressReasonACMEChallengePortTaken: a rule of another mode on port 443
 	// would take the CA's challenge connection for the acme rule's host;
-	// Detail is that rule's slug.
+	// Detail is that rule's slug. The desktop relay's tls report carries it
+	// when a tcp rule without sni_host holds port 443 and the relay serves on
+	// another port.
 	IngressReasonACMEChallengePortTaken = "acme_challenge_port_taken"
-	// IngressReasonACMENotIssued: a served acme rule whose host's last
-	// certificate request did not succeed, or was not made yet. Only the
-	// ingress status report carries it; the rule is served, and the next
-	// client handshake asks autocert again.
+	// IngressReasonACMENotIssued: a served acme rule, or the desktop relay's
+	// host, whose last certificate request did not succeed, or was not made
+	// yet. Only the ingress status report and the desktop relay's tls report
+	// carry it; the rule is served, and the next client handshake asks
+	// autocert again, while the relay orders on a schedule of its own.
 	IngressReasonACMENotIssued = "acme_not_issued"
 	// IngressReasonCertificateSecretNotListed: the secret inventory does not
 	// list the Secret a terminate rule names; Detail is the Secret name.
@@ -139,7 +146,7 @@ func checkACMEDirectory(settings *api.IngressACME, allowed []string) acmeAvailab
 // ingressPlan is what planIngress makes of a block: a routing table for each
 // TCP listen port and a route for each UDP listen port.
 type ingressPlan struct {
-	tables map[int]*ingressTable // by listen port; every port with a held tcp rule, and the challenge port
+	tables map[int]*ingressTable // by listen port; every port with a held tcp rule, the challenge port, and the ports of the desktop relay's claim
 	udp    map[int]*ingressRoute // by listen port; the held udp rule of each port, served
 	states []IngressRuleState    // one per input rule, in input order
 }
@@ -149,6 +156,15 @@ type ingressTable struct {
 	plain    *ingressRoute           // the rule without sni_host; nil on an SNI port
 	exact    map[string]*ingressHost // by lowercase host
 	wildcard map[string]*ingressHost // by the suffix after "*."
+	// relayHost is the lowercase host of the desktop relay's claim on a
+	// port whose table carries it; "" otherwise. serveConn matches it ahead
+	// of exact and wildcard.
+	relayHost string
+	// relayAccept receives the handshaken connections to relayHost on the
+	// claim's port; nil on the challenge port when the claim serves on
+	// another one, where the table carries the host for the CA's TLS-ALPN-01
+	// challenge alone.
+	relayAccept func(net.Conn)
 }
 
 // ingressHost is what one sni_host of a port routes to.
@@ -527,6 +543,92 @@ func planIngress(rules []api.IngressRule, maxRules int, acme acmeAvailability) i
 		plan.tables[acmeChallengePort] = newIngressTable()
 	}
 	return plan
+}
+
+// desktopRelayPlan is what planDesktopRelay makes of the desktop relay's
+// claim. The zero value is no claim.
+type desktopRelayPlan struct {
+	claimed bool
+	// bindFailed is set when a tcp rule without sni_host holds the claim's
+	// port, which the relay then cannot share, and by the manager when the
+	// port did not bind.
+	bindFailed bool
+	// reason is the IngressReason* that keeps the account from ordering the
+	// relay host's certificate; empty when it may order it.
+	reason string
+	// ports are the TCP ports whose tables carry the relay host: the claim's
+	// port and, for a claim on another port that may order, the challenge
+	// port. A failed bind of any of them fails the claim's plan, but only one
+	// of the claim's own port sets bindFailed: a challenge port that did not
+	// bind leaves the state certificate_not_ready, and orders fail until it
+	// binds.
+	ports []int
+}
+
+// order reports whether the account orders the relay host's certificate: for
+// a claim whose port carries the host and bound, and whose acme settings and
+// challenge port let the CA prove the host.
+func (p desktopRelayPlan) order() bool {
+	return p.claimed && !p.bindFailed && p.reason == ""
+}
+
+// planDesktopRelay adds the desktop relay's claim c, nil for none, to plan,
+// which planIngress made of the block's rules, avail being what the bridge
+// makes of the acme settings the relay orders its certificate with.
+//
+// A tcp rule without sni_host on the claim's port routes every connection
+// before the ClientHello is read, so the claim cannot share that port: the
+// plan reads bindFailed and leaves the tables alone. Otherwise the port's
+// table, a new one when no rule holds the port, carries the relay host and
+// c.Accept, so the port opens, and a failed bind surfaces, whatever the
+// account can do. The relay host then belongs to the relay ahead of every
+// rule of the port with a sni_host, exact and wildcard alike.
+//
+// avail's reason, when it has one, is the plan's. The CA proves the host on
+// port 443 (TLS-ALPN-01), so for a claim on another port the table of 443
+// carries the relay host as well, without c.Accept, for the challenge alone:
+// serveConn answers the CA's challenge for the host ahead of every rule, and
+// hands every other client of 443 to the rules. 443 opens for that when no
+// rule holds it, as it does for an acme rule's challenge; a tcp rule without
+// sni_host on 443 would take the CA's connection, which reads
+// acme_challenge_port_taken.
+func planDesktopRelay(plan *ingressPlan, c *DesktopRelayClaim, avail acmeAvailability) desktopRelayPlan {
+	if c == nil {
+		return desktopRelayPlan{}
+	}
+	p := desktopRelayPlan{claimed: true}
+	host := strings.ToLower(c.Host)
+	t := plan.tables[c.Port]
+	if t != nil && t.plain != nil {
+		p.bindFailed = true
+		return p
+	}
+	if t == nil {
+		t = newIngressTable()
+		plan.tables[c.Port] = t
+	}
+	t.relayHost, t.relayAccept = host, c.Accept
+	p.ports = append(p.ports, c.Port)
+
+	switch {
+	case avail.Reason != "":
+		p.reason = avail.Reason
+		return p
+	case c.Port == acmeChallengePort:
+		return p
+	}
+	challenge := plan.tables[acmeChallengePort]
+	if challenge != nil && challenge.plain != nil {
+		p.reason = IngressReasonACMEChallengePortTaken
+		return p
+	}
+	if challenge == nil {
+		challenge = newIngressTable()
+		plan.tables[acmeChallengePort] = challenge
+	}
+	challenge.relayHost = host
+	p.ports = append(p.ports, acmeChallengePort)
+	return p
 }
 
 // hostConflict returns the slug of the held rule a rule for the held host
