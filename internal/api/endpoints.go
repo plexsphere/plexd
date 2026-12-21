@@ -318,6 +318,54 @@ func (c *ControlPlane) ReportDesktopStatus(ctx context.Context, nodeID string, r
 	return &resp, nil
 }
 
+// ReportDesktopRelayStatus reports whether the bridge serves the desktop
+// relay, over UDP and, while its pull carries bridge.desktop_relay, over TLS,
+// and returns the control plane's receipt.
+//
+// It validates nothing and sends the request as passed: the desktop relay
+// status reporter builds only the shapes the contract admits, and the control
+// plane refuses any other with 400 malformed_desktop_relay_status_request or
+// invalid_desktop_relay_status. IsDesktopRelayStatusNotServed tells a control
+// plane that predates the operation.
+// PUT /v1/nodes/{node_id}/desktop-relay-status
+func (c *ControlPlane) ReportDesktopRelayStatus(ctx context.Context, nodeID string, req DesktopRelayStatusRequest) (*DesktopRelayStatusResponse, error) {
+	var resp DesktopRelayStatusResponse
+	path := fmt.Sprintf("/v1/nodes/%s/desktop-relay-status", url.PathEscape(nodeID))
+	if err := c.doRequest(ctx, http.MethodPut, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// FetchDesktopRelays fetches the relay offer of a desktop session: the
+// bridges whose relay may carry the session's stream to this node, each with
+// its TURN URLs, the username and its credential. The request carries no body.
+//
+// The contract never sends relays as null, but a nil Relays, from a null or an
+// absent member, is returned as an empty slice, so a caller reads it as an
+// offer without an entry rather than as no offer. Every answer but 200 is
+// returned as the error, and the caller goes on without an offer; a 500 and a
+// transport error are worth one more fetch, a 501 is not, although
+// errors.Is(err, ErrServer) holds for it.
+//
+// The credential is a bearer secret until the session's expiry, so neither
+// this call nor the client logs the response body. The response and an entry
+// print without it through slog and fmt, but slog's JSON handler marshals a
+// bare Relays slice whole: a caller logs the response or an entry, never
+// resp.Relays (see DesktopRelayOffer).
+// GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays
+func (c *ControlPlane) FetchDesktopRelays(ctx context.Context, nodeID, sessionID string) (*DesktopRelayOfferResponse, error) {
+	var resp DesktopRelayOfferResponse
+	path := fmt.Sprintf("/v1/nodes/%s/sessions/%s/desktop-relays", url.PathEscape(nodeID), url.PathEscape(sessionID))
+	if err := c.doRequest(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Relays == nil {
+		resp.Relays = []DesktopRelayOffer{}
+	}
+	return &resp, nil
+}
+
 // ReportUserAccessStatus reports whether the bridge's local configuration
 // serves user access, and whether each user access provider of its pull is
 // up, and returns the control plane's receipt.

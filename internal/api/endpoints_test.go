@@ -1936,6 +1936,554 @@ func TestReportDesktopStatus_PathParametersEscaped(t *testing.T) {
 	}
 }
 
+// testDesktopRelayStatusAccepted is a 200 body of
+// PUT /v1/nodes/{node_id}/desktop-relay-status.
+const testDesktopRelayStatusAccepted = `{"accepted_at":"2026-12-21T10:15:30.123Z"}`
+
+// The first two reports are the examples of the contract's "Desktop relay
+// status" (plexsphere/plexsphere@22ca4725e5); the others are the remaining
+// shapes a bridge sends.
+func TestReportDesktopRelayStatus_Success(t *testing.T) {
+	tests := []struct {
+		name     string
+		req      DesktopRelayStatusRequest
+		wantBody string
+	}{
+		{
+			name:     "the contract's example over UDP",
+			req:      DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478},
+			wantBody: `{"state":"serving","udp_port":3478}`,
+		},
+		{
+			name: "the contract's example with tls",
+			req: DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478, TLS: &DesktopRelayStatusTLS{
+				Host: "relay.example.com", Port: 443, State: DesktopRelayTLSServing,
+			}},
+			wantBody: `{"state":"serving","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"serving"}}`,
+		},
+		{
+			name: "bind failed, certificate not ready",
+			req: DesktopRelayStatusRequest{State: DesktopRelayBindFailed, UDPPort: 3478, TLS: &DesktopRelayStatusTLS{
+				Host: "relay.example.com", Port: 443, State: DesktopRelayTLSCertificateNotReady, Reason: "acme_not_issued",
+			}},
+			wantBody: `{"state":"bind_failed","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"acme_not_issued"}}`,
+		},
+		{
+			name:     DesktopRelayOptedOut,
+			req:      DesktopRelayStatusRequest{State: DesktopRelayOptedOut},
+			wantBody: `{"state":"opted_out"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath, gotContentType, gotAuth string
+			var gotBody []byte
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				gotContentType = r.Header.Get("Content-Type")
+				gotAuth = r.Header.Get("Authorization")
+				var err error
+				if gotBody, err = io.ReadAll(r.Body); err != nil {
+					t.Errorf("read request: %v", err)
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, testDesktopRelayStatusAccepted)
+			})
+
+			resp, err := client.ReportDesktopRelayStatus(context.Background(), "node-1", tt.req)
+			if err != nil {
+				t.Fatalf("ReportDesktopRelayStatus: %v", err)
+			}
+
+			if gotMethod != http.MethodPut {
+				t.Errorf("method = %s, want PUT", gotMethod)
+			}
+			if gotPath != "/v1/nodes/node-1/desktop-relay-status" {
+				t.Errorf("path = %s, want /v1/nodes/node-1/desktop-relay-status", gotPath)
+			}
+			if gotContentType != "application/json" {
+				t.Errorf("Content-Type = %q, want %q", gotContentType, "application/json")
+			}
+			if gotAuth != "Bearer test-token" {
+				t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer test-token")
+			}
+
+			if got := strings.TrimSpace(string(gotBody)); got != tt.wantBody {
+				t.Errorf("request body = %s, want %s", got, tt.wantBody)
+			}
+
+			wantAcceptedAt := time.Date(2026, 12, 21, 10, 15, 30, 123_000_000, time.UTC)
+			if !resp.AcceptedAt.Equal(wantAcceptedAt) {
+				t.Errorf("AcceptedAt = %v, want %v", resp.AcceptedAt, wantAcceptedAt)
+			}
+		})
+	}
+}
+
+// Every error answer of the contract's table. The reporter reads three things
+// off each: the status and the problem code, whether it is a 5xx, and whether
+// the control plane has no such route, which it logs once at Info. It keeps
+// its cadence after every one of them.
+func TestReportDesktopRelayStatus_ErrorAnswers(t *testing.T) {
+	const problem = "application/problem+json"
+	tests := []struct {
+		name          string
+		status        int
+		contentType   string
+		body          string
+		wantCode      string
+		wantServerErr bool
+		wantNotServed bool
+	}{
+		{
+			name:   "400 malformed_desktop_relay_status_request",
+			status: http.StatusBadRequest, contentType: problem,
+			body:     `{"title":"Bad Request","status":400,"detail":"The body carries an unknown member.","code":"malformed_desktop_relay_status_request"}`,
+			wantCode: "malformed_desktop_relay_status_request",
+		},
+		{
+			name:   "400 invalid_desktop_relay_status",
+			status: http.StatusBadRequest, contentType: problem,
+			body:     `{"title":"Bad Request","status":400,"detail":"udp_port must lie in 1..65535","code":"invalid_desktop_relay_status"}`,
+			wantCode: "invalid_desktop_relay_status",
+		},
+		{
+			name:   "401 unauthorized",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"unauthorized"}`,
+			wantCode: "unauthorized",
+		},
+		{
+			name:   "401 nsk_invalid",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"nsk_invalid"}`,
+			wantCode: "nsk_invalid",
+		},
+		{
+			name:   "401 nsk_revoked",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"nsk_revoked"}`,
+			wantCode: "nsk_revoked",
+		},
+		{
+			name:   "403 node_id_mismatch",
+			status: http.StatusForbidden, contentType: problem,
+			body:     `{"title":"Forbidden","status":403,"code":"node_id_mismatch"}`,
+			wantCode: "node_id_mismatch",
+		},
+		{
+			name:   "404 desktop_relay_status_node_gone",
+			status: http.StatusNotFound, contentType: problem,
+			body:     `{"title":"Not Found","status":404,"code":"desktop_relay_status_node_gone"}`,
+			wantCode: "desktop_relay_status_node_gone",
+		},
+		{
+			name:   "404 with another code",
+			status: http.StatusNotFound, contentType: problem,
+			body:          `{"title":"Not Found","status":404,"code":"not_found"}`,
+			wantCode:      "not_found",
+			wantNotServed: true,
+		},
+		{
+			name:          "404 with an empty body",
+			status:        http.StatusNotFound,
+			wantNotServed: true,
+		},
+		{
+			name:   "413 desktop_relay_status_body_too_large",
+			status: http.StatusRequestEntityTooLarge, contentType: problem,
+			body:     `{"title":"Payload Too Large","status":413,"code":"desktop_relay_status_body_too_large"}`,
+			wantCode: "desktop_relay_status_body_too_large",
+		},
+		{
+			name:   "500 internal",
+			status: http.StatusInternalServerError, contentType: problem,
+			body:          `{"title":"Internal Server Error","status":500,"code":"internal"}`,
+			wantCode:      "internal",
+			wantServerErr: true,
+		},
+		{
+			name:   "501 desktop_relay_status_not_provisioned",
+			status: http.StatusNotImplemented, contentType: problem,
+			body:          `{"title":"Not Implemented","status":501,"code":"desktop_relay_status_not_provisioned"}`,
+			wantCode:      "desktop_relay_status_not_provisioned",
+			wantServerErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			})
+
+			resp, err := client.ReportDesktopRelayStatus(context.Background(), "node-1",
+				DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478})
+			if resp != nil {
+				t.Errorf("response = %+v, want nil", resp)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("errors.As failed to extract *APIError: %v", err)
+			}
+			if apiErr.StatusCode != tt.status {
+				t.Errorf("StatusCode = %d, want %d", apiErr.StatusCode, tt.status)
+			}
+			if apiErr.Code != tt.wantCode {
+				t.Errorf("Code = %q, want %q", apiErr.Code, tt.wantCode)
+			}
+			if got := errors.Is(err, ErrServer); got != tt.wantServerErr {
+				t.Errorf("errors.Is(%v, ErrServer) = %v, want %v", err, got, tt.wantServerErr)
+			}
+			if got := IsDesktopRelayStatusNotServed(err); got != tt.wantNotServed {
+				t.Errorf("IsDesktopRelayStatusNotServed(%v) = %v, want %v", err, got, tt.wantNotServed)
+			}
+		})
+	}
+}
+
+// The reporter's context ends at shutdown, possibly while a report waits on a
+// slow control plane. The call must end with it and say why.
+func TestReportDesktopRelayStatus_ContextCanceled(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	client, _ := newEndpointTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		// Read the body first, so the server notices the client hanging up;
+		// see TestReportRelayStatus_ContextCanceled.
+		_, _ = io.Copy(io.Discard, r.Body)
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithCancel(backstopContext(t))
+	defer cancel()
+	go func() {
+		select {
+		case <-entered:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	resp, err := client.ReportDesktopRelayStatus(ctx, "node-1", DesktopRelayStatusRequest{State: DesktopRelayOptedOut})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want %v", err, context.Canceled)
+	}
+	if resp != nil {
+		t.Errorf("response = %+v, want nil", resp)
+	}
+}
+
+func TestReportDesktopRelayStatus_PathParametersEscaped(t *testing.T) {
+	// Verify the nodeID is escaped, so it cannot climb out of its segment.
+	var gotPath string
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RawPath
+		if gotPath == "" {
+			gotPath = r.URL.Path
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, testDesktopRelayStatusAccepted)
+	})
+
+	_, err := client.ReportDesktopRelayStatus(context.Background(), "../../../etc/passwd", DesktopRelayStatusRequest{State: DesktopRelayOptedOut})
+	if err != nil {
+		t.Fatalf("ReportDesktopRelayStatus: %v", err)
+	}
+
+	const want = "/v1/nodes/..%2F..%2F..%2Fetc%2Fpasswd/desktop-relay-status"
+	if gotPath != want {
+		t.Errorf("path = %s, want %s", gotPath, want)
+	}
+}
+
+// The fetch is a GET without a body, and the 200 of the contract's example
+// hands its entry on as the contract prints it.
+func TestFetchDesktopRelays_Success(t *testing.T) {
+	var gotMethod, gotPath, gotContentType, gotAuth string
+	var gotContentLength int64
+	var gotBody []byte
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		gotAuth = r.Header.Get("Authorization")
+		gotContentLength = r.ContentLength
+		var err error
+		if gotBody, err = io.ReadAll(r.Body); err != nil {
+			t.Errorf("read request: %v", err)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, contractDesktopRelayOfferExample)
+	})
+
+	resp, err := client.FetchDesktopRelays(context.Background(), "node-1", "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2")
+	if err != nil {
+		t.Fatalf("FetchDesktopRelays: %v", err)
+	}
+
+	if gotMethod != http.MethodGet {
+		t.Errorf("method = %s, want GET", gotMethod)
+	}
+	const wantPath = "/v1/nodes/node-1/sessions/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2/desktop-relays"
+	if gotPath != wantPath {
+		t.Errorf("path = %s, want %s", gotPath, wantPath)
+	}
+	if gotAuth != "Bearer test-token" {
+		t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer test-token")
+	}
+	if gotContentLength != 0 || len(gotBody) != 0 || gotContentType != "" {
+		t.Errorf("request carries Content-Length %d, Content-Type %q and %d body bytes, want no body",
+			gotContentLength, gotContentType, len(gotBody))
+	}
+
+	want := &DesktopRelayOfferResponse{Relays: []DesktopRelayOffer{contractDesktopRelayOfferEntry}}
+	if !reflect.DeepEqual(resp, want) {
+		t.Errorf("offer = %+v with credentials %q, want %+v with %q",
+			resp, offerCredentials(resp), want, offerCredentials(want))
+	}
+}
+
+// The contract never sends relays as null, but a null or absent member must
+// read as an offer without an entry, never as a nil list a caller could take
+// for no offer at all.
+func TestFetchDesktopRelays_NullRelaysReadsAsEmpty(t *testing.T) {
+	for _, body := range []string{`{"relays":[]}`, `{"relays":null}`, `{}`} {
+		t.Run(body, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, body)
+			})
+
+			resp, err := client.FetchDesktopRelays(context.Background(), "node-1", "session-1")
+			if err != nil {
+				t.Fatalf("FetchDesktopRelays: %v", err)
+			}
+			if resp.Relays == nil || len(resp.Relays) != 0 {
+				t.Errorf("Relays = %#v, want an empty, non-nil list", resp.Relays)
+			}
+		})
+	}
+}
+
+// Every answer but 200 of the contract's table reaches the caller as an
+// *APIError with its status and code, after which the node goes on without an
+// offer. errors.Is(err, ErrServer) holds for the 500 the node fetches once
+// more after and for the 501 it does not, so the caller cannot retry on it
+// alone.
+func TestFetchDesktopRelays_ErrorAnswers(t *testing.T) {
+	const problem = "application/problem+json"
+	tests := []struct {
+		name          string
+		status        int
+		contentType   string
+		body          string
+		wantCode      string
+		wantServerErr bool
+	}{
+		{
+			name:   "400 invalid_session_id",
+			status: http.StatusBadRequest, contentType: problem,
+			body:     `{"title":"Bad Request","status":400,"code":"invalid_session_id"}`,
+			wantCode: "invalid_session_id",
+		},
+		{
+			name:   "401 unauthorized",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"unauthorized"}`,
+			wantCode: "unauthorized",
+		},
+		{
+			name:   "401 nsk_invalid",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"nsk_invalid"}`,
+			wantCode: "nsk_invalid",
+		},
+		{
+			name:   "401 nsk_revoked",
+			status: http.StatusUnauthorized, contentType: problem,
+			body:     `{"title":"Unauthorized","status":401,"code":"nsk_revoked"}`,
+			wantCode: "nsk_revoked",
+		},
+		{
+			name:   "403 node_id_mismatch",
+			status: http.StatusForbidden, contentType: problem,
+			body:     `{"title":"Forbidden","status":403,"code":"node_id_mismatch"}`,
+			wantCode: "node_id_mismatch",
+		},
+		{
+			name:   "404 session_not_found",
+			status: http.StatusNotFound, contentType: problem,
+			body:     `{"title":"Not Found","status":404,"code":"session_not_found"}`,
+			wantCode: "session_not_found",
+		},
+		{
+			name:   "404 with another code",
+			status: http.StatusNotFound, contentType: problem,
+			body:     `{"title":"Not Found","status":404,"code":"not_found"}`,
+			wantCode: "not_found",
+		},
+		{
+			name:   "404 with an empty body",
+			status: http.StatusNotFound,
+		},
+		{
+			name:   "409 session_already_revoked",
+			status: http.StatusConflict, contentType: problem,
+			body:     `{"title":"Conflict","status":409,"code":"session_already_revoked"}`,
+			wantCode: "session_already_revoked",
+		},
+		{
+			name:   "500 internal",
+			status: http.StatusInternalServerError, contentType: problem,
+			body:          `{"title":"Internal Server Error","status":500,"code":"internal"}`,
+			wantCode:      "internal",
+			wantServerErr: true,
+		},
+		{
+			name:   "501 desktop_relays_not_provisioned",
+			status: http.StatusNotImplemented, contentType: problem,
+			body:          `{"title":"Not Implemented","status":501,"code":"desktop_relays_not_provisioned"}`,
+			wantCode:      "desktop_relays_not_provisioned",
+			wantServerErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			})
+
+			resp, err := client.FetchDesktopRelays(context.Background(), "node-1", "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2")
+			if resp != nil {
+				t.Errorf("response = %+v, want nil", resp)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("errors.As failed to extract *APIError: %v", err)
+			}
+			if apiErr.StatusCode != tt.status {
+				t.Errorf("StatusCode = %d, want %d", apiErr.StatusCode, tt.status)
+			}
+			if apiErr.Code != tt.wantCode {
+				t.Errorf("Code = %q, want %q", apiErr.Code, tt.wantCode)
+			}
+			if got := errors.Is(err, ErrServer); got != tt.wantServerErr {
+				t.Errorf("errors.Is(%v, ErrServer) = %v, want %v", err, got, tt.wantServerErr)
+			}
+			// The call itself never retries: the one more fetch after a 500
+			// is the caller's.
+			if n := requests.Load(); n != 1 {
+				t.Errorf("requests = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// A 200 whose body does not decode fails with an error that is no
+// *APIError, as a transport error is, and that quotes no credential of the
+// body.
+func TestFetchDesktopRelays_UndecodableOffer(t *testing.T) {
+	const secret = "c2VjcmV0LWNyZWRlbnRpYWwtdGhhdC1tdXN0LW5vdC1sZWFr"
+	for _, body := range []string{
+		``,
+		`{"relays":[{"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1","urls":"turn:203.0.113.50:3478?transport=udp","username":"u","credential":"` + secret + `"}]}`,
+		`{"relays":[{"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1","credential":"` + secret,
+	} {
+		t.Run(body, func(t *testing.T) {
+			client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, body)
+			})
+
+			resp, err := client.FetchDesktopRelays(context.Background(), "node-1", "session-1")
+			if err == nil {
+				t.Fatalf("FetchDesktopRelays = %+v, want an error", resp)
+			}
+			if resp != nil {
+				t.Errorf("response = %+v, want nil", resp)
+			}
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				t.Errorf("error = %v, want no *APIError", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error %q quotes the credential", err)
+			}
+		})
+	}
+}
+
+// The node's context bounds each fetch; the call must end with it and say
+// why.
+func TestFetchDesktopRelays_ContextCanceled(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	client, _ := newEndpointTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithCancel(backstopContext(t))
+	defer cancel()
+	go func() {
+		select {
+		case <-entered:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	resp, err := client.FetchDesktopRelays(ctx, "node-1", "session-1")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want %v", err, context.Canceled)
+	}
+	if resp != nil {
+		t.Errorf("response = %+v, want nil", resp)
+	}
+}
+
+func TestFetchDesktopRelays_PathParametersEscaped(t *testing.T) {
+	// Verify both ids are escaped, so neither can climb out of its segment.
+	var gotPath string
+	client, _ := newEndpointTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RawPath
+		if gotPath == "" {
+			gotPath = r.URL.Path
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[]}`)
+	})
+
+	_, err := client.FetchDesktopRelays(context.Background(), "../../../etc/passwd", "a/b?c#d")
+	if err != nil {
+		t.Fatalf("FetchDesktopRelays: %v", err)
+	}
+
+	const want = "/v1/nodes/..%2F..%2F..%2Fetc%2Fpasswd/sessions/a%2Fb%3Fc%23d/desktop-relays"
+	if gotPath != want {
+		t.Errorf("path = %s, want %s", gotPath, want)
+	}
+}
+
 // testUserAccessStatusAccepted is a 200 body of
 // PUT /v1/nodes/{node_id}/user-access-status.
 const testUserAccessStatusAccepted = `{"accepted_at":"2026-11-18T10:15:30.123Z"}`

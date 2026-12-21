@@ -400,6 +400,25 @@ func IsDesktopStatusNotServed(err error) bool {
 	return apiErr.StatusCode == http.StatusNotFound && apiErr.Code != "desktop_status_node_gone"
 }
 
+// IsDesktopRelayStatusNotServed reports whether err says the control plane has
+// no route for PUT /v1/nodes/{node_id}/desktop-relay-status: a 404 with any
+// code but desktop_relay_status_node_gone.
+//
+// A control plane older than the operation has no route for it, and its router
+// answers 404 with whatever its not-found handler writes, so no code can be
+// required of it; such a control plane offers no relay. The operation's own
+// 404 is desktop_relay_status_node_gone: the node was removed while the report
+// was in flight. A 501 desktop_relay_status_not_provisioned is not such an
+// answer: the deployment serves the route without wiring it, and the bridge
+// keeps its cadence after it as after any other failure.
+func IsDesktopRelayStatusNotServed(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusNotFound && apiErr.Code != "desktop_relay_status_node_gone"
+}
+
 // IsUserAccessStatusNotServed reports whether err says the control plane does
 // not serve PUT /v1/nodes/{node_id}/user-access-status: a 404 with any code
 // but user_access_status_node_gone, or a 501 carrying the
