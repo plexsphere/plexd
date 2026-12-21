@@ -18,6 +18,10 @@
 // A name stands for one attach, and attaching again under it replaces the one
 // before. Nothing is sent that was not asked for, so a viewer left alone is one
 // that only watches.
+//
+// With -relay-only every attach gathers relay candidates alone, as a browser
+// whose iceTransportPolicy is "relay" does, so its stream comes up through a
+// TURN server of the ready message or not at all.
 package main
 
 import (
@@ -33,6 +37,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pion/webrtc/v4"
 )
 
 // maxBody bounds what the suite posts. It is far over the contract's limit on a
@@ -40,22 +46,55 @@ import (
 const maxBody = 1 << 20
 
 func main() {
-	listen := flag.String("listen", ":9000", "address of the control API")
-	flag.Parse()
-	srv := &http.Server{Addr: *listen, Handler: newControl().handler(), ReadHeaderTimeout: 10 * time.Second}
+	opts, err := parseFlags(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		os.Exit(2)
+	}
+	srv := &http.Server{Addr: opts.listen, Handler: newControl(opts.policy).handler(), ReadHeaderTimeout: 10 * time.Second}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
 }
 
+// options are what the flags set.
+type options struct {
+	listen string
+	// policy is the ICE transport policy of every attach.
+	policy webrtc.ICETransportPolicy
+}
+
+// parseFlags reads the flags in args. On an error the flag set has printed it
+// and the usage.
+func parseFlags(args []string) (options, error) {
+	flags := flag.NewFlagSet("viewer", flag.ContinueOnError)
+	listen := flags.String("listen", ":9000", "address of the control API")
+	relayOnly := flags.Bool("relay-only", false, "gather relay candidates alone, as the ICE transport policy relay does")
+	if err := flags.Parse(args); err != nil {
+		return options{}, err
+	}
+	opts := options{listen: *listen, policy: webrtc.ICETransportPolicyAll}
+	if *relayOnly {
+		opts.policy = webrtc.ICETransportPolicyRelay
+	}
+	return opts, nil
+}
+
 // control is the API the suite drives the viewer with.
 type control struct {
+	// policy is the ICE transport policy each attach starts with.
+	policy webrtc.ICETransportPolicy
+
 	mu       sync.Mutex
 	attaches map[string]*attach
 }
 
-func newControl() *control { return &control{attaches: make(map[string]*attach)} }
+func newControl(policy webrtc.ICETransportPolicy) *control {
+	return &control{policy: policy, attaches: make(map[string]*attach)}
+}
 
 func (c *control) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -124,7 +163,7 @@ func (c *control) start(w http.ResponseWriter, r *http.Request) {
 	if request.Protocol == 0 {
 		request.Protocol = 1
 	}
-	a := newAttach()
+	a := newAttach(c.policy)
 	name := r.PathValue("name")
 	c.mu.Lock()
 	old := c.attaches[name]
