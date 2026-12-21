@@ -12,6 +12,16 @@ import (
 // tests of package mockapi_test.
 type StandinAnnouncer = standinAnnouncer
 
+// DesktopRelayUsername, DesktopRelayKey and DesktopRelayCredential are the
+// mock's derivation of a desktop relay credential, for the test that pins it
+// to the agent contract's vector and for the route tests of package
+// mockapi_test, which check an offer against it.
+var (
+	DesktopRelayUsername   = desktopRelayUsername
+	DesktopRelayKey        = desktopRelayKey
+	DesktopRelayCredential = desktopRelayCredential
+)
+
 // ReplaceNewStandinResponder makes every stand-in whose PUT names announce
 // take its responder from newResponder until the test ends. The test must
 // not run in parallel.

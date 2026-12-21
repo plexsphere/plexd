@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2909,9 +2910,12 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	resp.Body.Close()
 	resp = doIngest(t, http.MethodPost, ts.URL+"/v1/nodes/n1/audit", "application/x-ndjson", auditBatchBody, nil)
 	resp.Body.Close()
-	// The activity endpoint answers only for a live session of the row's kind.
-	configureSessions(t, ts.URL, stateSession("sess-001", 22))
+	// The activity endpoint answers only for a live session of the row's kind,
+	// and the relay offer only for a live desktop session.
+	configureSessions(t, ts.URL, stateSession("sess-001", 22), sessionOfKind("sess-desktop-001", api.SessionKindDesktop))
 	resp = doRequest(t, http.MethodPost, ts.URL+"/v1/nodes/"+testMockNodeID+"/sessions/sess-001", `{"tcp":{"phase":"session_started"}}`)
+	resp.Body.Close()
+	resp = doRequest(t, http.MethodGet, desktopRelaysURL(ts.URL, "sess-desktop-001"), "")
 	resp.Body.Close()
 	resp = doRequest(t, http.MethodPost, ts.URL+"/v1/nodes/n1/integrity-violations", integrityViolationBody)
 	resp.Body.Close()
@@ -2926,6 +2930,8 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	resp = doRequest(t, http.MethodPut, ts.URL+"/v1/nodes/n1/site-to-site-status", siteToSiteStatusContractExample)
 	resp.Body.Close()
 	resp = doRequest(t, http.MethodPut, ts.URL+desktopStatusPath, desktopStatusContractExample)
+	resp.Body.Close()
+	resp = doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, desktopRelayStatusContractExample)
 	resp.Body.Close()
 	// The hook version fetch serves only a version the hooks block lists.
 	publishHookVersions(t, ts.URL, hookVersionEntry("backup-db", 1, testHookScript, nil))
@@ -3011,6 +3017,12 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	if a.DesktopStatusCount != 1 {
 		t.Errorf("desktop_status_count = %d, want 1", a.DesktopStatusCount)
 	}
+	if a.DesktopRelayStatusCount != 1 {
+		t.Errorf("desktop_relay_status_count = %d, want 1", a.DesktopRelayStatusCount)
+	}
+	if a.DesktopRelaysFetchCount != 1 {
+		t.Errorf("desktop_relays_fetch_count = %d, want 1", a.DesktopRelaysFetchCount)
+	}
 	if a.HookFetchCount != 1 {
 		t.Errorf("hook_fetch_count = %d, want 1", a.HookFetchCount)
 	}
@@ -3034,11 +3046,13 @@ func TestConcurrentCounters(t *testing.T) {
 	srv, ts := newTestServer(t)
 
 	// The session activity fan-out posts tcp rows, so its id has to resolve to a
-	// live tcp session for all n of them to count as accepted. The hook version
-	// fan-out fetches a configured version, so the hooks block has to list it.
-	// One snapshot carries both blocks, because each one replaces the fixture.
+	// live tcp session for all n of them to count as accepted, and the relay
+	// offer fan-out fetches the offer of a live desktop session. The hook
+	// version fan-out fetches a configured version, so the hooks block has to
+	// list it. One snapshot carries both blocks, because each one replaces the
+	// fixture.
 	configured := configureHookVersions(t, ts.URL, 0, hookVersionEntry("conc-hook", 1, testHookScript, nil))
-	sessions := []api.NodeStateSession{stateSession("sess-conc", 22)}
+	sessions := []api.NodeStateSession{stateSession("sess-conc", 22), sessionOfKind("sess-conc-desktop", api.SessionKindDesktop)}
 	hooks := []api.NodeStateHook{{Name: "conc-hook", Version: 1, Checksum: configured[0].Checksum}}
 	srv.SetState(api.NodeStateSnapshot{Sessions: &sessions, Hooks: &hooks})
 	// The uplink access key fan-out fetches a configured key.
@@ -3078,6 +3092,8 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodGet, uplinkAccessKeyPath(testMockNodeID, testUplinkNodeID, testUplinkKeyID), ""},
 		{http.MethodPut, agentSettingsStatusPath, agentSettingsStartReport},
 		{http.MethodPut, desktopStatusPath, desktopStatusContractExample},
+		{http.MethodPut, desktopRelayStatusPath, desktopRelayStatusContractExample},
+		{http.MethodGet, "/v1/nodes/" + testMockNodeID + "/sessions/sess-conc-desktop/desktop-relays", ""},
 		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
 		{http.MethodGet, "/downloads/plexd/linux-amd64", ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
@@ -10246,6 +10262,23 @@ func TestSessionActivity_Denials(t *testing.T) {
 		{"desktop_stream_started_null_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":null}}`},
 		{"desktop_stream_started_empty_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":""}}`},
 		{"desktop_stream_started_unknown_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relayed"}}`},
+		{"desktop_relay_without_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay"}}`},
+		{"desktop_relay_null_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":null}}`},
+		{"desktop_relay_empty_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":""}}`},
+		{"desktop_relay_non_uuid_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"bridge-1"}}`},
+		{"desktop_relay_uppercase_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"0190A8B8-A0C0-7A0A-8A0A-A0A0A0A0A0B1"}}`},
+		{"desktop_relay_relay_node_id_of_no_peer", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"}}`},
+		{"desktop_relay_relay_node_id_of_the_node", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"` + testMockNodeID + `"}}`},
+		{"desktop_relay_relay_node_id_of_another_type", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":1}}`},
+		{"desktop_direct_with_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"direct","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_relay_node_id_without_path", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_session_started_with_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"session_started","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_session_active_with_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"session_active","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_stream_ended_with_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"stream_ended","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_declined_with_relay_node_id", api.SessionKindDesktop,
+			`{"desktop":{"phase":"session_declined","decline_reason":"no_path","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_ended_with_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"session_ended","relay_node_id":"` + testFixturePeerB1 + `"}}`},
+		{"desktop_ended_with_empty_relay_node_id", api.SessionKindDesktop, `{"desktop":{"phase":"session_ended","relay_node_id":""}}`},
 		{"desktop_stream_started_with_reason", api.SessionKindDesktop, `{"desktop":{"phase":"stream_started","path":"direct","decline_reason":"turned_off"}}`},
 		{"desktop_session_started_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"session_started","path":"direct"}}`},
 		{"desktop_session_active_with_path", api.SessionKindDesktop, `{"desktop":{"phase":"session_active","path":"direct"}}`},
@@ -11584,7 +11617,11 @@ func TestState_ReturnsBridgeSubtree(t *testing.T) {
 	if state.Bridge == nil {
 		t.Fatal("Bridge is nil")
 	}
-	// The bridge subtree carries the four children.
+	// The bridge subtree carries four of its five children; the fixture asks
+	// for no relay over TLS, so desktop_relay is null.
+	if state.Bridge.DesktopRelay != nil {
+		t.Errorf("Bridge.DesktopRelay = %+v, want nil", state.Bridge.DesktopRelay)
+	}
 	if state.Bridge.Relay == nil {
 		t.Error("Bridge.Relay is nil")
 	}
@@ -12210,7 +12247,8 @@ func TestSetState_DefaultMatchesOriginal(t *testing.T) {
 		t.Errorf("len(Policy.Rules) = %d, want 3", len(state.Policy.Rules))
 	}
 
-	// Bridge subtree and its four children populated.
+	// Bridge subtree and four of its five children populated; desktop_relay
+	// is null in the fixture.
 	if state.Bridge == nil {
 		t.Fatal("Bridge is nil")
 	}
@@ -14182,6 +14220,9 @@ func TestSessionToken_Refusals(t *testing.T) {
 		{"empty kind", `{"session_id":"sess","kind":"","user":"root","ttl_seconds":60}`},
 		{"ssh with a mode", `{"session_id":"sess","user":"root","mode":"current_screen","ttl_seconds":60}`},
 		{"ssh with approval_required", `{"session_id":"sess","user":"root","approval_required":true,"ttl_seconds":60}`},
+		{"ssh with direct_path_disabled", `{"session_id":"sess","user":"root","direct_path_disabled":true,"ttl_seconds":60}`},
+		{"explicit ssh with direct_path_disabled", `{"session_id":"sess","kind":"ssh","user":"root","direct_path_disabled":true,"ttl_seconds":60}`},
+		{"direct_path_disabled of another type", `{"session_id":"sess","kind":"desktop","mode":"current_screen","direct_path_disabled":"yes","ttl_seconds":60}`},
 		{"desktop without a mode", `{"session_id":"sess","kind":"desktop","ttl_seconds":60}`},
 		{"desktop with an unknown mode", `{"session_id":"sess","kind":"desktop","mode":"second_screen","ttl_seconds":60}`},
 		{"current_screen with a user", `{"session_id":"sess","kind":"desktop","mode":"current_screen","user":"root","ttl_seconds":60}`},
@@ -16679,6 +16720,16 @@ func TestDesktopRoutes_WrongMethod_Returns405(t *testing.T) {
 		{http.MethodDelete, desktopStatusPath},
 		{http.MethodPost, "/test/session-rows/sess-desktop"},
 		{http.MethodGet, "/test/configure-session-activity"},
+		{http.MethodGet, desktopRelayStatusPath},
+		{http.MethodPost, desktopRelayStatusPath},
+		{http.MethodDelete, desktopRelayStatusPath},
+		{http.MethodPost, "/v1/nodes/" + testMockNodeID + "/sessions/sess-desktop/desktop-relays"},
+		{http.MethodPut, "/v1/nodes/" + testMockNodeID + "/sessions/sess-desktop/desktop-relays"},
+		{http.MethodDelete, "/v1/nodes/" + testMockNodeID + "/sessions/sess-desktop/desktop-relays"},
+		{http.MethodGet, "/test/configure-desktop-relays"},
+		{http.MethodPut, "/test/configure-desktop-relays"},
+		{http.MethodGet, "/test/desktop-relay-credential"},
+		{http.MethodPut, "/test/desktop-relay-credential"},
 	} {
 		resp := doRequest(t, tt.method, ts.URL+tt.path, "")
 		resp.Body.Close()
@@ -16689,12 +16740,15 @@ func TestDesktopRoutes_WrongMethod_Returns405(t *testing.T) {
 }
 
 // The pull carries a desktop entry as the contract writes it: user only for
-// new_desktop, and approval_required only when it is true.
+// new_desktop, and approval_required and direct_path_disabled only when they
+// are true.
 func TestState_ServesDesktopTargets(t *testing.T) {
 	for _, target := range []string{
 		`{"desktop":{"mode":"current_screen"}}`,
 		`{"desktop":{"mode":"current_screen","approval_required":true}}`,
 		`{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true}}`,
+		// The contract's example of a desktop entry since the desktop relay.
+		`{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true}}`,
 	} {
 		t.Run(target, func(t *testing.T) {
 			_, ts := newTestServer(t)
@@ -16719,14 +16773,47 @@ func TestState_ServesDesktopTargets(t *testing.T) {
 	}
 }
 
+// The pull carries the bridge.desktop_relay block a suite posts to
+// /test/configure-state as the contract writes it: the contract's example with
+// its acme account, a host alone without the acme member, and null for no
+// relay over TLS.
+func TestState_ServesDesktopRelayBlock(t *testing.T) {
+	for _, block := range []string{
+		`{"host":"relay.example.com","acme":{"directory_url":"https://acme-v02.api.letsencrypt.org/directory","contact_email":"ops@example.com"}}`,
+		`{"host":"relay.example.com"}`,
+		`null`,
+	} {
+		t.Run(block, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			envelope := stateEnvelope(t, ts.URL)
+			envelope["bridge"] = json.RawMessage(`{"desktop_relay":` + block + `}`)
+			configureStateEnvelope(t, ts.URL, envelope)
+
+			var bridge map[string]json.RawMessage
+			if err := json.Unmarshal(stateEnvelope(t, ts.URL)["bridge"], &bridge); err != nil {
+				t.Fatalf("decode the bridge block: %v", err)
+			}
+			if got, ok := bridge["desktop_relay"]; !ok || string(got) != block {
+				t.Errorf("served bridge.desktop_relay = %s (present %t), want %s", got, ok, block)
+			}
+		})
+	}
+}
+
 // TestSessionActivity_DesktopRows covers every row of the contract's table, with
-// each of the reasons a row may name.
+// each of the reasons a row may name, both paths of a stream and the details of
+// a no_path decline.
 func TestSessionActivity_DesktopRows(t *testing.T) {
 	bodies := []string{
 		`{"desktop":{"phase":"session_started"}}`,
 		`{"desktop":{"phase":"stream_started","path":"direct"}}`,
+		`{"desktop":{"phase":"stream_started","path":"direct","relay_node_id":null}}`,
+		// The contract's relay row, through either fixture peer.
+		`{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"` + testFixturePeerB1 + `"}}`,
+		`{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"` + testFixturePeerB2 + `"}}`,
 		`{"desktop":{"phase":"stream_ended"}}`,
 		`{"desktop":{"phase":"stream_ended","path":null}}`,
+		`{"desktop":{"phase":"stream_ended","relay_node_id":null}}`,
 		`{"desktop":{"phase":"session_ended"}}`,
 		// 256 characters of two bytes each: the bound counts characters.
 		`{"desktop":{"phase":"session_declined","decline_reason":"screen_unavailable","decline_detail":"` + strings.Repeat("\u00e4", 256) + `"}}`,
@@ -16735,8 +16822,12 @@ func TestSessionActivity_DesktopRows(t *testing.T) {
 	for _, reason := range []string{
 		"turned_off", "token_refused", "protocol_unsupported", "approval_refused", "approval_timed_out",
 		"screen_capture_not_granted", "input_control_not_granted", "screen_unavailable", "user_unknown", "new_desktop_unavailable",
+		"no_path",
 	} {
 		bodies = append(bodies, `{"desktop":{"phase":"session_declined","decline_reason":"`+reason+`"}}`)
+	}
+	for _, detail := range []string{api.DesktopNoPathNoBridgeRelays, api.DesktopNoPathOfferUnavailable, api.DesktopNoPathNoCandidatePair} {
+		bodies = append(bodies, `{"desktop":{"phase":"session_declined","decline_reason":"no_path","decline_detail":"`+detail+`"}}`)
 	}
 	for _, reason := range []string{"ttl_expired", "idle_timeout", "plexd_close", "operator_revoke"} {
 		bodies = append(bodies, `{"desktop":{"phase":"session_ended","terminated_by":"`+reason+`"}}`)
@@ -17043,10 +17134,23 @@ func mintDesktopToken(t *testing.T, baseURL, body string) string {
 	return answer.Token
 }
 
+// withDirectPathDisabled returns claims with DirectPathDisabled set once
+// tunnel.DesktopTokenClaims has that field, and claims unchanged while it has
+// not. The mock mints target.direct_path_disabled whether or not this plexd
+// reads it yet, and the case that carries it compares the whole claims either
+// way.
+func withDirectPathDisabled(claims tunnel.DesktopTokenClaims) tunnel.DesktopTokenClaims {
+	if field := reflect.ValueOf(&claims).Elem().FieldByName("DirectPathDisabled"); field.IsValid() {
+		field.SetBool(true)
+	}
+	return claims
+}
+
 // TestSessionToken_Desktop reads the claims of a desktop token, whose target
-// carries user and approval_required only where the contract has them, and shows
-// that the mock's key signed it and that it opens no ssh session: plexd's ssh
-// check verifies the signature before it refuses the kind.
+// carries user, approval_required and direct_path_disabled only where the
+// contract has them, and shows that the mock's key signed it and that it opens
+// no ssh session: plexd's ssh check verifies the signature before it refuses
+// the kind.
 func TestSessionToken_Desktop(t *testing.T) {
 	for _, tt := range []struct {
 		name, body, wantTarget string
@@ -17062,6 +17166,14 @@ func TestSessionToken_Desktop(t *testing.T) {
 		{"new_desktop", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","ttl_seconds":600}`,
 			`{"kind":"desktop","mode":"new_desktop","user":"alice"}`,
 			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"direct_path_disabled false", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","direct_path_disabled":false,"ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"current_screen"}`, tunnel.DesktopTokenClaims{Mode: "current_screen"}},
+		{"direct_path_disabled", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","direct_path_disabled":true,"ttl_seconds":600}`,
+			`{"direct_path_disabled":true,"kind":"desktop","mode":"current_screen"}`,
+			withDirectPathDisabled(tunnel.DesktopTokenClaims{Mode: "current_screen"})},
+		{"every member", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true,"ttl_seconds":600}`,
+			`{"approval_required":true,"direct_path_disabled":true,"kind":"desktop","mode":"new_desktop","user":"alice"}`,
+			withDirectPathDisabled(tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true})},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, ts := newTestServer(t)
@@ -17173,5 +17285,888 @@ func TestSessionConnect_CarriesADesktopNegotiation(t *testing.T) {
 	node.Close()
 	if _, err := awaitHangUp(t, viewer, "the viewer after the node closed the negotiation"); err != nil {
 		t.Errorf("the viewer's read ended with %v, want EOF", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Desktop relay (issue #290)
+// ---------------------------------------------------------------------------
+
+const (
+	desktopRelayStatusPath = "/v1/nodes/" + testMockNodeID + "/desktop-relay-status"
+	// desktopRelayStatusContractExample is the report the agent contract
+	// shows first, and desktopRelayStatusTLSExample its report with a tls
+	// member.
+	desktopRelayStatusContractExample = `{"state":"serving","udp_port":3478}`
+	desktopRelayStatusTLSExample      = `{"state":"serving","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"serving"}}`
+
+	// The agent contract's credential vector: the bridge, the session and
+	// the target, the expiry, and what they derive from the NSK 00..1f.
+	vectorBridgeNodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"
+	vectorSessionID    = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2"
+	vectorTargetNodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0"
+	vectorRelayKey     = "1c8be29c8126e4c3cc907e962b23531bf007b460ae86b39454dc100281c8a2dc"
+	vectorUsername     = "1:1797689600:" + vectorSessionID + ":" + vectorTargetNodeID
+	vectorCredential   = "iigpBjTtX3jwsoTyo7W9QzTq+WVX46JabqXrXZQ6voI="
+
+	// testRelaySessionID names a desktop session by a canonical lowercase
+	// UUID, as a session streamed through a relay is named.
+	testRelaySessionID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f3"
+)
+
+// vectorExpiry is the expiry of the contract's vector, 1797689600.
+var vectorExpiry = time.Date(2026, time.December, 19, 14, 13, 20, 0, time.UTC)
+
+// desktopRelaysURL builds GET /v1/nodes/{mockNode}/sessions/{sid}/desktop-relays.
+func desktopRelaysURL(baseURL, sid string) string {
+	return baseURL + "/v1/nodes/" + testMockNodeID + "/sessions/" + sid + "/desktop-relays"
+}
+
+// configureDesktopRelays posts body to POST /test/configure-desktop-relays and
+// fails the test unless the mock answers 204.
+func configureDesktopRelays(t *testing.T, baseURL, body string) {
+	t.Helper()
+	resp := doRequest(t, http.MethodPost, baseURL+"/test/configure-desktop-relays", body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("configure-desktop-relays %s = %d, want %d", body, resp.StatusCode, http.StatusNoContent)
+	}
+}
+
+// wantOffer builds the offer the mock owes for the session sid that expires at
+// expiresAt: one entry per configured bridge, each with the session's username
+// and the credential the mock's derivation gives at that bridge.
+func wantOffer(t *testing.T, srv *mockapi.Server, sid string, expiresAt time.Time, bridges ...api.DesktopRelayOffer) api.DesktopRelayOfferResponse {
+	t.Helper()
+	username := mockapi.DesktopRelayUsername(expiresAt, sid, testMockNodeID)
+	want := api.DesktopRelayOfferResponse{Relays: []api.DesktopRelayOffer{}}
+	for _, bridge := range bridges {
+		credential, err := mockapi.DesktopRelayCredential(srv.NSK(), bridge.NodeID, username)
+		if err != nil {
+			t.Fatalf("derive the credential at %s: %v", bridge.NodeID, err)
+		}
+		bridge.Username, bridge.Credential = username, credential
+		want.Relays = append(want.Relays, bridge)
+	}
+	return want
+}
+
+// hostOfLength returns a host name of n bytes made of labels of at most 63
+// letters.
+func hostOfLength(n int) string {
+	var labels []string
+	for n > 0 {
+		size := min(n, 63)
+		if n-size == 1 {
+			// A label of its own would be empty after its dot.
+			size--
+		}
+		labels = append(labels, strings.Repeat("a", size))
+		n -= size + 1
+	}
+	return strings.Join(labels, ".")
+}
+
+// tlsReport returns a serving report on UDP port 3478 whose tls member is tls.
+func tlsReport(tls string) string {
+	return `{"state":"serving","udp_port":3478,"tls":` + tls + `}`
+}
+
+func TestDesktopRelayStatus_Accepts(t *testing.T) {
+	for _, body := range []string{
+		desktopRelayStatusContractExample,
+		desktopRelayStatusTLSExample,
+		`{"state":"bind_failed","udp_port":3478}`,
+		`{"state":"serving","udp_port":1}`,
+		`{"state":"serving","udp_port":65535}`,
+		`{"state":"opted_out"}`,
+		`{"state":"opted_out","udp_port":null,"tls":null}`,
+		`{"state":"serving","udp_port":3478,"tls":null}`,
+		`{"state":"bind_failed","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"bind_failed"}}`,
+		tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready"}`),
+		tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"acme_not_issued"}`),
+		tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"` + strings.Repeat("a", 63) + `"}`),
+		tlsReport(`{"host":"relay.example.com","port":443,"state":"serving","reason":null}`),
+		// The control plane stores the host in lowercase, after it trimmed
+		// the white space around it.
+		tlsReport(`{"host":"Relay.Example.COM","port":8443,"state":"serving"}`),
+		tlsReport(`{"host":" relay.example.com ","port":443,"state":"serving"}`),
+		tlsReport(`{"host":"relay","port":1,"state":"serving"}`),
+		tlsReport(`{"host":"r-1.example.com","port":65535,"state":"serving"}`),
+		tlsReport(`{"host":"` + strings.Repeat("a", 63) + `.example.com","port":443,"state":"serving"}`),
+		tlsReport(`{"host":"` + hostOfLength(253) + `","port":443,"state":"serving"}`),
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, body)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			var receipt api.DesktopRelayStatusResponse
+			if err := json.NewDecoder(resp.Body).Decode(&receipt); err != nil {
+				t.Fatalf("decode receipt: %v", err)
+			}
+			if age := time.Since(receipt.AcceptedAt); receipt.AcceptedAt.IsZero() || age < 0 || age > time.Minute {
+				t.Errorf("accepted_at = %v, want now", receipt.AcceptedAt)
+			}
+			if a := getAssertions(t, ts.URL); a.DesktopRelayStatusCount != 1 {
+				t.Errorf("desktop_relay_status_count = %d, want 1", a.DesktopRelayStatusCount)
+			}
+			if got := string(getCapturedBody(t, ts.URL, "desktop-relay-status")); got != body {
+				t.Errorf("captured body = %s, want %s", got, body)
+			}
+		})
+	}
+}
+
+func TestDesktopRelayStatus_Refusals(t *testing.T) {
+	const (
+		malformed = "malformed_desktop_relay_status_request"
+		invalid   = "invalid_desktop_relay_status"
+		// otherNodePath is the route on the path of a node other than the
+		// mock's own.
+		otherNodePath = "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/desktop-relay-status"
+	)
+	tests := []struct {
+		name, path, body string
+		wantStatus       int
+		wantCode         string
+	}{
+		// The strict decode.
+		{"an empty body", desktopRelayStatusPath, ``, http.StatusBadRequest, malformed},
+		{"not json", desktopRelayStatusPath, `serving`, http.StatusBadRequest, malformed},
+		{"a null body", desktopRelayStatusPath, `null`, http.StatusBadRequest, malformed},
+		{"an array", desktopRelayStatusPath, `[]`, http.StatusBadRequest, malformed},
+		{"a string", desktopRelayStatusPath, `"serving"`, http.StatusBadRequest, malformed},
+		{"an unknown member", desktopRelayStatusPath, `{"state":"opted_out","reason":"x"}`, http.StatusBadRequest, malformed},
+		{"an unknown member inside tls", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"serving","since":"x"}`), http.StatusBadRequest, malformed},
+		{"a state of another type", desktopRelayStatusPath, `{"state":1}`, http.StatusBadRequest, malformed},
+		{"a udp_port string", desktopRelayStatusPath, `{"state":"serving","udp_port":"3478"}`, http.StatusBadRequest, malformed},
+		{"a udp_port fraction", desktopRelayStatusPath, `{"state":"serving","udp_port":3478.0}`, http.StatusBadRequest, malformed},
+		{"a udp_port exponent", desktopRelayStatusPath, `{"state":"serving","udp_port":3e3}`, http.StatusBadRequest, malformed},
+		{"a udp_port boolean", desktopRelayStatusPath, `{"state":"serving","udp_port":true}`, http.StatusBadRequest, malformed},
+		{"a udp_port object", desktopRelayStatusPath, `{"state":"serving","udp_port":{}}`, http.StatusBadRequest, malformed},
+		{"a udp_port array", desktopRelayStatusPath, `{"state":"serving","udp_port":[3478]}`, http.StatusBadRequest, malformed},
+		{"a tls string", desktopRelayStatusPath, tlsReport(`"relay.example.com"`), http.StatusBadRequest, malformed},
+		{"a tls array", desktopRelayStatusPath, tlsReport(`[]`), http.StatusBadRequest, malformed},
+		{"a tls.host of another type", desktopRelayStatusPath,
+			tlsReport(`{"host":1,"port":443,"state":"serving"}`), http.StatusBadRequest, malformed},
+		{"a tls.port string", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":"443","state":"serving"}`), http.StatusBadRequest, malformed},
+		{"a tls.port fraction", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443.5,"state":"serving"}`), http.StatusBadRequest, malformed},
+		{"a tls.port exponent", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":4.43e2,"state":"serving"}`), http.StatusBadRequest, malformed},
+		{"a tls.reason of another type", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":false}`), http.StatusBadRequest, malformed},
+		{"data after the report", desktopRelayStatusPath, `{"state":"opted_out"} {}`, http.StatusBadRequest, malformed},
+
+		// The rules.
+		{"no member", desktopRelayStatusPath, `{}`, http.StatusBadRequest, invalid},
+		{"no state", desktopRelayStatusPath, `{"udp_port":3478}`, http.StatusBadRequest, invalid},
+		{"a null state", desktopRelayStatusPath, `{"state":null,"udp_port":3478}`, http.StatusBadRequest, invalid},
+		{"an unknown state", desktopRelayStatusPath, `{"state":"stopped","udp_port":3478}`, http.StatusBadRequest, invalid},
+		{"serving without udp_port", desktopRelayStatusPath, `{"state":"serving"}`, http.StatusBadRequest, invalid},
+		{"bind_failed without udp_port", desktopRelayStatusPath, `{"state":"bind_failed"}`, http.StatusBadRequest, invalid},
+		{"serving with a null udp_port", desktopRelayStatusPath, `{"state":"serving","udp_port":null}`, http.StatusBadRequest, invalid},
+		{"udp_port 0", desktopRelayStatusPath, `{"state":"serving","udp_port":0}`, http.StatusBadRequest, invalid},
+		{"udp_port -0", desktopRelayStatusPath, `{"state":"serving","udp_port":-0}`, http.StatusBadRequest, invalid},
+		{"udp_port -1", desktopRelayStatusPath, `{"state":"serving","udp_port":-1}`, http.StatusBadRequest, invalid},
+		{"udp_port 65536", desktopRelayStatusPath, `{"state":"bind_failed","udp_port":65536}`, http.StatusBadRequest, invalid},
+		{"udp_port beyond int64", desktopRelayStatusPath, `{"state":"serving","udp_port":99999999999999999999}`, http.StatusBadRequest, invalid},
+		{"udp_port below int64", desktopRelayStatusPath, `{"state":"serving","udp_port":-99999999999999999999}`, http.StatusBadRequest, invalid},
+		{"opted_out with udp_port", desktopRelayStatusPath, `{"state":"opted_out","udp_port":3478}`, http.StatusBadRequest, invalid},
+		{"opted_out with tls", desktopRelayStatusPath,
+			`{"state":"opted_out","tls":{"host":"relay.example.com","port":443,"state":"serving"}}`, http.StatusBadRequest, invalid},
+		{"opted_out with an empty tls", desktopRelayStatusPath, `{"state":"opted_out","tls":{}}`, http.StatusBadRequest, invalid},
+		{"an empty tls", desktopRelayStatusPath, tlsReport(`{}`), http.StatusBadRequest, invalid},
+		{"tls without host", desktopRelayStatusPath, tlsReport(`{"port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls with a null host", desktopRelayStatusPath, tlsReport(`{"host":null,"port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls without port", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls without state", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","port":443}`), http.StatusBadRequest, invalid},
+		{"an empty host", desktopRelayStatusPath, tlsReport(`{"host":"","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a blank host", desktopRelayStatusPath, tlsReport(`{"host":"   ","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a wildcard host", desktopRelayStatusPath, tlsReport(`{"host":"*.example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a bare wildcard", desktopRelayStatusPath, tlsReport(`{"host":"*","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a trailing dot", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com.","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"an empty label", desktopRelayStatusPath, tlsReport(`{"host":"relay..example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a label of 64 bytes", desktopRelayStatusPath,
+			tlsReport(`{"host":"` + strings.Repeat("a", 64) + `.example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a host of 254 bytes", desktopRelayStatusPath,
+			tlsReport(`{"host":"` + hostOfLength(254) + `","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a label with a leading hyphen", desktopRelayStatusPath,
+			tlsReport(`{"host":"-relay.example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a label with a trailing hyphen", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay-.example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"an underscore", desktopRelayStatusPath, tlsReport(`{"host":"relay_1.example.com","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"a host with a port", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com:443","port":443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls.port 0", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","port":0,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls.port -443", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","port":-443,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"tls.port 65536", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","port":65536,"state":"serving"}`), http.StatusBadRequest, invalid},
+		{"an unknown tls.state", desktopRelayStatusPath, tlsReport(`{"host":"relay.example.com","port":443,"state":"stopped"}`), http.StatusBadRequest, invalid},
+		{"a reason beside serving", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"serving","reason":"acme_not_issued"}`), http.StatusBadRequest, invalid},
+		{"a reason beside bind_failed", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"bind_failed","reason":"acme_not_issued"}`), http.StatusBadRequest, invalid},
+		{"an empty reason", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":""}`), http.StatusBadRequest, invalid},
+		{"a reason in uppercase", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"Acme_Not_Issued"}`), http.StatusBadRequest, invalid},
+		{"a reason that starts with a digit", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"1acme"}`), http.StatusBadRequest, invalid},
+		{"a reason of 64 bytes", desktopRelayStatusPath,
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"` + strings.Repeat("a", 64) + `"}`), http.StatusBadRequest, invalid},
+
+		// The cap and the path.
+		{"4097 bytes", desktopRelayStatusPath, `{"state":"opted_out"}` + strings.Repeat(" ", 4097-len(`{"state":"opted_out"}`)),
+			http.StatusRequestEntityTooLarge, "desktop_relay_status_body_too_large"},
+		{"another node's path", otherNodePath, desktopRelayStatusContractExample, http.StatusForbidden, "node_id_mismatch"},
+
+		// The path is judged before the body is read: a report another
+		// node's path carries is refused with 403 whatever it holds.
+		{"another node's path with a malformed report", otherNodePath, `{"state":1}`, http.StatusForbidden, "node_id_mismatch"},
+		{"another node's path with an invalid report", otherNodePath, `{}`, http.StatusForbidden, "node_id_mismatch"},
+		{"another node's path with 4097 bytes", otherNodePath, `{"state":"opted_out"}` + strings.Repeat(" ", 4097-len(`{"state":"opted_out"}`)),
+			http.StatusForbidden, "node_id_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+tt.path, tt.body)
+			defer resp.Body.Close()
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if a := getAssertions(t, ts.URL); a.DesktopRelayStatusCount != 0 {
+				t.Errorf("desktop_relay_status_count = %d after a refusal, want 0", a.DesktopRelayStatusCount)
+			}
+			// A report the mock read whole is captured before it is judged.
+			// One it refused before or while reading leaves nothing to read.
+			if tt.wantStatus == http.StatusBadRequest {
+				if got := string(getCapturedBody(t, ts.URL, "desktop-relay-status")); got != tt.body {
+					t.Errorf("captured body = %s, want %s", got, tt.body)
+				}
+				return
+			}
+			none, err := http.Get(ts.URL + "/test/last-request/desktop-relay-status")
+			if err != nil {
+				t.Fatalf("GET last-request/desktop-relay-status: %v", err)
+			}
+			none.Body.Close()
+			if none.StatusCode != http.StatusNotFound {
+				t.Errorf("last-request/desktop-relay-status status = %d after a %d, want %d",
+					none.StatusCode, tt.wantStatus, http.StatusNotFound)
+			}
+		})
+	}
+}
+
+// A refusal names the member at fault and never repeats a value of the report.
+func TestDesktopRelayStatus_DetailNamesTheMember(t *testing.T) {
+	for _, tt := range []struct{ name, body, want, value string }{
+		{"state", `{"state":"secret-value"}`, "state ", "secret-value"},
+		{"udp_port", `{"state":"serving","udp_port":99999}`, "udp_port ", "99999"},
+		{"udp_port before tls on opted_out", `{"state":"opted_out","udp_port":99999,"tls":{}}`, "udp_port ", "99999"},
+		{"tls on opted_out", `{"state":"opted_out","tls":{"host":"secret-value"}}`, "tls ", "secret-value"},
+		{"tls.host", tlsReport(`{"host":"*.secret-value","port":443,"state":"serving"}`), "tls.host ", "secret-value"},
+		{"tls.port", tlsReport(`{"host":"relay.example.com","port":99999,"state":"serving"}`), "tls.port ", "99999"},
+		{"tls.state", tlsReport(`{"host":"relay.example.com","port":443,"state":"secret-value"}`), "tls.state ", "secret-value"},
+		{"tls.reason beside serving", tlsReport(`{"host":"relay.example.com","port":443,"state":"serving","reason":"secret_value"}`),
+			"tls.reason ", "secret_value"},
+		{"tls.reason's grammar", tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"Secret_Value"}`),
+			"tls.reason ", "Secret_Value"},
+		{"a malformed report", `{"state":"serving","udp_port":3478,"secret-value":1}`, "request body ", "secret-value"},
+		{"a malformed tls", tlsReport(`{"host":"relay.example.com","port":443,"state":"serving","secret-value":1}`), "request body ", "secret-value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, tt.body)
+			defer resp.Body.Close()
+			var problem struct {
+				Detail string `json:"detail"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+				t.Fatalf("decode problem: %v", err)
+			}
+			if !strings.HasPrefix(problem.Detail, tt.want) || strings.Contains(problem.Detail, tt.value) {
+				t.Errorf("detail = %q, want it to start with %q and to leave the value out", problem.Detail, tt.want)
+			}
+		})
+	}
+}
+
+// The 4 KiB cap is inclusive.
+func TestDesktopRelayStatus_BodyAtTheCap(t *testing.T) {
+	_, ts := newTestServer(t)
+	body := `{"state":"opted_out"}` + strings.Repeat(" ", 4096-len(`{"state":"opted_out"}`))
+	resp := doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+
+// The mock takes the reports a bridge sends as plexd's own client writes them.
+func TestDesktopRelayStatus_ServesTheAgentsClient(t *testing.T) {
+	srv := mockapi.New()
+	gated := httptest.NewServer(srv.Handler())
+	t.Cleanup(gated.Close)
+	cp, err := api.NewControlPlane(api.Config{BaseURL: gated.URL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+
+	tls := func(state, reason string) *api.DesktopRelayStatusTLS {
+		return &api.DesktopRelayStatusTLS{Host: "relay.example.com", Port: 443, State: state, Reason: reason}
+	}
+	reports := []struct {
+		report api.DesktopRelayStatusRequest
+		want   string
+	}{
+		{api.DesktopRelayStatusRequest{State: api.DesktopRelayServing, UDPPort: 3478}, desktopRelayStatusContractExample},
+		{api.DesktopRelayStatusRequest{State: api.DesktopRelayServing, UDPPort: 3478, TLS: tls(api.DesktopRelayTLSServing, "")},
+			desktopRelayStatusTLSExample},
+		{api.DesktopRelayStatusRequest{State: api.DesktopRelayServing, UDPPort: 3478,
+			TLS: tls(api.DesktopRelayTLSCertificateNotReady, "acme_not_issued")},
+			tlsReport(`{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"acme_not_issued"}`)},
+		{api.DesktopRelayStatusRequest{State: api.DesktopRelayBindFailed, UDPPort: 3478, TLS: tls(api.DesktopRelayTLSBindFailed, "")},
+			`{"state":"bind_failed","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"bind_failed"}}`},
+		{api.DesktopRelayStatusRequest{State: api.DesktopRelayOptedOut}, `{"state":"opted_out"}`},
+	}
+	for _, tt := range reports {
+		receipt, err := cp.ReportDesktopRelayStatus(t.Context(), testMockNodeID, tt.report)
+		if err != nil {
+			t.Fatalf("ReportDesktopRelayStatus(%+v): %v", tt.report, err)
+		}
+		if receipt.AcceptedAt.IsZero() {
+			t.Errorf("ReportDesktopRelayStatus(%+v): accepted_at is zero", tt.report)
+		}
+		if got := string(bytes.TrimSpace(getCapturedBody(t, gated.URL, "desktop-relay-status"))); got != tt.want {
+			t.Errorf("captured body = %s, want %s", got, tt.want)
+		}
+	}
+	if a := srv.Assertions(); a.DesktopRelayStatusCount != int64(len(reports)) || a.UnauthorizedCount != 0 {
+		t.Errorf("desktop_relay_status_count = %d, unauthorized_count = %d, want %d and 0",
+			a.DesktopRelayStatusCount, a.UnauthorizedCount, len(reports))
+	}
+}
+
+func TestDesktopRelayStatus_RequiresBearer(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, desktopRelayStatusContractExample)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+	if a := srv.Assertions(); a.DesktopRelayStatusCount != 0 {
+		t.Errorf("desktop_relay_status_count = %d without the bearer envelope, want 0", a.DesktopRelayStatusCount)
+	}
+}
+
+// TestDesktopRelayCredential_AgentContractVector pins the mock's derivation to
+// the vector of the agent contract's "The relay credential": the offer route
+// and POST /test/desktop-relay-credential derive through it, from the mock's
+// own NSK, which is not the vector's.
+func TestDesktopRelayCredential_AgentContractVector(t *testing.T) {
+	nsk := make([]byte, 32)
+	for i := range nsk {
+		nsk[i] = byte(i)
+	}
+	key, err := mockapi.DesktopRelayKey(nsk, vectorBridgeNodeID)
+	if err != nil {
+		t.Fatalf("DesktopRelayKey: %v", err)
+	}
+	if got := hex.EncodeToString(key); got != vectorRelayKey {
+		t.Errorf("relay key = %s, want %s", got, vectorRelayKey)
+	}
+	// The expiry is whole seconds; a fraction is dropped.
+	for _, expiry := range []time.Time{vectorExpiry, vectorExpiry.Add(999 * time.Millisecond)} {
+		if got := mockapi.DesktopRelayUsername(expiry, vectorSessionID, vectorTargetNodeID); got != vectorUsername {
+			t.Errorf("username for %v = %s, want %s", expiry, got, vectorUsername)
+		}
+	}
+	credential, err := mockapi.DesktopRelayCredential(nsk, vectorBridgeNodeID, vectorUsername)
+	if err != nil {
+		t.Fatalf("DesktopRelayCredential: %v", err)
+	}
+	if credential != vectorCredential {
+		t.Errorf("credential = %s, want %s", credential, vectorCredential)
+	}
+}
+
+// The derivation refuses an NSK of another length and a bridge node id that
+// is no canonical lowercase UUID, as the contract's salt is its 16 bytes.
+func TestDesktopRelayKey_Refusals(t *testing.T) {
+	nsk := make([]byte, 32)
+	for _, tt := range []struct {
+		name   string
+		nsk    []byte
+		bridge string
+	}{
+		{"an NSK of 31 bytes", nsk[:31], vectorBridgeNodeID},
+		{"an NSK of 33 bytes", append(slices.Clone(nsk), 0), vectorBridgeNodeID},
+		{"an empty bridge node id", nsk, ""},
+		{"an uppercase bridge node id", nsk, strings.ToUpper(vectorBridgeNodeID)},
+		{"a bridge node id without hyphens", nsk, strings.ReplaceAll(vectorBridgeNodeID, "-", "")},
+		{"the zero UUID", nsk, "00000000-0000-0000-0000-000000000000"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := mockapi.DesktopRelayKey(tt.nsk, tt.bridge); err == nil {
+				t.Error("DesktopRelayKey accepted it")
+			}
+			if _, err := mockapi.DesktopRelayCredential(tt.nsk, tt.bridge, vectorUsername); err == nil {
+				t.Error("DesktopRelayCredential accepted it")
+			}
+		})
+	}
+}
+
+// fetchOffer fetches the relay offer of sid and returns the response, whose
+// body the caller closes.
+func fetchOffer(t *testing.T, baseURL, sid string) *http.Response {
+	t.Helper()
+	resp := doRequest(t, http.MethodGet, desktopRelaysURL(baseURL, sid), "")
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control of the offer of %s = %q, want no-store", sid, got)
+	}
+	return resp
+}
+
+// decodeOffer reads a 200 offer, checks that each entry carries exactly the
+// four members of the contract, and returns it.
+func decodeOffer(t *testing.T, resp *http.Response) api.DesktopRelayOfferResponse {
+	t.Helper()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("offer status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read offer: %v", err)
+	}
+	var raw struct {
+		Relays []map[string]json.RawMessage `json:"relays"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("decode offer: %v", err)
+	}
+	if raw.Relays == nil {
+		t.Fatalf("offer = %s, want relays to be an array", data)
+	}
+	for i, entry := range raw.Relays {
+		if got := slices.Sorted(maps.Keys(entry)); !slices.Equal(got, []string{"credential", "node_id", "urls", "username"}) {
+			t.Errorf("relays[%d] carries %v, want credential, node_id, urls and username", i, got)
+		}
+	}
+	var offer api.DesktopRelayOfferResponse
+	if err := json.Unmarshal(data, &offer); err != nil {
+		t.Fatalf("decode offer: %v", err)
+	}
+	return offer
+}
+
+// TestDesktopRelays_Offer covers the offer of a live desktop session: none by
+// default, as {"relays":[]}, and then every configured bridge with the
+// session's username and a credential of its own, derived from the mock's NSK
+// at that bridge. A session id that is no UUID is served too.
+func TestDesktopRelays_Offer(t *testing.T) {
+	srv, ts := newTestServer(t)
+	relay := sessionOfKind(testRelaySessionID, api.SessionKindDesktop)
+	legacy := sessionOfKind("desktop-x11-picture", api.SessionKindDesktop)
+	configureSessions(t, ts.URL, relay, legacy)
+
+	resp := fetchOffer(t, ts.URL, relay.SessionID)
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read the default offer: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(bytes.TrimSpace(data)) != `{"relays":[]}` {
+		t.Errorf("default offer = %d %s, want 200 {\"relays\":[]}", resp.StatusCode, data)
+	}
+
+	bridges := []api.DesktopRelayOffer{
+		{NodeID: testFixturePeerB1, URLs: []string{
+			"turn:203.0.113.50:3478?transport=udp",
+			"turn:[2001:db8::50]:3478?transport=udp",
+			"turns:relay.example.com:443?transport=tcp",
+		}},
+		{NodeID: testFixturePeerB2, URLs: []string{"turn:198.51.100.20:3478?transport=udp"}},
+	}
+	configureDesktopRelays(t, ts.URL, `{"relays":[`+
+		`{"node_id":"`+testFixturePeerB1+`","urls":["turn:203.0.113.50:3478?transport=udp","turn:[2001:db8::50]:3478?transport=udp","turns:relay.example.com:443?transport=tcp"]},`+
+		`{"node_id":"`+testFixturePeerB2+`","urls":["turn:198.51.100.20:3478?transport=udp"]}]}`)
+	for _, session := range []api.NodeStateSession{relay, legacy} {
+		got := decodeOffer(t, fetchOffer(t, ts.URL, session.SessionID))
+		want := wantOffer(t, srv, session.SessionID, session.ExpiresAt, bridges...)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("offer of %s = %+v, want %+v", session.SessionID, got, want)
+		}
+		if len(got.Relays) == 2 && got.Relays[0].Credential == got.Relays[1].Credential {
+			t.Errorf("both entries of the offer of %s carry one credential, want one of its own each", session.SessionID)
+		}
+	}
+	if want := "1:" + strconv.FormatInt(relay.ExpiresAt.Unix(), 10) + ":" + testRelaySessionID + ":" + testMockNodeID; wantOffer(t, srv, relay.SessionID, relay.ExpiresAt, bridges[0]).Relays[0].Username != want {
+		t.Errorf("the username names the expiry, the session and the target otherwise than %s", want)
+	}
+	if a := getAssertions(t, ts.URL); a.DesktopRelaysFetchCount != 3 {
+		t.Errorf("desktop_relays_fetch_count = %d, want 3", a.DesktopRelaysFetchCount)
+	}
+}
+
+// TestDesktopRelays_Refusals covers the answers that offer nothing, in the
+// control plane's order: the path before the session id, the zero UUID before
+// the session, and the session's kind before its liveness.
+func TestDesktopRelays_Refusals(t *testing.T) {
+	_, ts := newTestServer(t)
+	expired := sessionOfKind("sess-expired", api.SessionKindDesktop)
+	expired.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+	expiredSSH := sessionOfKind("sess-expired-ssh", api.SessionKindSSH)
+	expiredSSH.ExpiresAt = expired.ExpiresAt
+	configureSessions(t, ts.URL, sessionOfKind("sess-drained", api.SessionKindDesktop), sessionOfKind("sess-drained-ssh", api.SessionKindSSH))
+	configureSessions(t, ts.URL,
+		expired, expiredSSH,
+		sessionOfKind("sess-ssh", api.SessionKindSSH), sessionOfKind("sess-k8s", api.SessionKindK8s), stateSession("sess-tcp", 22),
+		sessionOfKind("sess-live", api.SessionKindDesktop), sessionOfKind("00000000-0000-0000-0000-000000000000", api.SessionKindDesktop))
+	configureDesktopRelays(t, ts.URL, `{"relays":[{"node_id":"`+testFixturePeerB1+`","urls":["turn:203.0.113.50:3478?transport=udp"]}]}`)
+
+	tests := []struct {
+		name, url  string
+		wantStatus int
+		wantCode   string
+	}{
+		{"the zero UUID", desktopRelaysURL(ts.URL, "00000000-0000-0000-0000-000000000000"), http.StatusBadRequest, "invalid_session_id"},
+		{"a session never configured", desktopRelaysURL(ts.URL, "sess-never"), http.StatusNotFound, "session_not_found"},
+		{"an ssh session", desktopRelaysURL(ts.URL, "sess-ssh"), http.StatusNotFound, "session_not_found"},
+		{"a k8s session", desktopRelaysURL(ts.URL, "sess-k8s"), http.StatusNotFound, "session_not_found"},
+		{"a tcp session", desktopRelaysURL(ts.URL, "sess-tcp"), http.StatusNotFound, "session_not_found"},
+		{"a drained ssh session", desktopRelaysURL(ts.URL, "sess-drained-ssh"), http.StatusNotFound, "session_not_found"},
+		{"an expired ssh session", desktopRelaysURL(ts.URL, "sess-expired-ssh"), http.StatusNotFound, "session_not_found"},
+		{"an expired desktop session", desktopRelaysURL(ts.URL, "sess-expired"), http.StatusConflict, "session_already_revoked"},
+		{"a drained desktop session", desktopRelaysURL(ts.URL, "sess-drained"), http.StatusConflict, "session_already_revoked"},
+		{"another node's path", ts.URL + "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/sessions/sess-live/desktop-relays",
+			http.StatusForbidden, "node_id_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := doRequest(t, http.MethodGet, tt.url, "")
+			defer resp.Body.Close()
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			assertProblem(t, resp, tt.wantStatus, tt.wantCode)
+		})
+	}
+	// Every fetch counts, the refused ones included.
+	if a := getAssertions(t, ts.URL); a.DesktopRelaysFetchCount != int64(len(tests)) {
+		t.Errorf("desktop_relays_fetch_count = %d, want %d", a.DesktopRelaysFetchCount, len(tests))
+	}
+	// The live session still gets its offer.
+	if got := decodeOffer(t, fetchOffer(t, ts.URL, "sess-live")); len(got.Relays) != 1 {
+		t.Errorf("offer of the live session = %+v, want one entry", got)
+	}
+}
+
+// The bearer gate refuses a fetch before the route counts it.
+func TestDesktopRelays_RequiresBearer(t *testing.T) {
+	srv := mockapi.New()
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	configureSessions(t, ts.URL, sessionOfKind("sess-live", api.SessionKindDesktop))
+
+	resp := doRequest(t, http.MethodGet, desktopRelaysURL(ts.URL, "sess-live"), "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+	if a := srv.Assertions(); a.DesktopRelaysFetchCount != 0 || a.UnauthorizedCount != 1 {
+		t.Errorf("desktop_relays_fetch_count = %d, unauthorized_count = %d, want 0 and 1", a.DesktopRelaysFetchCount, a.UnauthorizedCount)
+	}
+}
+
+// The offer decodes through plexd's own client: none by default, the
+// configured bridges with their credentials, and a refusal as the APIError a
+// node classifies.
+func TestDesktopRelays_ServesTheAgentsClient(t *testing.T) {
+	srv := mockapi.New()
+	gated := httptest.NewServer(srv.Handler())
+	t.Cleanup(gated.Close)
+	cp, err := api.NewControlPlane(api.Config{BaseURL: gated.URL}, "e2e", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NewControlPlane: %v", err)
+	}
+	cp.SetAuthToken(srv.BearerEnvelope())
+	session := sessionOfKind(testRelaySessionID, api.SessionKindDesktop)
+	configureSessions(t, gated.URL, session)
+
+	offer, err := cp.FetchDesktopRelays(t.Context(), testMockNodeID, testRelaySessionID)
+	if err != nil {
+		t.Fatalf("FetchDesktopRelays: %v", err)
+	}
+	if offer.Relays == nil || len(offer.Relays) != 0 {
+		t.Errorf("default offer = %#v, want an empty one", offer.Relays)
+	}
+
+	bridge := api.DesktopRelayOffer{NodeID: testFixturePeerB1, URLs: []string{"turn:203.0.113.50:3478?transport=udp", "turns:relay.example.com:443?transport=tcp"}}
+	configureDesktopRelays(t, gated.URL, `{"relays":[{"node_id":"`+testFixturePeerB1+
+		`","urls":["turn:203.0.113.50:3478?transport=udp","turns:relay.example.com:443?transport=tcp"]}]}`)
+	offer, err = cp.FetchDesktopRelays(t.Context(), testMockNodeID, testRelaySessionID)
+	if err != nil {
+		t.Fatalf("FetchDesktopRelays: %v", err)
+	}
+	// Compare the credentials apart, so a failure prints none of them.
+	want := wantOffer(t, srv, testRelaySessionID, session.ExpiresAt, bridge)
+	if len(offer.Relays) != 1 || offer.Relays[0].Credential != want.Relays[0].Credential {
+		t.Fatalf("offer = %v, want one entry with the derived credential", offer)
+	}
+	if !reflect.DeepEqual(*offer, want) {
+		t.Errorf("offer = %v, want %v", offer, want)
+	}
+
+	for _, tt := range []struct {
+		name, configure, sid string
+		wantStatus           int
+		wantCode             string
+	}{
+		{"a session never configured", "", "sess-never", http.StatusNotFound, "session_not_found"},
+		{"an armed 501", `{"status":501,"code":"desktop_relays_not_provisioned","times":1}`, testRelaySessionID,
+			http.StatusNotImplemented, "desktop_relays_not_provisioned"},
+		{"an armed 500", `{"status":500,"code":"internal","times":1}`, testRelaySessionID, http.StatusInternalServerError, "internal"},
+	} {
+		if tt.configure != "" {
+			configureDesktopRelays(t, gated.URL, tt.configure)
+		}
+		_, err := cp.FetchDesktopRelays(t.Context(), testMockNodeID, tt.sid)
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != tt.wantStatus || apiErr.Code != tt.wantCode {
+			t.Errorf("%s: FetchDesktopRelays error = %v, want an APIError %d %s", tt.name, err, tt.wantStatus, tt.wantCode)
+		}
+	}
+	if a := srv.Assertions(); a.DesktopRelaysFetchCount != 5 || a.UnauthorizedCount != 0 {
+		t.Errorf("desktop_relays_fetch_count = %d, unauthorized_count = %d, want 5 and 0", a.DesktopRelaysFetchCount, a.UnauthorizedCount)
+	}
+}
+
+// fetchAnswer fetches the relay offer at url and returns the status and, for
+// a problem answer, its code.
+func fetchAnswer(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp := doRequest(t, http.MethodGet, url, "")
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp.StatusCode, ""
+	}
+	return resp.StatusCode, problemCode(t, resp)
+}
+
+// TestConfigureDesktopRelays_ArmedAnswer covers an armed answer: it answers in
+// place of the offer for as many fetches as it was armed for, or for every
+// fetch, ahead of the session checks but behind the path's, then the
+// configured bridges are offered again; {} ends it and the bridges with it.
+func TestConfigureDesktopRelays_ArmedAnswer(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind(testRelaySessionID, api.SessionKindDesktop))
+	configureDesktopRelays(t, ts.URL, `{"relays":[{"node_id":"`+testFixturePeerB1+`","urls":["turn:203.0.113.50:3478?transport=udp"]}]}`)
+	live := desktopRelaysURL(ts.URL, testRelaySessionID)
+	fetches := 0
+	expect := func(url string, wantStatus int, wantCode string) {
+		t.Helper()
+		fetches++
+		if status, code := fetchAnswer(t, url); status != wantStatus || code != wantCode {
+			t.Errorf("fetch #%d = %d %q, want %d %q", fetches, status, code, wantStatus, wantCode)
+		}
+	}
+
+	// Twice, as the desktop suite arms it.
+	configureDesktopRelays(t, ts.URL, `{"status":500,"code":"internal","times":2}`)
+	expect(live, http.StatusInternalServerError, "internal")
+	expect(live, http.StatusInternalServerError, "internal")
+	expect(live, http.StatusOK, "")
+	if got := decodeOffer(t, fetchOffer(t, ts.URL, testRelaySessionID)); len(got.Relays) != 1 {
+		t.Errorf("offer after the armed answer = %+v, want the configured entry", got)
+	}
+	fetches++
+
+	// Ahead of the session checks, behind the path's: another node's path
+	// spends none of it.
+	configureDesktopRelays(t, ts.URL, `{"status":503,"code":"unavailable","times":2}`)
+	expect(ts.URL+"/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/sessions/"+testRelaySessionID+"/desktop-relays",
+		http.StatusForbidden, "node_id_mismatch")
+	expect(desktopRelaysURL(ts.URL, "sess-never"), http.StatusServiceUnavailable, "unavailable")
+	expect(desktopRelaysURL(ts.URL, "00000000-0000-0000-0000-000000000000"), http.StatusServiceUnavailable, "unavailable")
+	expect(desktopRelaysURL(ts.URL, "sess-never"), http.StatusNotFound, "session_not_found")
+
+	// For good, without times or with 0, until the next call replaces it.
+	configureDesktopRelays(t, ts.URL, `{"status":501,"code":"desktop_relays_not_provisioned"}`)
+	for range 3 {
+		expect(live, http.StatusNotImplemented, "desktop_relays_not_provisioned")
+	}
+	configureDesktopRelays(t, ts.URL, `{"status":409,"code":"session_already_revoked","times":0}`)
+	for range 3 {
+		expect(live, http.StatusConflict, "session_already_revoked")
+	}
+	// Relays leave an armed answer armed.
+	configureDesktopRelays(t, ts.URL, `{"relays":[]}`)
+	expect(live, http.StatusConflict, "session_already_revoked")
+
+	configureDesktopRelays(t, ts.URL, `{"relays":[{"node_id":"`+testFixturePeerB2+`","urls":["turn:198.51.100.20:3478?transport=udp"]}]}`)
+	configureDesktopRelays(t, ts.URL, `{}`)
+	resp := fetchOffer(t, ts.URL, testRelaySessionID)
+	fetches++
+	if got := decodeOffer(t, resp); len(got.Relays) != 0 {
+		t.Errorf("offer after {} = %+v, want none", got)
+	}
+	if a := getAssertions(t, ts.URL); a.DesktopRelaysFetchCount != int64(fetches) {
+		t.Errorf("desktop_relays_fetch_count = %d, want %d", a.DesktopRelaysFetchCount, fetches)
+	}
+}
+
+func TestConfigureDesktopRelays_Refusals(t *testing.T) {
+	_, ts := newTestServer(t)
+	configureSessions(t, ts.URL, sessionOfKind(testRelaySessionID, api.SessionKindDesktop))
+	const url = "turn:203.0.113.50:3478?transport=udp"
+	entry := func(nodeID string, urls ...string) string {
+		data, err := json.Marshal(map[string]any{"node_id": nodeID, "urls": urls})
+		if err != nil {
+			t.Fatalf("marshal entry: %v", err)
+		}
+		return string(data)
+	}
+	relays := func(entries ...string) string { return `{"relays":[` + strings.Join(entries, ",") + `]}` }
+	configureDesktopRelays(t, ts.URL, relays(entry(testFixturePeerB1, url)))
+
+	for _, body := range []string{
+		``,
+		`not json`,
+		`null`,
+		`[]`,
+		`{} {}`,
+		`{"surprise":true}`,
+		`{"relays":null}`,
+		`{"status":null}`,
+		`{"relays":{}}`,
+		relays(entry(testFixturePeerB1, url), entry(testFixturePeerB2, url), entry("0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1", url)),
+		relays(entry("bridge-1", url)),
+		relays(entry(strings.ToUpper(testFixturePeerB1), url)),
+		relays(entry(strings.ReplaceAll(testFixturePeerB1, "-", ""), url)),
+		relays(entry("00000000-0000-0000-0000-000000000000", url)),
+		relays(entry("", url)),
+		relays(entry(testMockNodeID, url)),
+		relays(entry(testFixturePeerB1, url), entry(testFixturePeerB1, url)),
+		relays(`{"node_id":"` + testFixturePeerB1 + `"}`),
+		relays(entry(testFixturePeerB1)),
+		relays(entry(testFixturePeerB1, url, url, url, url)),
+		relays(entry(testFixturePeerB1, "http://203.0.113.50:3478")),
+		relays(entry(testFixturePeerB1, "stun:203.0.113.50:3478")),
+		relays(entry(testFixturePeerB1, "turn:")),
+		relays(entry(testFixturePeerB1, "")),
+		relays(`{"node_id":"` + testFixturePeerB1 + `","urls":["` + url + `"],"username":"x"}`),
+		relays(`null`),
+		`{"relays":[],"status":500,"code":"internal"}`,
+		`{"relays":[],"times":1}`,
+		`{"status":200,"code":"ok"}`,
+		`{"status":399,"code":"x"}`,
+		`{"status":600,"code":"x"}`,
+		`{"status":500}`,
+		`{"status":500,"code":""}`,
+		`{"code":"internal"}`,
+		`{"times":2}`,
+		`{"status":500,"code":"internal","times":-1}`,
+		`{"status":"500","code":"internal"}`,
+		`{"status":500,"code":"internal","times":1.5}`,
+	} {
+		resp := doRequest(t, http.MethodPost, ts.URL+"/test/configure-desktop-relays", body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("configure-desktop-relays %s = %d, want %d", body, resp.StatusCode, http.StatusBadRequest)
+		}
+	}
+	// None of them changed the offer or armed an answer.
+	if got := decodeOffer(t, fetchOffer(t, ts.URL, testRelaySessionID)); len(got.Relays) != 1 || got.Relays[0].NodeID != testFixturePeerB1 {
+		t.Errorf("offer after the refusals = %+v, want the one configured entry", got)
+	}
+}
+
+// TestDesktopRelayCredential_Route covers POST /test/desktop-relay-credential:
+// a username of the target and session it names, and its credential at the
+// bridge it names, derived from the mock's NSK.
+func TestDesktopRelayCredential_Route(t *testing.T) {
+	srv, ts := newTestServer(t)
+	type answer struct {
+		Username   string `json:"username"`
+		Credential string `json:"credential"`
+	}
+	post := func(body string) (*http.Response, answer) {
+		t.Helper()
+		resp := doRequest(t, http.MethodPost, ts.URL+"/test/desktop-relay-credential", body)
+		defer resp.Body.Close()
+		var got answer
+		if resp.StatusCode == http.StatusOK {
+			dec := json.NewDecoder(resp.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&got); err != nil {
+				t.Fatalf("decode the answer to %s: %v", body, err)
+			}
+		}
+		return resp, got
+	}
+
+	// The systemd suite's case: the bridge is the mock's node, the target a
+	// mesh peer. A fraction of the expiry is dropped.
+	for _, expiresAt := range []string{"2026-12-19T14:13:20Z", "2026-12-19T15:13:20.75+01:00"} {
+		body := `{"bridge_node_id":"` + testMockNodeID + `","target_node_id":"` + testFixturePeerB1 +
+			`","session_id":"` + vectorSessionID + `","expires_at":"` + expiresAt + `"}`
+		resp, got := post(body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status of %s = %d, want %d", body, resp.StatusCode, http.StatusOK)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cc)
+		}
+		wantUsername := "1:1797689600:" + vectorSessionID + ":" + testFixturePeerB1
+		wantCredential, err := mockapi.DesktopRelayCredential(srv.NSK(), testMockNodeID, wantUsername)
+		if err != nil {
+			t.Fatalf("DesktopRelayCredential: %v", err)
+		}
+		if got.Username != wantUsername || got.Credential != wantCredential {
+			t.Errorf("answer to %s names username %s, want %s, and another credential than the derived one", body, got.Username, wantUsername)
+		}
+	}
+
+	const valid = `"bridge_node_id":"` + testFixturePeerB1 + `","target_node_id":"` + testMockNodeID + `","session_id":"` + vectorSessionID + `"`
+	for _, body := range []string{
+		``,
+		`not json`,
+		`{` + valid + `,"expires_at":"2026-12-19T14:13:20Z","nsk":"x"}`,
+		`{` + valid + `,"expires_at":"2026-12-19T14:13:20Z"} {}`,
+		`{` + valid + `}`,
+		`{` + valid + `,"expires_at":null}`,
+		`{` + valid + `,"expires_at":"tomorrow"}`,
+		`{` + valid + `,"expires_at":1797689600}`,
+		`{` + valid + `,"expires_at":"1970-01-01T00:00:00Z"}`,
+		`{` + valid + `,"expires_at":"1969-12-31T23:59:59Z"}`,
+		`{"bridge_node_id":"bridge-1","target_node_id":"` + testMockNodeID + `","session_id":"` + vectorSessionID + `","expires_at":"2026-12-19T14:13:20Z"}`,
+		`{"bridge_node_id":"` + testFixturePeerB1 + `","target_node_id":"` + strings.ToUpper(testMockNodeID) + `","session_id":"` + vectorSessionID + `","expires_at":"2026-12-19T14:13:20Z"}`,
+		`{"bridge_node_id":"` + testFixturePeerB1 + `","target_node_id":"` + testMockNodeID + `","session_id":"desktop-x11-picture","expires_at":"2026-12-19T14:13:20Z"}`,
+		`{"bridge_node_id":"` + testFixturePeerB1 + `","target_node_id":"` + testMockNodeID + `","session_id":"00000000-0000-0000-0000-000000000000","expires_at":"2026-12-19T14:13:20Z"}`,
+		`{"target_node_id":"` + testMockNodeID + `","session_id":"` + vectorSessionID + `","expires_at":"2026-12-19T14:13:20Z"}`,
+	} {
+		if resp, _ := post(body); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("status of %s = %d, want %d", body, resp.StatusCode, http.StatusBadRequest)
+		}
 	}
 }

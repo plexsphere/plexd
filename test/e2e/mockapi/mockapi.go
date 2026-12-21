@@ -12,6 +12,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -106,6 +108,13 @@ type AssertionCounters struct {
 	LocalMetricsCount             int64 `json:"local_metrics_count"`
 	LocalLogsCount                int64 `json:"local_logs_count"`
 	LocalAuditCount               int64 `json:"local_audit_count"`
+	// DesktopRelayStatusCount counts the accepted desktop relay status
+	// reports.
+	DesktopRelayStatusCount int64 `json:"desktop_relay_status_count"`
+	// DesktopRelaysFetchCount counts every fetch of a relay offer the offer
+	// route answered, its refusals and armed answers included, so a suite
+	// counts the requests a node made.
+	DesktopRelaysFetchCount int64 `json:"desktop_relays_fetch_count"`
 	// UnauthorizedCount counts requests refused by the bearer-envelope gate. A
 	// node that presents the wrong credential drives this above zero, which is
 	// exactly the defect the suite failed to catch before the gate existed.
@@ -185,6 +194,8 @@ type Server struct {
 	uplinkAccessKeyCount           atomic.Int64
 	agentSettingsStatusCount       atomic.Int64
 	desktopStatusCount             atomic.Int64
+	desktopRelayStatusCount        atomic.Int64
+	desktopRelaysFetchCount        atomic.Int64
 	proxyPasswordCount             atomic.Int64
 	hookFetchCount                 atomic.Int64
 	plexdDownloadCount             atomic.Int64
@@ -238,6 +249,14 @@ type Server struct {
 	// session activity route answer to the desktop rows of one phase, nil while
 	// every row is judged as usual.
 	desktopRowAnswer atomic.Pointer[desktopRowAnswer]
+
+	// The relay offer GET /v1/nodes/{id}/sessions/{sid}/desktop-relays
+	// serves, both set by POST /test/configure-desktop-relays and guarded by
+	// desktopRelaysMu: the bridges it offers, none by default, and the answer
+	// armed in place of the offer, nil while none is.
+	desktopRelaysMu     sync.Mutex
+	desktopRelays       []desktopRelayEntry
+	desktopRelaysAnswer *desktopRelaysAnswer
 
 	// pendingSessionConns maps the connection_id of every relay that has
 	// published session_connect and still waits for the node to the connection
@@ -474,6 +493,8 @@ func (s *Server) Assertions() AssertionCounters {
 		UplinkAccessKeyCount:           s.uplinkAccessKeyCount.Load(),
 		AgentSettingsStatusCount:       s.agentSettingsStatusCount.Load(),
 		DesktopStatusCount:             s.desktopStatusCount.Load(),
+		DesktopRelayStatusCount:        s.desktopRelayStatusCount.Load(),
+		DesktopRelaysFetchCount:        s.desktopRelaysFetchCount.Load(),
 		ProxyPasswordCount:             s.proxyPasswordCount.Load(),
 		HookFetchCount:                 s.hookFetchCount.Load(),
 		InjectEventCount:               s.injectEventCount.Load(),
@@ -500,7 +521,8 @@ func (s *Server) Assertions() AssertionCounters {
 // Docker e2e run asserts that switch. Peer ...a0b1 also routes 10.50.0.0/16, so
 // every suite's node programs one peer route through its mesh interface. The
 // merged policy fingerprint is derived with policyFingerprint; the bridge subtree
-// carries the four child configs; and both state and reports mirror one another
+// carries four child configs and serves desktop_relay as null, so no relay over
+// TLS is asked for; and both state and reports mirror one another
 // (the contract splits them for forward compatibility). The dns block names the
 // node at the mesh IP register assigns it and each peer at the mesh IP of its
 // peers entry, so every name a suite resolves points at an address of the
@@ -892,6 +914,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/agent-settings-status", s.handleAgentSettingsStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/proxy-passwords/{password_id}", s.handleProxyPassword)
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/desktop-status", s.handleDesktopStatus)
+	s.mux.HandleFunc("PUT /v1/nodes/{id}/desktop-relay-status", s.handleDesktopRelayStatus)
+	s.mux.HandleFunc("GET /v1/nodes/{id}/sessions/{sid}/desktop-relays", s.handleDesktopRelays)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/hooks/{name}/versions/{version}", s.handleHookVersion)
 
 	// Release channel fixture (outside /v1: this plays the GitHub release host,
@@ -929,6 +953,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("GET /test/session-rows/{sid}", s.handleSessionRows)
 	s.mux.HandleFunc("POST /test/configure-session-activity", s.handleConfigureSessionActivity)
+	s.mux.HandleFunc("POST /test/configure-desktop-relays", s.handleConfigureDesktopRelays)
+	s.mux.HandleFunc("POST /test/desktop-relay-credential", s.handleDesktopRelayCredential)
 	s.mux.HandleFunc("POST /test/rotate-signing-key", s.handleRotateSigningKey)
 	s.mux.HandleFunc("POST /test/configure-pull-signature", s.handleConfigurePullSignature)
 	s.mux.HandleFunc("POST /test/readdress", s.handleReaddress)
@@ -962,6 +988,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/agent-settings-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/proxy-passwords/{password_id}", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/desktop-status", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/desktop-relay-status", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/sessions/{sid}/desktop-relays", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/downloads/plexd/{asset}", methodNotAllowed)
@@ -981,6 +1009,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/session-connect", methodNotAllowed)
 	s.mux.HandleFunc("/test/session-rows/{sid}", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-session-activity", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-desktop-relays", methodNotAllowed)
+	s.mux.HandleFunc("/test/desktop-relay-credential", methodNotAllowed)
 	s.mux.HandleFunc("/test/uplink-standins/{name}", methodNotAllowed)
 	s.mux.HandleFunc("/test/dnssd/{domain}", methodNotAllowed)
 	s.mux.HandleFunc("/test/dnssd", methodNotAllowed)
@@ -4219,6 +4249,603 @@ func validDesktopMode(mode string) bool {
 	return mode == api.DesktopModeCurrentScreen || mode == api.DesktopModeNewDesktop
 }
 
+// maxDesktopRelayStatusBody is the contract's 4 KiB cap on a desktop relay
+// status report, the mock's own copy of the number.
+const maxDesktopRelayStatusBody = 4096
+
+// desktopRelayStatusDecodeDetail is the one detail of a report the strict
+// decode refuses. It names no part of the body, which the decoder's own
+// message can quote.
+const desktopRelayStatusDecodeDetail = "request body is not a valid desktop relay status report; " +
+	"it is one JSON object that carries only state, udp_port and tls, and its tls carries only host, port, state and reason"
+
+// handleDesktopRelayStatus handles PUT /v1/nodes/{id}/desktop-relay-status,
+// the bridge's report of whether it serves the desktop relay over UDP and,
+// while its pull carries bridge.desktop_relay, over TLS. It enforces the
+// control plane's gates in its order: the path id (403 node_id_mismatch), the
+// 4 KiB body cap (413 desktop_relay_status_body_too_large), the strict decode
+// of decodeDesktopRelayStatus (400 malformed_desktop_relay_status_request) and
+// the rules of checkDesktopRelayStatus (400 invalid_desktop_relay_status). The
+// 200 answer carries accepted_at, and every answer Cache-Control: no-store. The
+// body is captured under desktop-relay-status before it is judged, and the
+// counter increments only on the 200. The mock keeps no report, so no report
+// changes the relay offer: that is what POST /test/configure-desktop-relays
+// set.
+func (s *Server) handleDesktopRelayStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDesktopRelayStatusBody)
+	data, err := s.captureBody("desktop-relay-status", r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeProblem(w, r, http.StatusRequestEntityTooLarge, "desktop_relay_status_body_too_large",
+				fmt.Sprintf("request body exceeds the %d-byte desktop relay status cap", maxDesktopRelayStatusBody))
+			return
+		}
+		writeProblem(w, r, http.StatusBadRequest, "malformed_desktop_relay_status_request", "invalid request body")
+		return
+	}
+	req, err := decodeDesktopRelayStatus(data)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_desktop_relay_status_request", desktopRelayStatusDecodeDetail)
+		return
+	}
+	if detail := checkDesktopRelayStatus(req); detail != "" {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_desktop_relay_status", detail)
+		return
+	}
+	s.desktopRelayStatusCount.Add(1)
+	writeJSON(w, http.StatusOK, api.DesktopRelayStatusResponse{AcceptedAt: time.Now().UTC()})
+}
+
+// desktopRelayStatusBody is the mock's reading of a desktop relay status
+// report. Every member is a pointer, as in the control plane's decode target,
+// so a member left out or sent as null is nil and reads as absent.
+type desktopRelayStatusBody struct {
+	State   *string                    `json:"state"`
+	UDPPort *desktopRelayPort          `json:"udp_port"`
+	TLS     *desktopRelayStatusTLSBody `json:"tls"`
+}
+
+// desktopRelayStatusTLSBody is the tls member of a desktopRelayStatusBody,
+// its members pointers for the same reason.
+type desktopRelayStatusTLSBody struct {
+	Host   *string           `json:"host"`
+	Port   *desktopRelayPort `json:"port"`
+	State  *string           `json:"state"`
+	Reason *string           `json:"reason"`
+}
+
+// desktopRelayPort is a port member of a desktop relay status report, decoded
+// as the control plane decodes one: only a JSON integer literal decodes, so a
+// string, a boolean, an object, an array, a fraction such as 3478.0 and an
+// exponent such as 3e3 make the report malformed. Every integer decodes, one
+// beyond the int64 range among them, and the rules refuse one outside
+// 1..65535 as invalid. A member sent as null never reaches UnmarshalJSON:
+// encoding/json leaves the pointer that holds it nil.
+type desktopRelayPort struct {
+	// inRange reports whether the integer lies in 1..65535.
+	inRange bool
+}
+
+// UnmarshalJSON accepts a JSON integer literal and nothing else.
+func (p *desktopRelayPort) UnmarshalJSON(data []byte) error {
+	digits := strings.TrimPrefix(string(data), "-")
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return errors.New("a port is a JSON integer literal")
+	}
+	n, err := strconv.ParseInt(string(data), 10, 64)
+	p.inRange = err == nil && n >= 1 && n <= 65535
+	return nil
+}
+
+// decodeDesktopRelayStatus strict-decodes the body as exactly one desktop
+// relay status report: a JSON object without unknown members, at the top and
+// inside tls, with members of the declared JSON types and nothing after it. A
+// null body is refused too.
+func decodeDesktopRelayStatus(data []byte) (*desktopRelayStatusBody, error) {
+	var req *desktopRelayStatusBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return nil, err
+	}
+	if req == nil {
+		return nil, errors.New("the body is null, not a JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the body carries data after the report")
+	}
+	return req, nil
+}
+
+// checkDesktopRelayStatus applies the contract's rules to a decoded report in
+// the control plane's order and returns the detail of the first broken one,
+// which names the member at fault and never repeats a value, or "" when the
+// report is valid. A serving or bind_failed report carries a udp_port in
+// 1..65535 and may carry tls; an opted-out one carries neither.
+func checkDesktopRelayStatus(req *desktopRelayStatusBody) string {
+	const states = "serving, bind_failed or opted_out"
+	switch {
+	case req.State == nil:
+		return "state is required and must be " + states
+	case *req.State == api.DesktopRelayOptedOut:
+		switch {
+		case req.UDPPort != nil:
+			return "udp_port must be absent while state is opted_out"
+		case req.TLS != nil:
+			return "tls must be absent while state is opted_out"
+		}
+		return ""
+	case *req.State != api.DesktopRelayServing && *req.State != api.DesktopRelayBindFailed:
+		return "state must be " + states
+	case req.UDPPort == nil:
+		return "udp_port is required while state is serving or bind_failed"
+	case !req.UDPPort.inRange:
+		return "udp_port must lie in 1..65535"
+	case req.TLS == nil:
+		return ""
+	}
+	return checkDesktopRelayStatusTLS(req.TLS)
+}
+
+// checkDesktopRelayStatusTLS applies the rules of a report's tls member in
+// the control plane's order: the three required members first, then the host,
+// the port and the state, then the reason, which only certificate_not_ready
+// carries and which is a token of the ingress status's reason grammar. It
+// returns the detail of the first broken rule, or "".
+func checkDesktopRelayStatusTLS(t *desktopRelayStatusTLSBody) string {
+	const states = "serving, certificate_not_ready or bind_failed"
+	switch {
+	case t.Host == nil:
+		return "tls.host is required"
+	case t.Port == nil:
+		return "tls.port is required"
+	case t.State == nil:
+		return "tls.state is required and must be " + states
+	case !validDesktopRelayHost(*t.Host):
+		return "tls.host must be an exact DNS host name of at most 253 bytes, without a wildcard or an empty label"
+	case !t.Port.inRange:
+		return "tls.port must lie in 1..65535"
+	case *t.State != api.DesktopRelayTLSServing && *t.State != api.DesktopRelayTLSCertificateNotReady &&
+		*t.State != api.DesktopRelayTLSBindFailed:
+		return "tls.state must be " + states
+	case t.Reason == nil:
+		return ""
+	case *t.State != api.DesktopRelayTLSCertificateNotReady:
+		return "tls.reason must be absent unless tls.state is certificate_not_ready"
+	case !api.ValidIngressReason(*t.Reason):
+		return "tls.reason must match ^[a-z][a-z0-9_]{0,62}$"
+	}
+	return ""
+}
+
+// validDesktopRelayHost reports whether host is a tls.host the control plane
+// takes, the mock's own copy of its rule: once surrounding white space is
+// trimmed, 1 to 253 bytes of dot-separated labels of 1 to 63 letters, digits
+// and hyphens, none of which starts or ends with a hyphen. So a wildcard, an
+// empty label and a trailing dot are refused, while uppercase and a single
+// label pass.
+func validDesktopRelayHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// The relay offer's bounds, the mock's own copies of the contract's numbers:
+// an offer names at most two bridges, and an entry carries at most three
+// URLs.
+const (
+	maxDesktopRelayOffers = 2
+	maxDesktopRelayURLs   = 3
+)
+
+// desktopRelayEntry is one bridge POST /test/configure-desktop-relays
+// configured for the relay offer: its node id and its TURN URLs, as the offer
+// hands them on.
+type desktopRelayEntry struct {
+	NodeID string   `json:"node_id"`
+	URLs   []string `json:"urls"`
+}
+
+// desktopRelaysAnswer is an answer POST /test/configure-desktop-relays armed
+// in place of the relay offer: the status and problem code, and how many more
+// fetches it answers, 0 for every fetch until a configure call replaces or
+// ends it.
+type desktopRelaysAnswer struct {
+	status    int
+	code      string
+	remaining int64
+}
+
+// handleDesktopRelays handles
+// GET /v1/nodes/{id}/sessions/{sid}/desktop-relays, the relay offer of a
+// desktop session: the bridges whose relay may carry its stream, each with its
+// TURN URLs, the username and its own credential. Every answer carries
+// Cache-Control: no-store, and every fetch the route answers counts on
+// desktop_relays_fetch_count, so a suite counts the requests a node made.
+//
+// It answers in this order: a path id other than the registered node is
+// 403 node_id_mismatch; an answer POST /test/configure-desktop-relays armed is
+// written next and spends one of its fetches; the zero UUID is
+// 400 invalid_session_id; a session id never configured, and one of a kind
+// other than desktop, is 404 session_not_found, whether the session is live or
+// not; a desktop session drained from the fixture or past its expires_at is
+// 409 session_already_revoked. Otherwise the answer is
+// {"relays":[...]}, never null, with one entry per configured bridge, none
+// by default. Each entry carries the username
+// "1:<expires_at>:<session id>:<the mock's node id>" and the credential
+// desktopRelayCredential derives for it from the mock's NSK at that bridge, as
+// the control plane derives it from the bridge's.
+//
+// DECISION: a session id that is no UUID is served like any other, because
+// the desktop suite's existing sessions carry such ids and the session routes
+// take them; only the zero UUID is refused. A bridge refuses the username of
+// such a session, so a suite that streams through a relay names its session
+// by a canonical lowercase UUID.
+//
+// The mock never logs an offer: the credential is a bearer secret until the
+// session expires.
+func (s *Server) handleDesktopRelays(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	s.desktopRelaysFetchCount.Add(1)
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	entries, armed := s.takeDesktopRelays()
+	if armed != nil {
+		writeProblem(w, r, armed.status, armed.code, "POST /test/configure-desktop-relays armed this answer")
+		return
+	}
+	sessionID := r.PathValue("sid")
+	if sessionID == zeroUUID {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_session_id", "session id must not be the zero UUID")
+		return
+	}
+
+	// An id never configured has no kind, so it fails the kind check too.
+	entry, configured, _, registeredKind := s.resolveSession(sessionID)
+	kind := registeredKind
+	if configured {
+		kind = entry.Kind
+	}
+	switch {
+	case kind != api.SessionKindDesktop:
+		writeProblem(w, r, http.StatusNotFound, "session_not_found", "no desktop session resolves for this node and session id")
+		return
+	case !configured || !entry.ExpiresAt.After(time.Now()):
+		writeProblem(w, r, http.StatusConflict, "session_already_revoked", "the session has been revoked or has expired")
+		return
+	}
+
+	username := desktopRelayUsername(entry.ExpiresAt, sessionID, mockNodeID)
+	offer := api.DesktopRelayOfferResponse{Relays: make([]api.DesktopRelayOffer, 0, len(entries))}
+	for _, bridge := range entries {
+		credential, err := desktopRelayCredential(s.nsk, bridge.NodeID, username)
+		if err != nil {
+			// Unreachable: the configure route takes canonical node ids
+			// alone. The error names no secret, but the detail stays fixed.
+			writeProblem(w, r, http.StatusInternalServerError, "internal", "the mock could not derive a relay credential")
+			return
+		}
+		offer.Relays = append(offer.Relays, api.DesktopRelayOffer{
+			NodeID:     bridge.NodeID,
+			URLs:       bridge.URLs,
+			Username:   username,
+			Credential: credential,
+		})
+	}
+	writeJSON(w, http.StatusOK, offer)
+}
+
+// takeDesktopRelays returns the configured bridges and the answer armed in
+// place of the offer, nil while none is, and spends one fetch of an answer
+// armed for a number of them, all under one lock, so concurrent fetches draw
+// exactly that many answers. The returned slice is never written again: a
+// configure call replaces it whole.
+func (s *Server) takeDesktopRelays() ([]desktopRelayEntry, *desktopRelaysAnswer) {
+	s.desktopRelaysMu.Lock()
+	defer s.desktopRelaysMu.Unlock()
+	armed := s.desktopRelaysAnswer
+	if armed == nil {
+		return s.desktopRelays, nil
+	}
+	drawn := *armed
+	if armed.remaining > 0 {
+		armed.remaining--
+		if armed.remaining == 0 {
+			s.desktopRelaysAnswer = nil
+		}
+	}
+	return s.desktopRelays, &drawn
+}
+
+// configureDesktopRelaysBody is the body of
+// POST /test/configure-desktop-relays. Its members are pointers, so the
+// handler tells the three bodies it takes apart.
+type configureDesktopRelaysBody struct {
+	Relays *[]desktopRelayEntry `json:"relays"`
+	Status *int                 `json:"status"`
+	Code   *string              `json:"code"`
+	Times  *int64               `json:"times"`
+}
+
+// handleConfigureDesktopRelays handles POST /test/configure-desktop-relays,
+// which sets what the relay offer route answers. It takes one of three
+// bodies and answers 204:
+//
+//   - {"relays":[{"node_id","urls"}]} replaces the bridges the offer names, at
+//     most two, each a canonical lowercase UUID other than the zero UUID and
+//     the mock's own node, none twice, with 1 to 3 URLs that start with turn:
+//     or turns:. An armed answer stays armed.
+//   - {"status","code","times"?} arms an answer in place of the offer: a status
+//     of 400 to 599 and a non-empty problem code, for the next times fetches,
+//     or for every fetch when times is 0 or left out, until the next call. The
+//     bridges stay configured and are offered again once the answer is spent.
+//   - {} ends an armed answer and offers no bridge again, the default.
+//
+// Decoding is strict: an unknown member, a member sent as null, data after
+// the body, a body that mixes relays with an armed answer, and every value
+// outside the rules above are a 400 that changes nothing.
+func (s *Server) handleConfigureDesktopRelays(w http.ResponseWriter, r *http.Request) {
+	data, err := s.captureBody("configure_desktop_relays", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	body, err := decodeConfigureDesktopRelays(data)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	armsAnAnswer := body.Status != nil || body.Code != nil || body.Times != nil
+	switch {
+	case body.Relays != nil && armsAnAnswer:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "relays and an armed answer are two bodies; send them one at a time"})
+		return
+	case body.Relays != nil:
+		if err := checkDesktopRelayEntries(*body.Relays); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.desktopRelaysMu.Lock()
+		s.desktopRelays = *body.Relays
+		s.desktopRelaysMu.Unlock()
+	case armsAnAnswer:
+		switch {
+		case body.Status == nil || *body.Status < 400 || *body.Status > 599:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be between 400 and 599"})
+			return
+		case body.Code == nil || *body.Code == "":
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "code is required beside status"})
+			return
+		case body.Times != nil && *body.Times < 0:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "times must be 0, for every fetch, or more"})
+			return
+		}
+		armed := &desktopRelaysAnswer{status: *body.Status, code: *body.Code}
+		if body.Times != nil {
+			armed.remaining = *body.Times
+		}
+		s.desktopRelaysMu.Lock()
+		s.desktopRelaysAnswer = armed
+		s.desktopRelaysMu.Unlock()
+	default:
+		s.desktopRelaysMu.Lock()
+		s.desktopRelays, s.desktopRelaysAnswer = nil, nil
+		s.desktopRelaysMu.Unlock()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeConfigureDesktopRelays strict-decodes the body of
+// POST /test/configure-desktop-relays: one JSON object without unknown
+// members, without a member sent as null and with nothing after it.
+// encoding/json reads a null member as one left out, so the members are read
+// once more as raw values to refuse one.
+func decodeConfigureDesktopRelays(data []byte) (*configureDesktopRelaysBody, error) {
+	var body *configureDesktopRelaysBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body == nil {
+		return nil, errors.New("invalid request body")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("invalid request body: data after the object")
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return nil, errors.New("invalid request body")
+	}
+	for _, raw := range members {
+		if string(raw) == "null" {
+			return nil, errors.New("invalid request body: a member is null")
+		}
+	}
+	return body, nil
+}
+
+// checkDesktopRelayEntries checks the bridges of a relays body against the
+// offer the contract allows: at most two, each named by a canonical lowercase
+// UUID that is not the mock's own node and that no other entry repeats, each
+// with 1 to 3 TURN URLs.
+func checkDesktopRelayEntries(entries []desktopRelayEntry) error {
+	if len(entries) > maxDesktopRelayOffers {
+		return fmt.Errorf("relays holds %d entries, want at most %d", len(entries), maxDesktopRelayOffers)
+	}
+	for i, e := range entries {
+		switch {
+		case !validLowercaseUUID(e.NodeID):
+			return fmt.Errorf("relays[%d].node_id %q is not a canonical lowercase UUID other than the zero UUID", i, e.NodeID)
+		case e.NodeID == mockNodeID:
+			return fmt.Errorf("relays[%d].node_id names the mock's own node, which relays nothing to itself", i)
+		case slices.ContainsFunc(entries[:i], func(o desktopRelayEntry) bool { return o.NodeID == e.NodeID }):
+			return fmt.Errorf("relays[%d].node_id repeats the node_id of an earlier entry", i)
+		case len(e.URLs) < 1 || len(e.URLs) > maxDesktopRelayURLs:
+			return fmt.Errorf("relays[%d].urls holds %d URLs, want 1 to %d", i, len(e.URLs), maxDesktopRelayURLs)
+		}
+		for j, u := range e.URLs {
+			if !validDesktopRelayURL(u) {
+				return fmt.Errorf("relays[%d].urls[%d] is no turn: or turns: URL", i, j)
+			}
+		}
+	}
+	return nil
+}
+
+// validDesktopRelayURL reports whether u starts with turn: or turns: and
+// carries something after the scheme. The offer hands each URL on unchanged,
+// so the mock checks no more of it.
+func validDesktopRelayURL(u string) bool {
+	rest, ok := strings.CutPrefix(u, "turn:")
+	if !ok {
+		rest, ok = strings.CutPrefix(u, "turns:")
+	}
+	return ok && rest != ""
+}
+
+// desktopRelayCredentialBody is the body of POST /test/desktop-relay-credential.
+type desktopRelayCredentialBody struct {
+	BridgeNodeID string    `json:"bridge_node_id"`
+	TargetNodeID string    `json:"target_node_id"`
+	SessionID    string    `json:"session_id"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+// handleDesktopRelayCredential handles POST /test/desktop-relay-credential.
+// From {"bridge_node_id","target_node_id","session_id","expires_at"} it
+// answers 200 {"username","credential"}: the username of that session and
+// target, expiring at expires_at, and its credential at that bridge, derived
+// from the mock's NSK as the offer route derives one. The offer always names
+// the mock's own node as the target, so a suite whose plexd under test is the
+// bridge takes a credential for one of its mesh peers from here, and the NSK
+// never leaves the mock.
+//
+// Decoding is strict. An id that is no canonical lowercase UUID other than
+// the zero UUID, which a bridge would refuse, and an expires_at that is
+// missing or not after 1970 are a 400. The answer carries
+// Cache-Control: no-store, and the mock logs neither member of it.
+func (s *Server) handleDesktopRelayCredential(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	data, err := s.captureBody("desktop_relay_credential", r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	var body desktopRelayCredentialBody
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body: data after the object"})
+		return
+	}
+	for _, id := range []struct{ name, value string }{
+		{"bridge_node_id", body.BridgeNodeID},
+		{"target_node_id", body.TargetNodeID},
+		{"session_id", body.SessionID},
+	} {
+		if !validLowercaseUUID(id.value) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": id.name + " must be a canonical lowercase UUID other than the zero UUID"})
+			return
+		}
+	}
+	if body.ExpiresAt.Unix() <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_at is required and must lie after 1970-01-01T00:00:00Z"})
+		return
+	}
+	username := desktopRelayUsername(body.ExpiresAt, body.SessionID, body.TargetNodeID)
+	credential, err := desktopRelayCredential(s.nsk, body.BridgeNodeID, username)
+	if err != nil {
+		// Unreachable: the bridge's node id passed the check above.
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "the mock could not derive a relay credential"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"username": username, "credential": credential})
+}
+
+// desktopRelayKeyInfo is the HKDF info of a desktop relay key.
+//
+// desktopRelayUsername, desktopRelayKey and desktopRelayCredential are the
+// mock's own copy of the contract's "The relay credential", as the mock keeps
+// its own copies of the contract's rules (see imageDigestRe): they check the
+// contract rather than the bridge's reading of it, whose helpers are
+// unexported anyway. Nothing here logs, and no error names the NSK, a key or a
+// credential.
+const desktopRelayKeyInfo = "plexsphere-desktop-relay-v1"
+
+// desktopRelayUsername returns the username of a relay offer,
+// "1:<expiry>:<session id>:<target node id>", the expiry in Unix seconds with
+// the fraction dropped.
+func desktopRelayUsername(expiresAt time.Time, sessionID, targetNodeID string) string {
+	return "1:" + strconv.FormatInt(expiresAt.Unix(), 10) + ":" + sessionID + ":" + targetNodeID
+}
+
+// desktopRelayKey derives the relay key of the bridge bridgeNodeID from its
+// node secret key nsk: HKDF-SHA256 with the 32-byte NSK as the input keying
+// material, the 16 bytes of the node id as the salt and desktopRelayKeyInfo as
+// the info, 32 bytes long. It refuses an NSK of another length and a node id
+// that is no canonical lowercase UUID other than the zero UUID.
+func desktopRelayKey(nsk []byte, bridgeNodeID string) ([]byte, error) {
+	const size = 32
+	if len(nsk) != size {
+		return nil, fmt.Errorf("mockapi: desktop relay key: the node secret key has %d bytes, want %d", len(nsk), size)
+	}
+	if !validLowercaseUUID(bridgeNodeID) {
+		return nil, errors.New("mockapi: desktop relay key: the bridge node id is no canonical lowercase UUID")
+	}
+	salt, err := hex.DecodeString(strings.ReplaceAll(bridgeNodeID, "-", ""))
+	if err != nil {
+		return nil, fmt.Errorf("mockapi: desktop relay key: decode the bridge node id: %w", err)
+	}
+	key, err := hkdf.Key(sha256.New, nsk, salt, desktopRelayKeyInfo, size)
+	if err != nil {
+		return nil, fmt.Errorf("mockapi: desktop relay key: %w", err)
+	}
+	return key, nil
+}
+
+// desktopRelayCredential returns the credential of username at the bridge
+// bridgeNodeID: the standard padded base64 of the HMAC-SHA256 of the username
+// under the relay key desktopRelayKey derives from nsk, 44 characters.
+func desktopRelayCredential(nsk []byte, bridgeNodeID, username string) (string, error) {
+	key, err := desktopRelayKey(nsk, bridgeNodeID)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	// A hash.Hash never fails a write.
+	_, _ = mac.Write([]byte(username))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// validLowercaseUUID reports whether s is a UUID in canonical form, 36
+// characters of lowercase hex in 8-4-4-4-12 groups, other than the zero UUID.
+func validLowercaseUUID(s string) bool {
+	return api.ValidIngressRuleID(s) && s == strings.ToLower(s)
+}
+
 // validTerminatedBy reports whether v is a recognized reason a tcp, ssh or
 // desktop session ended for.
 func validTerminatedBy(v string) bool {
@@ -4248,6 +4875,7 @@ type sessionActivityBody struct {
 type desktopActivityBody struct {
 	Phase         string  `json:"phase"`
 	Path          *string `json:"path"`
+	RelayNodeID   *string `json:"relay_node_id"`
 	DeclineReason *string `json:"decline_reason"`
 	DeclineDetail *string `json:"decline_detail"`
 	TerminatedBy  *string `json:"terminated_by"`
@@ -4323,10 +4951,21 @@ func validSSHActivity(a *api.SSHActivity) bool {
 
 // validDesktopActivity applies the contract's table of desktop rows. Every
 // member beside the phase belongs to one phase and refuses the row on any
-// other: path, always direct, is required on stream_started; decline_reason is
-// required on session_declined, where an optional decline_detail holds at most
-// api.MaxDesktopDeclineDetailChars characters and no control character, newline
-// and tab included; and terminated_by is optional on session_ended.
+// other: path, direct or relay, is required on stream_started, and
+// relay_node_id is required there beside relay and refused beside direct;
+// decline_reason is required on session_declined, where an optional
+// decline_detail holds at most api.MaxDesktopDeclineDetailChars characters and
+// no control character, newline and tab included; and terminated_by is
+// optional on session_ended. A relay_node_id names a bridge as
+// validDesktopRelayNodeID has it.
+//
+// DECISION: a row that breaks these rules answers the mock's
+// 400 malformed_session_activity, as every row it refuses does, the rules of
+// the relayed path included. The contract answers a broken row with
+// 400 invalid_session_activity, and a relay_node_id that is no UUID with
+// 400 malformed_session_activity_request. That drift predates the relayed
+// path, plexd posts a row once whatever the code, and it is left out of scope
+// here.
 func validDesktopActivity(a *desktopActivityBody) bool {
 	// rest keeps what the phase does not admit, so it must end up empty.
 	rest := *a
@@ -4334,10 +4973,21 @@ func validDesktopActivity(a *desktopActivityBody) bool {
 	switch a.Phase {
 	case api.DesktopPhaseSessionStarted, api.DesktopPhaseSessionActive, api.DesktopPhaseStreamEnded:
 	case api.DesktopPhaseStreamStarted:
-		if a.Path == nil || *a.Path != api.DesktopPathDirect {
+		switch {
+		case a.Path == nil:
+			return false
+		case *a.Path == api.DesktopPathDirect:
+			if a.RelayNodeID != nil {
+				return false
+			}
+		case *a.Path == api.DesktopPathRelay:
+			if a.RelayNodeID == nil || !validDesktopRelayNodeID(*a.RelayNodeID) {
+				return false
+			}
+		default:
 			return false
 		}
-		rest.Path = nil
+		rest.Path, rest.RelayNodeID = nil, nil
 	case api.DesktopPhaseSessionDeclined:
 		if a.DeclineReason == nil || !validDesktopDeclineReason(*a.DeclineReason) {
 			return false
@@ -4359,7 +5009,7 @@ func validDesktopActivity(a *desktopActivityBody) bool {
 	return rest == desktopActivityBody{}
 }
 
-// validDesktopDeclineReason reports whether v is one of the ten reasons the
+// validDesktopDeclineReason reports whether v is one of the eleven reasons the
 // contract gives a node for serving no stream.
 func validDesktopDeclineReason(v string) bool {
 	switch v {
@@ -4368,11 +5018,21 @@ func validDesktopDeclineReason(v string) bool {
 		api.DesktopDeclineApprovalRefused, api.DesktopDeclineApprovalTimedOut,
 		api.DesktopDeclineScreenCaptureNotGranted, api.DesktopDeclineInputControlNotGranted,
 		api.DesktopDeclineScreenUnavailable,
-		api.DesktopDeclineUserUnknown, api.DesktopDeclineNewDesktopUnavailable:
+		api.DesktopDeclineUserUnknown, api.DesktopDeclineNewDesktopUnavailable,
+		api.DesktopDeclineNoPath:
 		return true
 	default:
 		return false
 	}
+}
+
+// validDesktopRelayNodeID reports whether id may name the bridge of a
+// relayed stream in a row's relay_node_id: a canonical lowercase UUID of a
+// peer of the state fixture, the mock's stand-in for a bridge node of the
+// session's Domain, and never the mock's own node. The fixture's peers are
+// what a suite's stand-in bridge poses as, whatever peers a later pull lists.
+func validDesktopRelayNodeID(id string) bool {
+	return validLowercaseUUID(id) && id != mockNodeID && isFixturePeer(id)
 }
 
 // activityMatchesKind reports whether the row's populated member is the one the
@@ -5386,7 +6046,7 @@ func validPolicyEnforcement(e string) bool {
 }
 
 // zeroUUID is the all-zero UUID, which the contract refuses as a policy_id or
-// revision_id.
+// revision_id, and as the session id of a relay offer.
 const zeroUUID = "00000000-0000-0000-0000-000000000000"
 
 // checkPolicyStatusRevisions checks one revisions list; field names the list
@@ -6737,20 +7397,22 @@ func (s *Server) handleConfigureHeartbeat(w http.ResponseWriter, r *http.Request
 // sessionTokenBody is the body of POST /test/session-token. Kind is ssh or
 // desktop, and ssh when the body leaves it out.
 type sessionTokenBody struct {
-	SessionID        string   `json:"session_id"`
-	Kind             string   `json:"kind"`
-	User             string   `json:"user"`
-	AllowedCommands  []string `json:"allowed_commands"`
-	Mode             string   `json:"mode"`
-	ApprovalRequired bool     `json:"approval_required"`
-	TTLSeconds       int      `json:"ttl_seconds"`
+	SessionID          string   `json:"session_id"`
+	Kind               string   `json:"kind"`
+	User               string   `json:"user"`
+	AllowedCommands    []string `json:"allowed_commands"`
+	Mode               string   `json:"mode"`
+	ApprovalRequired   bool     `json:"approval_required"`
+	DirectPathDisabled bool     `json:"direct_path_disabled"`
+	TTLSeconds         int      `json:"ttl_seconds"`
 }
 
 // sessionTokenTarget returns the target claim of the token body asks for, or
 // the reason the control plane would sign no such target. An ssh target carries
 // a user and may carry allowed_commands. A desktop target carries a mode, a
-// user for new_desktop and for no other mode, and approval_required only when
-// it is true.
+// user for new_desktop and for no other mode, and approval_required and
+// direct_path_disabled each only when it is true, flat beside kind as the
+// control plane signs them.
 func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal string) {
 	target = map[string]any{"kind": body.Kind}
 	if body.User != "" {
@@ -6761,8 +7423,8 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 		switch {
 		case body.User == "":
 			return nil, "user is required for an ssh token"
-		case body.Mode != "" || body.ApprovalRequired:
-			return nil, "mode and approval_required belong to a desktop token"
+		case body.Mode != "" || body.ApprovalRequired || body.DirectPathDisabled:
+			return nil, "mode, approval_required and direct_path_disabled belong to a desktop token"
 		}
 		if len(body.AllowedCommands) > 0 {
 			target["allowed_commands"] = body.AllowedCommands
@@ -6780,6 +7442,9 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 		if body.ApprovalRequired {
 			target["approval_required"] = true
 		}
+		if body.DirectPathDisabled {
+			target["direct_path_disabled"] = true
+		}
 	default:
 		return nil, "kind must be ssh or desktop"
 	}
@@ -6792,7 +7457,7 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 // the way the control plane signs one with the Domain key, so plexd and its
 // session helper accept it against the key registration or the last pull handed
 // out. The body is
-// {"session_id","kind"?,"user"?,"allowed_commands"?,"mode"?,"approval_required"?,"ttl_seconds"},
+// {"session_id","kind"?,"user"?,"allowed_commands"?,"mode"?,"approval_required"?,"direct_path_disabled"?,"ttl_seconds"},
 // strict-decoded; the answer is 200 {"token":"..."}. An empty session_id, a
 // target sessionTokenTarget refuses, and a ttl_seconds outside 1 to 3600 are a
 // 400.
