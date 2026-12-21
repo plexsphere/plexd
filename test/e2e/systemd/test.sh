@@ -58,6 +58,21 @@
 #     a block whose enabled is false closing every listener,
 #     and the opt-out with bridge.ingress_enabled: false, which opens no
 #     listener for an enabled block and reports opted_out
+#   - Desktop relay on a bridge: the relay serves TURN over UDP 3478 without
+#     a configuration key and reports serving, a TURN probe allocates on the
+#     bridge's mesh address and relays a datagram to a UDP echo on a mesh
+#     peer and back under a default-deny mesh policy, and is refused a
+#     permission for another mesh address; a pull with a relay host makes
+#     the bridge, opted out of ingress, obtain its certificate from Pebble,
+#     report the host certificate_not_ready and then serving and relay over
+#     TLS on 443 with the same credential while no ingress rule is served,
+#     through a pinhole the output chain shows while the allocation lives;
+#     with ingress on, a UDP port another socket holds across the start
+#     reads bind_failed with one Error and serving after the next periodic
+#     report, and the relay host and the ingress rules share 443; a null
+#     block releases the host and the rules keep answering; and the opt-out
+#     with bridge.desktop_relay_enabled: false reports opted_out, binds no
+#     socket and claims no host for a pull that carries one
 #   - User access through a bridge: a wireguard provider on an interface of
 #     its own, with the pool's first address and a key file that survives a
 #     restart and a killed process, a device that reaches a mesh node only
@@ -145,6 +160,11 @@ INGRESS_TARGET_IMAGE="plexd-ingress-target:e2e"
 # rule obtains its certificate from it.
 PEBBLE_CONTAINER="plexd-e2e-pebble"
 PEBBLE_IMAGE="ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
+# The desktop relay phase's mesh peer, the target of the relayed leg, and the
+# container that holds the relay's UDP port in the bridge's network
+# namespace, both of the ingress target's meshpeer image.
+RELAY_PEER_CONTAINER="plexd-e2e-relay-peer"
+RELAY_HOLDER_CONTAINER="plexd-e2e-relay-holder"
 # The user access phase's mesh node and device, both of the ingress target's
 # meshpeer image.
 UA_MESHNODE_CONTAINER="plexd-e2e-meshnode"
@@ -248,6 +268,8 @@ print_diagnostics() {
     # The container's own systemd-resolved, never the host's.
     echo "==> Systemd container resolvectl status:"
     docker exec "${SYSTEMD_CONTAINER}" resolvectl status --no-pager 2>&1 || true
+    echo "==> Desktop relay peer wg show:"
+    docker exec "${RELAY_PEER_CONTAINER}" wg show 2>&1 || true
     echo "==> User access mesh node and device wg show:"
     docker exec "${UA_MESHNODE_CONTAINER}" wg show 2>&1 || true
     docker exec "${UA_DEVICE_CONTAINER}" wg show 2>&1 || true
@@ -285,6 +307,8 @@ cleanup() {
     docker rm -f "${SYSTEMD_CONTAINER}" 2>/dev/null || true
     docker rm -f "${INGRESS_TARGET_CONTAINER}" 2>/dev/null || true
     docker rm -f "${PEBBLE_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${RELAY_PEER_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${RELAY_HOLDER_CONTAINER}" 2>/dev/null || true
     docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
@@ -308,6 +332,8 @@ docker rm -f "${MOCKAPI_CONTAINER}" 2>/dev/null || true
 docker rm -f "${SYSTEMD_CONTAINER}" 2>/dev/null || true
 docker rm -f "${INGRESS_TARGET_CONTAINER}" 2>/dev/null || true
 docker rm -f "${PEBBLE_CONTAINER}" 2>/dev/null || true
+docker rm -f "${RELAY_PEER_CONTAINER}" 2>/dev/null || true
+docker rm -f "${RELAY_HOLDER_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
@@ -2623,11 +2649,15 @@ echo "  PASS: the target listens on UDP 9053 (echo)"
 
 # Pebble's listener certificate names localhost and pebble, so plexd reaches
 # the directory under the network alias pebble. Its validator resolves
-# acme.ingress.e2e.test through /etc/hosts, which --add-host points at the
+# acme.ingress.e2e.test, and relay.ingress.e2e.test, the relay host of the
+# desktop relay phase, through /etc/hosts, which --add-host points at the
 # bridge, and dials the tlsPort of the mounted config, 443, for TLS-ALPN-01.
-# The config is Pebble's default config with that one change.
+# --add-host writes /etc/hosts when the container is created, so the relay
+# host of the later phase is named here too; no ingress rule claims it. The
+# config is Pebble's default config with that one change.
 docker run -d --name "${PEBBLE_CONTAINER}" --network "${NETWORK_NAME}" --network-alias pebble \
     --add-host "acme.ingress.e2e.test:${BRIDGE_IP}" \
+    --add-host "relay.ingress.e2e.test:${BRIDGE_IP}" \
     -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
     -v "${SCRIPT_DIR}/pebble-config.json:/test/config/plexd-e2e.json:ro" \
     "${PEBBLE_IMAGE}" -config /test/config/plexd-e2e.json >/dev/null
@@ -2702,13 +2732,13 @@ ingress_rules() {
 
 # configure_ingress <tag> <rules-json or null> [acme-json] [secrets-json]
 # serves a bridge block with only an ingress child, or with "ingress": null,
-# and nudges plexd into a pull, the way configure_sessions configures its
-# block. An acme-json that is given and not empty becomes ingress.acme. A
-# secrets-json that is given replaces the snapshot's secret inventory; without
-# it the live inventory is kept, as is the rest of the live snapshot. Every
-# ingress child that is not null carries enabled with the value of the shell
-# variable INGRESS_BLOCK_ENABLED, true or false, and true when the variable is
-# unset or empty.
+# beside the live desktop_relay child, and nudges plexd into a pull, the way
+# configure_sessions configures its block. An acme-json that is given and not
+# empty becomes ingress.acme. A secrets-json that is given replaces the
+# snapshot's secret inventory; without it the live inventory is kept, as is
+# the rest of the live snapshot. Every ingress child that is not null carries
+# enabled with the value of the shell variable INGRESS_BLOCK_ENABLED, true or
+# false, and true when the variable is unset or empty.
 configure_ingress() {
     local tag=$1 rules=$2 acme=${3:-} secrets=${4:-} set_secrets=false snapshot spliced status
     local enabled=${INGRESS_BLOCK_ENABLED:-true}
@@ -2728,7 +2758,7 @@ configure_ingress() {
         '.bridge = {relay: null, user_access: null,
                     ingress: (if $r == null then null
                               else {enabled: $enabled, rules: $r} + (if $acme == "" then {} else {acme: ($acme | fromjson)} end) end),
-                    site_to_site: null}
+                    site_to_site: null, desktop_relay: (.bridge.desktop_relay // null)}
          | if $set_secrets then .secrets = ($secrets | fromjson) else . end')
     status=$(curl -sf -o /dev/null -w "%{http_code}" \
         -X POST -H "Content-Type: application/json" \
@@ -3987,8 +4017,10 @@ done
 echo "  PASS: with enabled false, connections to 443 and 7022 are refused and plexd[${INGRESS_PID}] warned that the pull carries rules but does not enable public ingress (rules=6)"
 
 # bridge.ingress_enabled: false opts the bridge out. The restarted process
-# builds no ingress manager, reports opted_out and opens no listener for the
-# enabled block with rules it pulls, which it names in a Warn.
+# serves no ingress rule, reports opted_out and opens no listener for the
+# enabled block with rules it pulls, which it names in a Warn. The desktop
+# relay stays on, as bridge.desktop_relay_enabled is unset, so its start line
+# says the relay may open its TLS port.
 configure_ingress enable-again "$(ingress_rules 9441)" "${PEBBLE_ACME}"
 ENABLE_AGAIN_START=${SECONDS}
 until ingress_accepts 443 && ingress_accepts 7022; do
@@ -4066,10 +4098,12 @@ for port in 443 7022; do
         fail "port ${port} of the opted-out bridge accepted a connection after it pulled the enabled block, want it refused"
     fi
 done
-if journal_has "${INGRESS_JOURNAL}" "plexd[${INGRESS_OPTOUT_PID}]:" 'msg="public ingress: opted out by bridge.ingress_enabled, no public listener is opened"'; then
-    echo "  PASS: plexd[${INGRESS_OPTOUT_PID}] logged 'public ingress: opted out by bridge.ingress_enabled, no public listener is opened'"
+INGRESS_OPTOUT_LINES=$(journal_count "${INGRESS_JOURNAL}" "plexd[${INGRESS_OPTOUT_PID}]:" \
+    'msg="public ingress: opted out by bridge.ingress_enabled, no ingress rule is served, the desktop relay may open its TLS port"' "tls_port=443")
+if [ "${INGRESS_OPTOUT_LINES}" -eq 1 ]; then
+    echo "  PASS: plexd[${INGRESS_OPTOUT_PID}] logged 'public ingress: opted out by bridge.ingress_enabled, no ingress rule is served, the desktop relay may open its TLS port' once with tls_port=443"
 else
-    fail "plexd[${INGRESS_OPTOUT_PID}] logged no 'public ingress: opted out by bridge.ingress_enabled, no public listener is opened'"
+    fail "plexd[${INGRESS_OPTOUT_PID}] logged ${INGRESS_OPTOUT_LINES} lines 'public ingress: opted out by bridge.ingress_enabled, no ingress rule is served, the desktop relay may open its TLS port' with tls_port=443, want 1"
 fi
 if journal_has "${INGRESS_JOURNAL}" "plexd[${INGRESS_OPTOUT_PID}]:" 'msg="bridge subsystem initialized"' "ingress=false"; then
     echo "  PASS: plexd[${INGRESS_OPTOUT_PID}] logged 'bridge subsystem initialized' with ingress=false"
@@ -4095,16 +4129,813 @@ done
 echo "  PASS: plexd[${INGRESS_PID}] and plexd[${INGRESS_OPTOUT_PID}] logged no 'ingress status: send failed'"
 echo "=== Public ingress on a bridge PASSED ==="
 
+# --- Desktop relay on a bridge ---
+# The bridge of the ingress phase, opted out of ingress and without
+# bridge.desktop_relay_enabled, serves the desktop relay: TURN over UDP on
+# port 3478 from its start, and over TLS on port 443 under the host of the
+# bridge.desktop_relay block its pull carries. A container of the meshpeer
+# image joins the suite's network as the fixture's peer ...a0b1 at
+# 10.99.0.2, the target of every allocation, with a UDP echo on 7311 and a
+# UDP sink on 7312. turnprobe of the mock's image runs in the mock's
+# container as the viewer: it allocates with the credential the mock derives
+# from its NSK for this bridge, a session and the peer as the target, and
+# relays a datagram to the peer. The snapshot serves policy: null until the
+# end, the default deny alone, so only the pinhole the bridge opens for an
+# allocation lets the relayed leg through. The phase restarts plexd twice:
+#   0. the peer completes a handshake with plexd0, and under the default
+#      deny a datagram from another socket of the bridge reaches no echo
+#   1. the relay serves UDP 3478 and reports serving; the probe relays a
+#      datagram to the echo and back from the bridge's mesh address, and is
+#      refused a permission for 10.99.0.3
+#   2. a relay host while ingress is still opted out: plexd opens 443 for
+#      it alone, obtains its certificate from Pebble, reports it
+#      certificate_not_ready and then serving, and relays over TLS with the
+#      credential of step 1; chain plexd-mesh-output names 10.99.0.2 while
+#      an allocation lives and not after; no ingress rule is served, and the
+#      ingress status stays opted_out
+#   3. without the ingress opt-out, started while another socket holds UDP
+#      3478: bind_failed, and one Error across the start and a periodic
+#      report whose retry of the bind failed; serving once the port is free
+#      and the next periodic report tried the bind again, and the relay host
+#      and the ingress rules share 443
+#   4. desktop_relay: null releases the host: the report carries no tls, a
+#      TLS probe under the relay host gets no handshake, and the rules and
+#      the relay over UDP go on
+#   5. bridge.ingress_enabled: false and bridge.desktop_relay_enabled: false:
+#      opted_out, no socket on 3478 and nothing listening for the probe
+#   6. the saved peers and the fixture's policy are served again with the
+#      relay host, which the opted-out bridge does not claim, and the next
+#      periodic report still reads opted_out; then the block as null, and
+#      the peer goes
+# Both opt-outs stay in config.yaml. The later phases then run on a bridge
+# that serves neither ingress rules nor the relay, as they did before the
+# relay existed, and turning the relay on again would cost a third restart.
+echo "=== Testing the desktop relay on a bridge ==="
+RELAY_PEER_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1"
+RELAY_HOST="relay.ingress.e2e.test"
+# The session of every credential the phase mints, a lowercase UUID as the
+# mock requires of every id it derives a credential for.
+RELAY_SESSION_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f9"
+docker run -d --name "${RELAY_PEER_CONTAINER}" --network "${NETWORK_NAME}" --cap-add NET_ADMIN --init \
+    "${INGRESS_TARGET_IMAGE}" >/dev/null
+RELAY_PEER_IP=$(container_ip "${RELAY_PEER_CONTAINER}")
+if [ -z "${RELAY_PEER_IP}" ]; then
+    fail "could not read the address of ${RELAY_PEER_CONTAINER}"
+fi
+
+# bridge_netns <command>... runs the command in a meshpeer container that
+# shares the network namespace of the systemd container.
+bridge_netns() {
+    docker run --rm --network "container:${SYSTEMD_CONTAINER}" --cap-add NET_ADMIN \
+        "${INGRESS_TARGET_IMAGE}" "$@"
+}
+
+# MESH_SETUP makes a container of the meshpeer image a mesh node, the recipe
+# of the Docker suite's policy phase. sh -euc "${MESH_SETUP}" sh <plexd's
+# public key> <fixture peer id> <plexd's mesh address> <own mesh address>
+# <plexd0's endpoint> gives wg0 a key of its own, the edge PSK the mock
+# derives for that peer and the bridge as its one peer, and prints the public
+# key of wg0 on its last line.
+MESH_SETUP='
+set -o pipefail
+umask 077
+wg genkey > /tmp/wg0.key
+printf "%s" "mock-edge-psk|$2" | openssl dgst -sha256 -binary | base64 > /tmp/wg0.psk
+ip link add wg0 type wireguard
+wg set wg0 listen-port 51820 private-key /tmp/wg0.key \
+    peer "$1" preshared-key /tmp/wg0.psk endpoint "$5" \
+    allowed-ips "$3/32" persistent-keepalive 5
+ip address add "$4/24" dev wg0
+ip link set wg0 up
+wg pubkey < /tmp/wg0.key
+'
+
+# relay_journal leaves the plexd unit's journal in RELAY_JOURNAL.
+relay_journal() {
+    RELAY_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager 2>&1) \
+        || fail "journalctl -u plexd failed: ${RELAY_JOURNAL}"
+}
+
+# relay_wait_journal <tag> <timeout-s> <baseline> <needle>... waits until
+# more than baseline lines of the plexd journal carry every needle, and
+# leaves the journal in RELAY_JOURNAL.
+relay_wait_journal() {
+    local tag=$1 timeout=$2 base=$3 start=${SECONDS} n
+    shift 3
+    while :; do
+        relay_journal
+        n=$(journal_count "${RELAY_JOURNAL}" "$@")
+        if [ "${n}" -gt "${base}" ]; then
+            echo "  PASS: [${tag}] plexd logged $* $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, ${n} line(s) of the plexd journal carry $*, want more than ${base}"
+        fi
+        sleep 2
+    done
+}
+
+# journal_line <journal> <after> <needle>... prints the number of the first
+# line of journal past line <after> that carries every needle, matched the
+# way journal_has matches them, and 0 when no line does.
+journal_line() {
+    local journal=$1 after=$2 line needle n=0
+    shift 2
+    while IFS= read -r line; do
+        n=$((n + 1))
+        if [ "${n}" -le "${after}" ]; then
+            continue
+        fi
+        for needle in "$@"; do
+            case "${line}" in
+                *"${needle}"*) ;;
+                *) continue 2 ;;
+            esac
+        done
+        echo "${n}"
+        return 0
+    done <<< "${journal}"
+    echo 0
+}
+
+# relay_main_pid <tag> <pid before> leaves the plexd unit's MainPID in
+# RELAY_PID and fails unless the unit runs a process other than the one
+# before.
+relay_main_pid() {
+    RELAY_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd 2>&1) \
+        || fail "[$1] systemctl show -p MainPID --value plexd failed: ${RELAY_PID}"
+    case "${RELAY_PID}" in
+        '' | 0 | *[!0-9]* | "$2") fail "[$1] the plexd unit's MainPID reads '${RELAY_PID}', want a process other than plexd[$2]" ;;
+    esac
+}
+
+# relay_splice <tag> <jq-filter> <value-json> applies the filter, which reads
+# the value as $v, to the live snapshot, serves the result and nudges plexd
+# into a pull, as area_splice of the Areas phase does, with an event id of
+# its own on every call.
+RELAY_NUDGES=0
+relay_splice() {
+    local tag=$1 filter=$2 value=$3 snapshot spliced status
+    snapshot=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+    if [ -z "${snapshot}" ]; then
+        fail "[${tag}] could not read the live node state snapshot"
+    fi
+    spliced=$(printf '%s' "${snapshot}" | jq --argjson v "${value}" "${filter}") \
+        || fail "[${tag}] could not splice ${value} into the live snapshot with '${filter}'"
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "${spliced}" \
+        "http://localhost:18080/test/configure-state" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] configure-state returned status ${status}, want 204"
+    fi
+    RELAY_NUDGES=$((RELAY_NUDGES + 1))
+    status=$(curl -sf -o /dev/null -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "{\"id\": \"evt-e2e-relay-nudge-${tag}-${RELAY_NUDGES}\", \"type\": \"node_state_updated\", \"scope\": \"node\", \"payload\": {\"node_id\": \"e2e-systemd-node\"}}" \
+        "http://localhost:18080/test/inject-event" 2>/dev/null || true)
+    if [ "${status}" != "204" ]; then
+        fail "[${tag}] desktop relay nudge injection returned status ${status}, want 204"
+    fi
+}
+
+# wait_relay_report <tag> <what> <jq-filter> [<jq-option>...] reads the last
+# desktop relay status report the mock captured every 2 s until the filter,
+# run by jq -e with the given options (--arg and --argjson), holds for it,
+# and leaves that report in RELAY_REPORT. It fails after RELAY_REPORT_WAIT
+# seconds, 60 unless set, with the last report it read.
+wait_relay_report() {
+    local tag=$1 what=$2 filter=$3 start=${SECONDS} wait=${RELAY_REPORT_WAIT:-60}
+    shift 3
+    while :; do
+        RELAY_REPORT=$(curl -sf "http://localhost:18080/test/last-request/desktop-relay-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+        if [ -n "${RELAY_REPORT}" ] && printf '%s' "${RELAY_REPORT}" | jq -e "$@" "${filter}" >/dev/null 2>&1; then
+            echo "  PASS: [${tag}] the last desktop relay status report shows ${what}"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${wait}" ]; then
+            fail "[${tag}] ${wait}s on, the last desktop relay status report is '${RELAY_REPORT}', want one that shows ${what}"
+        fi
+        sleep 2
+    done
+}
+
+# relay_count prints desktop_relay_status_count, the number of desktop relay
+# status reports the mock accepted.
+relay_count() {
+    get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "desktop_relay_status_count"
+}
+
+# relay_wait_count <tag> <baseline> <what> waits until the mock accepted more
+# desktop relay status reports than baseline, and leaves the last report in
+# RELAY_REPORT. It fails after 40 s, one heartbeat interval of 30 s and a
+# margin, which a reporter whose state does not change needs for its next
+# periodic report.
+relay_wait_count() {
+    local tag=$1 base=$2 what=$3 start=${SECONDS} now
+    case "${base}" in
+        '' | *[!0-9]*) fail "[${tag}] desktop_relay_status_count reads '${base}', want a number" ;;
+    esac
+    while :; do
+        now=$(relay_count)
+        if [ "${now}" -gt "${base}" ] 2>/dev/null; then
+            break
+        fi
+        if [ $((SECONDS - start)) -ge 40 ]; then
+            RELAY_REPORT=$(curl -sf "http://localhost:18080/test/last-request/desktop-relay-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+            fail "[${tag}] desktop_relay_status_count went from ${base} to '${now}' in the 40s after ${what}, want a periodic report; the last report is '${RELAY_REPORT}'"
+        fi
+        sleep 2
+    done
+    RELAY_REPORT=$(curl -sf "http://localhost:18080/test/last-request/desktop-relay-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+    echo "  PASS: [${tag}] desktop_relay_status_count grew from ${base} to ${now} $((SECONDS - start))s after ${what}"
+}
+
+# relay_credential <tag> has the mock derive, from its NSK, the credential of
+# RELAY_SESSION_ID on this bridge with the peer as the target, expiring 10
+# minutes on, and leaves it in RELAY_USERNAME and RELAY_CREDENTIAL. No line
+# prints the credential.
+relay_credential() {
+    local tag=$1 body answer
+    body=$(jq -cn --arg bridge "${NODE_ID}" --arg target "${RELAY_PEER_ID}" --arg sid "${RELAY_SESSION_ID}" \
+        '{bridge_node_id: $bridge, target_node_id: $target, session_id: $sid, expires_at: (now + 600 | floor | todate)}')
+    answer=$(curl -sf -X POST -H "Content-Type: application/json" -d "${body}" \
+        "http://localhost:18080/test/desktop-relay-credential" 2>/dev/null || true)
+    RELAY_USERNAME=$(printf '%s' "${answer}" | jq -r '.username // empty' 2>/dev/null || true)
+    RELAY_CREDENTIAL=$(printf '%s' "${answer}" | jq -r '.credential // empty' 2>/dev/null || true)
+    if [ -z "${RELAY_USERNAME}" ] || [ -z "${RELAY_CREDENTIAL}" ]; then
+        fail "[${tag}] POST /test/desktop-relay-credential with ${body} answered no username or no credential"
+    fi
+    echo "  [${tag}] the mock derived the credential of username ${RELAY_USERNAME}"
+}
+
+# relay_probe <transport> <expect> <peer> runs turnprobe in the mock's
+# container against the bridge's relay with the credential of
+# relay_credential: over udp to port 3478, or over tls to port 443 under
+# RELAY_HOST, trusting PEBBLE_ROOT, which it reads from its stdin. It leaves
+# what turnprobe printed in RELAY_PROBE_OUT and its exit status in
+# RELAY_PROBE_RC. turnprobe never prints the credential.
+relay_probe() {
+    local transport=$1 expect=$2 peer=$3
+    local -a server=(-server "${BRIDGE_IP}:3478")
+    if [ "${transport}" = "tls" ]; then
+        server=(-server "${BRIDGE_IP}:443" -transport tls -server-name "${RELAY_HOST}" -ca /dev/stdin)
+    fi
+    RELAY_PROBE_RC=0
+    RELAY_PROBE_OUT=$(docker exec -i "${MOCKAPI_CONTAINER}" /turnprobe "${server[@]}" \
+        -username "${RELAY_USERNAME}" -credential "${RELAY_CREDENTIAL}" \
+        -peer "${peer}" -expect "${expect}" -timeout 15s 2>&1 <<< "${PEBBLE_ROOT:-}") || RELAY_PROBE_RC=$?
+}
+
+# relay_expect <tag> <transport> <expect> <peer> <text>... runs relay_probe
+# and fails unless turnprobe saw the expected outcome and printed every text.
+relay_expect() {
+    local tag=$1 text
+    relay_probe "$2" "$3" "$4"
+    shift 4
+    if [ "${RELAY_PROBE_RC}" -ne 0 ]; then
+        fail "[${tag}] turnprobe exited ${RELAY_PROBE_RC}: ${RELAY_PROBE_OUT}"
+    fi
+    for text in "$@"; do
+        case "${RELAY_PROBE_OUT}" in
+            *"${text}"*) ;;
+            *) fail "[${tag}] turnprobe printed '${RELAY_PROBE_OUT}', want '${text}' in it" ;;
+        esac
+    done
+    echo "  PASS: [${tag}] ${RELAY_PROBE_OUT}"
+}
+
+# relay_chain <chain> leaves the listing of chain <chain> of table inet plexd,
+# read with nft in the systemd container's network namespace, in
+# RELAY_CHAIN.
+relay_chain() {
+    RELAY_CHAIN=$(bridge_netns nft list chain inet plexd "$1" 2>&1) \
+        || fail "nft list chain inet plexd $1 failed: ${RELAY_CHAIN}"
+}
+
+# chain_names <listing> <address> succeeds when an nft listing names the IPv4
+# address, as an operand of its own or as an element of a set.
+chain_names() {
+    has_word "${1//[!0-9.]/ }" "$2"
+}
+
+# 0. The peer: wg0 as ...a0b1 at 10.99.0.2, the echo on 7311, and the sink on
+# 7312, whose silence keeps an allocation alive for the pinhole check.
+RELAY_PLEXD_PUBKEY=$(bridge_netns wg show "${MESH_IFACE}" public-key 2>&1) \
+    || fail "wg show ${MESH_IFACE} public-key failed: ${RELAY_PLEXD_PUBKEY}"
+if [ "${#RELAY_PLEXD_PUBKEY}" -ne 44 ]; then
+    fail "wg show ${MESH_IFACE} public-key printed '${RELAY_PLEXD_PUBKEY}', want 44 characters of base64"
+fi
+RELAY_MESH_OUT=$(docker exec "${RELAY_PEER_CONTAINER}" sh -euc "${MESH_SETUP}" sh \
+    "${RELAY_PLEXD_PUBKEY}" "${RELAY_PEER_ID}" 10.99.0.1 10.99.0.2 "${BRIDGE_IP}:51820" 2>&1) \
+    || fail "setting up wg0 in ${RELAY_PEER_CONTAINER} failed: ${RELAY_MESH_OUT}"
+RELAY_PEER_PUBKEY=${RELAY_MESH_OUT##*$'\n'}
+if [ "${#RELAY_PEER_PUBKEY}" -ne 44 ]; then
+    fail "the relay peer's wg0 setup printed '${RELAY_MESH_OUT}', want its 44-character public key on the last line"
+fi
+docker exec -d "${RELAY_PEER_CONTAINER}" socat -T 5 UDP4-RECVFROM:7311,fork,reuseaddr EXEC:/bin/cat
+docker exec -d "${RELAY_PEER_CONTAINER}" socat -u UDP4-RECV:7312 OPEN:/dev/null
+RELAY_START=${SECONDS}
+until RELAY_LISTEN=$(docker exec "${RELAY_PEER_CONTAINER}" ss -lun 2>&1) \
+    && case "${RELAY_LISTEN}" in *"0.0.0.0:7311 "*) ;; *) false ;; esac \
+    && case "${RELAY_LISTEN}" in *"0.0.0.0:7312 "*) ;; *) false ;; esac; do
+    if [ $((SECONDS - RELAY_START)) -ge 10 ]; then
+        echo "${RELAY_LISTEN}"
+        fail "the relay peer did not listen on UDP 7311 and 7312 within 10s"
+    fi
+    sleep 1
+done
+echo "  PASS: the relay peer at ${RELAY_PEER_IP} holds 10.99.0.2 on wg0 and listens on UDP 7311 (echo) and 7312 (sink)"
+
+# Peer ...a0b1 of the served snapshot becomes the relay peer, whose one
+# endpoint is its own, and the policy becomes null. The saved peers and
+# policy come back in step 6.
+RELAY_SNAPSHOT=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null || true)
+if [ -z "${RELAY_SNAPSHOT}" ]; then
+    fail "could not read the live node state snapshot"
+fi
+RELAY_SAVED_PEERS=$(printf '%s' "${RELAY_SNAPSHOT}" | jq -c '.peers' 2>&1) \
+    || fail "jq could not read the peers of the live snapshot: ${RELAY_SAVED_PEERS}"
+RELAY_SAVED_POLICY=$(printf '%s' "${RELAY_SNAPSHOT}" | jq -c '.policy' 2>&1) \
+    || fail "jq could not read the policy of the live snapshot: ${RELAY_SAVED_POLICY}"
+RELAY_SAVED_REV=$(printf '%s' "${RELAY_SAVED_POLICY}" | jq -r '.revision_id // empty' 2>/dev/null || true)
+if [ -z "${RELAY_SAVED_REV}" ]; then
+    fail "the live snapshot's policy block '${RELAY_SAVED_POLICY}' carries no revision_id"
+fi
+RELAY_SAVED_B1_KEY=$(printf '%s' "${RELAY_SNAPSHOT}" | jq -r --arg id "${RELAY_PEER_ID}" '.peers[]? | select(.node_id == $id) | .public_key' 2>&1) \
+    || fail "jq could not read the public key of peer ${RELAY_PEER_ID}: ${RELAY_SAVED_B1_KEY}"
+if [ "${#RELAY_SAVED_B1_KEY}" -ne 44 ]; then
+    fail "the live snapshot serves '${RELAY_SAVED_B1_KEY}' as the public key of peer ${RELAY_PEER_ID}, want 44 characters of base64"
+fi
+RELAY_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd 2>&1) \
+    || fail "systemctl show -p MainPID --value plexd failed: ${RELAY_PID}"
+if [ "${RELAY_PID}" != "${INGRESS_OPTOUT_PID}" ]; then
+    fail "the plexd unit's MainPID reads '${RELAY_PID}', want plexd[${INGRESS_OPTOUT_PID}] of the ingress opt-out"
+fi
+RELAY_RULES_OFF_PID=${RELAY_PID}
+relay_journal
+RELAY_DENY_KEYS=("plexd[${RELAY_PID}]:" 'msg="policy ruleset applied"' 'revision_id=""' "rules=0")
+RELAY_DENY_BASE=$(journal_count "${RELAY_JOURNAL}" "${RELAY_DENY_KEYS[@]}")
+relay_splice deny \
+    '.peers |= map(if .node_id == $v.id then .public_key = $v.key | .endpoint = $v.endpoint | del(.endpoint_candidates, .fallback_endpoint) else . end)
+     | .policy = null' \
+    "$(jq -cn --arg id "${RELAY_PEER_ID}" --arg key "${RELAY_PEER_PUBKEY}" --arg endpoint "${RELAY_PEER_IP}:51820" \
+        '{id: $id, key: $key, endpoint: $endpoint}')"
+relay_wait_journal deny 60 "${RELAY_DENY_BASE}" "${RELAY_DENY_KEYS[@]}"
+RELAY_START=${SECONDS}
+while :; do
+    RELAY_HS=$(docker exec "${RELAY_PEER_CONTAINER}" wg show wg0 latest-handshakes 2>&1) \
+        || fail "wg show wg0 latest-handshakes in ${RELAY_PEER_CONTAINER} failed: ${RELAY_HS}"
+    RELAY_HS_TIME=${RELAY_HS##*[[:space:]]}
+    case "${RELAY_HS_TIME}" in
+        *[!0-9]* | '') RELAY_HS_TIME=0 ;;
+    esac
+    if [ "${RELAY_HS_TIME}" -gt 0 ]; then
+        break
+    fi
+    if [ $((SECONDS - RELAY_START)) -ge 60 ]; then
+        fail "[deny] the relay peer completed no handshake with ${MESH_IFACE} within 60s; wg show wg0: $(docker exec "${RELAY_PEER_CONTAINER}" wg show wg0 2>&1)"
+    fi
+    sleep 2
+done
+echo "  PASS: [deny] the relay peer at 10.99.0.2 completed a handshake with the bridge's ${MESH_IFACE}"
+relay_chain plexd-mesh-output
+if chain_names "${RELAY_CHAIN}" 10.99.0.2; then
+    fail "[deny] chain plexd-mesh-output names 10.99.0.2 under policy null, before any allocation: ${RELAY_CHAIN}"
+fi
+echo "  PASS: [deny] chain plexd-mesh-output names no 10.99.0.2"
+# The control of the pinhole check: the default deny drops what any other
+# socket of the bridge sends the echo.
+RELAY_OTHER=$(bridge_netns sh -c 'printf plexd-e2e-relay | timeout 10 nc -u -w 2 10.99.0.2 7311' 2>/dev/null || true)
+if [ -n "${RELAY_OTHER}" ]; then
+    fail "[deny] a datagram from another socket of the bridge to 10.99.0.2:7311 read '${RELAY_OTHER}' back under policy null, want nothing"
+fi
+echo "  PASS: [deny] a datagram from another socket of the bridge to the echo at 10.99.0.2:7311 read nothing back"
+
+# 1. The relay over UDP, which the bridge serves without a configuration key.
+relay_journal
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="bridge subsystem initialized"' "ingress=false" "desktop_relay=true"; then
+    echo "  PASS: [udp] plexd[${RELAY_PID}] logged 'bridge subsystem initialized' with ingress=false and desktop_relay=true"
+else
+    fail "[udp] plexd[${RELAY_PID}] logged no 'bridge subsystem initialized' with ingress=false and desktop_relay=true"
+fi
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="desktop relay: serving over udp"' "udp_port=3478"; then
+    echo "  PASS: [udp] plexd[${RELAY_PID}] logged 'desktop relay: serving over udp' with udp_port=3478"
+else
+    fail "[udp] plexd[${RELAY_PID}] logged no 'desktop relay: serving over udp' with udp_port=3478"
+fi
+wait_relay_report udp 'exactly {"state":"serving","udp_port":3478}' '. == {"state":"serving","udp_port":3478}'
+RELAY_SOCKETS=$(bridge_netns ss -lun 2>&1) || fail "[udp] ss -lun in the bridge's network namespace failed: ${RELAY_SOCKETS}"
+case "${RELAY_SOCKETS}" in
+    *":3478 "*) echo "  PASS: [udp] the bridge holds a socket on UDP 3478" ;;
+    *) fail "[udp] ss -lun in the bridge's network namespace lists no socket on 3478: ${RELAY_SOCKETS}" ;;
+esac
+relay_credential udp
+relay_journal
+RELAY_ALLOC_UDP_KEYS=("plexd[${RELAY_PID}]:" 'msg="desktop relay: allocation created"' "session_id=${RELAY_SESSION_ID}"
+    "target_node_id=${RELAY_PEER_ID}" "transport=udp" "relayed_address=10.99.0.1:")
+RELAY_ALLOC_UDP_BASE=$(journal_count "${RELAY_JOURNAL}" "${RELAY_ALLOC_UDP_KEYS[@]}")
+relay_expect udp-echo udp echo 10.99.0.2:7311 "echo ok over udp: relayed address 10.99.0.1:" "peer 10.99.0.2:7311"
+relay_wait_journal udp-echo 10 "${RELAY_ALLOC_UDP_BASE}" "${RELAY_ALLOC_UDP_KEYS[@]}"
+relay_expect udp-permission udp permission-refused 10.99.0.3:7311 \
+    "permission for 10.99.0.3 refused on relayed address 10.99.0.1:" "error 403"
+
+# 2. A relay host, while the bridge is still opted out of ingress. The
+# ingress manager opens 443 for the relay host alone, plexd orders the host's
+# certificate from Pebble with the block's acme ahead of any client, and the
+# probe relays over TLS with the credential it used over UDP. Pebble's root
+# comes from its management interface, under the CA of its listener.
+PEBBLE_ROOT=$(docker exec "${SYSTEMD_CONTAINER}" curl -sSf --cacert /etc/plexd/pebble.minica.pem https://pebble:15000/roots/0 2>&1) \
+    || fail "[tls] could not fetch Pebble's root from https://pebble:15000/roots/0: ${PEBBLE_ROOT}"
+case "${PEBBLE_ROOT}" in
+    *"-----BEGIN CERTIFICATE-----"*) ;;
+    *) fail "[tls] https://pebble:15000/roots/0 answered '${PEBBLE_ROOT}', want a PEM certificate" ;;
+esac
+RELAY_BLOCK=$(jq -cn --arg host "${RELAY_HOST}" --argjson acme "${PEBBLE_ACME}" '{host: $host, acme: $acme}')
+relay_splice tls '.bridge.desktop_relay = $v' "${RELAY_BLOCK}"
+# /test/last-request keeps one report, so the reports are read every second
+# to catch certificate_not_ready before Pebble issues the certificate.
+RELAY_START=${SECONDS}
+RELAY_NOT_READY=0
+while :; do
+    RELAY_REPORT=$(curl -sf "http://localhost:18080/test/last-request/desktop-relay-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+    if printf '%s' "${RELAY_REPORT}" | jq -e --arg host "${RELAY_HOST}" \
+        '.state == "serving" and .udp_port == 3478
+         and .tls == {host: $host, port: 443, state: "certificate_not_ready", reason: "acme_not_issued"}' >/dev/null 2>&1; then
+        RELAY_NOT_READY=1
+    fi
+    if printf '%s' "${RELAY_REPORT}" | jq -e --arg host "${RELAY_HOST}" \
+        '.state == "serving" and .udp_port == 3478 and .tls == {host: $host, port: 443, state: "serving"}' >/dev/null 2>&1; then
+        break
+    fi
+    if [ $((SECONDS - RELAY_START)) -ge 120 ]; then
+        fail "[tls] 120s after the relay host was served, the last desktop relay status report is '${RELAY_REPORT}', want tls {\"host\":\"${RELAY_HOST}\",\"port\":443,\"state\":\"serving\"}"
+    fi
+    sleep 1
+done
+if [ "${RELAY_NOT_READY}" -eq 1 ]; then
+    echo "  PASS: [tls] the report's tls member read certificate_not_ready with acme_not_issued, then serving, $((SECONDS - RELAY_START))s on"
+else
+    echo "  [tls] the report's tls member read serving $((SECONDS - RELAY_START))s on; its certificate_not_ready lasted less than the poll, so the journal shows the order"
+fi
+relay_wait_journal tls 30 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: certificate obtained"' "host=${RELAY_HOST}"
+RELAY_CLAIMED_AT=$(journal_line "${RELAY_JOURNAL}" 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: tls host claimed"' "host=${RELAY_HOST}" "tls_port=443")
+if [ "${RELAY_CLAIMED_AT}" -eq 0 ]; then
+    fail "[tls] plexd[${RELAY_PID}] logged no 'desktop relay: tls host claimed' with host=${RELAY_HOST} and tls_port=443"
+fi
+RELAY_OBTAINED_AT=$(journal_line "${RELAY_JOURNAL}" "${RELAY_CLAIMED_AT}" "plexd[${RELAY_PID}]:" 'msg="desktop relay: certificate obtained"' "host=${RELAY_HOST}")
+if [ "${RELAY_OBTAINED_AT}" -eq 0 ]; then
+    fail "[tls] plexd[${RELAY_PID}] logged no 'desktop relay: certificate obtained' for ${RELAY_HOST} after 'desktop relay: tls host claimed'"
+fi
+echo "  PASS: [tls] plexd[${RELAY_PID}] logged 'desktop relay: tls host claimed' with tls_port=443 and then 'desktop relay: certificate obtained' for ${RELAY_HOST}"
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="ingress listener opened"' "listen_port=443"; then
+    echo "  PASS: [tls] plexd[${RELAY_PID}] logged 'ingress listener opened' for port 443 on the bridge opted out of ingress"
+else
+    fail "[tls] plexd[${RELAY_PID}] logged no 'ingress listener opened' for port 443 after the relay host was served"
+fi
+RELAY_ALLOC_TLS_KEYS=("plexd[${RELAY_PID}]:" 'msg="desktop relay: allocation created"' "session_id=${RELAY_SESSION_ID}"
+    "target_node_id=${RELAY_PEER_ID}" "transport=tls" "relayed_address=10.99.0.1:")
+RELAY_ALLOC_TLS_BASE=$(journal_count "${RELAY_JOURNAL}" "${RELAY_ALLOC_TLS_KEYS[@]}")
+relay_expect tls-echo tls echo 10.99.0.2:7311 "echo ok over tls: relayed address 10.99.0.1:" "peer 10.99.0.2:7311"
+relay_wait_journal tls-echo 10 "${RELAY_ALLOC_TLS_BASE}" "${RELAY_ALLOC_TLS_KEYS[@]}"
+
+# The pinhole. Every probe so far ended its allocation with a Refresh of 0,
+# so the chain names 10.99.0.2 no longer once the background close of the
+# last pinhole applied. A probe toward the sink draws no answer, so its
+# allocation lives until the probe gives up after 10 s, and chain
+# plexd-mesh-output names 10.99.0.2 meanwhile: under the default deny no
+# other rule names it. The probe runs over TLS because a probe that gives up
+# closes its socket before its Refresh of 0 leaves: over UDP its allocation
+# would live out its lifetime, while over TLS the relay ends it once the
+# connection closes, and the chain no longer names 10.99.0.2.
+relay_wait_unpinned() {
+    local start=${SECONDS}
+    while relay_chain plexd-mesh-output && chain_names "${RELAY_CHAIN}" 10.99.0.2; do
+        if [ $((SECONDS - start)) -ge 15 ]; then
+            fail "[pinhole] chain plexd-mesh-output still names 10.99.0.2 15s after $1: ${RELAY_CHAIN}"
+        fi
+        sleep 1
+    done
+    echo "  PASS: [pinhole] chain plexd-mesh-output names no 10.99.0.2 after $1"
+}
+relay_wait_unpinned "the echo's allocation ended"
+RELAY_HOLD_FILE=$(mktemp)
+docker exec -i "${MOCKAPI_CONTAINER}" /turnprobe -server "${BRIDGE_IP}:443" -transport tls \
+    -server-name "${RELAY_HOST}" -ca /dev/stdin \
+    -username "${RELAY_USERNAME}" -credential "${RELAY_CREDENTIAL}" \
+    -peer 10.99.0.2:7312 -expect echo -timeout 10s <<< "${PEBBLE_ROOT}" > "${RELAY_HOLD_FILE}" 2>&1 &
+RELAY_HOLD_JOB=$!
+RELAY_START=${SECONDS}
+until relay_chain plexd-mesh-output && chain_names "${RELAY_CHAIN}" 10.99.0.2; do
+    if [ $((SECONDS - RELAY_START)) -ge 8 ]; then
+        fail "[pinhole] chain plexd-mesh-output did not name 10.99.0.2 within 8s of the start of the probe toward the sink: ${RELAY_CHAIN}"
+    fi
+    sleep 1
+done
+echo "  PASS: [pinhole] chain plexd-mesh-output names 10.99.0.2 while the probe's allocation lives"
+RELAY_HOLD_RC=0
+wait "${RELAY_HOLD_JOB}" || RELAY_HOLD_RC=$?
+RELAY_HOLD_OUT=$(< "${RELAY_HOLD_FILE}")
+rm -f "${RELAY_HOLD_FILE}"
+case "${RELAY_HOLD_RC}:${RELAY_HOLD_OUT}" in
+    "1:"*"no echo from 10.99.0.2:7312 through relayed address 10.99.0.1:"*)
+        echo "  PASS: [pinhole] the probe held its allocation until it gave up: ${RELAY_HOLD_OUT}"
+        ;;
+    *) fail "[pinhole] the probe toward the sink exited ${RELAY_HOLD_RC} with '${RELAY_HOLD_OUT}', want 1 and no echo from 10.99.0.2:7312" ;;
+esac
+relay_wait_unpinned "the probe's connection closed"
+# Port 443 serves the relay host and no rule: a name of a rule gets no
+# certificate, and the plain rule's port stays closed.
+RELAY_SUBJECT=$(ingress_subject a.ingress.e2e.test)
+if [ -n "${RELAY_SUBJECT}" ]; then
+    fail "[tls] server name a.ingress.e2e.test received '${RELAY_SUBJECT}' from the bridge opted out of ingress, want no certificate"
+fi
+echo "  PASS: [tls] server name a.ingress.e2e.test received no certificate, port 443 serves the relay host alone"
+if ingress_refused 7022; then
+    echo "  PASS: [tls] a connection to port 7022 of the bridge opted out of ingress is refused"
+else
+    fail "[tls] port 7022 of the bridge opted out of ingress accepted a connection while it serves a relay host"
+fi
+# The ingress reporter repeats its report on the heartbeat interval, and the
+# first report after the claim, which the steps above saw serving, still
+# reads opted_out.
+RELAY_INGRESS_COUNT=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "ingress_status_count")
+RELAY_START=${SECONDS}
+while :; do
+    RELAY_INGRESS_NOW=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "ingress_status_count")
+    if [ "${RELAY_INGRESS_NOW}" -gt "${RELAY_INGRESS_COUNT}" ] 2>/dev/null; then
+        break
+    fi
+    if [ $((SECONDS - RELAY_START)) -ge 60 ]; then
+        fail "[tls] ingress_status_count went from ${RELAY_INGRESS_COUNT} to '${RELAY_INGRESS_NOW}' in the 60s after the relay host was served, want a new report"
+    fi
+    sleep 2
+done
+RELAY_INGRESS_REPORT=$(curl -sf "http://localhost:18080/test/last-request/ingress-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+if [ "${RELAY_INGRESS_REPORT}" = '{"state":"opted_out"}' ]; then
+    echo "  PASS: [tls] the ingress status report after the claim reads {\"state\":\"opted_out\"}"
+else
+    fail "[tls] the ingress status report after the claim reads '${RELAY_INGRESS_REPORT}', want {\"state\":\"opted_out\"}"
+fi
+
+# 3. Ingress on, removing the line the ingress phase appended, and another
+# socket holds UDP 3478 while plexd starts. The relay reads bind_failed and
+# logs one Error, and the reporter tries the bind again before each periodic
+# report. The socket holds the port until one periodic report went out, so
+# one retry failed, and the Error stays the only one; once the port is free
+# the relay serves within a heartbeat interval, 30 s. The socket binds
+# 0.0.0.0:3478 without SO_REUSEADDR, which the relay's wildcard bind cannot
+# share. reset-failed clears the unit's start counter first: it allows 5
+# starts in 60 s.
+RELAY_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${RELAY_CONFIG}"
+case "${RELAY_CONFIG}" in
+    *$'\n  ingress_enabled: false') ;;
+    *) fail "[held] the last line of /etc/plexd/config.yaml is not the '  ingress_enabled: false' the ingress phase appended: ${RELAY_CONFIG}" ;;
+esac
+docker exec "${SYSTEMD_CONTAINER}" sh -euc 'head -n -1 "$1" > "$1.e2e"; cat "$1.e2e" > "$1"; rm "$1.e2e"' sh /etc/plexd/config.yaml \
+    || fail "[held] could not remove ingress_enabled: false from /etc/plexd/config.yaml"
+RELAY_CONFIG_NOW=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${RELAY_CONFIG_NOW}"
+if [ "${RELAY_CONFIG_NOW}" != "${RELAY_CONFIG%$'\n'*}" ]; then
+    fail "[held] /etc/plexd/config.yaml reads '${RELAY_CONFIG_NOW}', want what it read without its last line"
+fi
+echo "  bridge.ingress_enabled: false removed from /etc/plexd/config.yaml"
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[held] systemctl reset-failed plexd failed"
+docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[held] systemctl stop plexd failed"
+docker run -d --name "${RELAY_HOLDER_CONTAINER}" --network "container:${SYSTEMD_CONTAINER}" \
+    "${INGRESS_TARGET_IMAGE}" socat -u UDP4-RECV:3478 OPEN:/dev/null >/dev/null
+RELAY_START=${SECONDS}
+until RELAY_HELD=$(docker exec "${RELAY_HOLDER_CONTAINER}" ss -lun 2>&1) \
+    && case "${RELAY_HELD}" in *"0.0.0.0:3478 "*) ;; *) false ;; esac; do
+    if [ $((SECONDS - RELAY_START)) -ge 10 ]; then
+        echo "${RELAY_HELD}"
+        fail "[held] ${RELAY_HOLDER_CONTAINER} did not hold UDP 3478 of the bridge within 10s"
+    fi
+    sleep 1
+done
+echo "  PASS: [held] another socket holds UDP 3478 of the bridge"
+docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd || fail "[held] systemctl start plexd failed"
+relay_main_pid held "${RELAY_RULES_OFF_PID}"
+RELAY_RULES_ON_PID=${RELAY_PID}
+# The held report settles once the tls member of the relay host, which the
+# pull still carries, reads serving under the certificate step 2 left in
+# the ACME cache. No state changes after it, so the next report the mock
+# accepts is a periodic one, whose retry of the bind failed.
+RELAY_REPORT_WAIT=90 wait_relay_report held "bind_failed on udp_port 3478 and tls serving for ${RELAY_HOST} on 443" \
+    '.state == "bind_failed" and .udp_port == 3478 and .tls == {host: $host, port: 443, state: "serving"}' --arg host "${RELAY_HOST}"
+RELAY_HELD_REPORT=${RELAY_REPORT}
+relay_wait_count held "$(relay_count)" "the held report settled"
+if [ "${RELAY_REPORT}" != "${RELAY_HELD_REPORT}" ]; then
+    fail "[held] the periodic report while UDP 3478 is held reads '${RELAY_REPORT}', want '${RELAY_HELD_REPORT}' again"
+fi
+echo "  PASS: [held] the periodic report while UDP 3478 is held still reads bind_failed"
+relay_journal
+RELAY_BIND_ERRORS=$(journal_count "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" "level=ERROR" 'msg="desktop relay: udp bind failed"' "udp_port=3478")
+if [ "${RELAY_BIND_ERRORS}" != "1" ]; then
+    fail "[held] plexd[${RELAY_PID}] logged ${RELAY_BIND_ERRORS} Error lines 'desktop relay: udp bind failed' with udp_port=3478 after a periodic retry of the bind, want 1"
+fi
+echo "  PASS: [held] plexd[${RELAY_PID}] logged one Error 'desktop relay: udp bind failed' with udp_port=3478 across the start and a periodic retry"
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="bridge subsystem initialized"' "ingress=true" "desktop_relay=true"; then
+    echo "  PASS: [held] plexd[${RELAY_PID}] logged 'bridge subsystem initialized' with ingress=true and desktop_relay=true"
+else
+    fail "[held] plexd[${RELAY_PID}] logged no 'bridge subsystem initialized' with ingress=true and desktop_relay=true"
+fi
+docker rm -f "${RELAY_HOLDER_CONTAINER}" >/dev/null 2>&1 || fail "could not remove ${RELAY_HOLDER_CONTAINER}"
+echo "  ${RELAY_HOLDER_CONTAINER} freed UDP 3478"
+RELAY_REPORT_WAIT=75 wait_relay_report freed "serving on udp_port 3478" '.state == "serving" and .udp_port == 3478'
+relay_wait_journal freed 10 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: serving over udp"' "udp_port=3478"
+
+# The relay host and the ingress rules share 443: the relay serves its host
+# under the certificate Pebble issued in step 2, and the rules answer
+# theirs.
+relay_wait_journal shared 60 0 "plexd[${RELAY_PID}]:" 'msg="ingress listener opened"' "listen_port=443"
+relay_wait_journal shared 60 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: tls host claimed"' "host=${RELAY_HOST}" "tls_port=443"
+wait_relay_report shared "serving on udp_port 3478 and tls serving for ${RELAY_HOST} on 443" \
+    '.state == "serving" and .udp_port == 3478 and .tls == {host: $host, port: 443, state: "serving"}' --arg host "${RELAY_HOST}"
+RELAY_SUBJECT=$(ingress_subject a.ingress.e2e.test)
+case "${RELAY_SUBJECT}" in
+    "subject=CN=a.ingress.e2e.test" | "subject=CN = a.ingress.e2e.test") echo "  PASS: [shared] server name a.ingress.e2e.test received the certificate of its rule's target" ;;
+    *) fail "[shared] server name a.ingress.e2e.test received '${RELAY_SUBJECT}', want the certificate of a.ingress.e2e.test" ;;
+esac
+RELAY_START=${SECONDS}
+while :; do
+    ingress_session acme.ingress.e2e.test
+    case "${SESSION_ISSUER}" in
+        *"Pebble Intermediate CA"*) break ;;
+    esac
+    if [ $((SECONDS - RELAY_START)) -ge 60 ]; then
+        fail "[shared] server name acme.ingress.e2e.test received a certificate with '${SESSION_ISSUER}' for 60s, want an issuer that names Pebble Intermediate CA"
+    fi
+    sleep 2
+done
+echo "  PASS: [shared] server name acme.ingress.e2e.test received the acme rule's certificate with '${SESSION_ISSUER}'"
+relay_credential shared
+relay_expect shared-udp udp echo 10.99.0.2:7311 "echo ok over udp: relayed address 10.99.0.1:" "peer 10.99.0.2:7311"
+relay_expect shared-tls tls echo 10.99.0.2:7311 "echo ok over tls: relayed address 10.99.0.1:" "peer 10.99.0.2:7311"
+
+# 4. desktop_relay: null releases the relay host. The rules keep port 443,
+# where a handshake under the relay host now finds no rule.
+relay_splice release '.bridge.desktop_relay = $v' 'null'
+relay_wait_journal release 60 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: tls host released"' "host=${RELAY_HOST}" "reason=claim_ended"
+wait_relay_report release 'exactly {"state":"serving","udp_port":3478}' '. == {"state":"serving","udp_port":3478}'
+relay_probe tls echo 10.99.0.2:7311
+case "${RELAY_PROBE_RC}:${RELAY_PROBE_OUT}" in
+    "1:"*"no connection to ${BRIDGE_IP}:443"*) echo "  PASS: [release] a TLS probe under ${RELAY_HOST} got no handshake: ${RELAY_PROBE_OUT}" ;;
+    *) fail "[release] the TLS probe under ${RELAY_HOST} exited ${RELAY_PROBE_RC} with '${RELAY_PROBE_OUT}', want 1 and no connection to ${BRIDGE_IP}:443" ;;
+esac
+RELAY_SUBJECT=$(ingress_subject "${RELAY_HOST}")
+if [ -n "${RELAY_SUBJECT}" ]; then
+    fail "[release] server name ${RELAY_HOST} received '${RELAY_SUBJECT}' after the block was served as null, want no certificate"
+fi
+echo "  PASS: [release] server name ${RELAY_HOST} received no certificate"
+RELAY_SUBJECT=$(ingress_subject a.ingress.e2e.test)
+case "${RELAY_SUBJECT}" in
+    "subject=CN=a.ingress.e2e.test" | "subject=CN = a.ingress.e2e.test") echo "  PASS: [release] server name a.ingress.e2e.test still received the certificate of its rule's target" ;;
+    *) fail "[release] server name a.ingress.e2e.test received '${RELAY_SUBJECT}' after the relay host was released, want the certificate of a.ingress.e2e.test" ;;
+esac
+relay_expect release-udp udp echo 10.99.0.2:7311 "echo ok over udp: relayed address 10.99.0.1:" "peer 10.99.0.2:7311"
+
+# 5. bridge.ingress_enabled: false and bridge.desktop_relay_enabled: false.
+# The restarted process binds no relay socket and reports opted_out, so the
+# probe finds nothing listening on UDP 3478.
+RELAY_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${RELAY_CONFIG}"
+RELAY_LAST_TOP=""
+RELAY_LAST_LINE=""
+while IFS= read -r line; do
+    case "${line}" in
+        "  ingress_enabled:"* | "  desktop_relay_enabled:"*) fail "/etc/plexd/config.yaml already has the line '${line}', so the opt-outs cannot be appended" ;;
+        "" | " "* | "#"*) ;;
+        *) RELAY_LAST_TOP=${line} ;;
+    esac
+    if [ -n "${line}" ]; then
+        RELAY_LAST_LINE=${line}
+    fi
+done <<< "${RELAY_CONFIG}"
+case "${RELAY_LAST_LINE}" in
+    " "*) ;;
+    *) fail "the last line of /etc/plexd/config.yaml is '${RELAY_LAST_LINE}', want an indented line of the bridge block" ;;
+esac
+if [ "${RELAY_LAST_TOP}" != "bridge:" ]; then
+    fail "the last block of /etc/plexd/config.yaml is '${RELAY_LAST_TOP}', want bridge:"
+fi
+docker exec "${SYSTEMD_CONTAINER}" bash -c 'printf "  ingress_enabled: false\n  desktop_relay_enabled: false\n" >> /etc/plexd/config.yaml' \
+    || fail "could not append the opt-outs to the bridge block of /etc/plexd/config.yaml"
+echo "  bridge.ingress_enabled: false and bridge.desktop_relay_enabled: false appended to /etc/plexd/config.yaml"
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[opt-out] systemctl reset-failed plexd failed"
+docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd || fail "[opt-out] systemctl restart plexd failed"
+relay_main_pid opt-out "${RELAY_RULES_ON_PID}"
+RELAY_OFF_PID=${RELAY_PID}
+relay_wait_journal opt-out 60 0 "plexd[${RELAY_PID}]:" 'msg="desktop relay: opted out by bridge.desktop_relay_enabled, no relay socket is opened"'
+wait_relay_report opt-out 'exactly {"state":"opted_out"}' '. == {"state":"opted_out"}'
+relay_journal
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="bridge subsystem initialized"' "ingress=false" "desktop_relay=false"; then
+    echo "  PASS: [opt-out] plexd[${RELAY_PID}] logged 'bridge subsystem initialized' with ingress=false and desktop_relay=false"
+else
+    fail "[opt-out] plexd[${RELAY_PID}] logged no 'bridge subsystem initialized' with ingress=false and desktop_relay=false"
+fi
+# With the relay off as well, nothing may open a public listener, and the
+# ingress opt-out says so again.
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="public ingress: opted out by bridge.ingress_enabled, no public listener is opened"'; then
+    echo "  PASS: [opt-out] plexd[${RELAY_PID}] logged 'public ingress: opted out by bridge.ingress_enabled, no public listener is opened'"
+else
+    fail "[opt-out] plexd[${RELAY_PID}] logged no 'public ingress: opted out by bridge.ingress_enabled, no public listener is opened'"
+fi
+for msg in "desktop relay: serving over udp" "desktop relay: udp bind failed" "ingress listener opened"; do
+    if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" "msg=\"${msg}\""; then
+        fail "[opt-out] plexd[${RELAY_PID}] logged '${msg}' although bridge.desktop_relay_enabled and bridge.ingress_enabled are false"
+    fi
+    echo "  PASS: [opt-out] plexd[${RELAY_PID}] logged no '${msg}'"
+done
+RELAY_SOCKETS=$(bridge_netns ss -lun 2>&1) || fail "[opt-out] ss -lun in the bridge's network namespace failed: ${RELAY_SOCKETS}"
+case "${RELAY_SOCKETS}" in
+    *":3478 "*) fail "[opt-out] ss -lun in the bridge's network namespace lists a socket on 3478: ${RELAY_SOCKETS}" ;;
+esac
+echo "  PASS: [opt-out] the bridge holds no socket on UDP 3478"
+relay_expect opt-out udp unreachable 10.99.0.2:7311 "nothing listens on ${BRIDGE_IP}:3478"
+
+# 6. One splice serves the saved peers and the fixture's policy again, and
+# the relay host once more, which the opted-out bridge must not claim. The
+# policy's line shows that the pull arrived, and the end of its cycle that
+# every handler ran. The opted-out bridge's state never changes, so the
+# first report the mock accepts after that cycle is a periodic one, made
+# while the pull carries the block, and it must read opted_out alone. A
+# second splice serves the block as null, as the ingress phase left it, and
+# the relay peer goes.
+relay_journal
+RELAY_RESTORED_BASE=$(journal_count "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="policy ruleset applied"' "revision_id=${RELAY_SAVED_REV}")
+relay_splice restore '.peers = $v.peers | .policy = $v.policy | .bridge.desktop_relay = $v.block' \
+    "$(jq -cn --argjson peers "${RELAY_SAVED_PEERS}" --argjson policy "${RELAY_SAVED_POLICY}" --argjson block "${RELAY_BLOCK}" \
+        '{peers: $peers, policy: $policy, block: $block}')"
+relay_wait_journal restore 60 "${RELAY_RESTORED_BASE}" "plexd[${RELAY_PID}]:" 'msg="policy ruleset applied"' "revision_id=${RELAY_SAVED_REV}"
+RELAY_START=${SECONDS}
+while :; do
+    relay_journal
+    RELAY_APPLIED_AT=$(journal_line "${RELAY_JOURNAL}" 0 "plexd[${RELAY_PID}]:" 'msg="policy ruleset applied"' "revision_id=${RELAY_SAVED_REV}")
+    RELAY_CYCLE_AT=$(journal_line "${RELAY_JOURNAL}" "${RELAY_APPLIED_AT}" "plexd[${RELAY_PID}]:" 'msg="reconciliation cycle completed"')
+    if [ "${RELAY_CYCLE_AT}" -gt 0 ]; then
+        break
+    fi
+    if [ $((SECONDS - RELAY_START)) -ge 30 ]; then
+        fail "[restore] plexd[${RELAY_PID}] logged no 'reconciliation cycle completed' within 30s of applying the fixture's policy again"
+    fi
+    sleep 2
+done
+echo "  PASS: [restore] plexd[${RELAY_PID}] completed the cycle that applied the fixture's policy and pulled the relay host"
+RELAY_RESTORED_COUNT=$(relay_count)
+if journal_has "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="desktop relay: tls host claimed"'; then
+    fail "[restore] plexd[${RELAY_PID}] logged 'desktop relay: tls host claimed' although bridge.desktop_relay_enabled is false"
+fi
+echo "  PASS: [restore] plexd[${RELAY_PID}] claimed no host for the pull that carries ${RELAY_HOST}"
+if ingress_refused 443; then
+    echo "  PASS: [restore] a connection to port 443 of the opted-out bridge is refused"
+else
+    fail "[restore] port 443 of the bridge accepted a connection while it is opted out of ingress and of the desktop relay"
+fi
+RELAY_START=${SECONDS}
+while :; do
+    RELAY_PEERS=$(bridge_netns wg show "${MESH_IFACE}" peers 2>&1) || fail "[restore] wg show ${MESH_IFACE} peers failed: ${RELAY_PEERS}"
+    if has_word "${RELAY_PEERS}" "${RELAY_SAVED_B1_KEY}" && ! has_word "${RELAY_PEERS}" "${RELAY_PEER_PUBKEY}"; then
+        break
+    fi
+    if [ $((SECONDS - RELAY_START)) -ge 30 ]; then
+        fail "[restore] 30s after the saved peers were served, wg show ${MESH_IFACE} peers lists '${RELAY_PEERS}', want peer ${RELAY_PEER_ID} with its fixture key ${RELAY_SAVED_B1_KEY} and not the relay peer's ${RELAY_PEER_PUBKEY}"
+    fi
+    sleep 2
+done
+echo "  PASS: [restore] ${MESH_IFACE} lists peer ${RELAY_PEER_ID} with its fixture key again"
+relay_wait_count restore "${RELAY_RESTORED_COUNT}" "the cycle that pulled ${RELAY_HOST}"
+if [ "${RELAY_REPORT}" != '{"state":"opted_out"}' ]; then
+    fail "[restore] the periodic desktop relay status report after the pull with ${RELAY_HOST} reads '${RELAY_REPORT}', want {\"state\":\"opted_out\"}"
+fi
+echo "  PASS: [restore] the periodic desktop relay status report after the pull with ${RELAY_HOST} reads {\"state\":\"opted_out\"}"
+relay_journal
+RELAY_CYCLES=$(journal_count "${RELAY_JOURNAL}" "plexd[${RELAY_PID}]:" 'msg="reconciliation cycle completed"')
+relay_splice unblock '.bridge.desktop_relay = $v' 'null'
+relay_wait_journal unblock 60 "${RELAY_CYCLES}" "plexd[${RELAY_PID}]:" 'msg="reconciliation cycle completed"'
+docker rm -f "${RELAY_PEER_CONTAINER}" >/dev/null 2>&1 || fail "could not remove ${RELAY_PEER_CONTAINER}"
+
+# No report the mock refused: every refusal of a report makes plexd log a
+# send failure at Warn, and the mock stores a report before it checks it.
+relay_journal
+for pid in "${INGRESS_PID}" "${RELAY_RULES_OFF_PID}" "${RELAY_RULES_ON_PID}" "${RELAY_OFF_PID}"; do
+    if journal_has "${RELAY_JOURNAL}" "plexd[${pid}]:" 'msg="desktop relay status: send failed"'; then
+        fail "plexd[${pid}] logged 'desktop relay status: send failed', so the mock refused a report"
+    fi
+done
+echo "  PASS: plexd[${INGRESS_PID}], plexd[${RELAY_RULES_OFF_PID}], plexd[${RELAY_RULES_ON_PID}] and plexd[${RELAY_OFF_PID}] logged no 'desktop relay status: send failed'"
+echo "=== Desktop relay on a bridge PASSED ==="
+
 # --- User access through a bridge ---
-# The bridge of the ingress phase, still opted out of ingress and without
-# bridge.user_access_enabled, serves the user access providers the mock's
-# bridge.user_access block lists. Two containers of the meshpeer image join
-# the suite's network: a mesh node, which becomes the fixture's peer ...a0b2
-# at 10.99.0.3 and listens on 7101, and a device, which reaches the mesh node
-# through a wireguard provider of the bridge. The systemd image carries no ip
-# or wg, so the kernel state of the systemd container is read by a throwaway
-# meshpeer container that shares its network namespace. The phase ends with
-# bridge.user_access_enabled: false, the opt-out.
+# The bridge of the ingress and the desktop relay phases, opted out of
+# ingress and of the desktop relay and without bridge.user_access_enabled,
+# serves the user access providers the mock's bridge.user_access block lists.
+# Two containers of the meshpeer image join the suite's network: a mesh node,
+# which becomes the fixture's peer ...a0b2 at 10.99.0.3 and listens on 7101,
+# and a device, which reaches the mesh node through a wireguard provider of
+# the bridge. The systemd image carries no ip or wg, so the kernel state of
+# the systemd container is read by a throwaway meshpeer container that shares
+# its network namespace, through bridge_netns of the desktop relay phase. The
+# phase ends with bridge.user_access_enabled: false, the opt-out.
 echo "=== Testing user access through a bridge ==="
 docker run -d --name "${UA_MESHNODE_CONTAINER}" --network "${NETWORK_NAME}" --cap-add NET_ADMIN --init \
     "${INGRESS_TARGET_IMAGE}" >/dev/null
@@ -4114,13 +4945,6 @@ UA_MESHNODE_IP=$(container_ip "${UA_MESHNODE_CONTAINER}")
 if [ -z "${UA_MESHNODE_IP}" ]; then
     fail "could not read the address of ${UA_MESHNODE_CONTAINER}"
 fi
-
-# bridge_netns <command>... runs the command in a meshpeer container that
-# shares the network namespace of the systemd container.
-bridge_netns() {
-    docker run --rm --network "container:${SYSTEMD_CONTAINER}" --cap-add NET_ADMIN \
-        "${INGRESS_TARGET_IMAGE}" "$@"
-}
 
 # ua_journal leaves the plexd unit's journal in UA_JOURNAL.
 ua_journal() {
@@ -4214,29 +5038,15 @@ UA_CLASH_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e3"
 UA_KEPT_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e4"
 UA_KEY_DIR="/var/lib/plexd/user-access"
 
-# The mesh node: peer ...a0b2 of the fixture with a key of its own, the edge
-# PSK the mock derives for that peer and the bridge as its one peer at the
-# bridge's address and port 51820, the recipe of the Docker suite's policy
-# phase. plexd's public key is read from plexd0 itself.
+# The mesh node: peer ...a0b2 of the fixture at 10.99.0.3, set up with
+# MESH_SETUP of the desktop relay phase. plexd's public key is read from
+# plexd0 itself.
 UA_PLEXD_PUBKEY=$(bridge_netns wg show plexd0 public-key 2>&1) || fail "wg show plexd0 public-key failed: ${UA_PLEXD_PUBKEY}"
 if [ "${#UA_PLEXD_PUBKEY}" -ne 44 ]; then
     fail "wg show plexd0 public-key printed '${UA_PLEXD_PUBKEY}', want 44 characters of base64"
 fi
 UA_FIXTURE_PEER_B2="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b2"
-UA_MESH_SETUP='
-set -o pipefail
-umask 077
-wg genkey > /tmp/wg0.key
-printf "%s" "mock-edge-psk|$2" | openssl dgst -sha256 -binary | base64 > /tmp/wg0.psk
-ip link add wg0 type wireguard
-wg set wg0 listen-port 51820 private-key /tmp/wg0.key \
-    peer "$1" preshared-key /tmp/wg0.psk endpoint "$5" \
-    allowed-ips "$3/32" persistent-keepalive 5
-ip address add "$4/24" dev wg0
-ip link set wg0 up
-wg pubkey < /tmp/wg0.key
-'
-UA_MESH_OUT=$(docker exec "${UA_MESHNODE_CONTAINER}" sh -euc "${UA_MESH_SETUP}" sh \
+UA_MESH_OUT=$(docker exec "${UA_MESHNODE_CONTAINER}" sh -euc "${MESH_SETUP}" sh \
     "${UA_PLEXD_PUBKEY}" "${UA_FIXTURE_PEER_B2}" 10.99.0.1 10.99.0.3 "${BRIDGE_IP}:51820" 2>&1) \
     || fail "setting up wg0 in ${UA_MESHNODE_CONTAINER} failed: ${UA_MESH_OUT}"
 UA_MESHNODE_PUBKEY=${UA_MESH_OUT##*$'\n'}
@@ -5786,7 +6596,7 @@ AREA_IP=$(container_ip "${AREA_CONTAINER}")
 if [ -z "${AREA_IP}" ]; then
     fail "could not read the address of ${AREA_CONTAINER}"
 fi
-AREA_OUT=$(docker exec "${AREA_CONTAINER}" sh -euc "${UA_MESH_SETUP}" sh \
+AREA_OUT=$(docker exec "${AREA_CONTAINER}" sh -euc "${MESH_SETUP}" sh \
     "${UA_PLEXD_PUBKEY}" "${AREA_PEER_B1}" 10.99.0.1 10.99.0.2 "${BRIDGE_IP}:51820" 2>&1) \
     || fail "setting up wg0 in ${AREA_CONTAINER} failed: ${AREA_OUT}"
 AREA_PUBKEY=${AREA_OUT##*$'\n'}
