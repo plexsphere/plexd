@@ -105,6 +105,36 @@ func relayNodes(peers []api.SnapshotPeer, extra []api.RelayPeer) []api.SnapshotP
 	return nodes
 }
 
+// DesktopRelayReconcileHandler returns a reconcile.ReconcileHandler that hands
+// each desired state to the desktop relay: its bridge.desktop_relay block,
+// nil when the Bridge or the child is nil or null, and its peers, the targets
+// the relay admits. relay is nil when the node opts out of the desktop relay,
+// bridge.desktop_relay_enabled: false; the handler then touches nothing,
+// whatever the pull carries, and the relay's report reads opted_out. A nil
+// snapshot changes nothing.
+//
+// An Apply that fails fails the reconcile cycle, logged at Error, so the
+// reconciler keeps its snapshot and the next pull applies the block again.
+func DesktopRelayReconcileHandler(relay *DesktopRelay, logger *slog.Logger) reconcile.ReconcileHandler {
+	return func(_ context.Context, desired *api.NodeStateSnapshot, _ reconcile.StateDiff) error {
+		if desired == nil || relay == nil {
+			return nil
+		}
+		var block *api.DesktopRelayConfig
+		if desired.Bridge != nil {
+			block = desired.Bridge.DesktopRelay
+		}
+		if err := relay.Apply(block, desired.Peers); err != nil {
+			logger.Error("desktop relay reconcile: apply failed",
+				"component", "bridge",
+				"error", err,
+			)
+			return err
+		}
+		return nil
+	}
+}
+
 // IngressSecretInventoryHandler returns a reconcile.DispatchHandler that hands
 // the secret inventory of every successful pull to the ingress manager, which
 // loads, replaces or drops the certificates of its terminate rules. A pull

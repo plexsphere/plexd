@@ -7,9 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pion/turn/v5"
 )
 
 // The credential of the desktop relay, as the "The relay credential" section
@@ -25,9 +28,9 @@ import (
 //   - The credential is the standard padded base64 of the HMAC-SHA256 of the
 //     username under the relay key, 44 characters.
 //
-// DECISION: nothing here logs, and no error names the node secret key, the
-// relay key or a credential. The username is no secret: a TURN request over
-// UDP carries it in the clear, and only the credential proves it.
+// DECISION: no log line and no error names the node secret key, the relay
+// key or a credential. The username is no secret: a TURN request over UDP
+// carries it in the clear, and only the credential proves it.
 const (
 	// desktopRelayRealm is the realm of every desktop relay credential. The
 	// TURN server announces it and refuses a request under another one.
@@ -130,6 +133,57 @@ func parseDesktopRelayUsername(username string, now time.Time) (desktopRelayUser
 		return desktopRelayUsername{}, fmt.Errorf("bridge: desktop relay: username: target node id %.64q is no canonical lowercase UUID: %s", fields[3], problem)
 	}
 	return desktopRelayUsername{Expiry: expiry, SessionID: fields[2], TargetNodeID: fields[3]}, nil
+}
+
+// authenticate is the turn.AuthHandler of the desktop relay. pion calls it for
+// every Allocate, Refresh, CreatePermission and ChannelBind, so a username
+// whose expiry passed refreshes nothing and gets no new permission. It refuses
+// a realm other than desktopRelayRealm, which pion never compares itself, and
+// a username that does not parse or has expired. For any other username it
+// returns the username as the user id and the long-term key of its
+// credential, MD5(username:plexsphere:credential), which pion checks the
+// request's MESSAGE-INTEGRITY against; onAuth logs a mismatch.
+//
+// Each refusal logs one Debug line with its cause. It may name the username,
+// which a TURN request over UDP carries in the clear, and never the
+// credential.
+func (r *DesktopRelay) authenticate(ra *turn.RequestAttributes) (userID string, key []byte, ok bool) {
+	if ra.Realm != desktopRelayRealm {
+		r.logger.Debug("desktop relay: request refused",
+			"reason", "realm",
+			"method", ra.Method.String(),
+			"client", addrString(ra.SrcAddr),
+		)
+		return "", nil, false
+	}
+	if _, err := parseDesktopRelayUsername(ra.Username, r.now()); err != nil {
+		r.logger.Debug("desktop relay: request refused",
+			"reason", "username",
+			"method", ra.Method.String(),
+			"client", addrString(ra.SrcAddr),
+			"error", err,
+		)
+		return "", nil, false
+	}
+	credential := desktopRelayCredential(r.key, ra.Username)
+	return ra.Username, turn.GenerateAuthKey(ra.Username, desktopRelayRealm, credential), true
+}
+
+// onAuth is the EventHandler.OnAuth of the desktop relay. pion calls it once
+// it checked a request's MESSAGE-INTEGRITY against the key authenticate
+// returned; a false verdict is a request whose credential does not match its
+// username, and is logged at Debug. A username authenticate refused reaches
+// no verdict.
+func (r *DesktopRelay) onAuth(src, _ net.Addr, _, username, _, method string, verdict bool) {
+	if verdict {
+		return
+	}
+	r.logger.Debug("desktop relay: request refused",
+		"reason", "credential",
+		"method", method,
+		"client", addrString(src),
+		"username", username,
+	)
 }
 
 // parseDesktopRelayExpiry parses the expiry field of a username: one or more
