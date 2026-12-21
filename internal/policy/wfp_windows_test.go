@@ -50,6 +50,7 @@ var wfpLayerFields = map[wf.LayerID]map[wf.FieldID]bool{
 		wf.FieldIPLocalAddress:   true,
 		wf.FieldIPProtocol:       true,
 		wf.FieldIPLocalPort:      true,
+		wf.FieldIPRemotePort:     true,
 	},
 	wf.LayerALEAuthRecvAcceptV6: {
 		wf.FieldIPLocalInterface: true,
@@ -57,6 +58,7 @@ var wfpLayerFields = map[wf.LayerID]map[wf.FieldID]bool{
 		wf.FieldIPLocalAddress:   true,
 		wf.FieldIPProtocol:       true,
 		wf.FieldIPLocalPort:      true,
+		wf.FieldIPRemotePort:     true,
 	},
 	wf.LayerALEAuthConnectV4: {
 		wf.FieldIPLocalInterface: true,
@@ -64,6 +66,7 @@ var wfpLayerFields = map[wf.LayerID]map[wf.FieldID]bool{
 		wf.FieldIPRemoteAddress:  true,
 		wf.FieldIPProtocol:       true,
 		wf.FieldIPRemotePort:     true,
+		wf.FieldIPLocalPort:      true,
 	},
 	wf.LayerALEAuthConnectV6: {
 		wf.FieldIPLocalInterface: true,
@@ -71,6 +74,7 @@ var wfpLayerFields = map[wf.LayerID]map[wf.FieldID]bool{
 		wf.FieldIPRemoteAddress:  true,
 		wf.FieldIPProtocol:       true,
 		wf.FieldIPRemotePort:     true,
+		wf.FieldIPLocalPort:      true,
 	},
 	wf.LayerIPForwardV4: {
 		wf.FieldSourceInterfaceIndex: true,
@@ -1378,6 +1382,92 @@ func TestWFPController_BuildFilters_CountsRulesNotFilters(t *testing.T) {
 		if !found {
 			t.Errorf("logs miss the warning %q:\n%s", msg, logs.String())
 		}
+	}
+}
+
+// A rule's source port is the remote port of its inbound filter and the
+// local port of its outbound filter, the other side from its destination
+// port. A forward layer has no port field, so such an allow gets no forward
+// filter, as an allow with a destination port gets none, and the engine
+// takes every filter built.
+func TestWFPController_BuildFilters_SrcPort(t *testing.T) {
+	ctrl, _, _ := newTestWFPController(t)
+
+	rules := []FirewallRule{
+		{Interface: "plexd0", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"},
+		{Interface: "plexd0", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Port: 3478, Protocol: "udp", Action: "allow"},
+		{Interface: "plexd0", Action: "deny"},
+	}
+	filters, _, err := ctrl.buildFilters("plexd-mesh", rules, 1)
+	if err != nil {
+		t.Fatalf("buildFilters() error = %v, want nil", err)
+	}
+	checkEngineTakes(t, filters)
+	rest := checkProbes(t, filters, "plexd-mesh", 1, len(rules), 42)
+
+	var (
+		iface  = wf.Match{Field: wf.FieldIPLocalInterface, Op: wf.MatchTypeEqual, Value: uint64(42)}
+		udp    = wf.Match{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: wf.IPProtoUDP}
+		node   = netip.MustParsePrefix("10.99.0.1/32")
+		peer   = netip.MustParsePrefix("10.99.0.2/32")
+		inSrc  = wf.Match{Field: wf.FieldIPRemoteAddress, Op: wf.MatchTypeEqual, Value: node}
+		inDst  = wf.Match{Field: wf.FieldIPLocalAddress, Op: wf.MatchTypeEqual, Value: peer}
+		outSrc = wf.Match{Field: wf.FieldIPLocalAddress, Op: wf.MatchTypeEqual, Value: node}
+		outDst = wf.Match{Field: wf.FieldIPRemoteAddress, Op: wf.MatchTypeEqual, Value: peer}
+	)
+	port := func(field wf.FieldID, p uint16) wf.Match {
+		return wf.Match{Field: field, Op: wf.MatchTypeEqual, Value: p}
+	}
+	want := []struct {
+		name  string
+		layer wf.LayerID
+		conds []wf.Match
+	}{
+		{
+			name: "plexd plexd-mesh #0 inbound", layer: wf.LayerALEAuthRecvAcceptV4,
+			conds: []wf.Match{iface, inSrc, inDst, udp, port(wf.FieldIPRemotePort, 7201)},
+		},
+		{
+			name: "plexd plexd-mesh #0 outbound", layer: wf.LayerALEAuthConnectV4,
+			conds: []wf.Match{iface, outSrc, outDst, udp, port(wf.FieldIPLocalPort, 7201)},
+		},
+		{
+			name: "plexd plexd-mesh #1 inbound", layer: wf.LayerALEAuthRecvAcceptV4,
+			conds: []wf.Match{iface, inSrc, inDst, udp, port(wf.FieldIPLocalPort, 3478), port(wf.FieldIPRemotePort, 7201)},
+		},
+		{
+			name: "plexd plexd-mesh #1 outbound", layer: wf.LayerALEAuthConnectV4,
+			conds: []wf.Match{iface, outSrc, outDst, udp, port(wf.FieldIPRemotePort, 3478), port(wf.FieldIPLocalPort, 7201)},
+		},
+	}
+	if len(rest) < len(want) {
+		t.Fatalf("buildFilters() built %d rule filters, want at least %d", len(rest), len(want))
+	}
+	for i, w := range want {
+		got := rest[i]
+		if got.Name != w.name || got.Layer != w.layer || got.Action != wf.ActionPermit {
+			t.Errorf("rule filter %d = %q at %v with action %v, want %q at %v with a permit", i, got.Name, got.Layer, got.Action, w.name, w.layer)
+		}
+		if c := conds(t, got); !reflect.DeepEqual(c, w.conds) {
+			t.Errorf("filter %q conditions =\n%v\nwant\n%v", got.Name, c, w.conds)
+		}
+	}
+
+	// The default deny keeps its filters at every layer of both families.
+	var names []string
+	for _, f := range rest[len(want):] {
+		names = append(names, f.Name)
+	}
+	wantNames := []string{
+		"plexd plexd-mesh #2 inbound",
+		"plexd plexd-mesh #2 outbound",
+		"plexd plexd-mesh #2 forward",
+		"plexd plexd-mesh #2 inbound v6",
+		"plexd plexd-mesh #2 outbound v6",
+		"plexd plexd-mesh #2 forward v6",
+	}
+	if !slices.Equal(names, wantNames) {
+		t.Errorf("buildFilters() built %q behind the source port rules, want %q", names, wantNames)
 	}
 }
 

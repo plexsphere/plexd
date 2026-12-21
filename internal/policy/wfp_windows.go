@@ -414,6 +414,15 @@ func portMatch(field wf.FieldID, rule FirewallRule) *wf.Match {
 	return nil
 }
 
+// srcPortMatch is the condition that matches field against the rule's
+// source port. It is nil for a rule that names no source port.
+func srcPortMatch(field wf.FieldID, rule FirewallRule) *wf.Match {
+	if rule.SrcPort == 0 {
+		return nil
+	}
+	return &wf.Match{Field: field, Op: wf.MatchTypeEqual, Value: uint16(rule.SrcPort)}
+}
+
 // relayProbeFilters returns the permits that let the node send UDP to
 // RelayProbePort over one interface, one at the connect layer of each family.
 // They carry no address, since the probe goes to whichever peer is relayed.
@@ -500,12 +509,15 @@ func rttProbeFilters(chain string, ids ifaceIDs, epoch uint32, n int) ([]*wf.Rul
 // outbound filter sits at ALE_AUTH_CONNECT, which authorizes the node's own
 // outbound connections and the first packet of its other flows. It matches
 // the rule's source as the local address and its destination as the remote
-// one. The forward filter sits at the family's forward layer, so that traffic
-// through the node is governed by the same decision. A rule without addresses
-// yields its filters at the IPv4 and at the IPv6 layers. The forward layer
-// carries an interface and addresses, but neither a protocol nor a port:
-// IPFORWARD_V4 and IPFORWARD_V6 have no IP_PROTOCOL field, and the engine
-// refuses a condition on one.
+// one. A rule's destination port is the local port of the inbound filter and
+// the remote port of the outbound one, and its source port the other way
+// round: the remote port inbound and the local port outbound. The forward
+// filter sits at the family's forward layer, so that traffic through the
+// node is governed by the same decision. A rule without addresses yields its
+// filters at the IPv4 and at the IPv6 layers. The forward layer carries an
+// interface and addresses, but neither a protocol nor a port: IPFORWARD_V4
+// and IPFORWARD_V6 have no IP_PROTOCOL field, and the engine refuses a
+// condition on one.
 //
 // Replies need no outbound filter. Once ALE_AUTH_RECV_ACCEPT authorizes a
 // flow, its packets pass in both directions without another classification,
@@ -621,7 +633,7 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 		// The counts are per rule, not per filter: a rule without addresses
 		// has a forward filter in each family, but it is still one rule.
 		hasForward := true
-		if rule.Protocol != "" || rule.Port > 0 {
+		if rule.Protocol != "" || rule.Port > 0 || rule.SrcPort > 0 {
 			if rule.Action != "deny" {
 				unenforceable++
 				hasForward = false
@@ -645,6 +657,9 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 				inbound = append(inbound, &wf.Match{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: proto})
 			}
 			if m := portMatch(wf.FieldIPLocalPort, rule); m != nil {
+				inbound = append(inbound, m)
+			}
+			if m := srcPortMatch(wf.FieldIPRemotePort, rule); m != nil {
 				inbound = append(inbound, m)
 			}
 
@@ -681,6 +696,9 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 				outbound = append(outbound, &wf.Match{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: proto})
 			}
 			if m := portMatch(wf.FieldIPRemotePort, rule); m != nil {
+				outbound = append(outbound, m)
+			}
+			if m := srcPortMatch(wf.FieldIPLocalPort, rule); m != nil {
 				outbound = append(outbound, m)
 			}
 

@@ -713,6 +713,60 @@ func TestBuildRuleExprsAddressFamilies(t *testing.T) {
 	}
 }
 
+// A source port is the first two bytes of the transport header compared for
+// equality, behind the protocol match and ahead of the destination port's
+// compare at offset 2.
+func TestBuildRuleExprsSrcPort(t *testing.T) {
+	network := func(offset uint32, addr string) []expr.Any {
+		return []expr.Any{
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: 4},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: netip.MustParseAddr(addr).AsSlice()},
+		}
+	}
+	transport := func(offset uint32, port uint16) []expr.Any {
+		return []expr.Any{
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: offset, Len: 2},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: portBytes(port)},
+		}
+	}
+	join := func(parts ...[]expr.Any) []expr.Any {
+		var out []expr.Any
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	head := join(
+		pinnedIfaceMatch("plexd0", expr.MetaKeyOIFNAME),
+		[]expr.Any{
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		},
+		network(12, "10.99.0.1"),
+		network(16, "10.99.0.2"),
+		[]expr.Any{
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{17}},
+		},
+	)
+	accept := []expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictAccept}}
+
+	rule := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"}
+	got, err := buildRuleExprs(rule, dirOut)
+	if err != nil {
+		t.Fatalf("buildRuleExprs returned error: %v", err)
+	}
+	assertExprs(t, got, join(head, transport(0, 7201), accept))
+
+	t.Log("with a destination port the offset 2 compare follows the offset 0 one")
+	rule.Port = 3478
+	got, err = buildRuleExprs(rule, dirOut)
+	if err != nil {
+		t.Fatalf("buildRuleExprs returned error: %v", err)
+	}
+	assertExprs(t, got, join(head, transport(0, 7201), transport(2, 3478), accept))
+}
+
 func TestBuildRuleExprsRejectsAddresses(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1128,6 +1182,37 @@ func TestSegmentRules(t *testing.T) {
 		if got, err := segmentRules(rules, true); err != nil || len(got) != 0 {
 			t.Errorf("segmentRules(%#v) = %+v, %v; want no segment and no error", rules, got, err)
 		}
+	}
+}
+
+// A set key holds no source port, so a rule with one never joins a run: it
+// is a rule of its own and ends the run before it, while the allow ahead of
+// it and an allow without a source port still become set elements. boxOf
+// refuses such a rule, so no later change can put one into a set and lose
+// its source port.
+func TestSegmentRulesSrcPortIsARuleOfItsOwn(t *testing.T) {
+	allow := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.0/24", DstIP: "10.99.0.1/32", Port: 22, Protocol: "tcp", Action: "allow"}
+	in := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.2", DstIP: "10.99.0.1", Port: 7201, Protocol: "udp", Action: "allow"}
+	out := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"}
+	after := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.3", DstIP: "10.99.0.1", Protocol: "udp", Action: "allow"}
+	deny := FirewallRule{Interface: "plexd0", Action: "deny"}
+
+	got, err := segmentRules([]FirewallRule{allow, in, out, after, deny}, true)
+	if err != nil {
+		t.Fatalf("segmentRules() returned error: %v", err)
+	}
+	want := []segment{
+		{iface: "plexd0", sets: []ruleSet{{family: familyIPv4, shape: shapePort, elems: []nftables.SetElement{setElem(t, allow), setElem(t, in)}}}},
+		{rule: out, iface: "plexd0"},
+		{iface: "plexd0", sets: []ruleSet{{family: familyIPv4, shape: shapeProto, elems: []nftables.SetElement{setElem(t, after)}}}},
+		{rule: deny, iface: "plexd0"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("segmentRules() =\n%+v\nwant\n%+v", got, want)
+	}
+
+	if _, _, _, err := boxOf(out); err == nil || err.Error() != "a rule with source port 7201 has no box" {
+		t.Errorf("boxOf() of a rule with a source port: error = %v, want %q", err, "a rule with source port 7201 has no box")
 	}
 }
 

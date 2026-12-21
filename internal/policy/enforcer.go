@@ -264,7 +264,9 @@ func (e *Enforcer) AdmitsTCPDial(src netip.Addr, dst netip.AddrPort) (admitted, 
 // enforcement is disabled, no backend exists, no ruleset is installed, or the
 // Enforcer is closed. Otherwise the dial is admitted when an allow rule for
 // udp, or for every protocol, matches its addresses and destination port; a
-// tcp rule admits no UDP dial, and the default deny alone admits nothing.
+// tcp rule admits no UDP dial, and the default deny alone admits nothing. A
+// rule with a source port admits no dial of either protocol: a dial has no
+// source port before it is made.
 func (e *Enforcer) AdmitsUDPDial(src netip.Addr, dst netip.AddrPort) (admitted, enforced bool) {
 	return e.admitsDial(ipProtoUDP, src, dst)
 }

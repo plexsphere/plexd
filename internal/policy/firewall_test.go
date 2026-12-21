@@ -93,6 +93,52 @@ func TestFirewallRule_ValidateRejectsPortToBounds(t *testing.T) {
 	}
 }
 
+// A source port of 0 is any port. Any other value is one port of tcp or
+// udp, with or without a destination port, and the error of a refused one
+// names it the way its sibling errors name the destination port.
+func TestFirewallRule_ValidateSrcPort(t *testing.T) {
+	for _, r := range []FirewallRule{
+		{Action: "allow", SrcPort: 1, Protocol: "udp"},
+		{Action: "allow", SrcPort: 65535, Protocol: "tcp"},
+		{Action: "allow", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp"},
+		{Action: "allow", SrcPort: 7201, Port: 3478, Protocol: "udp"},
+		{Action: "allow", SrcPort: 7201, Port: 1000, PortTo: 2000, Protocol: "tcp"},
+		{Action: "deny", SrcPort: 7201, Protocol: "udp"},
+		{Action: "allow", SrcPort: 0},
+		{Action: "allow", SrcPort: 0, Protocol: "icmp", DstIP: "10.0.0.1"},
+	} {
+		if err := r.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", r, err)
+		}
+	}
+
+	for _, tt := range []struct {
+		rule FirewallRule
+		want string
+	}{
+		{
+			rule: FirewallRule{Action: "allow", SrcPort: -1, Protocol: "udp"},
+			want: "policy: firewall rule: invalid source port -1",
+		},
+		{
+			rule: FirewallRule{Action: "allow", SrcPort: 65536, Protocol: "udp"},
+			want: "policy: firewall rule: invalid source port 65536",
+		},
+		{
+			rule: FirewallRule{Action: "allow", SrcPort: 7201},
+			want: "policy: firewall rule: source port 7201 requires protocol tcp or udp",
+		},
+		{
+			rule: FirewallRule{Action: "allow", SrcPort: 7201, Protocol: "icmp", DstIP: "10.0.0.1"},
+			want: "policy: firewall rule: source port 7201 requires protocol tcp or udp",
+		},
+	} {
+		if err := tt.rule.Validate(); err == nil || err.Error() != tt.want {
+			t.Errorf("Validate(%+v) = %v, want %q", tt.rule, err, tt.want)
+		}
+	}
+}
+
 func TestFirewallRule_ValidateFamilies(t *testing.T) {
 	for _, r := range []FirewallRule{
 		{Action: "allow", SrcIP: "10.0.0.0/24", DstIP: "10.1.0.5"},
@@ -265,6 +311,58 @@ func TestFirewallRule_Admits(t *testing.T) {
 	wildcard6 := FirewallRule{DstIP: "::/0", Action: "allow"}
 	if wildcard6.admits(ConnEvent{Src: v4("10.0.0.1"), Dst: v4("192.0.2.9")}) {
 		t.Error("::/0 admits an IPv4 destination")
+	}
+}
+
+// A source port matches the event's source port and nothing else; a rule
+// without one admits every source port, and a destination port beside it
+// still has to match too.
+func TestFirewallRule_AdmitsSrcPort(t *testing.T) {
+	v4 := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	event := func(srcPort, dstPort uint16) ConnEvent {
+		return ConnEvent{Dir: ConnOut, Src: v4("10.99.0.1"), Dst: v4("10.99.0.2"), Protocol: ipProtoUDP, SrcPort: srcPort, DstPort: dstPort}
+	}
+
+	rule := FirewallRule{Interface: "plexd0", SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Protocol: "udp", Action: "allow"}
+	for _, tt := range []struct {
+		ev   ConnEvent
+		want bool
+	}{
+		{event(7201, 40000), true},
+		{event(7201, 3478), true},
+		{event(7202, 40000), false},
+		{event(0, 40000), false},
+		{event(40000, 7201), false},
+	} {
+		if got := rule.admits(tt.ev); got != tt.want {
+			t.Errorf("admits() of a source port 7201 rule for %d -> %d = %v, want %v", tt.ev.SrcPort, tt.ev.DstPort, got, tt.want)
+		}
+	}
+	tcp := event(7201, 40000)
+	tcp.Protocol = ipProtoTCP
+	if rule.admits(tcp) {
+		t.Error("a udp rule with a source port admits a TCP event from that port")
+	}
+
+	both := FirewallRule{SrcIP: "10.99.0.1", DstIP: "10.99.0.2", SrcPort: 7201, Port: 3478, Protocol: "udp", Action: "allow"}
+	for _, tt := range []struct {
+		ev   ConnEvent
+		want bool
+	}{
+		{event(7201, 3478), true},
+		{event(7201, 3479), false},
+		{event(7202, 3478), false},
+	} {
+		if got := both.admits(tt.ev); got != tt.want {
+			t.Errorf("admits() of a 7201 -> 3478 rule for %d -> %d = %v, want %v", tt.ev.SrcPort, tt.ev.DstPort, got, tt.want)
+		}
+	}
+
+	anyPort := FirewallRule{SrcIP: "10.99.0.1", DstIP: "10.99.0.2", Protocol: "udp", Action: "allow"}
+	for _, srcPort := range []uint16{0, 1, 7201, 65535} {
+		if !anyPort.admits(event(srcPort, 40000)) {
+			t.Errorf("admits() of a rule without a source port for source port %d = false, want true", srcPort)
+		}
 	}
 }
 
