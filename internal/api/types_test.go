@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -2462,13 +2464,14 @@ func TestTypesNodeStateSession(t *testing.T) {
 
 // contractDesktopSessionExample is the desktop entry of the pull's sessions
 // block that the contract prints in "The desktop entry of the pull", a part of
-// its section "Desktop sessions" (plexsphere/plexsphere@47ea9214,
-// docs/reference/api/plexd-agent-contract.md).
+// its section "Desktop sessions" (plexsphere/plexsphere@22ca4725e5,
+// docs/reference/api/plexd-agent-contract.md). Since the relayed path it
+// carries direct_path_disabled.
 const contractDesktopSessionExample = `{
   "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "kind": "desktop",
-  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true } },
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true } },
   "expires_at": "2026-12-14T14:00:00Z",
   "idle_timeout_seconds": 900
 }`
@@ -2483,9 +2486,10 @@ func TestSessionTargetDesktop_DecodesContractExample(t *testing.T) {
 		JTI:       "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
 		Kind:      SessionKindDesktop,
 		Target: SessionTarget{Desktop: &SessionTargetDesktop{
-			Mode:             DesktopModeNewDesktop,
-			User:             "alice",
-			ApprovalRequired: true,
+			Mode:               DesktopModeNewDesktop,
+			User:               "alice",
+			ApprovalRequired:   true,
+			DirectPathDisabled: true,
 		}},
 		ExpiresAt:          time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC),
 		IdleTimeoutSeconds: 900,
@@ -2509,7 +2513,9 @@ func TestSessionTargetDesktop_DecodesContractExample(t *testing.T) {
 
 // A desktop target decodes into the Desktop member alone, and a target of
 // another kind leaves that member nil. The control plane sends
-// approval_required only when it is true, so an absent one asks nobody.
+// approval_required and direct_path_disabled only when they are true, so an
+// absent approval_required asks nobody and an absent direct_path_disabled
+// leaves the direct path open.
 func TestSessionTarget_DecodesEachKind(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2525,6 +2531,11 @@ func TestSessionTarget_DecodesEachKind(t *testing.T) {
 			name: "desktop, the current screen with approval",
 			raw:  `{"desktop":{"mode":"current_screen","approval_required":true}}`,
 			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen, ApprovalRequired: true}},
+		},
+		{
+			name: "desktop, the current screen off the direct path",
+			raw:  `{"desktop":{"mode":"current_screen","direct_path_disabled":true}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen, DirectPathDisabled: true}},
 		},
 		{
 			name: "desktop, a new desktop without approval",
@@ -2566,6 +2577,26 @@ func TestSessionTarget_DecodesEachKind(t *testing.T) {
 			}
 		})
 	}
+
+	// The control plane never sends the two flags as false, but a false one
+	// reads as an absent one, and the node leaves a false one out.
+	t.Run("desktop, both flags false", func(t *testing.T) {
+		var got SessionTarget
+		if err := json.Unmarshal([]byte(`{"desktop":{"mode":"current_screen","approval_required":false,"direct_path_disabled":false}}`), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		want := SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("target = %+v, want %+v", got.Desktop, want.Desktop)
+		}
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if string(data) != `{"desktop":{"mode":"current_screen"}}` {
+			t.Errorf(`marshal = %s, want {"desktop":{"mode":"current_screen"}}`, data)
+		}
+	})
 }
 
 func TestTypesIntegrityViolationsRequest(t *testing.T) {
@@ -3652,6 +3683,74 @@ func TestBridgeSnapshot_IngressPresence(t *testing.T) {
 	}
 }
 
+// TestBridgeSnapshot_DesktopRelayPresence decodes an absent and a null
+// desktop_relay child into a nil DesktopRelay, which serves no relay over
+// TLS, the block of the contract's "The relay over TLS"
+// (plexsphere/plexsphere@22ca4725e5) into its host and ACME account, and a
+// block without acme, which the control plane sends when no directory
+// resolves, into a nil ACME.
+func TestBridgeSnapshot_DesktopRelayPresence(t *testing.T) {
+	// The contract prints the member of the pull; the test wraps it in the
+	// bridge block's braces.
+	const contractBlock = `{"desktop_relay": {
+    "host": "relay.example.com",
+    "acme": {
+      "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+      "contact_email": "ops@example.com"
+    }
+  }}`
+	for _, tc := range []struct {
+		name string
+		body string
+		want *DesktopRelayConfig
+	}{
+		{name: "absent", body: `{}`},
+		{name: "null", body: `{"desktop_relay":null}`},
+		{name: "a bridge block that carries every child but the relay", body: `{"relay":null,"user_access":null,"ingress":null,"site_to_site":null}`},
+		{
+			name: "the contract's block",
+			body: contractBlock,
+			want: &DesktopRelayConfig{Host: "relay.example.com", ACME: &IngressACME{
+				DirectoryURL: "https://acme-v02.api.letsencrypt.org/directory",
+				ContactEmail: "ops@example.com",
+			}},
+		},
+		{
+			name: "no directory resolves",
+			body: `{"desktop_relay":{"host":"relay.example.com"}}`,
+			want: &DesktopRelayConfig{Host: "relay.example.com"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bridge BridgeSnapshot
+			if err := json.Unmarshal([]byte(tc.body), &bridge); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !reflect.DeepEqual(bridge.DesktopRelay, tc.want) {
+				t.Errorf("DesktopRelay = %+v, want %+v", bridge.DesktopRelay, tc.want)
+			}
+		})
+	}
+
+	// The block marshals back without an acme member when it has none, and
+	// the bridge block carries the child as null when it is nil, like its
+	// siblings.
+	data, err := json.Marshal(BridgeSnapshot{DesktopRelay: &DesktopRelayConfig{Host: "relay.example.com"}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const want = `{"relay":null,"user_access":null,"ingress":null,"site_to_site":null,"desktop_relay":{"host":"relay.example.com"}}`
+	if string(data) != want {
+		t.Errorf("marshal = %s, want %s", data, want)
+	}
+	if data, err = json.Marshal(BridgeSnapshot{}); err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(data), `"desktop_relay":null`) {
+		t.Errorf("marshal of an empty block = %s, want it to carry \"desktop_relay\":null", data)
+	}
+}
+
 func TestIngressInfo_JSONRoundTrip(t *testing.T) {
 	orig := IngressInfo{
 		Enabled:         true,
@@ -4571,9 +4670,11 @@ func TestSSHActivity_LifecycleRowMarshal(t *testing.T) {
 }
 
 // The wanted rows are the table of the contract's "Desktop activity rows", a
-// part of its section "Desktop sessions" (plexsphere/plexsphere@47ea9214). The
-// control plane refuses a member on a phase it does not belong to, so every
-// member a row leaves empty has to stay off the wire.
+// part of its section "Desktop sessions" (plexsphere/plexsphere@22ca4725e5),
+// the relayed stream's row it prints below the table, and the no_path
+// declines of its "Decline reasons". The control plane refuses a member on a
+// phase it does not belong to, relay_node_id on a direct stream included, so
+// every member a row leaves empty has to stay off the wire.
 func TestSessionActivityRequest_DesktopRows(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -4621,6 +4722,42 @@ func TestSessionActivityRequest_DesktopRows(t *testing.T) {
 			want: `{"desktop":{"phase":"session_declined","decline_reason":"screen_unavailable",` +
 				`"decline_detail":"no session is active on this screen"}}`,
 		},
+		{
+			name: "stream_started over the relay",
+			row: DesktopActivity{
+				Phase:       DesktopPhaseStreamStarted,
+				Path:        DesktopPathRelay,
+				RelayNodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+			},
+			want: `{"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"}}`,
+		},
+		{
+			name: "session_declined, no bridge relays",
+			row: DesktopActivity{
+				Phase:         DesktopPhaseSessionDeclined,
+				DeclineReason: DesktopDeclineNoPath,
+				DeclineDetail: DesktopNoPathNoBridgeRelays,
+			},
+			want: `{"desktop":{"phase":"session_declined","decline_reason":"no_path","decline_detail":"no bridge relays"}}`,
+		},
+		{
+			name: "session_declined, relay offer unavailable",
+			row: DesktopActivity{
+				Phase:         DesktopPhaseSessionDeclined,
+				DeclineReason: DesktopDeclineNoPath,
+				DeclineDetail: DesktopNoPathOfferUnavailable,
+			},
+			want: `{"desktop":{"phase":"session_declined","decline_reason":"no_path","decline_detail":"relay offer unavailable"}}`,
+		},
+		{
+			name: "session_declined, no candidate pair connected",
+			row: DesktopActivity{
+				Phase:         DesktopPhaseSessionDeclined,
+				DeclineReason: DesktopDeclineNoPath,
+				DeclineDetail: DesktopNoPathNoCandidatePair,
+			},
+			want: `{"desktop":{"phase":"session_declined","decline_reason":"no_path","decline_detail":"no candidate pair connected"}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, got := roundTrip(t, SessionActivityRequest{Desktop: &tc.row})
@@ -4636,9 +4773,11 @@ func TestSessionActivityRequest_DesktopRows(t *testing.T) {
 
 // The control plane matches these values byte for byte, so their spelling is
 // pinned here against the contract's section "Desktop sessions"
-// (plexsphere/plexsphere@47ea9214).
+// (plexsphere/plexsphere@47ea9214), and the relay's against its sections "The
+// relayed path" to "Decline reasons" (plexsphere/plexsphere@22ca4725e5).
 func TestDesktopWireValues(t *testing.T) {
 	for _, tt := range []struct{ got, want string }{
+		{FeatureDesktopRelay, "desktop_relay"},
 		{SessionKindDesktop, "desktop"},
 		{DesktopModeCurrentScreen, "current_screen"},
 		{DesktopModeNewDesktop, "new_desktop"},
@@ -4651,6 +4790,7 @@ func TestDesktopWireValues(t *testing.T) {
 		{DesktopPhaseSessionDeclined, "session_declined"},
 		{DesktopPhaseSessionEnded, "session_ended"},
 		{DesktopPathDirect, "direct"},
+		{DesktopPathRelay, "relay"},
 		{DesktopDeclineTurnedOff, "turned_off"},
 		{DesktopDeclineTokenRefused, "token_refused"},
 		{DesktopDeclineProtocolUnsupported, "protocol_unsupported"},
@@ -4661,6 +4801,18 @@ func TestDesktopWireValues(t *testing.T) {
 		{DesktopDeclineScreenUnavailable, "screen_unavailable"},
 		{DesktopDeclineUserUnknown, "user_unknown"},
 		{DesktopDeclineNewDesktopUnavailable, "new_desktop_unavailable"},
+		{DesktopDeclineNoPath, "no_path"},
+		// The details of a no_path decline; the contract fixes the first two.
+		{DesktopNoPathNoBridgeRelays, "no bridge relays"},
+		{DesktopNoPathOfferUnavailable, "relay offer unavailable"},
+		{DesktopNoPathNoCandidatePair, "no candidate pair connected"},
+		// The states of the desktop relay status and of its tls member.
+		{DesktopRelayServing, "serving"},
+		{DesktopRelayBindFailed, "bind_failed"},
+		{DesktopRelayOptedOut, "opted_out"},
+		{DesktopRelayTLSServing, "serving"},
+		{DesktopRelayTLSCertificateNotReady, "certificate_not_ready"},
+		{DesktopRelayTLSBindFailed, "bind_failed"},
 		// The terminated_by of a session_ended row.
 		{TerminatedByTTLExpired, "ttl_expired"},
 		{TerminatedByIdleTimeout, "idle_timeout"},
@@ -5207,6 +5359,254 @@ func TestDesktopStatusRequest_JSON(t *testing.T) {
 				t.Errorf("JSON = %s, want %s", got, tt.want)
 			}
 		})
+	}
+}
+
+// The control plane refuses an unknown member and a member a state does not
+// take, so each shape a bridge sends must marshal to exactly the members the
+// contract's "Desktop relay status" (plexsphere/plexsphere@22ca4725e5) admits.
+func TestDesktopRelayStatusRequest_JSON(t *testing.T) {
+	compact := func(text string) string {
+		t.Helper()
+		var b bytes.Buffer
+		if err := json.Compact(&b, []byte(text)); err != nil {
+			t.Fatalf("compact the contract's report: %v", err)
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name string
+		req  DesktopRelayStatusRequest
+		want string
+	}{
+		{
+			name: "the contract's example over UDP",
+			req:  DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478},
+			want: compact(`{ "state": "serving", "udp_port": 3478 }`),
+		},
+		{
+			name: "the contract's example with tls",
+			req: DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478, TLS: &DesktopRelayStatusTLS{
+				Host: "relay.example.com", Port: 443, State: DesktopRelayTLSServing,
+			}},
+			want: compact(`{ "state": "serving", "udp_port": 3478, "tls": { "host": "relay.example.com", "port": 443, "state": "serving" } }`),
+		},
+		{
+			name: "opted out",
+			req:  DesktopRelayStatusRequest{State: DesktopRelayOptedOut},
+			want: `{"state":"opted_out"}`,
+		},
+		{
+			name: "bind failed",
+			req:  DesktopRelayStatusRequest{State: DesktopRelayBindFailed, UDPPort: 3478},
+			want: `{"state":"bind_failed","udp_port":3478}`,
+		},
+		{
+			name: "certificate not ready with its reason",
+			req: DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478, TLS: &DesktopRelayStatusTLS{
+				Host: "relay.example.com", Port: 443, State: DesktopRelayTLSCertificateNotReady, Reason: "acme_not_issued",
+			}},
+			want: `{"state":"serving","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"certificate_not_ready","reason":"acme_not_issued"}}`,
+		},
+		{
+			name: "the TLS port bind failed",
+			req: DesktopRelayStatusRequest{State: DesktopRelayServing, UDPPort: 3478, TLS: &DesktopRelayStatusTLS{
+				Host: "relay.example.com", Port: 443, State: DesktopRelayTLSBindFailed,
+			}},
+			want: `{"state":"serving","udp_port":3478,"tls":{"host":"relay.example.com","port":443,"state":"bind_failed"}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := json.Marshal(tt.req)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("JSON = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// contractDesktopRelayOfferExample is the offer of the contract's "The relay
+// offer" (plexsphere/plexsphere@22ca4725e5): one bridge that also serves the
+// relay over TLS, with the username and credential of the contract's test
+// vector.
+const contractDesktopRelayOfferExample = `{
+  "relays": [
+    {
+      "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+      "urls": ["turn:203.0.113.50:3478?transport=udp", "turn:[2001:db8::50]:3478?transport=udp", "turns:relay.example.com:443?transport=tcp"],
+      "username": "1:1797689600:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0",
+      "credential": "iigpBjTtX3jwsoTyo7W9QzTq+WVX46JabqXrXZQ6voI="
+    }
+  ]
+}`
+
+// contractDesktopRelayOfferEntry is the one entry of
+// contractDesktopRelayOfferExample.
+var contractDesktopRelayOfferEntry = DesktopRelayOffer{
+	NodeID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+	URLs: []string{
+		"turn:203.0.113.50:3478?transport=udp",
+		"turn:[2001:db8::50]:3478?transport=udp",
+		"turns:relay.example.com:443?transport=tcp",
+	},
+	Username:   "1:1797689600:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0",
+	Credential: "iigpBjTtX3jwsoTyo7W9QzTq+WVX46JabqXrXZQ6voI=",
+}
+
+// offerCredentials lists the credentials of r's entries for a failure
+// message, which DesktopRelayOffer's String leaves out.
+func offerCredentials(r *DesktopRelayOfferResponse) []string {
+	creds := make([]string, 0, len(r.Relays))
+	for _, o := range r.Relays {
+		creds = append(creds, o.Credential)
+	}
+	return creds
+}
+
+// The contract's offer decodes into one entry whose URLs keep their order,
+// the turns: URL last, and whose username and credential are the test
+// vector's. The node ignores a member of an entry it does not know, and a
+// relays sent as null, which the contract never sends, holds no entry.
+func TestDesktopRelayOfferResponse_DecodesContractExample(t *testing.T) {
+	var got DesktopRelayOfferResponse
+	if err := json.Unmarshal([]byte(contractDesktopRelayOfferExample), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := DesktopRelayOfferResponse{Relays: []DesktopRelayOffer{contractDesktopRelayOfferEntry}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("offer = %+v with credentials %q, want %+v with %q",
+			got, offerCredentials(&got), want, offerCredentials(&want))
+	}
+	urls := got.Relays[0].URLs
+	if len(urls) != 3 || !strings.HasPrefix(urls[2], "turns:") {
+		t.Errorf("URLs = %v, want three with the turns: URL last", urls)
+	}
+
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(contractDesktopRelayOfferExample)); err != nil {
+		t.Fatalf("compact the contract's example: %v", err)
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(data) != compact.String() {
+		t.Errorf("marshal = %s, want the contract's example %s", data, compact.String())
+	}
+
+	t.Run("an unknown member of an entry", func(t *testing.T) {
+		const body = `{"relays":[{"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",` +
+			`"urls":["turn:203.0.113.50:3478?transport=udp"],"username":"u","credential":"c",` +
+			`"region":"eu-central","weight":{"a":1}}],"next":null}`
+		var got DesktopRelayOfferResponse
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		want := DesktopRelayOfferResponse{Relays: []DesktopRelayOffer{{
+			NodeID:     "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+			URLs:       []string{"turn:203.0.113.50:3478?transport=udp"},
+			Username:   "u",
+			Credential: "c",
+		}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("offer = %+v with credentials %q, want %+v with %q",
+				got, offerCredentials(&got), want, offerCredentials(&want))
+		}
+	})
+
+	t.Run("relays null", func(t *testing.T) {
+		var got DesktopRelayOfferResponse
+		if err := json.Unmarshal([]byte(`{"relays":null}`), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(got.Relays) != 0 {
+			t.Errorf("Relays = %+v, want no entry", got.Relays)
+		}
+	})
+}
+
+// A logged or printed offer entry or offer never holds a credential, whichever
+// slog handler or fmt verb renders it, and still names the bridge.
+func TestDesktopRelayOffer_LogValueHoldsNoCredential(t *testing.T) {
+	entry := contractDesktopRelayOfferEntry
+	second := contractDesktopRelayOfferEntry
+	second.NodeID = "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c2"
+	second.Credential = "c2Vjb25kLWNyZWRlbnRpYWwtdGhhdC1tdXN0LW5vdC1sZWFr"
+	offer := DesktopRelayOfferResponse{Relays: []DesktopRelayOffer{entry, second}}
+
+	check := func(t *testing.T, out string) {
+		t.Helper()
+		for _, secret := range []string{entry.Credential, second.Credential} {
+			if strings.Contains(out, secret) {
+				t.Errorf("output holds the credential %s:\n%s", secret, out)
+			}
+		}
+		for _, want := range []string{entry.NodeID, second.NodeID, entry.Username, "turns:relay.example.com:443?transport=tcp"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output lacks %s:\n%s", want, out)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		handler func(io.Writer) slog.Handler
+		// slice says whether the handler prints a bare []DesktopRelayOffer
+		// without the credential: the text handler prints it through %+v and
+		// so through String, the JSON handler marshals it whole, which
+		// DesktopRelayOffer's doc tells callers to avoid.
+		slice bool
+	}{
+		{"text", func(w io.Writer) slog.Handler { return slog.NewTextHandler(w, nil) }, true},
+		{"json", func(w io.Writer) slog.Handler { return slog.NewJSONHandler(w, nil) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(tc.handler(&buf))
+			logger.Info("entry", "relay", entry)
+			logger.Info("entry pointer", "relay", &entry)
+			logger.Info("offer", "offer", offer)
+			logger.Info("offer pointer", "offer", &offer)
+			if tc.slice {
+				logger.Info("relays", "relays", offer.Relays)
+			}
+			check(t, buf.String())
+		})
+	}
+
+	// fmt prints the same shapes, and a bare slice of entries, without the
+	// credential under every verb that renders a value, an error that wraps
+	// one included.
+	t.Run("fmt", func(t *testing.T) {
+		var out strings.Builder
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			for _, arg := range []any{entry, &entry, offer.Relays, offer, &offer} {
+				fmt.Fprintf(&out, verb, arg)
+				out.WriteByte('\n')
+			}
+		}
+		fmt.Fprintln(&out, fmt.Errorf("offer %v: %w", offer, errors.New("refused")))
+		check(t, out.String())
+	})
+
+	// String keeps the layout of %+v, and GoString a composite literal.
+	short := DesktopRelayOffer{NodeID: "n", URLs: []string{"turn:a", "turns:b"}, Username: "u", Credential: "c"}
+	if got, want := fmt.Sprintf("%v", short), "{NodeID:n URLs:[turn:a turns:b] Username:u}"; got != want {
+		t.Errorf("%%v = %s, want %s", got, want)
+	}
+	if got, want := fmt.Sprintf("%#v", short), `api.DesktopRelayOffer{NodeID:"n", URLs:[]string{"turn:a", "turns:b"}, Username:"u"}`; got != want {
+		t.Errorf("%%#v = %s, want %s", got, want)
+	}
+
+	// An offer without an entry still says so.
+	var buf bytes.Buffer
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("offer", "offer", DesktopRelayOfferResponse{Relays: []DesktopRelayOffer{}})
+	if !strings.Contains(buf.String(), "offer.count=0") {
+		t.Errorf("log output of an empty offer = %s, want offer.count=0", buf.String())
 	}
 }
 

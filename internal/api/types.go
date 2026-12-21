@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -103,6 +104,15 @@ const (
 	FeatureAreaRoutes     = "area_routes"
 	FeatureAreaForwarding = "area_forwarding"
 )
+
+// FeatureDesktopRelay is the feature of the "The relayed path" section of the
+// agent contract. A node that declares it keeps to
+// SessionTargetDesktop.DirectPathDisabled, fetches the relay offer for every
+// attach (ControlPlane.FetchDesktopRelays) and streams through a bridge's
+// relay. The control plane issues a desktop session whose direct path is
+// disabled only on a node whose latest heartbeat declared it, and answers
+// every other such issue with 409 desktop_relay_not_served.
+const FeatureDesktopRelay = "desktop_relay"
 
 type HeartbeatRequest struct {
 	ClientNow      time.Time      `json:"client_now"`
@@ -785,13 +795,20 @@ type PortRange struct {
 	To   int `json:"to"`
 }
 
-// BridgeSnapshot carries the four bridge subtrees. Each child is
+// BridgeSnapshot carries the five bridge subtrees. Each child is
 // present-but-nullable; there are no base fields on the wire.
 type BridgeSnapshot struct {
 	Relay      *RelayConfig      `json:"relay"`
 	UserAccess *UserAccessConfig `json:"user_access"`
 	Ingress    *IngressConfig    `json:"ingress"`
 	SiteToSite *SiteToSiteConfig `json:"site_to_site"`
+	// DesktopRelay is the host the bridge serves its desktop relay over TLS
+	// under, and the ACME account it obtains the host's certificate with. A
+	// control plane that predates the relay over TLS, and one whose bridge
+	// Resource has no desktop relay host, sends no child; an absent or null
+	// child decodes to nil and means no relay over TLS. The relay over UDP
+	// needs no child.
+	DesktopRelay *DesktopRelayConfig `json:"desktop_relay"`
 }
 
 // NodeStateBlock is a three-bucket state block. Each bucket is a required array
@@ -1153,10 +1170,16 @@ type SessionTargetTCP struct {
 // operating system user the new desktop is started for. ApprovalRequired means
 // the person at the node approves the session before the node streams its
 // screen; the control plane sends the member only when it is true.
+// DirectPathDisabled keeps the stream off the direct path: the node offers a
+// host candidate on its mesh interface alone and accepts desktop traffic from
+// the mesh alone, so the stream runs through a bridge's relay or not at all.
+// The control plane sends it only when it is true, and only to a node that
+// declared FeatureDesktopRelay.
 type SessionTargetDesktop struct {
-	Mode             string `json:"mode"`
-	User             string `json:"user,omitempty"`
-	ApprovalRequired bool   `json:"approval_required,omitempty"`
+	Mode               string `json:"mode"`
+	User               string `json:"user,omitempty"`
+	ApprovalRequired   bool   `json:"approval_required,omitempty"`
+	DirectPathDisabled bool   `json:"direct_path_disabled,omitempty"`
 }
 
 // The four legal values of a NodeStateSession.Kind.
@@ -2325,6 +2348,174 @@ type DesktopStatusResponse struct {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop Relay Status  PUT /v1/nodes/{node_id}/desktop-relay-status
+// ---------------------------------------------------------------------------
+
+// States of a DesktopRelayStatusRequest. They describe the relay over UDP
+// alone, whatever becomes of the relay over TLS.
+const (
+	// DesktopRelayServing marks a relay that answers TURN over UDP on
+	// UDPPort.
+	DesktopRelayServing = "serving"
+	// DesktopRelayBindFailed marks a relay whose UDP socket could not be
+	// bound on UDPPort, so the relay does not answer.
+	DesktopRelayBindFailed = "bind_failed"
+	// DesktopRelayOptedOut marks a bridge whose local configuration turns the
+	// relay off, over UDP and over TLS.
+	DesktopRelayOptedOut = "opted_out"
+)
+
+// States of a DesktopRelayStatusTLS.
+const (
+	// DesktopRelayTLSServing marks a relay that answers TURN over TLS on Port
+	// under a certificate for Host.
+	DesktopRelayTLSServing = "serving"
+	// DesktopRelayTLSCertificateNotReady marks a relay that holds no
+	// certificate for Host yet; DesktopRelayStatusTLS.Reason may say why.
+	DesktopRelayTLSCertificateNotReady = "certificate_not_ready"
+	// DesktopRelayTLSBindFailed marks a relay that could not bind Port,
+	// among them a port a tcp ingress rule without sni_host holds.
+	DesktopRelayTLSBindFailed = "bind_failed"
+)
+
+// DesktopRelayStatusRequest is the body of
+// PUT /v1/nodes/{node_id}/desktop-relay-status, the control plane's
+// DesktopRelayStatusReport: whether the bridge serves the desktop relay. A
+// node in bridge mode sends it after each start, on every change of State,
+// UDPPort or TLS, and once per heartbeat interval; a node outside bridge mode
+// sends none. The control plane keeps the latest report, which ages after
+// three heartbeat intervals, and offers a bridge only while its report is
+// fresh and reads serving.
+//
+// An empty body, an unknown member at the top or inside tls, a member of the
+// wrong type and data after the report answer
+// 400 malformed_desktop_relay_status_request. A missing or unknown state, a
+// udp_port missing on serving or bind_failed, outside 1..65535 or present on
+// opted_out, a tls on opted_out, and a tls that breaks its own rules answer
+// 400 invalid_desktop_relay_status. A body over 4 KiB answers
+// 413 desktop_relay_status_body_too_large.
+type DesktopRelayStatusRequest struct {
+	// State is one of DesktopRelayServing, DesktopRelayBindFailed and
+	// DesktopRelayOptedOut.
+	State string `json:"state"`
+	// UDPPort is the relay's UDP port, in 1..65535, required on serving and
+	// bind_failed. It stays a plain int, as RelayStatusRequest.ListenPort
+	// does: 0 is never a valid port, and an opted-out report leaves it 0, so
+	// omitempty drops it exactly where it must be absent.
+	UDPPort int `json:"udp_port,omitempty"`
+	// TLS is the report on the relay over TLS. A bridge sends it with every
+	// serving or bind_failed report while its pull carries
+	// BridgeSnapshot.DesktopRelay, and never without the block or on
+	// opted_out; nil leaves the member off. A control plane that predates the
+	// relay over TLS refuses the member with
+	// 400 malformed_desktop_relay_status_request.
+	TLS *DesktopRelayStatusTLS `json:"tls,omitempty"`
+}
+
+// DesktopRelayStatusTLS is the tls member of a DesktopRelayStatusRequest, the
+// control plane's DesktopRelayStatusReportTLS: the relay over TLS under the
+// host of the pull's desktop_relay block.
+type DesktopRelayStatusTLS struct {
+	// Host is the host of the pull's desktop_relay block: an exact DNS host
+	// name.
+	Host string `json:"host"`
+	// Port is the TCP port, in 1..65535, the relay over TLS answers on, or
+	// would answer on, at the bridge's public address.
+	Port int `json:"port"`
+	// State is one of the DesktopRelayTLS* constants.
+	State string `json:"state"`
+	// Reason says why the certificate is not ready, a token of the ingress
+	// status's certificate_reason such as acme_not_issued. The control plane
+	// accepts it beside DesktopRelayTLSCertificateNotReady alone; empty
+	// leaves the member off.
+	Reason string `json:"reason,omitempty"`
+}
+
+// DesktopRelayStatusResponse is the 200 body of
+// PUT /v1/nodes/{node_id}/desktop-relay-status.
+type DesktopRelayStatusResponse struct {
+	// AcceptedAt is the server receive time of the report.
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Relay Offer  GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays
+// ---------------------------------------------------------------------------
+
+// DesktopRelayOfferResponse is the 200 body of
+// GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays, the control
+// plane's DesktopRelayOfferResponse: the bridges whose relay may carry the
+// session's stream, at most two. An empty Relays says that no bridge relays
+// the stream at that moment. The control plane never sends relays as null;
+// FetchDesktopRelays returns a nil Relays as an empty one.
+type DesktopRelayOfferResponse struct {
+	Relays []DesktopRelayOffer `json:"relays"`
+}
+
+// LogValue renders the offer for a log line as its entries, each through
+// DesktopRelayOffer.LogValue, so a logged offer never holds a credential.
+func (r DesktopRelayOfferResponse) LogValue() slog.Value {
+	attrs := make([]slog.Attr, 0, len(r.Relays)+1)
+	attrs = append(attrs, slog.Int("count", len(r.Relays)))
+	for i, o := range r.Relays {
+		attrs = append(attrs, slog.Any(strconv.Itoa(i), o))
+	}
+	return slog.GroupValue(attrs...)
+}
+
+// DesktopRelayOffer is one entry of a DesktopRelayOfferResponse, the control
+// plane's DesktopRelayOffer: one bridge and what admits the stream at its
+// relay. The node hands it on to the viewer as one ICE server with every URL
+// unchanged, and keeps NodeID to name the bridge in
+// DesktopActivity.RelayNodeID. A member the node does not know is ignored.
+//
+// Credential is a bearer secret until the session's expiry: neither the
+// control plane nor the node logs it. LogValue, String and GoString leave it
+// out, so slog and fmt print an entry, a pointer to one, a slice of entries
+// and a DesktopRelayOfferResponse without it. Two shapes still print it:
+// slog's JSON handler marshals a bare []DesktopRelayOffer with encoding/json,
+// and fmt cannot call String on an entry held in an unexported field. Log the
+// response or an entry, never its Relays slice or a struct that holds one.
+type DesktopRelayOffer struct {
+	// NodeID is the bridge's node, a peer of the calling node in its pull.
+	NodeID string `json:"node_id"`
+	// URLs holds one turn: URL with ?transport=udp per address of the
+	// bridge's public address, IPv4 first and IPv6 in brackets, and, while
+	// the bridge serves the relay over TLS, one turns: URL with
+	// ?transport=tcp as the last; at most three.
+	URLs []string `json:"urls"`
+	// Username is "1:<expiry>:<session id>:<target node id>", the same for
+	// every entry of one offer. TURN sends it in the clear.
+	Username string `json:"username"`
+	// Credential is the TURN password of Username at this bridge, the
+	// standard padded base64 of an HMAC-SHA256, its own for every entry.
+	Credential string `json:"credential"`
+}
+
+// LogValue renders the entry for a log line without its credential: the node
+// id, the URLs and the username, which admits nothing without the credential.
+func (o DesktopRelayOffer) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("node_id", o.NodeID),
+		slog.Any("urls", o.URLs),
+		slog.String("username", o.Username),
+	)
+}
+
+// String renders the entry for %v, %+v and %s without its credential, in the
+// layout of %+v. fmt calls it for an entry inside a slice too, and so does
+// slog's text handler, which prints a slice of entries through %+v.
+func (o DesktopRelayOffer) String() string {
+	return fmt.Sprintf("{NodeID:%s URLs:%v Username:%s}", o.NodeID, o.URLs, o.Username)
+}
+
+// GoString renders the entry for %#v without its credential, as a Go
+// composite literal that leaves Credential out.
+func (o DesktopRelayOffer) GoString() string {
+	return fmt.Sprintf("api.DesktopRelayOffer{NodeID:%#v, URLs:%#v, Username:%#v}", o.NodeID, o.URLs, o.Username)
+}
+
+// ---------------------------------------------------------------------------
 // Key Rotation  POST /v1/keys/rotate
 // ---------------------------------------------------------------------------
 
@@ -2429,14 +2620,22 @@ const (
 // DesktopActivity records one row of a desktop session, the control plane's
 // SessionActivityDesktop. Phase is one of the DesktopPhase* values. Every other
 // member belongs to one phase, and the control plane refuses it on any other:
-// Path, always DesktopPathDirect, is required on stream_started; DeclineReason,
-// one of the DesktopDecline* values, is required on session_declined, where
-// DeclineDetail may add at most MaxDesktopDeclineDetailChars characters without
-// control characters; TerminatedBy, one of the TerminatedBy* values, belongs to
-// session_ended. A row never carries the picture or the input.
+// Path, DesktopPathDirect or DesktopPathRelay, is required on stream_started,
+// and RelayNodeID is required there with DesktopPathRelay and refused with
+// DesktopPathDirect; DeclineReason, one of the DesktopDecline* values, is
+// required on session_declined, where DeclineDetail may add at most
+// MaxDesktopDeclineDetailChars characters without control characters;
+// TerminatedBy, one of the TerminatedBy* values, belongs to session_ended. A
+// row never carries the picture or the input.
 type DesktopActivity struct {
-	Phase         string `json:"phase"`
-	Path          string `json:"path,omitempty"`
+	Phase string `json:"phase"`
+	Path  string `json:"path,omitempty"`
+	// RelayNodeID is the node_id of the relay offer entry whose bridge
+	// carries the selected candidate pair of a relayed stream. The control
+	// plane refuses one that names no bridge node of the session's Domain
+	// with 400 invalid_session_activity, and one that is no UUID with
+	// 400 malformed_session_activity_request.
+	RelayNodeID   string `json:"relay_node_id,omitempty"`
 	DeclineReason string `json:"decline_reason,omitempty"`
 	DeclineDetail string `json:"decline_detail,omitempty"`
 	TerminatedBy  string `json:"terminated_by,omitempty"`
@@ -2462,9 +2661,17 @@ const (
 	DesktopPhaseSessionEnded = "session_ended"
 )
 
-// DesktopPathDirect is the only path of a stream the contract defines: a
-// peer-to-peer WebRTC connection between the viewer and the node.
-const DesktopPathDirect = "direct"
+// The two paths of a stream the contract defines, reported on a
+// stream_started DesktopActivity and in the connected message of the
+// negotiation.
+const (
+	// DesktopPathDirect is a peer-to-peer WebRTC connection between the
+	// viewer and the node with nothing relaying it.
+	DesktopPathDirect = "direct"
+	// DesktopPathRelay runs through the relay of a bridge of the session's
+	// Domain; the row names the bridge in DesktopActivity.RelayNodeID.
+	DesktopPathRelay = "relay"
+)
 
 // Reasons the node serves no stream for an attach, reported on a
 // session_declined DesktopActivity and in the declined message of the
@@ -2498,6 +2705,26 @@ const (
 	// DesktopDeclineNewDesktopUnavailable means the node cannot start a new
 	// desktop for the target's user.
 	DesktopDeclineNewDesktopUnavailable = "new_desktop_unavailable"
+	// DesktopDeclineNoPath means neither a direct path nor a bridge of the
+	// Domain carried the stream. Its detail is one of the DesktopNoPath*
+	// values.
+	DesktopDeclineNoPath = "no_path"
+)
+
+// Details of a DesktopDeclineNoPath decline. The contract fixes the first two,
+// which a node sends before ready, instead of it, when the target carries
+// direct_path_disabled and the node holds no entry of a relay offer.
+const (
+	// DesktopNoPathNoBridgeRelays says the control plane answered the relay
+	// offer's fetch with relays: [].
+	DesktopNoPathNoBridgeRelays = "no bridge relays"
+	// DesktopNoPathOfferUnavailable says the fetch left the node without an
+	// offer: any answer but 200, or a transport error.
+	DesktopNoPathOfferUnavailable = "relay offer unavailable"
+	// DesktopNoPathNoCandidatePair says the negotiation ended after ready
+	// without a stream because no candidate pair connected. The contract
+	// leaves this detail's text to the node.
+	DesktopNoPathNoCandidatePair = "no candidate pair connected"
 )
 
 // MaxDesktopDeclineDetailChars is the contract's limit on the detail of a
@@ -2789,6 +3016,20 @@ type IngressConfig struct {
 type IngressACME struct {
 	DirectoryURL string `json:"directory_url"`
 	ContactEmail string `json:"contact_email,omitempty"`
+}
+
+// DesktopRelayConfig is the bridge.desktop_relay block of the state pull, the
+// control plane's NodeStateBridgeDesktopRelay: the host a bridge serves its
+// desktop relay over TLS under.
+type DesktopRelayConfig struct {
+	// Host is an exact DNS host name of at most 253 characters, in lowercase
+	// and never a wildcard.
+	Host string `json:"host"`
+	// ACME is the bridge's one ACME account, the account its acme ingress
+	// rules use and equal to IngressConfig.ACME when both are present. It is
+	// nil when no directory resolves, and the bridge then reports the
+	// certificate not ready.
+	ACME *IngressACME `json:"acme,omitempty"`
 }
 
 // IngressRule is one rule of the block, the control plane's
