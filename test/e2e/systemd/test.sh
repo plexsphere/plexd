@@ -5315,8 +5315,8 @@ echo "=== Site-to-site through a bridge PASSED ==="
 #      border true: plexd logs "area forwarding enabled" and "wireguard: area
 #      route assigned" for ...a0b1, and routes 10.62.0.0/16 through plexd0
 #   2. the heartbeat declares exactly
-#      ["mesh_readdress","area_routes","area_forwarding"], and plexd logged
-#      "area forwarding declared" with switch=writable
+#      ["mesh_readdress","area_routes","desktop_relay","area_forwarding"],
+#      and plexd logged "area forwarding declared" with switch=writable
 #   3. the mesh node's probe connects, the listener names 10.99.0.3 as the
 #      peer, the transit accept of chain plexd-mesh-forward in table inet
 #      plexd counts it, and a counter for ICMP redirects in the input hook of
@@ -5885,9 +5885,11 @@ echo "  PASS: [border-true] ${MESH_IFACE} lists ${AREA_PREFIX} on the area node'
 area_switch "border-true"
 
 # 2. The features plexd declares: the heartbeat the mock accepted after the
-# section started, read from the body captured last. The unit's plexd can
-# write the forwarding switch of plexd0, so it logged "area forwarding
-# declared" with switch=writable.
+# section started, read from the body captured last. desktop_relay comes
+# before area_forwarding: the configuration leaves the tunnel block at its
+# defaults, which serve desktop sessions. The unit's plexd can write the
+# forwarding switch of plexd0, so it logged "area forwarding declared" with
+# switch=writable.
 AREA_START=${SECONDS}
 while :; do
     AREA_HB=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" heartbeat_count)
@@ -5904,8 +5906,8 @@ AREA_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&
     || fail "[heartbeat] reading the last heartbeat body failed: ${AREA_HB_BODY}"
 AREA_FEATURES=$(printf '%s' "${AREA_HB_BODY}" | jq -c '.features' 2>&1) \
     || fail "[heartbeat] jq could not read the last heartbeat body '${AREA_HB_BODY}': ${AREA_FEATURES}"
-if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes","area_forwarding"]' ]; then
-    fail "[heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"area_forwarding\"]: the unit's plexd can write the forwarding switch of ${MESH_IFACE} (body: ${AREA_HB_BODY})"
+if [ "${AREA_FEATURES}" != '["mesh_readdress","area_routes","desktop_relay","area_forwarding"]' ]; then
+    fail "[heartbeat] the last heartbeat body carries the features ${AREA_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"desktop_relay\",\"area_forwarding\"]: the unit's plexd can write the forwarding switch of ${MESH_IFACE} (body: ${AREA_HB_BODY})"
 fi
 echo "  PASS: [heartbeat] the last heartbeat body carries features ${AREA_FEATURES}"
 area_journal

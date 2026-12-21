@@ -11,14 +11,29 @@ import (
 const desktopSessionsServed = false
 
 // A build that serves no desktop sessions wires the reporter alone, whatever
-// the configuration says.
+// the configuration says, and none of the relayed path's wiring.
 func TestDesktopSessionDeps_ReporterOnly(t *testing.T) {
 	reporter := &controlPlaneSessionReporter{nodeID: upTestNodeID}
 	stunServers := func() []string { return []string{"stun.example:3478"} }
+	relay, pinholes := testDesktopRelayWiring(reporter)
 	for _, allowed := range []bool{true, false} {
-		deps := desktopSessionDeps(allowed, nil, reporter, stunServers, slog.New(slog.DiscardHandler))
+		deps := desktopSessionDeps(allowed, nil, reporter, stunServers, relay, slog.New(slog.DiscardHandler))
 		if !reporterAlone(deps, reporter) {
 			t.Errorf("desktopSessionDeps(%v) = %+v, want the reporter alone", allowed, deps)
+		}
+	}
+	if got := pinholes(); len(got) != 0 {
+		t.Errorf("pinholes opened through the wiring = %q, want none", got)
+	}
+}
+
+// A build that serves no desktop sessions never declares desktop_relay.
+func TestDesktopHeartbeatFeatures(t *testing.T) {
+	for _, allowed := range []bool{true, false} {
+		for _, wgReady := range []bool{true, false} {
+			if got := desktopHeartbeatFeatures(allowed, wgReady); got != nil {
+				t.Errorf("desktopHeartbeatFeatures(%v, %v) = %q, want none", allowed, wgReady, got)
+			}
 		}
 	}
 }

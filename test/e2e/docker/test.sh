@@ -7170,7 +7170,7 @@ echo "=== Phase 12f PASSED: failure-detection time from the state pull ==="
 #   (b) meshpeer's wg0 comes back as in Phase 12e, whose step (i) deleted it,
 #       and peer ...a0b2 becomes meshpeer again
 #   (c) the last heartbeat body carries features
-#       ["mesh_readdress","area_routes","area_forwarding"]
+#       ["mesh_readdress","area_routes","desktop_relay","area_forwarding"]
 #   (d) a tcp session opened before the move listens on 10.99.0.1
 #   (e) after POST /test/readdress to 10.99.0.9 and a node_state_updated
 #       event, plexd logs "mesh address changed from state pull"
@@ -7506,10 +7506,12 @@ echo "  PASS: [readdress peer] meshpeer completed a handshake with plexd $((SECO
 # (c) plexd declares mesh_readdress on every heartbeat, since its interface
 # came up with the Domain's mesh prefix and its controller replaces an address
 # in place, and area_routes, since that mesh address is IPv4 and plexd routes
-# prefixes through the interface. It declares area_forwarding too: its
-# container cannot write /proc/sys, which holds the forwarding switch of the
-# mesh interface, but the switch reads 1, the value a new network namespace
-# inherits from a Docker host that forwards (Phase 12i). The mock captures a
+# prefixes through the interface. It declares desktop_relay, since its tunnel
+# block serves desktop sessions and the interface a relayed stream gathers on
+# came up. It declares area_forwarding too, last: its container cannot write
+# /proc/sys, which holds the forwarding switch of the mesh interface, but the
+# switch reads 1, the value a new network namespace inherits from a Docker
+# host that forwards (Phase 12i). The mock captures a
 # heartbeat body before it checks it, so the step waits for a heartbeat the
 # mock accepted after (a), one 30 s interval and 15 s to spare, and reads the
 # body captured last.
@@ -7529,8 +7531,8 @@ READDR_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2
     || fail "[readdress heartbeat] reading the last heartbeat body failed: ${READDR_HB_BODY}"
 READDR_FEATURES=$(printf '%s' "${READDR_HB_BODY}" | jq -c '.features' 2>&1) \
     || fail "[readdress heartbeat] jq could not read the last heartbeat body '${READDR_HB_BODY}': ${READDR_FEATURES}"
-if [ "${READDR_FEATURES}" != '["mesh_readdress","area_routes","area_forwarding"]' ]; then
-    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"area_forwarding\"]: area_forwarding needs the forwarding switch of ${MESH_IFACE} at 1, which plexd's container inherits from a Docker host whose IPv4 forwarding is on (body: ${READDR_HB_BODY})"
+if [ "${READDR_FEATURES}" != '["mesh_readdress","area_routes","desktop_relay","area_forwarding"]' ]; then
+    fail "[readdress heartbeat] the last heartbeat body carries the features ${READDR_FEATURES}, want [\"mesh_readdress\",\"area_routes\",\"desktop_relay\",\"area_forwarding\"]: area_forwarding needs the forwarding switch of ${MESH_IFACE} at 1, which plexd's container inherits from a Docker host whose IPv4 forwarding is on (body: ${READDR_HB_BODY})"
 fi
 echo "  PASS: [readdress heartbeat] the last heartbeat body carries features ${READDR_FEATURES}"
 
@@ -7996,15 +7998,15 @@ echo "=== Phase 12h PASSED: a restart without the control plane ==="
 #   (g) the forwarding switch of wg-plexd reads 1 in plexd's network
 #       namespace, which inherits it from a Docker host that forwards; the
 #       heartbeat declares exactly
-#       ["mesh_readdress","area_routes","area_forwarding"], and plexd logged
-#       "area forwarding declared" with switch=on and no "area forwarding
-#       unavailable": its container cannot write /proc/sys, but the switch
-#       is on already
+#       ["mesh_readdress","area_routes","desktop_relay","area_forwarding"],
+#       and plexd logged "area forwarding declared" with switch=on and no
+#       "area forwarding unavailable": its container cannot write
+#       /proc/sys, but the switch is on already
 #   (g1) a pull with border true makes plexd log "area forwarding enabled",
 #       and no raise fails: the switch reads 1, so the raise writes nothing
 #   (g2) a privileged container in plexd's network namespace writes 0 to the
 #       switch; plexd logs "area forwarding withdrawn" and the heartbeat
-#       declares ["mesh_readdress","area_routes"]
+#       declares ["mesh_readdress","area_routes","desktop_relay"]
 #   (g3) a pull with border false logs "area forwarding disabled", and a pull
 #       with border true then logs "area forwarding requested but not
 #       declared" and no "area forwarding enabled"
@@ -8361,7 +8363,7 @@ if [ "${AREA_SWITCH}" != 1 ]; then
 fi
 echo "  PASS: [area heartbeat] the forwarding switch of ${MESH_IFACE} reads 1 in plexd's network namespace"
 AREA_START=${SECONDS}
-area_wait_features "area heartbeat" "the step started" "${AREA_HB_BASE}" '["mesh_readdress","area_routes","area_forwarding"]'
+area_wait_features "area heartbeat" "the step started" "${AREA_HB_BASE}" '["mesh_readdress","area_routes","desktop_relay","area_forwarding"]'
 AREA_LOG=$(dc logs plexd 2>&1) || fail "[area heartbeat] dc logs plexd failed: ${AREA_LOG}"
 AREA_DECLARED_KEYS=("interface=${MESH_IFACE}" switch=on)
 AREA_DECLARED=$(count_log_lines "${AREA_LOG}" "msg=\"${AREA_MSG_DECLARED}\"" "${AREA_DECLARED_KEYS[@]}")
@@ -8404,7 +8406,7 @@ AREA_HB_LOWERED=${MESH_SHARED_COUNT}
 area_switch_write "area withdrawn" 0
 AREA_START=${SECONDS}
 area_wait_line "area withdrawn" "the switch was lowered" 75 "${AREA_MSG_WITHDRAWN}" "${AREA_WITHDRAWN_BASE}" "interface=${MESH_IFACE}"
-area_wait_features "area withdrawn" "the switch was lowered" "${AREA_HB_LOWERED}" '["mesh_readdress","area_routes"]'
+area_wait_features "area withdrawn" "the switch was lowered" "${AREA_HB_LOWERED}" '["mesh_readdress","area_routes","desktop_relay"]'
 
 # (g3) A pull with border false takes plexd out of the forward state. The
 # reconcile ticker may pull the served border true first, once 60 s passed
@@ -8451,7 +8453,7 @@ AREA_HB_RAISED=${MESH_SHARED_COUNT}
 area_switch_write "area declared again" 1
 AREA_START=${SECONDS}
 area_wait_line "area declared again" "the switch was raised" 75 "${AREA_MSG_DECLARED}" "${AREA_DECLARED_BASE}" "${AREA_DECLARED_KEYS[@]}"
-area_wait_features "area declared again" "the switch was raised" "${AREA_HB_RAISED}" '["mesh_readdress","area_routes","area_forwarding"]'
+area_wait_features "area declared again" "the switch was raised" "${AREA_HB_RAISED}" '["mesh_readdress","area_routes","desktop_relay","area_forwarding"]'
 splice_state "area-border-end" '.area.border = $v' 'false'
 
 # (h) A null area block releases the route. plexd logs the release before it
