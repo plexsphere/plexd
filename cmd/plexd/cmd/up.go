@@ -816,11 +816,20 @@ func runAgent(ctx context.Context) error {
 
 	// 5e. Initialize bridge subsystem (conditional on bridge mode).
 	var (
-		bridgeMgr     *bridge.Manager
-		ingressMgr    *bridge.IngressManager
+		bridgeMgr  *bridge.Manager
+		ingressMgr *bridge.IngressManager
+		// ingressRules is ingressMgr while the bridge serves public ingress,
+		// and nil when it opts out, also while the desktop relay keeps
+		// ingressMgr for its TLS claim: what serves and reports ingress rules
+		// takes ingressRules.
+		ingressRules  *bridge.IngressManager
 		userAccessMgr *bridge.UserAccessManager
 		s2sMgr        *bridge.SiteToSiteManager
 		acmeMgr       *bridge.ACMEManager
+		// desktopRelay is nil when the bridge opts out of the desktop relay,
+		// and desktopRelayStatus holds the relay's state on every bridge.
+		desktopRelay       *bridge.DesktopRelay
+		desktopRelayStatus *bridge.DesktopRelayStatusTracker
 		// vpnReaddress moves the site-to-site tunnels to a new mesh address
 		// where a tunnel carries it, and is nil everywhere else.
 		vpnReaddress func(context.Context, netip.Addr) error
@@ -854,10 +863,13 @@ func runAgent(ctx context.Context) error {
 		// The fetch of the Secrets a bridge reads: the certificates of
 		// terminate rules, the join keys of vendor user access providers and
 		// the keys of site-to-site tunnels. It is built once, ahead of the
-		// three managers, and only when one of them is: a bridge that opts
-		// out of all three reads no node secret key.
+		// three managers, and only when one of them is, the ingress manager
+		// the desktop relay alone builds included, so no manager holds a
+		// fetch without a client: a bridge that opts out of all three and of
+		// the desktop relay reads no node secret key here.
 		var secrets nodeSecretFetcher
-		if !cfg.Bridge.IngressOptedOut() || !cfg.Bridge.UserAccessOptedOut() || !cfg.Bridge.SiteToSiteOptedOut() {
+		if !cfg.Bridge.IngressOptedOut() || !cfg.Bridge.DesktopRelayOptedOut() ||
+			!cfg.Bridge.UserAccessOptedOut() || !cfg.Bridge.SiteToSiteOptedOut() {
 			bridgeNSK, err := identity.SecretKey()
 			if err != nil {
 				return fmt.Errorf("plexd up: %w", err)
@@ -867,14 +879,20 @@ func runAgent(ctx context.Context) error {
 
 		// Ingress manager, with the ACME account its acme rules share and the
 		// fetch of its terminate rules' certificates, unless the node opts out
-		// with bridge.ingress_enabled: false. An opted-out bridge builds
-		// neither manager, so nothing in this process can bind a public port,
-		// whatever the pull says. The state pull configures the account; it
-		// holds none until a block names an acme rule. The dial policy reads
-		// the Enforcer's installed ruleset after a dial to a target failed,
-		// to report the failure as policy_denied when the policy blocks it;
-		// it enforces nothing.
-		if !cfg.Bridge.IngressOptedOut() {
+		// of both public ingress, bridge.ingress_enabled: false, and the
+		// desktop relay, bridge.desktop_relay_enabled: false. A bridge that
+		// opts out of both builds neither manager, so nothing in this process
+		// can bind a public TCP port, whatever the pull says. One that opts out
+		// of public ingress alone builds both for the desktop relay, which
+		// claims the host a pull names on the listener of its TLS port and
+		// orders the host's certificate through the account: the manager
+		// serves no ingress rule then, and ingressRules stays nil, so neither
+		// the ingress handlers nor the ingress reports see it. The state pull
+		// configures the account; it holds none until a block names an acme
+		// rule or a relay host. The dial policy reads the Enforcer's installed
+		// ruleset after a dial to a target failed, to report the failure as
+		// policy_denied when the policy blocks it; it enforces nothing.
+		if !cfg.Bridge.IngressOptedOut() || !cfg.Bridge.DesktopRelayOptedOut() {
 			acmeDir := cfg.Bridge.ACMECacheDir
 			if acmeDir == "" {
 				acmeDir = filepath.Join(cfg.DataDir, "acme")
@@ -897,8 +915,49 @@ func runAgent(ctx context.Context) error {
 			if err := ingressMgr.Setup(); err != nil {
 				return fmt.Errorf("plexd up: ingress setup: %w", err)
 			}
+			if !cfg.Bridge.IngressOptedOut() {
+				ingressRules = ingressMgr
+			}
+		}
+		logPublicIngressOptOut(logger, cfg.Bridge)
+
+		// Desktop relay (#290), unless the node opts out with
+		// bridge.desktop_relay_enabled: false. It serves TURN for desktop
+		// streams over UDP on every address of the host, and over TLS under
+		// the host a pull names, on the ingress manager's listener of its TLS
+		// port with a certificate the ACME account orders. It derives its
+		// credential check from the node secret key read in step 4b. Each
+		// allocation's socket sits on the current mesh address, bound to the
+		// mesh interface by the kernel's name, the one the policy is applied
+		// for, and the Enforcer opens a pinhole from it toward the stream's
+		// target for as long as the allocation lives. Start binds the UDP port;
+		// a port another socket holds reads bind_failed with one Error line,
+		// and the reporter of step 17d binds again before each periodic report.
+		// The tracker is set here, before that reporter runs, so its first
+		// report goes out at once: serving or bind_failed, or opted_out on a
+		// bridge that opts out, which opens no relay socket and claims no host.
+		desktopRelayStatus = bridge.NewDesktopRelayStatusTracker()
+		if !cfg.Bridge.DesktopRelayOptedOut() {
+			relay, err := bridge.NewDesktopRelay(bridge.DesktopRelayDeps{
+				NodeID:        identity.NodeID,
+				NSK:           nsk,
+				UDPPort:       cfg.Bridge.DesktopRelayUDPPort,
+				TLSPort:       cfg.Bridge.DesktopRelayTLSPort,
+				MeshIP:        wgMgr.MeshIP,
+				MeshInterface: policyIface,
+				Pinholes:      enforcer,
+				Status:        desktopRelayStatus,
+				Ingress:       ingressMgr,
+				ACME:          acmeMgr,
+			}, logger)
+			if err != nil {
+				return fmt.Errorf("plexd up: %w", err)
+			}
+			desktopRelay = relay
+			desktopRelay.Start()
 		} else {
-			logger.Info("public ingress: opted out by bridge.ingress_enabled, no public listener is opened",
+			desktopRelayStatus.SetOptedOut()
+			logger.Info("desktop relay: opted out by bridge.desktop_relay_enabled, no relay socket is opened",
 				"component", "bridge",
 			)
 		}
@@ -1019,6 +1078,7 @@ func runAgent(ctx context.Context) error {
 			"ingress", !cfg.Bridge.IngressOptedOut(),
 			"user_access", !cfg.Bridge.UserAccessOptedOut(),
 			"site_to_site", !cfg.Bridge.SiteToSiteOptedOut(),
+			"desktop_relay", !cfg.Bridge.DesktopRelayOptedOut(),
 		)
 	}
 
@@ -1756,9 +1816,13 @@ func runAgent(ctx context.Context) error {
 	// control plane asks for one. It records the relay's state on the
 	// manager's tracker, which the reporter of step 17d sends. The ingress
 	// handler runs whenever bridge mode does as well: it serves the block the
-	// pull enables, and on a bridge that opts out of public ingress (a nil
-	// ingress manager) it only says that the control plane enables rules. The
-	// user access and site-to-site handlers do the same for their blocks.
+	// pull enables, and on a bridge that opts out of public ingress (nil
+	// ingressRules, though the desktop relay may hold an ingress manager) it
+	// only says that the control plane enables rules. The desktop relay
+	// handler hands the relay each pull's bridge.desktop_relay block and its
+	// peers, and touches nothing on a bridge that opts out of the relay (a
+	// nil relay). The user access and site-to-site handlers do the same for
+	// their blocks.
 	//
 	// The restore of step 18 hands the stored secret inventory to the three
 	// inventory handlers before it applies the stored bridge block, as a
@@ -1767,15 +1831,21 @@ func runAgent(ctx context.Context) error {
 	var secretInventoryHandlers []reconcile.DispatchHandler
 	if bridgeMgr != nil {
 		reconciler.RegisterHandler(bridge.RelayReconcileHandler(bridgeMgr.Relay(), bridgeMgr.RelayStatusTracker(), logger))
-		if ingressMgr != nil {
+		if ingressRules != nil {
 			// A rotated certificate Secret changes only the secrets block,
 			// which reports no drift, so the inventory reaches the manager on
 			// every successful pull, ahead of the reconcile handlers.
-			inventory := bridge.IngressSecretInventoryHandler(ingressMgr)
+			inventory := bridge.IngressSecretInventoryHandler(ingressRules)
 			secretInventoryHandlers = append(secretInventoryHandlers, inventory)
 			reconciler.RegisterDispatchHandler(inventory)
 		}
-		reconciler.RegisterHandler(bridge.IngressReconcileHandler(ingressMgr, logger))
+		reconciler.RegisterHandler(bridge.IngressReconcileHandler(ingressRules, logger))
+		// The reconciler calls its handlers in the order they were
+		// registered, in a pull's cycle and at the restore of step 18 alike,
+		// so the ingress handler applies a cycle's rules before the relay
+		// handler sets its claim on the same listeners: a port the rules
+		// freed is then reported free in the same cycle, not one late.
+		reconciler.RegisterHandler(bridge.DesktopRelayReconcileHandler(desktopRelay, logger))
 		if userAccessMgr != nil {
 			// The same holds for the Secret of a vendor provider, and a
 			// provider that is down is retried on every successful pull, so
@@ -1892,7 +1962,7 @@ func runAgent(ctx context.Context) error {
 		peerCount:     wgMgr.PeerIndex().Count,
 		bridgeMgr:     bridgeMgr,
 		userAccessMgr: userAccessMgr,
-		ingressMgr:    ingressMgr,
+		ingressMgr:    ingressRules,
 		s2sMgr:        s2sMgr,
 		ifaceName:     cfg.WireGuard.InterfaceName,
 		listenPort:    cfg.WireGuard.ListenPort,
@@ -1970,21 +2040,22 @@ func runAgent(ctx context.Context) error {
 		}()
 	}
 
-	// 17d. Start the relay, ingress, user access and site-to-site status
-	// reporters on a bridge. The relay status reporter sends what the relay
-	// handler records on the tracker from a goroutine of its own, so a slow
-	// control plane never delays a reconcile cycle, and it ticks at the
-	// heartbeat's interval because the control plane keeps a report in force
-	// only while it is repeated within three of them. It does not wait for
-	// wgReady: the relay binds a UDP socket of its own and needs no WireGuard
-	// device. Cancelling ctx makes it send a last stopped report, bounded by
-	// 5 s, and the wg.Wait of the shutdown sequence waits for it. The ingress
-	// status reporter sends whether this bridge opts out of public ingress and,
-	// unless it does, the listener, certificate and last dial of each ingress
-	// rule the ingress manager reports: at once, on every change of the rule
-	// entries at most once per 5 s, and at the heartbeat's interval. It sends
-	// nothing at shutdown: the control plane keeps the report, and what it says
-	// never gates what the ingress handler serves. The user access status
+	// 17d. Start the relay, ingress, user access, site-to-site and desktop
+	// relay status reporters on a bridge. The relay status reporter sends
+	// what the relay handler records on the tracker from a goroutine of its
+	// own, so a slow control plane never delays a reconcile cycle, and it
+	// ticks at the heartbeat's interval because the control plane keeps a
+	// report in force only while it is repeated within three of them. It
+	// does not wait for wgReady: the relay binds a UDP socket of its own and
+	// needs no WireGuard device. Cancelling ctx makes it send a last stopped
+	// report, bounded by 5 s, and the wg.Wait of the shutdown sequence waits
+	// for it. The ingress status reporter sends whether this bridge opts out
+	// of public ingress and, unless it does, the listener, certificate and
+	// last dial of each ingress rule the ingress manager reports: at once, on
+	// every change of the rule entries at most once per 5 s, and at the
+	// heartbeat's interval. It sends nothing at shutdown: the control plane
+	// keeps the report, and what it says never gates what the ingress handler
+	// serves. The user access status
 	// reporter does the same for user access: whether this bridge opts out and,
 	// unless it does, whether each provider the user access manager holds is
 	// up, why not, and for a wireguard provider its public key and connected
@@ -1993,8 +2064,16 @@ func runAgent(ctx context.Context) error {
 	// whether this bridge opts out and, unless it does, whether each tunnel the
 	// site-to-site manager holds is up, why not, whether its remote site
 	// answers, and for a wireguard tunnel its public key; a change of whether a
-	// remote site answers alone waits for the next pull or the interval. A node
-	// outside bridge mode starts none of them.
+	// remote site answers alone waits for the next pull or the interval. The
+	// desktop relay status reporter sends the state step 5e set on its tracker
+	// at once, then on every change of the relay over UDP or of its tls
+	// member, and at the heartbeat's interval: serving or bind_failed with the
+	// UDP port, or opted_out on a bridge that opts out of the relay. Before
+	// each periodic report it binds the relay's UDP port again while the last
+	// bind failed, so a port freed meanwhile reads serving in that report. It
+	// sends nothing at shutdown: the contract has no stopped state, and a
+	// report ages out after three heartbeat intervals. A node outside bridge
+	// mode starts none of them.
 	if bridgeMgr != nil {
 		relayStatusReporter := bridge.NewRelayStatusReporter(statusInterval, identity.NodeID, client, bridgeMgr.RelayStatusTracker(), logger)
 		heartbeatFanout.add("relay status reporter", relayStatusReporter.SetInterval)
@@ -2004,14 +2083,15 @@ func runAgent(ctx context.Context) error {
 			_ = relayStatusReporter.Run(ctx)
 		}()
 
-		// An opted-out bridge has no ingress manager. It passes an untyped nil:
-		// a nil *bridge.IngressManager in the interface would not compare
-		// equal to nil.
-		var ingressRules bridge.IngressRuleReportSource
-		if ingressMgr != nil {
-			ingressRules = ingressMgr
+		// An opted-out bridge has no ingress rules, even where the desktop
+		// relay keeps an ingress manager. It passes an untyped nil: a nil
+		// *bridge.IngressManager in the interface would not compare equal to
+		// nil.
+		var ingressRuleReports bridge.IngressRuleReportSource
+		if ingressRules != nil {
+			ingressRuleReports = ingressRules
 		}
-		ingressStatusReporter := bridge.NewIngressStatusReporter(statusInterval, identity.NodeID, client, cfg.Bridge.IngressOptedOut(), ingressRules, logger)
+		ingressStatusReporter := bridge.NewIngressStatusReporter(statusInterval, identity.NodeID, client, cfg.Bridge.IngressOptedOut(), ingressRuleReports, logger)
 		heartbeatFanout.add("ingress status reporter", ingressStatusReporter.SetInterval)
 		wg.Add(1)
 		go func() {
@@ -2045,6 +2125,20 @@ func runAgent(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			_ = siteToSiteStatusReporter.Run(ctx)
+		}()
+
+		// An opted-out bridge has no desktop relay and nothing to bind again:
+		// its reporter gets no retryBind and reports opted_out.
+		var retryBind func()
+		if desktopRelay != nil {
+			retryBind = desktopRelay.RetryBind
+		}
+		desktopRelayStatusReporter := bridge.NewDesktopRelayStatusReporter(statusInterval, identity.NodeID, client, desktopRelayStatus, retryBind, logger)
+		heartbeatFanout.add("desktop relay status reporter", desktopRelayStatusReporter.SetInterval)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = desktopRelayStatusReporter.Run(ctx)
 		}()
 	}
 
@@ -2378,6 +2472,18 @@ func runAgent(ctx context.Context) error {
 	if err := meshServer.Shutdown(); err != nil {
 		logger.Error("mesh server shutdown error", "error", err)
 	}
+	// The desktop relay closes before the ingress manager, the ACME account
+	// and the enforcer go: Close ends its claim on the ingress listener and
+	// the order of its certificate while both still serve, and closes every
+	// socket and every pinhole it opened while the enforcer can still apply
+	// the ruleset without them. It sends no report, and a reconcile cycle
+	// that still runs applies nothing to a closed relay. The ingress manager
+	// tears down below also where it served the relay alone.
+	if desktopRelay != nil {
+		if err := desktopRelay.Close(); err != nil {
+			logger.Error("desktop relay teardown error", "error", err)
+		}
+	}
 	if ingressMgr != nil {
 		if err := ingressMgr.Teardown(); err != nil {
 			logger.Error("ingress teardown error", "error", err)
@@ -2521,6 +2627,28 @@ func userAccessMeshCIDR(prefix netip.Prefix) string {
 		return ""
 	}
 	return prefix.Masked().String()
+}
+
+// logPublicIngressOptOut says at start, in one Info line, what a bridge that
+// opts out of public ingress with bridge.ingress_enabled: false still opens
+// on a public TCP port. With the desktop relay off as well it opens nothing.
+// With the relay on it serves no ingress rule, but the relay claims the host
+// a pull names on the listener of its TLS port, so the line names that port:
+// an operator who turned ingress off learns why the port may open anyway. A
+// bridge that serves public ingress logs nothing here.
+func logPublicIngressOptOut(logger *slog.Logger, cfg bridge.Config) {
+	switch {
+	case !cfg.IngressOptedOut():
+	case cfg.DesktopRelayOptedOut():
+		logger.Info("public ingress: opted out by bridge.ingress_enabled, no public listener is opened",
+			"component", "bridge",
+		)
+	default:
+		logger.Info("public ingress: opted out by bridge.ingress_enabled, no ingress rule is served, the desktop relay may open its TLS port",
+			"component", "bridge",
+			"tls_port", cfg.DesktopRelayTLSPort,
+		)
+	}
 }
 
 // meshDNSListenIP returns the address the mesh resolver listens on: the
