@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -11,8 +12,24 @@ type StreamConfig struct {
 	// STUNServers are the STUN servers in force at this attach, as host:port.
 	STUNServers []string
 	// MeshInterface is the name of the mesh interface, whose addresses are no
-	// candidates.
+	// candidates. The socket of the relayed path is bound to it.
 	MeshInterface string
+	// Relays are the bridges the control plane offered for this attach, in the
+	// order of its offer. With at least one, the node offers the relayed path:
+	// the viewer reaches a bridge's TURN server, and the bridge relays to the
+	// node's mesh address. None leaves the direct path alone.
+	Relays []Relay
+	// DirectPathDisabled keeps the stream on the relayed path: the node asks no
+	// STUN server, has no candidate but its mesh address, and sends no check to
+	// an address but an offered bridge's mesh address.
+	DirectPathDisabled bool
+	// MeshAddr is the node's mesh address, which the relayed path's socket is
+	// bound to. It is invalid while the node has none.
+	MeshAddr netip.Addr
+	// OpenPinhole opens the mesh firewall between the relayed path's socket at
+	// local and a bridge's mesh address, and returns what closes it again. nil
+	// opens none.
+	OpenPinhole func(local netip.AddrPort, remote netip.Addr) (close func(), err error)
 	// OnInput is called for every message the viewer sends on the input and
 	// clipboard channels, dropped ones included: each is the activity a
 	// session_active row reports. It must not block.
@@ -64,6 +81,12 @@ func (r Relay) meshAddress() string {
 	return r.MeshAddr.String()
 }
 
+// ErrNoPath is what Connect returns when no candidate pair connected: ICE
+// failed after the viewer's answer, or was still checking at the limit, or the
+// relayed path the stream depends on could not be offered. The negotiation is
+// then still open, so the caller can tell the viewer.
+var ErrNoPath = errors.New("desktop: no candidate pair connected")
+
 // Stream is a connected stream to one viewer. It owns its Source.
 type Stream interface {
 	// Start starts the source and sends what it yields. It is called once.
@@ -78,6 +101,10 @@ type Stream interface {
 	// gone, or because the source ended, which Detail tells apart for the log.
 	Done() <-chan struct{}
 	Detail() string
+	// Path is the path the stream runs over, api.DesktopPathDirect or
+	// api.DesktopPathRelay, and for a relayed one the node id of the bridge
+	// that relays it.
+	Path() (path, relayNodeID string)
 }
 
 // EndedTakenOver is the reason on the control channel of a stream a later

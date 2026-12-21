@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/ifbind"
 	"github.com/plexsphere/plexd/internal/nat"
 )
 
@@ -95,7 +96,12 @@ const (
 var (
 	errConnectTimeout = fmt.Errorf("no connection within %v", connectTimeout)
 	errNoVideo        = errors.New("the viewer takes no video")
+	errNoRelay        = errors.New("no bridge relays the stream")
 )
+
+// stepWaitingForICE is the step of an attach whose viewer answered and whose
+// ICE has no candidate pair yet.
+const stepWaitingForICE = "waiting for ICE"
 
 // network is what ICE gathers candidates from and sends its checks to. Connect
 // always uses hostNetwork; the tests alone connect over loopback.
@@ -105,9 +111,15 @@ type network struct {
 	// reach reports whether the node sends checks to an address the viewer
 	// named, to any address when nil. pion calls it from its own goroutine.
 	reach func(net.IP) bool
-	// mux, when set, is the one socket the node gathers on, in place of one per
+	// mux, when set, holds the sockets the node gathers on, in place of one per
 	// address of keep's interfaces.
 	mux ice.UDPMux
+	// listenMesh opens the socket of the relayed path, listenMeshSocket when
+	// nil.
+	listenMesh func(ctx context.Context, iface string, addr netip.Addr) (net.PacketConn, error)
+	// listenHost opens the host's own sockets beside the mesh socket,
+	// listenHostSockets when nil.
+	listenHost func(opts ...ice.UDPMuxFromPortOption) (*ice.MultiUDPMuxDefault, error)
 }
 
 // hostNetwork is the host's network without loopback, the mesh interface, the
@@ -185,11 +197,22 @@ func interfaceFilter(meshInterface string, flags func(name string) (net.Flags, e
 // both ways, and sends connected once ICE and DTLS are up and the three data
 // channels are open. The Stream it returns waits for its Start.
 //
+// With cfg.Relays it offers the relayed path as well: before ready it opens a
+// socket on the node's mesh address, bound to the mesh interface, and a pinhole
+// from it to each bridge whose mesh address is known. ICE gathers a host
+// candidate on that socket beside the host's own, or alone with
+// cfg.DirectPathDisabled. The node's own ICE never gets a TURN server: only the
+// viewer uses the bridges' relays, and their relayed addresses reach the
+// node's mesh socket.
+//
 // It gives up after 30 s, when ctx is done, and when the viewer leaves earlier.
 // The error names the step it stopped at. src and n then stay the caller's to
 // close, though n is closed already when the time ran out or ctx was canceled.
-// From a successful return on both belong to the Stream, and ctx has no effect
-// on it.
+// An error that wraps ErrNoPath is the exception: the viewer answered and no
+// candidate pair connected, because ICE failed or was still checking when the
+// time ran out, or the stream had no path to offer. n is then still open, so
+// the caller can decline the attach. From a successful return on both belong
+// to the Stream, and ctx has no effect on it.
 func Connect(ctx context.Context, n *Negotiation, src Source, cfg StreamConfig) (Stream, error) {
 	return connect(ctx, n, src, cfg, hostNetwork(cfg.MeshInterface))
 }
@@ -204,21 +227,200 @@ func connect(ctx context.Context, n *Negotiation, src Source, cfg StreamConfig, 
 	defer whenDone(ctx, n.cutWrites)()
 
 	urls := stunURLs(cfg.STUNServers, cfg.Logger)
-	s, err := newStream(n, src, cfg, urls, nw)
+	leg, relays, err := openMeshLeg(ctx, cfg, &nw)
 	if err != nil {
+		return nil, fmt.Errorf("%w: mesh socket: %w", ErrNoPath, err)
+	}
+	// The viewer learns of the STUN servers in any case, as the contract has
+	// it, but a node that sends nothing to the viewer's addresses has no use
+	// for its own reflexive address.
+	pionURLs := urls
+	if cfg.DirectPathDisabled {
+		pionURLs = nil
+	}
+	s, err := newStream(n, src, cfg, pionURLs, nw)
+	if err != nil {
+		leg.close()
 		return nil, fmt.Errorf("desktop: stream: create the peer connection: %w", err)
 	}
+	s.leg, s.relays, s.directPathDisabled = leg, relays, cfg.DirectPathDisabled
 	if step, err := s.negotiate(ctx, urls); err != nil {
-		if ctx.Err() != nil {
+		ctxDone := ctx.Err() != nil
+		if ctxDone {
 			err = context.Cause(ctx)
+		}
+		// Decided before abandon, which can outlast the limit: an attach whose
+		// ICE failed just before it found no path all the same.
+		noPath := s.noPath(ctxDone, step, err)
+		s.abandon()
+		if noPath {
+			return nil, fmt.Errorf("%w: %s: %w", ErrNoPath, step, err)
+		}
+		if ctx.Err() != nil {
 			n.Close()
 		}
-		s.abandon()
 		return nil, fmt.Errorf("desktop: stream: %s: %w", step, err)
 	}
 	s.workers.Go(s.trickle)
 	s.workers.Go(s.watchViewer)
 	return s, nil
+}
+
+// noPath reports whether an attach that ended at step with err found no path
+// to its viewer: ICE failed after the answer, or the time ran out while ICE was
+// still checking. ctxDone is whether the attach's ctx was done when it ended,
+// and err then its cause. A viewer that left or never answered found no path
+// either, but it learns nothing more, and an attach whose ctx was canceled has
+// a caller that is done with it.
+func (s *stream) noPath(ctxDone bool, step string, err error) bool {
+	if step != stepWaitingForICE {
+		return false
+	}
+	if ctxDone {
+		return errors.Is(err, errConnectTimeout)
+	}
+	return s.iceFailed
+}
+
+// meshLeg is what an attach holds to offer the relayed path: the mux over the
+// socket on the mesh address and, unless the direct path is off, over the
+// host's own sockets, and the pinholes toward the bridges. Closing the mux
+// closes every socket beneath it; pion only lets go of its part.
+type meshLeg struct {
+	mux      *ice.MultiUDPMuxDefault
+	pinholes []func()
+	log      *slog.Logger
+}
+
+// close closes the pinholes and the sockets, once. The pinholes go first, so
+// none outlives the socket it opens the firewall for. A nil leg is no leg.
+func (l *meshLeg) close() {
+	if l == nil {
+		return
+	}
+	for _, closePinhole := range l.pinholes {
+		closePinhole()
+	}
+	if err := l.mux.Close(); err != nil {
+		l.log.Debug("desktop: closing the sockets of the relayed path failed", "error", err)
+	}
+}
+
+// openMeshLeg prepares the relayed path for cfg.Relays and changes nw to gather
+// on it. It returns the relays ready offers, none when the path cannot be
+// offered. That is an error only with the direct path off, which leaves the
+// attach no path at all; otherwise the attach goes on as without an offer, and
+// a Warn says why.
+func openMeshLeg(ctx context.Context, cfg StreamConfig, nw *network) (*meshLeg, []Relay, error) {
+	if len(cfg.Relays) == 0 {
+		if cfg.DirectPathDisabled {
+			return nil, nil, errNoRelay
+		}
+		return nil, nil, nil
+	}
+	listen := nw.listenMesh
+	if listen == nil {
+		listen = listenMeshSocket
+	}
+	socket, err := listen(ctx, cfg.MeshInterface, cfg.MeshAddr)
+	if err != nil {
+		if cfg.DirectPathDisabled {
+			return nil, nil, err
+		}
+		cfg.Logger.Warn("desktop: no socket on the mesh address, the attach offers no relayed path",
+			"address", cfg.MeshAddr, "interface", cfg.MeshInterface, "error", err)
+		return nil, nil, nil
+	}
+	logs := pionLogs{cfg.Logger}
+	// pion leaves out a loopback address of a mux of its own, but not of a
+	// MultiUDPMuxDefault, so the mesh socket alone is wrapped in one as well.
+	muxes := []ice.UDPMux{ice.NewUDPMuxDefault(ice.UDPMuxParams{Logger: logs.NewLogger("ice"), UDPConn: socket})}
+	if cfg.DirectPathDisabled {
+		nw.keep = func(string) bool { return false }
+		nw.reach = bridgesOnly(cfg.Relays)
+	} else {
+		// With a mux pion takes every host candidate from it, so the host's own
+		// sockets join the mux. The reflexive ones stay pion's: it opens a socket
+		// of its own for each STUN server and each address keep keeps.
+		opts := []ice.UDPMuxFromPortOption{
+			ice.UDPMuxFromPortWithInterfaceFilter(nw.keep),
+			ice.UDPMuxFromPortWithLogger(logs.NewLogger("ice")),
+		}
+		if nw.loopback {
+			opts = append(opts, ice.UDPMuxFromPortWithLoopback())
+		}
+		listenHost := nw.listenHost
+		if listenHost == nil {
+			listenHost = listenHostSockets
+		}
+		host, err := listenHost(opts...)
+		if err != nil {
+			// pion gives up on all of them when one address refuses its bind, where
+			// its own gathering leaves that address out. The direct path counts
+			// for more than the relayed one.
+			_ = muxes[0].Close()
+			cfg.Logger.Warn("desktop: binding the host's addresses next to the mesh socket failed, the attach offers no relayed path",
+				"error", err)
+			return nil, nil, nil
+		}
+		muxes = append(muxes, host)
+	}
+	leg := &meshLeg{mux: ice.NewMultiUDPMuxDefault(muxes...), log: cfg.Logger}
+	nw.mux = leg.mux
+
+	local := socket.LocalAddr().(*net.UDPAddr).AddrPort()
+	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
+	for _, relay := range cfg.Relays {
+		if !relay.MeshAddr.IsValid() || cfg.OpenPinhole == nil {
+			continue
+		}
+		remote := relay.MeshAddr.Unmap()
+		closePinhole, err := cfg.OpenPinhole(local, remote)
+		if err != nil {
+			cfg.Logger.Warn("desktop: opened no pinhole toward a bridge, the mesh policy may drop its relayed path",
+				"remote", remote, "local", local, "relay_node_id", relay.NodeID, "error", err)
+			continue
+		}
+		leg.pinholes = append(leg.pinholes, closePinhole)
+	}
+	return leg, cfg.Relays, nil
+}
+
+// listenMeshSocket opens the socket of the relayed path: on the node's mesh
+// address, at a port the kernel picks, and bound to the mesh interface, so
+// nothing of it leaves or arrives on another one.
+func listenMeshSocket(ctx context.Context, iface string, addr netip.Addr) (net.PacketConn, error) {
+	addr = addr.Unmap()
+	network := "udp4"
+	switch {
+	case !addr.IsValid():
+		return nil, errors.New("the node has no mesh address")
+	case addr.Is6():
+		network = "udp6"
+	}
+	lc := net.ListenConfig{Control: ifbind.Control(iface)}
+	return lc.ListenPacket(ctx, network, netip.AddrPortFrom(addr, 0).String())
+}
+
+// listenHostSockets opens a socket on each address of the host that opts
+// keep, at a port the kernel picks for each.
+func listenHostSockets(opts ...ice.UDPMuxFromPortOption) (*ice.MultiUDPMuxDefault, error) {
+	return ice.NewMultiUDPMuxFromPort(0, opts...)
+}
+
+// bridgesOnly admits the mesh addresses of the bridges that are known, and no
+// other address.
+func bridgesOnly(relays []Relay) func(net.IP) bool {
+	var bridges []netip.Addr
+	for _, relay := range relays {
+		if relay.MeshAddr.IsValid() {
+			bridges = append(bridges, relay.MeshAddr.Unmap())
+		}
+	}
+	return func(ip net.IP) bool {
+		addr, ok := netip.AddrFromSlice(ip)
+		return ok && slices.Contains(bridges, addr.Unmap())
+	}
 }
 
 // stunURLs returns the URL of each server, and leaves out with a log line what
@@ -302,6 +504,18 @@ type stream struct {
 	// answered and early belong to the goroutine that reads n.
 	answered bool
 	early    []viewerMessage // candidates that came before the answer
+
+	// leg is the relayed path's sockets and pinholes, nil without one. relays
+	// are the bridges ready offers, and directPathDisabled what the target
+	// says of the direct path.
+	leg                *meshLeg
+	relays             []Relay
+	directPathDisabled bool
+	// iceFailed, path and relayNodeID are set by negotiate: whether ICE failed
+	// before the stream was up, and the path it runs over once it is.
+	iceFailed   bool
+	path        string
+	relayNodeID string
 
 	started        chan struct{} // closed by Start
 	keyFrameWanted chan struct{} // capacity 1
@@ -532,7 +746,7 @@ func (s *stream) lose(why string) {
 // negotiate runs the negotiation from ready to connected. step names what it was
 // at when it failed.
 func (s *stream) negotiate(ctx context.Context, urls []string) (step string, err error) {
-	if err := s.n.ready(urls, nil, readyPaths(nil, false)); err != nil {
+	if err := s.n.ready(urls, s.relays, readyPaths(s.relays, s.directPathDisabled)); err != nil {
 		return "ready", err
 	}
 	if err := s.offer(); err != nil {
@@ -541,7 +755,8 @@ func (s *stream) negotiate(ctx context.Context, urls []string) (step string, err
 	for {
 		select {
 		case <-s.up:
-			if err := s.n.connected(api.DesktopPathDirect); err != nil {
+			s.path, s.relayNodeID = s.selectedPath()
+			if err := s.n.connected(s.path); err != nil {
 				return "connected", err
 			}
 			return "", nil
@@ -556,11 +771,62 @@ func (s *stream) negotiate(ctx context.Context, urls []string) (step string, err
 		case <-s.n.Gone():
 			return s.waitingFor(), s.n.readErr
 		case <-s.lost:
+			// pion sets the ICE state before it reports the connection's.
+			s.iceFailed = s.pc.ICEConnectionState() == webrtc.ICEConnectionStateFailed
 			return s.waitingFor(), errors.New(s.lostWhy)
 		case <-ctx.Done():
 			return s.waitingFor(), ctx.Err()
 		}
 	}
+}
+
+// selectedPath names the path of the selected candidate pair, from the remote
+// candidate's address: relay with the bridge's node id at an offered bridge's
+// mesh address, and direct elsewhere. A relayed remote candidate of no known
+// bridge's address is the exception, which pathOf attributes.
+func (s *stream) selectedPath() (path, relayNodeID string) {
+	pair, err := s.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Remote == nil {
+		s.log.Debug("desktop: the selected candidate pair is unknown, the stream counts as direct", "error", err)
+		return api.DesktopPathDirect, ""
+	}
+	path, relayNodeID, guessed := pathOf(*pair.Remote, s.relays)
+	switch {
+	case !guessed:
+	case relayNodeID != "":
+		s.log.Warn("desktop: the viewer's relayed candidate is at an address of no known bridge, the stream names the first bridge whose mesh address is unknown",
+			"address", pair.Remote.Address, "relay_node_id", relayNodeID)
+	default:
+		s.log.Warn("desktop: the viewer's relayed candidate is at an address of no offered bridge, the stream counts as direct",
+			"address", pair.Remote.Address)
+	}
+	return path, relayNodeID
+}
+
+// pathOf names the path over a selected pair whose remote candidate is remote.
+// A remote at an offered bridge's mesh address is that bridge's relay, whatever
+// its type: a check the bridge relayed may arrive before the viewer names the
+// candidate, which makes it peer reflexive. A relayed remote at an address of
+// no known bridge is relayed by a bridge whose mesh address the node does not
+// know, the first of the offer, or by none the node offered when it knows them
+// all. guessed is true for both: the caller says so.
+func pathOf(remote webrtc.ICECandidate, relays []Relay) (path, relayNodeID string, guessed bool) {
+	if addr, err := netip.ParseAddr(remote.Address); err == nil {
+		for _, relay := range relays {
+			if relay.MeshAddr.IsValid() && relay.MeshAddr.Unmap() == addr.Unmap() {
+				return api.DesktopPathRelay, relay.NodeID, false
+			}
+		}
+	}
+	if remote.Typ != webrtc.ICECandidateTypeRelay || len(relays) == 0 {
+		return api.DesktopPathDirect, "", false
+	}
+	for _, relay := range relays {
+		if !relay.MeshAddr.IsValid() {
+			return api.DesktopPathRelay, relay.NodeID, true
+		}
+	}
+	return api.DesktopPathDirect, "", true
 }
 
 func (s *stream) offer() error {
@@ -582,7 +848,7 @@ func (s *stream) waitingFor() string {
 	switch s.pc.ICEConnectionState() {
 	case webrtc.ICEConnectionStateConnected, webrtc.ICEConnectionStateCompleted:
 	default:
-		return "waiting for ICE"
+		return stepWaitingForICE
 	}
 	if s.pc.SCTP().Transport().State() != webrtc.DTLSTransportStateConnected {
 		return "waiting for DTLS"
@@ -719,6 +985,11 @@ func (s *stream) abandon() {
 	s.finish("")
 	close(s.quiet)
 	s.closePeer()
+}
+
+// Path implements Stream. It is set before Connect returns the stream.
+func (s *stream) Path() (path, relayNodeID string) {
+	return s.path, s.relayNodeID
 }
 
 // Start implements Stream.
@@ -1023,8 +1294,9 @@ func (s *stream) tellEnded(reason string) (wait func()) {
 	}
 }
 
-// closePeer closes the peer connection and waits for pion's goroutines. It must
-// not run on one of them.
+// closePeer closes the peer connection and waits for pion's goroutines, then
+// the relayed path's sockets and pinholes, which pion leaves open. It must not
+// run on one of pion's goroutines.
 func (s *stream) closePeer() {
 	closed := make(chan struct{})
 	go func() {
@@ -1037,6 +1309,7 @@ func (s *stream) closePeer() {
 	case <-closed:
 	case <-time.After(peerCloseTimeout):
 	}
+	s.leg.close()
 }
 
 // signal puts a value in a channel of capacity 1 unless it holds one.
