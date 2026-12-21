@@ -297,6 +297,9 @@ func (s *fakeStream) End(reason string) {
 
 func (s *fakeStream) Done() <-chan struct{} { return s.done }
 
+// Path reports the direct path, the one every stream of these tests runs over.
+func (s *fakeStream) Path() (string, string) { return api.DesktopPathDirect, "" }
+
 func (s *fakeStream) Detail() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

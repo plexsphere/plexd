@@ -141,11 +141,14 @@ func receive[T any](t *testing.T, what string, c <-chan T) T {
 type nodeMessage struct {
 	Type          string          `json:"type"`
 	ICEServers    json.RawMessage `json:"ice_servers"`
+	Paths         []string        `json:"paths"`
 	SDP           string          `json:"sdp"`
 	Candidate     string          `json:"candidate"`
 	SDPMid        *string         `json:"sdp_mid"`
 	SDPMLineIndex *uint16         `json:"sdp_mline_index"`
 	Path          string          `json:"path"`
+	Reason        string          `json:"reason"`
+	Detail        string          `json:"detail"`
 }
 
 // viewerOptions are the ways a viewer of a test differs from a browser on the
@@ -165,6 +168,9 @@ type viewerOptions struct {
 	answers int
 	// answer changes the answer the viewer sends, though not its own.
 	answer func(sdp string) string
+	// configuration is the viewer's peer connection's: its ICE servers and its
+	// policy.
+	configuration webrtc.Configuration
 }
 
 // feedbackCounter counts the transport-wide feedback a viewer sends.
@@ -271,7 +277,7 @@ func newViewer(t *testing.T, conn net.Conn, opts viewerOptions) *viewer {
 		t.Fatalf("register the viewer's interceptors: %v", err)
 	}
 	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(media),
-		webrtc.WithInterceptorRegistry(chain)).NewPeerConnection(webrtc.Configuration{})
+		webrtc.WithInterceptorRegistry(chain)).NewPeerConnection(opts.configuration)
 	if err != nil {
 		t.Fatalf("create the viewer's peer connection: %v", err)
 	}
@@ -419,13 +425,19 @@ type attach struct {
 // start the stream.
 func newAttach(t *testing.T, opts viewerOptions) *attach {
 	t.Helper()
+	return newAttachWith(t, opts, StreamConfig{}, loopbackNetwork)
+}
+
+// newAttachWith is newAttach with the node's configuration cfg, whose input
+// callback and logger it sets, over nw.
+func newAttachWith(t *testing.T, opts viewerOptions, cfg StreamConfig, nw network) *attach {
+	t.Helper()
 	node, conn := net.Pipe()
 	logger, logs := newTestLogger()
 	a := &attach{src: newFakeSource(), viewer: newViewer(t, conn, opts), inputs: &atomic.Int32{}, logs: logs}
-	connected, err := connect(t.Context(), NewNegotiation(node), a.src, StreamConfig{
-		OnInput: func() { a.inputs.Add(1) },
-		Logger:  logger,
-	}, loopbackNetwork)
+	cfg.OnInput = func() { a.inputs.Add(1) }
+	cfg.Logger = logger
+	connected, err := connect(t.Context(), NewNegotiation(node), a.src, cfg, nw)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -580,6 +592,9 @@ func TestPeer_Connect(t *testing.T) {
 	if want := []string{messageReady, messageOffer, messageConnected}; !slices.Equal(types, want) {
 		t.Errorf("messages = %v, want %v", types, want)
 	}
+	if path, relayNodeID := a.stream.Path(); path != api.DesktopPathDirect || relayNodeID != "" {
+		t.Errorf("Path = %q, %q, want %q without a bridge", path, relayNodeID, api.DesktopPathDirect)
+	}
 
 	for _, want := range []string{
 		"a=rtpmap:96 VP9/90000", "a=fmtp:96 profile-id=0", "a=sendonly",
@@ -723,6 +738,10 @@ func TestPeer_GivesUp(t *testing.T) {
 				if !strings.HasPrefix(err.Error(), "desktop: stream: "+tt.step+": ") || tt.want != nil && !errors.Is(err, tt.want) {
 					t.Errorf("connect = %v, want %v at %q", err, tt.want, tt.step)
 				}
+				// None of them found no path: the viewer never answered.
+				if errors.Is(err, ErrNoPath) {
+					t.Errorf("connect = %v, want no %v", err, ErrNoPath)
+				}
 				if got := time.Since(start); got != tt.after {
 					t.Errorf("connect returned after %v, want %v", got, tt.after)
 				}
@@ -844,8 +863,9 @@ func TestPeer_LeavesBeforeConnected(t *testing.T) {
 
 	_, err := connect(t.Context(), n, src, StreamConfig{Logger: logger}, loopbackNetwork)
 
-	if !errors.Is(err, errViewerGone) {
-		t.Errorf("connect = %v, want %v", err, errViewerGone)
+	// ICE was checking, but a viewer that left is told nothing.
+	if !errors.Is(err, errViewerGone) || errors.Is(err, ErrNoPath) {
+		t.Errorf("connect = %v, want %v and no %v", err, errViewerGone, ErrNoPath)
 	}
 	if got := src.names(""); len(got) != 0 {
 		t.Errorf("calls of the source = %q, want none", got)
@@ -928,22 +948,36 @@ func TestPeer_NeedsVideo(t *testing.T) {
 
 func TestNegotiate_ReadyServers(t *testing.T) {
 	tests := []struct {
-		name    string
-		servers []string
-		want    string
-		left    []string // what is left out, each with one line
+		name     string
+		servers  []string
+		relays   []Relay
+		disabled bool // the direct path
+		want     string
+		paths    []string
+		left     []string // what is left out, each with one line
 	}{
-		{"none", nil, `[]`, nil},
-		{"two", []string{"stun.example.org:3478", "192.0.2.7:19302"},
-			`[{"urls":["stun:stun.example.org:3478"]},{"urls":["stun:192.0.2.7:19302"]}]`, nil},
-		{"IPv6", []string{"[2001:db8::1]:3478"}, `[{"urls":["stun:[2001:db8::1]:3478"]}]`, nil},
-		{"bad ones among good ones",
-			[]string{"bad entry", "a.example:3478", "2001:db8::1:3478", "b.example", "c.example:stun", "d.example:0",
+		{name: "none", want: `[]`},
+		{name: "two", servers: []string{"stun.example.org:3478", "192.0.2.7:19302"},
+			want: `[{"urls":["stun:stun.example.org:3478"]},{"urls":["stun:192.0.2.7:19302"]}]`},
+		{name: "IPv6", servers: []string{"[2001:db8::1]:3478"}, want: `[{"urls":["stun:[2001:db8::1]:3478"]}]`},
+		{name: "bad ones among good ones",
+			servers: []string{"bad entry", "a.example:3478", "2001:db8::1:3478", "b.example", "c.example:stun", "d.example:0",
 				"e.example:65536", ":3478", "f g:3478", "stun:h.example:3478", "[fe80::1%eth0]:3478", "i.example?x:1", "z_1.Example:1"},
-			`[{"urls":["stun:a.example:3478"]},{"urls":["stun:z_1.Example:1"]}]`,
-			[]string{"bad entry", "2001:db8::1:3478", "b.example", "c.example:stun", "d.example:0",
+			want: `[{"urls":["stun:a.example:3478"]},{"urls":["stun:z_1.Example:1"]}]`,
+			left: []string{"bad entry", "2001:db8::1:3478", "b.example", "c.example:stun", "d.example:0",
 				"e.example:65536", ":3478", "f g:3478", "stun:h.example:3478", "[fe80::1%eth0]:3478", "i.example?x:1"}},
-		{"only a bad one", []string{"bad entry"}, `[]`, []string{"bad entry"}},
+		{name: "only a bad one", servers: []string{"bad entry"}, want: `[]`, left: []string{"bad entry"}},
+		// The bridges follow the STUN servers, the one of an unknown mesh address
+		// as well.
+		{name: "two bridges", servers: []string{"stun.example.org:3478", "bad entry"}, relays: testRelays,
+			want:  `[{"urls":["stun:stun.example.org:3478"]},` + testRelayServers + `]`,
+			paths: []string{api.DesktopPathDirect, api.DesktopPathRelay}, left: []string{"bad entry"}},
+		// The viewer learns of the STUN servers without the direct path too.
+		{name: "two bridges without the direct path", servers: []string{"stun.example.org:3478"}, relays: testRelays, disabled: true,
+			want:  `[{"urls":["stun:stun.example.org:3478"]},` + testRelayServers + `]`,
+			paths: []string{api.DesktopPathRelay}},
+		{name: "a bridge alone", relays: testRelays[1:], want: `[` + testRelayServer2 + `]`,
+			paths: []string{api.DesktopPathDirect, api.DesktopPathRelay}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -953,19 +987,37 @@ func TestNegotiate_ReadyServers(t *testing.T) {
 				logger, logs := newTestLogger()
 				failed := make(chan error, 1)
 				go func() {
-					_, err := connect(t.Context(), n, newFakeSource(), StreamConfig{STUNServers: tt.servers, Logger: logger}, noNetwork)
+					_, err := connect(t.Context(), n, newFakeSource(), StreamConfig{
+						STUNServers: tt.servers, MeshAddr: nodeMeshAddr, Relays: tt.relays, DirectPathDisabled: tt.disabled,
+						Logger: logger,
+					}, memoryMesh(newMemoryConn(netip.AddrPortFrom(nodeMeshAddr, 40000))))
 					failed <- err
 				}()
 
+				paths := tt.paths
+				if paths == nil {
+					paths = []string{api.DesktopPathDirect}
+				}
 				if msg := <-messages; msg.Type != messageReady || string(msg.ICEServers) != tt.want {
-					t.Errorf("%s with ice_servers %s, want ready with %s", msg.Type, msg.ICEServers, tt.want)
+					t.Errorf("%s with ice_servers %s, want ready with %s", msg.Type,
+						hideCredentials(string(msg.ICEServers), tt.relays), hideCredentials(tt.want, tt.relays))
+				} else if !slices.Equal(msg.Paths, paths) {
+					t.Errorf("paths = %q, want %q", msg.Paths, paths)
 				}
 				// pion takes the URLs as well, or there would be no offer.
 				if msg := <-messages; msg.Type != messageOffer {
 					t.Errorf("%s, want offer", msg.Type)
 				}
-				if msg := <-messages; msg.Type != messageCandidate {
-					t.Errorf("%s, want the end of the candidates", msg.Type)
+				// The mesh socket's candidate comes with a relay offer alone.
+				msg := <-messages
+				if msg.Type == messageCandidate && msg.Candidate != "" && tt.relays != nil {
+					if c := parseCandidate(t, msg.Candidate); c.address != nodeMeshAddr || c.port != 40000 {
+						t.Errorf("candidate %+v, want the mesh socket's", c)
+					}
+					msg = <-messages
+				}
+				if msg.Type != messageCandidate || msg.Candidate != "" {
+					t.Errorf("%s %q, want the end of the candidates", msg.Type, msg.Candidate)
 				}
 				conn.Close()
 				if err := <-failed; !errors.Is(err, errViewerGone) {
