@@ -37,11 +37,21 @@
 #     the card while the screen is locked
 #   - gnome-approval: the question as a notification of GNOME Shell
 #   - gnome-idle: the agent's CPU time while nothing changes
+#   - relay: a viewer that gathers relay candidates alone streams through the
+#     desktop relay of a stand-in bridge, under a default-deny mesh policy;
+#     the row names the path relay and the bridge, and the node's mesh chains
+#     hold the pinhole while the stream runs and not after
+#   - relay-only: a token with direct_path_disabled offers the node's mesh
+#     address alone; no bridge relays, and an offer the mock refuses twice,
+#     decline no_path
+#   - relay-no-path: with the stand-in bridge stopped no candidate pair
+#     connects, and the node declines no_path and closes the pinhole it opened
 #   - real: the Go tests that need an X server, a D-Bus daemon, GNOME or root
-#   - journals: no piece of a session token and no crash in any journal; it
-#     needs a phase before it that attached
+#   - journals: no piece of a session token or of a relay credential and no
+#     crash in any journal; it needs a phase before it that attached
 #
-# The session phases follow the criteria of plexsphere/plexd#289 one by one.
+# The session phases follow the criteria of plexsphere/plexd#289 one by one,
+# and the relay phases those of plexsphere/plexd#290.
 #
 # LOG_DIR is where the journals and logs of every container go before they are
 # removed, whatever the result. A temporary directory is made when it is unset.
@@ -53,8 +63,9 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 LOG_DIR="${LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/plexd-desktop-e2e.XXXXXX")}"
-# Pieces of the session tokens the suite minted, which no journal and no
-# process may show. They stay out of LOG_DIR, which CI uploads.
+# Pieces of the session tokens the suite minted and of the relay credentials
+# the node handed its viewers, which no journal and no process may show. They
+# stay out of LOG_DIR, which CI uploads.
 TOKENS=""
 
 # Names of their own, and ports Docker picks, so that this suite runs beside the
@@ -65,16 +76,24 @@ MOCK="plexd-e2e-desktop-mock"
 VIEWER="plexd-e2e-desktop-viewer"
 # The viewer that is killed.
 VICTIM="plexd-e2e-desktop-victim"
+# The stand-in bridge of the relay phases, and their viewer, which gathers relay
+# candidates alone.
+BRIDGE="plexd-e2e-desktop-bridge"
+RELAY_VIEWER="plexd-e2e-desktop-relay-viewer"
 NODE_IMAGE="plexd-desktop-node:e2e"
 PEERS_IMAGE="plexd-desktop-peers:e2e"
+BRIDGE_IMAGE="plexd-desktop-bridge:e2e"
 
 NODE_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3"
 BOOTSTRAP_TOKEN="psb_test_e2eproject_node_e2ee2ee2ee2ee2ee2ee2e22"
+# The fixture's peer at 10.99.0.2, which the stand-in bridge poses as.
+RELAY_PEER="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1"
 
 PHASES="status opt-out x11-picture x11-notice x11-input x11-clipboard x11-resize
 takeover endings viewer-killed privileges x11-greeter unreadable approval
 approval-switch gnome-session gnome-approval gnome-idle new-x11 new-keep new-restart
-new-endings new-refusals new-gnome new-privileges real journals"
+new-endings new-refusals new-gnome new-privileges relay relay-only relay-no-path
+real journals"
 
 # The sentences of the screen agent.
 NOTICE="This screen is being shared through plexsphere"
@@ -131,7 +150,7 @@ pass() { echo "  PASS: $*"; }
 collect_logs() {
     mkdir -p "${LOG_DIR}"
     local container name
-    for container in "${MOCK}" "${VIEWER}" "${VICTIM}" "${NODE}"; do
+    for container in "${MOCK}" "${VIEWER}" "${VICTIM}" "${RELAY_VIEWER}" "${BRIDGE}" "${NODE}"; do
         docker logs "${container}" >"${LOG_DIR}/${container}.log" 2>&1 || true
     done
     {
@@ -148,15 +167,23 @@ collect_logs() {
             >"${LOG_DIR}/sessions.log"
         docker exec "${NODE}" sh -c 'tail -n +1 /run/e2e/*.log' >"${LOG_DIR}/windows.log"
         for name in a b; do
-            curl -sf -m 5 "${VIEWER_URL:-}/${name}" >"${LOG_DIR}/viewer-${name}.json"
+            # The ready message of a relayed attach holds TURN credentials.
+            curl -sf -m 5 "${VIEWER_URL:-}/${name}" | jq 'del(.ready.ice_servers[]?.credential)' >"${LOG_DIR}/viewer-${name}.json"
             curl -sf -m 5 "${VIEWER_URL:-}/${name}/picture" >"${LOG_DIR}/viewer-${name}.png"
         done
+        docker exec "${BRIDGE}" wg show wg0 >"${LOG_DIR}/bridge-wg.log"
+        # Only an image of this run reads the node's state, none that a pull
+        # would bring.
+        if docker image inspect "${BRIDGE_IMAGE}" >/dev/null; then
+            node_netns wg show plexd0 >"${LOG_DIR}/node-wg.log"
+            { mesh_chain input; mesh_chain output; } >"${LOG_DIR}/mesh-chains.log"
+        fi
     } 2>/dev/null || true
     find "${LOG_DIR}" -type f -empty -delete 2>/dev/null || true
 }
 
 remove_containers() {
-    docker rm -f "${NODE}" "${MOCK}" "${VIEWER}" "${VICTIM}" >/dev/null 2>&1 || true
+    docker rm -f "${NODE}" "${MOCK}" "${VIEWER}" "${VICTIM}" "${RELAY_VIEWER}" "${BRIDGE}" >/dev/null 2>&1 || true
     docker network rm "${NETWORK}" >/dev/null 2>&1 || true
 }
 
@@ -170,6 +197,10 @@ cleanup() {
         tail -n 60 "${LOG_DIR}/journal-plexd.log" 2>/dev/null
         echo "--- The viewer ---"
         tail -n 20 "${LOG_DIR}/${VIEWER}.log" 2>/dev/null
+        if [ -s "${LOG_DIR}/${BRIDGE}.log" ]; then
+            echo "--- The stand-in bridge ---"
+            tail -n 20 "${LOG_DIR}/${BRIDGE}.log"
+        fi
         [ "${rc}" -ne 0 ] || rc=1
     fi
     echo "Logs: ${LOG_DIR}"
@@ -283,13 +314,16 @@ expect_rows() {
 # of its signature, the parts that differ from token to token. Whatever shows 47
 # characters of either in a row holds one of them. A token that names a user is
 # one of the mode new_desktop, which starts a desktop for that user; any other is
-# one of the mode current_screen.
+# one of the mode current_screen. With DIRECT_PATH_DISABLED=true the token turns
+# the direct path off, so the stream has the relayed path alone.
 mint_token() {
     local token part i
     token=$(mock POST /test/session-token "$(jq -cn --arg id "$1" --argjson approval "${2:-false}" --arg user "${3:-}" \
+        --argjson relayed "${DIRECT_PATH_DISABLED:-false}" \
         '{session_id: $id, kind: "desktop", ttl_seconds: 600} +
          if $user == "" then {mode: "current_screen"} else {mode: "new_desktop", user: $user} end +
-         if $approval then {approval_required: true} else {} end')" | jq -er .token) || return 1
+         if $approval then {approval_required: true} else {} end +
+         if $relayed then {direct_path_disabled: true} else {} end')" | jq -er .token) || return 1
     for part in "$(cut -d. -f2 <<<"${token}")" "${token##*.}"; do
         for ((i = 0; i + 24 <= ${#part}; i += 24)); do
             echo "${part:i:24}"
@@ -1753,6 +1787,365 @@ phase_new_privileges() {
     configure_sessions "[]"
 }
 
+# --- The relayed path ---
+
+# The relay phases stand a bridge beside the node: a container that poses as the
+# fixture's peer ...a0b1 at 10.99.0.2, with a WireGuard link to the node's
+# plexd0 and plexd's desktop relay in relaybridge. The mock offers it as the
+# relay of the attaches, and the node enforces the default deny alone, so the
+# relayed leg passes the node's mesh firewall only through the pinhole of the
+# stream. relay_setup and relay_teardown make that state and undo it, so that
+# each phase runs alone.
+
+# The sessions of the relay phases. A relay credential's username names its
+# session by a UUID, and the relay refuses any other.
+RELAY_SESSION="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0f290"
+RELAY_ONLY_SESSION="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0f291"
+RELAY_NO_PATH_SESSION="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0f292"
+
+# The wg0 of the stand-in bridge, the recipe of the systemd suite's mesh setup: a
+# key of its own, the edge PSK the mock derives for the peer it poses as, and
+# the node as its one peer. Its arguments are the node's public key, the peer's
+# node id, the node's and the bridge's mesh address and the node's endpoint. It
+# prints the bridge's public key last.
+# shellcheck disable=SC2016 # the sh in the bridge expands them
+MESH_SETUP='
+set -o pipefail
+umask 077
+wg genkey > /tmp/wg0.key
+printf "%s" "mock-edge-psk|$2" | openssl dgst -sha256 -binary | base64 > /tmp/wg0.psk
+ip link add wg0 type wireguard
+wg set wg0 listen-port 51820 private-key /tmp/wg0.key \
+    peer "$1" preshared-key /tmp/wg0.psk endpoint "$5" \
+    allowed-ips "$3/32" persistent-keepalive 5
+ip address add "$4/24" dev wg0
+ip link set wg0 up
+wg pubkey < /tmp/wg0.key
+'
+
+# container_ip <container> prints the container's address on the suite's
+# network.
+container_ip() {
+    docker inspect -f "{{(index .NetworkSettings.Networks \"${NETWORK}\").IPAddress}}" "$1"
+}
+
+# node_netns <command...> runs a program of the bridge image in the network
+# namespace of the node, whose image has neither wg nor nft.
+node_netns() {
+    docker run --rm --pull never --network "container:${NODE}" --cap-add NET_ADMIN "${BRIDGE_IMAGE}" "$@"
+}
+
+# mesh_chain <input|output> prints the node's mesh chain of that hook as nft
+# lists it.
+mesh_chain() { node_netns nft list chain inet plexd "plexd-mesh-$1"; }
+
+# has_line <needle...> succeeds when a line of stdin holds every needle.
+has_line() {
+    local line needle
+    while IFS= read -r line; do
+        for needle in "$@"; do
+            [[ "${line}" == *"${needle}"* ]] || continue 2
+        done
+        return 0
+    done
+    return 1
+}
+
+# mesh_rule <input|output> <needle...> succeeds when a rule of the node's mesh
+# chain of that hook holds every needle.
+mesh_rule() {
+    local chain
+    chain=$(mesh_chain "$1") || return 1
+    shift
+    has_line "$@" <<<"${chain}"
+}
+
+# mesh_names <text> succeeds when a rule of either mesh chain of the node holds
+# the text. mesh_free succeeds when nft lists both chains and no rule does.
+mesh_names() { mesh_rule input "$1" || mesh_rule output "$1"; }
+
+mesh_free() {
+    local chains
+    chains=$(mesh_chain input && mesh_chain output) || return 1
+    [[ "${chains}" != *"$1"* ]]
+}
+
+# pinhole_open [port] succeeds when both mesh chains of the node hold the
+# pinhole of its mesh socket at that port, or at any port, toward the stand-in
+# bridge. Each chain lists both allows of a pinhole. The one from 10.99.0.2 to
+# the socket joins the chain's set of allows, as the policy's allows do. The
+# one from the socket to 10.99.0.2 matches its source port, which no set key
+# holds, so it stays a rule of its own: udp sport <port>.
+pinhole_open() {
+    local sport="sport ${1:+$1 }"
+    mesh_rule input 10.99.0.2 "${sport}" && mesh_rule output 10.99.0.2 "${sport}"
+}
+
+# bridge_logged <needle...> succeeds when a line the stand-in bridge logged
+# holds every needle.
+bridge_logged() {
+    local logs
+    logs=$(docker logs "${BRIDGE}" 2>&1) || return 1
+    has_line "$@" <<<"${logs}"
+}
+
+# bridge_shook_hands succeeds once the stand-in bridge's wg0 completed a
+# handshake with the node's plexd0.
+bridge_shook_hands() {
+    local handshakes
+    handshakes=$(docker exec "${BRIDGE}" wg show wg0 latest-handshakes) || return 1
+    [ "${handshakes##*[[:space:]]}" -gt 0 ] 2>/dev/null
+}
+
+# relay_setup starts the stand-in bridge and makes it peer ...a0b1 of the node
+# under a default-deny mesh policy. It builds the bridge's wg0 toward the node's
+# plexd0, and serves the bridge as that peer, without the fixture's fallback
+# endpoint and endpoint candidates, and the state without a policy. It keeps the
+# peers and the policy it replaced for relay_teardown, and waits for the
+# handshake, for the default deny alone in the node's mesh chains, a drop and
+# no rule that names a mesh address, and for the relay. RELAY_URL is then the
+# relay's TURN URL over UDP.
+relay_setup() {
+    local node_ip node_key node_port bridge_ip bridge_key out state
+    RELAY_SAVED=$(mock GET "/v1/nodes/${NODE_ID}/state" | jq -c '{peers, policy}') || fail "could not read the state of the mock"
+    docker rm -f "${BRIDGE}" >/dev/null 2>&1 || true
+    docker run -d --name "${BRIDGE}" --network "${NETWORK}" --cap-add NET_ADMIN --pull never "${BRIDGE_IMAGE}" \
+        relaybridge -bearer "${MOCK_BEARER}" -node-id "${RELAY_PEER}" -mesh-iface wg0 -mesh-addr 10.99.0.2 \
+        -peer "${NODE_ID}=10.99.0.1" >/dev/null || fail "the stand-in bridge did not start"
+    bridge_ip=$(container_ip "${BRIDGE}") && node_ip=$(container_ip "${NODE}") && [ -n "${bridge_ip}" ] && [ -n "${node_ip}" ] \
+        || fail "could not read the addresses of the stand-in bridge and the node"
+    node_key=$(node_netns wg show plexd0 public-key) && [ "${#node_key}" -eq 44 ] \
+        || fail "wg show plexd0 public-key printed '${node_key}', want 44 characters of base64"
+    node_port=$(node_netns wg show plexd0 listen-port) || fail "could not read the listen port of the node's plexd0"
+    out=$(docker exec "${BRIDGE}" sh -euc "${MESH_SETUP}" sh "${node_key}" "${RELAY_PEER}" 10.99.0.1 10.99.0.2 \
+        "${node_ip}:${node_port}" 2>&1) \
+        || fail "setting up wg0 in the stand-in bridge failed: ${out}; its UDP sockets: $(docker exec "${BRIDGE}" ss -uanp 2>&1)"
+    bridge_key=${out##*$'\n'}
+    [ "${#bridge_key}" -eq 44 ] || fail "the stand-in bridge's wg0 setup printed '${out}', want its public key last"
+    state=$(mock GET "/v1/nodes/${NODE_ID}/state" | jq -c --arg id "${RELAY_PEER}" --arg key "${bridge_key}" \
+        --arg endpoint "${bridge_ip}:51820" '.policy = null | .peers |= map(if .node_id == $id then
+            .public_key = $key | .endpoint = $endpoint | del(.endpoint_candidates, .fallback_endpoint) else . end)') \
+        || fail "could not read the state of the mock"
+    mock POST /test/configure-state "${state}" >/dev/null || fail "the mock refused the state with the stand-in bridge"
+    nudge
+    wait_until 60 "the stand-in bridge completes a handshake with the node's plexd0" bridge_shook_hands
+    wait_until 30 "the node's mesh chains hold the default deny alone" mesh_free 10.99.0.
+    # Without the fixture's allows the default deny is the one rule of either
+    # chain that drops.
+    mesh_rule input ' drop' || fail "the node's mesh input chain holds no default deny: $(mesh_chain input)"
+    mesh_rule output ' drop' || fail "the node's mesh output chain holds no default deny: $(mesh_chain output)"
+    wait_until 15 "the stand-in bridge's relay serves" bridge_logged 'msg="relaybridge serving"'
+    RELAY_URL="turn:${bridge_ip}:3478?transport=udp"
+    pass "the stand-in bridge is peer ...a0b1 at 10.99.0.2 with its relay at ${RELAY_URL}, and the node denies the mesh"
+}
+
+# relay_offer [body] sets what the mock answers the node's fetches of the relay
+# offer, a body of POST /test/configure-desktop-relays. Without one the mock
+# offers the stand-in bridge at RELAY_URL.
+relay_offer() {
+    local body=${1:-}
+    [ -n "${body}" ] || body=$(jq -cn --arg id "${RELAY_PEER}" --arg url "${RELAY_URL}" '{relays: [{node_id: $id, urls: [$url]}]}')
+    mock POST /test/configure-desktop-relays "${body}" >/dev/null || fail "the mock refused the relay offer ${body}"
+}
+
+# relay_viewer starts the viewer that gathers relay candidates alone, and has the
+# helpers drive it until relay_teardown.
+relay_viewer() {
+    RELAY_SAVED_VIEWER_URL=${VIEWER_URL}
+    VIEWER_URL=$(start_viewer "${RELAY_VIEWER}" -relay-only) || fail "the relay viewer did not start"
+}
+
+# relay_teardown undoes relay_setup and relay_viewer: the mock offers no relay,
+# the node gets the saved peers and policy back, and the stand-in bridge and the
+# relay viewer go, their logs kept under the name of the phase.
+relay_teardown() {
+    local state container
+    relay_offer '{}'
+    state=$(mock GET "/v1/nodes/${NODE_ID}/state" | jq -c --argjson saved "${RELAY_SAVED}" \
+        '.peers = $saved.peers | .policy = $saved.policy') || fail "could not read the state of the mock"
+    mock POST /test/configure-state "${state}" >/dev/null || fail "the mock refused the state with the fixture's peers and policy"
+    nudge
+    wait_until 30 "the node's mesh chains hold the fixture's policy again" mesh_names 10.99.0.0
+    for container in "${BRIDGE}" "${RELAY_VIEWER}"; do
+        docker logs "${container}" >"${LOG_DIR}/${container}-${PHASE}.log" 2>&1 || rm -f "${LOG_DIR}/${container}-${PHASE}.log"
+    done
+    docker rm -f "${BRIDGE}" "${RELAY_VIEWER}" >/dev/null 2>&1 || true
+    VIEWER_URL=${RELAY_SAVED_VIEWER_URL:-${VIEWER_URL}}
+    RELAY_SAVED_VIEWER_URL=""
+}
+
+# relay_ready <stream> <paths> succeeds when the node's ready message offers the
+# paths, a JSON array, and lists the node's STUN servers and then the stand-in
+# bridge at RELAY_URL, with a username and a credential.
+relay_ready() {
+    curl -sS -f -m 5 "${VIEWER_URL}/$1" | jq -e --argjson paths "$2" --arg url "${RELAY_URL}" '.ready |
+        .protocol == 1 and .paths == $paths and
+        (.ice_servers[-1] | .urls == [$url] and (.username | length) > 0 and (.credential | length) > 0) and
+        (.ice_servers[:-1] | all(keys == ["urls"] and (.urls | length == 1 and (.[0] | startswith("stun:")))))' >/dev/null
+}
+
+# ready_of <stream> prints the node's ready message without its credentials.
+ready_of() { stream "$1" '.ready | del(.ice_servers[]?.credential) | tojson'; }
+
+# note_credential <stream> notes pieces of the TURN credential the node's ready
+# message gives for the stand-in bridge in TOKENS, as mint_token notes pieces of
+# a token: here its first and its last 24 characters, so the searches for a
+# token find the credential as well. Nothing of it is printed.
+note_credential() {
+    local credential
+    credential=$(stream "$1" '.ready.ice_servers[-1].credential // ""') && [ "${#credential}" -ge 24 ] \
+        || fail "the ready message of $1 holds no relay credential of 24 characters or more"
+    printf '%s\n' "${credential:0:24}" "${credential: -24}" >>"${TOKENS}"
+}
+
+# relayed_row <session> succeeds when the mock took the one stream_started row
+# of the session, and it names the path relay and the stand-in bridge.
+relayed_row() {
+    mock GET "/test/session-rows/$1" | jq -e --arg bridge "${RELAY_PEER}" '[.[] | select(.body.desktop.phase == "stream_started")] |
+        length == 1 and .[0].status == 204 and
+        .[0].body.desktop == {phase: "stream_started", path: "relay", relay_node_id: $bridge}' >/dev/null
+}
+
+started_rows() { mock GET "/test/session-rows/$1" | jq -c '[.[] | select(.body.desktop.phase == "stream_started")]'; }
+
+# expect_fetches <before> <count> fails unless plexd fetched the relay offer
+# count times since the counter read before.
+expect_fetches() {
+    local now
+    now=$(counter desktop_relays_fetch_count) || fail "the mock gives no desktop_relays_fetch_count"
+    [ "$((now - $1))" -eq "$2" ] || fail "plexd fetched the relay offer $((now - $1)) times for one attach, want $2"
+}
+
+# heartbeat_declares <feature> succeeds when plexd's last heartbeat names the
+# feature.
+heartbeat_declares() {
+    mock GET /test/last-request/heartbeat | jq -e --arg feature "$1" 'any(.features[]?; . == $feature)' >/dev/null
+}
+
+# wait_declined <stream> <seconds> waits until the node declined an attach. The
+# viewer's own ICE may give up before the node does and mark the attach failed,
+# which the declined message overwrites, so failed is waited out as well.
+wait_declined() {
+    local deadline=$((SECONDS + $2)) state
+    while state=$(stream "$1" .state) && [ "${state}" != declined ]; do
+        case "${state}" in
+            negotiating | failed) ;;
+            *) fail "the attach $1 is ${state}, want declined: $(stream "$1" 'del(.ready, .candidates) | tojson')" ;;
+        esac
+        [ "${SECONDS}" -lt "${deadline}" ] || fail "the attach $1 is still ${state} after $2s, want declined"
+        sleep 0.5
+    done
+    [ "${state}" = declined ] || fail "the viewer gives no report about $1"
+}
+
+phase_relay() {
+    local session="${RELAY_SESSION}" fetches port
+    relay_setup
+    relay_viewer
+    relay_offer
+    wait_until 35 "plexd declares desktop_relay in its heartbeat" heartbeat_declares desktop_relay
+    pass "plexd declares desktop_relay in its heartbeat"
+    screen_alice
+    open_session "${session}"
+    fetches=$(counter desktop_relays_fetch_count) || fail "the mock gives no desktop_relays_fetch_count"
+    watch a "${session}"
+    expect_fetches "${fetches}" 1
+    relay_ready a '["direct", "relay"]' \
+        || fail "the ready message is $(ready_of a), want the paths direct and relay, and the stand-in bridge after the STUN servers"
+    note_credential a
+    stream_is a '.selected.local.type == "relay" and .selected.local.address == "10.99.0.2" and .selected.remote.address == "10.99.0.1"' \
+        || fail "the selected pair is $(stream a '.selected | tojson'), want the viewer's relay candidate at 10.99.0.2 and the node's mesh address"
+    stream_is a 'any(.node_candidates[]; . == {type: "host", address: "10.99.0.1"})' \
+        || fail "the node offered $(stream a '.node_candidates | tojson'), want a host candidate on its mesh address among them"
+    bridge_logged 'msg="desktop relay: allocation created"' "session_id=${session}" "target_node_id=${NODE_ID}" transport=udp \
+        || fail "the stand-in bridge logged no allocation for ${session}"
+    pass "the picture comes through the stand-in bridge's relay, from the node's mesh address to a relayed address on 10.99.0.2"
+
+    port=$(stream a .selected.remote.port)
+    pinhole_open "${port}" \
+        || fail "the node's mesh chains hold no pinhole of 10.99.0.1:${port} toward 10.99.0.2: $(mesh_chain input; mesh_chain output)"
+    pass "the node's mesh chains hold the pinhole of 10.99.0.1:${port} toward 10.99.0.2 while the stream runs"
+    leave a
+    expect_rows "${session}" "session_started stream_started stream_ended"
+    relayed_row "${session}" \
+        || fail "the stream_started row of ${session} is $(started_rows "${session}"), want the path relay and relay_node_id ${RELAY_PEER}"
+    pass "the stream_started row names the path relay and the stand-in bridge"
+    wait_until 15 "the node closes the pinhole when the stream ends" mesh_free 10.99.0.2
+    pass "no rule of the node's mesh chains names 10.99.0.2 after the stream"
+    relay_teardown
+}
+
+phase_relay_only() {
+    local session="${RELAY_ONLY_SESSION}" fetches
+    relay_setup
+    relay_offer
+    screen_alice
+    open_session "${session}"
+    # The viewer gathers every candidate it can, so the restriction is the
+    # node's alone.
+    fetches=$(counter desktop_relays_fetch_count) || fail "the mock gives no desktop_relays_fetch_count"
+    DIRECT_PATH_DISABLED=true watch a "${session}"
+    expect_fetches "${fetches}" 1
+    stream_is a '.node_candidates == [{type: "host", address: "10.99.0.1"}]' \
+        || fail "the node offered $(stream a '.node_candidates | tojson'), want a host candidate on its mesh address alone"
+    pass "the node offered one candidate, a host candidate on its mesh address, and no reflexive one"
+    relay_ready a '["relay"]' \
+        || fail "the ready message is $(ready_of a), want the path relay alone, and the stand-in bridge after the STUN servers"
+    note_credential a
+    stream_is a '.selected.local.type == "relay" and .selected.remote.address == "10.99.0.1"' \
+        || fail "the selected pair is $(stream a '.selected | tojson'), want the viewer's relay candidate and the node's mesh address"
+    pass "with direct_path_disabled the stream runs on the relayed path, the one ready offers"
+    leave a
+    expect_rows "${session}" "session_started stream_started stream_ended"
+    relayed_row "${session}" \
+        || fail "the stream_started row of ${session} is $(started_rows "${session}"), want the path relay and relay_node_id ${RELAY_PEER}"
+
+    relay_offer '{"relays": []}'
+    fetches=$(counter desktop_relays_fetch_count) || fail "the mock gives no desktop_relays_fetch_count"
+    DIRECT_PATH_DISABLED=true expect_decline "${session}" no_path "no bridge relays"
+    stream_is a '.messages == ["declined"]' || fail "the node sent $(stream a '.messages | tojson'), want declined in place of ready"
+    expect_fetches "${fetches}" 1
+
+    # The node asks again once after a 500, and the armed answer covers both.
+    relay_offer '{"status": 500, "code": "internal", "times": 2}'
+    fetches=$(counter desktop_relays_fetch_count) || fail "the mock gives no desktop_relays_fetch_count"
+    DIRECT_PATH_DISABLED=true expect_decline "${session}" no_path "relay offer unavailable"
+    stream_is a '.messages == ["declined"]' || fail "the node sent $(stream a '.messages | tojson'), want declined in place of ready"
+    expect_fetches "${fetches}" 2
+    pass "an offer refused with 500 twice, the request and its one retry, leaves the attach without a path"
+    expect_rows "${session}" "session_started stream_started stream_ended session_declined(no_path) session_declined(no_path)"
+    relay_teardown
+}
+
+phase_relay_no_path() {
+    local session="${RELAY_NO_PATH_SESSION}" attached
+    relay_setup
+    relay_viewer
+    relay_offer
+    docker stop "${BRIDGE}" >/dev/null || fail "could not stop the stand-in bridge"
+    screen_alice
+    open_session "${session}"
+    attached=${SECONDS}
+    attach a "${session}"
+    # The pinhole opens before ready and holds while ICE checks toward the
+    # stopped bridge, about 15 s.
+    wait_until 20 "the node opens a pinhole toward the stand-in bridge" pinhole_open
+    pass "the node's mesh chains hold a pinhole toward 10.99.0.2 while ICE checks"
+    # ICE gives up 15 s after the answer, the attach's limit is 30 s.
+    wait_declined a 50
+    [ "$((SECONDS - attached))" -le 50 ] || fail "the node declined $((SECONDS - attached))s after the attach, want within 50s"
+    [ "$(stream a '"\(.decline_reason): \(.decline_detail)"')" = "no_path: no candidate pair connected" ] \
+        || fail "the attach was declined with $(stream a '"\(.decline_reason): \(.decline_detail)"'), want no_path: no candidate pair connected"
+    stream_is a '.messages == ["ready", "offer", "declined"]' || fail "the node sent $(stream a '.messages | tojson'), want ready, offer and declined"
+    note_credential a
+    poll 5 declined_row "${session}" no_path "no candidate pair connected" \
+        || fail "the last row does not repeat the refusal: $(mock GET "/test/session-rows/${session}" | jq -c '.[-1]')"
+    pass "with the stand-in bridge stopped the node declined after $((SECONDS - attached))s: no candidate pair connected"
+    wait_until 15 "the node closes the pinhole when it declines" mesh_free 10.99.0.2
+    pass "no rule of the node's mesh chains names 10.99.0.2 after the decline"
+    relay_teardown
+}
+
 phase_real() {
     local binary user test listed wanted output rc
     screen_gnome
@@ -1791,8 +2184,8 @@ phase_journals() {
         || fail "the journal holds no line of a screen agent"
     rc=0
     grep -n -a -F -f "${TOKENS}" "${journal}" >"${LOG_DIR}/token-hits.log" || rc=$?
-    [ "${rc}" -eq 1 ] || fail "a session token is in the journal, see ${LOG_DIR}/token-hits.log (grep exited ${rc})"
-    pass "no piece of a session token is in the journal"
+    [ "${rc}" -eq 1 ] || fail "a session token or a relay credential is in the journal, see ${LOG_DIR}/token-hits.log (grep exited ${rc})"
+    pass "no piece of a session token or a relay credential is in the journal"
     rc=0
     grep -n -a -E 'panic:|fatal error:|SIGSEGV|goroutine [0-9]+ \[' "${journal}" >"${LOG_DIR}/crashes.log" || rc=$?
     [ "${rc}" -eq 1 ] || fail "something crashed, see ${LOG_DIR}/crashes.log (grep exited ${rc})"
@@ -1801,13 +2194,15 @@ phase_journals() {
 
 # --- Setup ---
 
-# start_viewer <container> starts a viewer and prints the URL of its control API.
+# start_viewer <container> [flag...] starts a viewer with the flags and prints
+# the URL of its control API.
 start_viewer() {
-    local port
-    docker rm -f "$1" >/dev/null 2>&1 || true
-    docker run -d --name "$1" --network "${NETWORK}" -p 127.0.0.1::9000 "${PEERS_IMAGE}" \
-        /usr/local/bin/viewer -listen :9000 >/dev/null || return 1
-    port=$(docker port "$1" 9000/tcp) || return 1
+    local name=$1 port
+    shift
+    docker rm -f "${name}" >/dev/null 2>&1 || true
+    docker run -d --name "${name}" --network "${NETWORK}" -p 127.0.0.1::9000 "${PEERS_IMAGE}" \
+        /usr/local/bin/viewer -listen :9000 "$@" >/dev/null || return 1
+    port=$(docker port "${name}" 9000/tcp) || return 1
     poll 15 curl -sf -m 2 -o /dev/null "http://${port}/" || return 1
     echo "http://${port}"
 }
@@ -1827,6 +2222,8 @@ setup() {
     echo "=== Building the images ==="
     docker build --build-arg GO_VERSION="${go_version}" -f "${SCRIPT_DIR}/Dockerfile" \
         --target peers -t "${PEERS_IMAGE}" "${REPO_ROOT}"
+    docker build --build-arg GO_VERSION="${go_version}" -f "${SCRIPT_DIR}/Dockerfile" \
+        --target bridge -t "${BRIDGE_IMAGE}" "${REPO_ROOT}"
     docker build --build-arg GO_VERSION="${go_version}" -f "${SCRIPT_DIR}/Dockerfile" \
         --target node -t "${NODE_IMAGE}" "${REPO_ROOT}"
     echo "=== The images took ${SECONDS}s ==="
