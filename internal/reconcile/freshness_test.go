@@ -592,10 +592,11 @@ func limitedPull() *api.NodeStateSnapshot {
 		Policy: &api.PolicySnapshot{RevisionID: "rev-1", Fingerprint: "fp-1"},
 		State:  &api.NodeStateBlock{Metadata: []api.StateEntry{{Key: "region", Value: "eu"}}, Data: []api.StateEntry{}, Reports: []api.StateEntry{}},
 		Bridge: &api.BridgeSnapshot{
-			Relay:      &api.RelayConfig{Enabled: true, ListenPort: 51821},
-			Ingress:    &api.IngressConfig{Enabled: true},
-			UserAccess: &api.UserAccessConfig{Enabled: true, Providers: []api.UserAccessProvider{{ID: "ua-1"}}},
-			SiteToSite: &api.SiteToSiteConfig{Enabled: true, Tunnels: []api.SiteToSiteTunnel{{ID: "s2s-1"}}},
+			Relay:        &api.RelayConfig{Enabled: true, ListenPort: 51821},
+			Ingress:      &api.IngressConfig{Enabled: true},
+			UserAccess:   &api.UserAccessConfig{Enabled: true, Providers: []api.UserAccessProvider{{ID: "ua-1"}}},
+			SiteToSite:   &api.SiteToSiteConfig{Enabled: true, Tunnels: []api.SiteToSiteTunnel{{ID: "s2s-1"}}},
+			DesktopRelay: &api.DesktopRelayConfig{Host: "relay.example.com", ACME: &api.IngressACME{DirectoryURL: "https://ca.example/dir"}},
 		},
 		SharedSubnets:  []api.NodeStateSharedSubnet{{Subnet: "10.20.0.0/16", Bridges: []string{"peer-a"}}},
 		StateFreshness: json.RawMessage(`{"max_age_seconds":60}`),
@@ -606,7 +607,7 @@ func limitedPull() *api.NodeStateSnapshot {
 // withdraw handlers once and hands the reconcile handlers the withdrawn
 // snapshot: no peers and no policy, the state block as it was, and a bridge
 // block that keeps the user access providers and site-to-site tunnels
-// disabled, without relay and ingress.
+// disabled, without relay, ingress and desktop relay.
 func TestWithdraw_PassedLimitWithdrawsTheState(t *testing.T) {
 	rig := newWithdrawalRig(t, map[int32]func() *api.NodeStateSnapshot{0: limitedPull}, nil)
 	rig.start()
@@ -642,8 +643,11 @@ func TestWithdraw_PassedLimitWithdrawsTheState(t *testing.T) {
 	if b == nil {
 		t.Fatal("withdrawn Bridge = nil, want the block with its children disabled")
 	}
-	if b.Relay != nil || b.Ingress != nil {
-		t.Errorf("withdrawn Relay = %+v, Ingress = %+v, want both nil", b.Relay, b.Ingress)
+	if b.Relay != nil || b.Ingress != nil || b.DesktopRelay != nil {
+		t.Errorf("withdrawn Relay = %+v, Ingress = %+v, DesktopRelay = %+v, want all nil", b.Relay, b.Ingress, b.DesktopRelay)
+	}
+	if first := calls[0]; first.desired.Bridge == nil || first.desired.Bridge.DesktopRelay == nil {
+		t.Errorf("pulled Bridge = %+v, want it to carry the desktop relay block", first.desired.Bridge)
 	}
 	if b.UserAccess == nil || b.UserAccess.Enabled || len(b.UserAccess.Providers) != 1 || b.UserAccess.Providers[0].ID != "ua-1" {
 		t.Errorf("withdrawn UserAccess = %+v, want provider ua-1 kept with Enabled false", b.UserAccess)
@@ -892,5 +896,16 @@ func TestWithdrawnBridge(t *testing.T) {
 	}
 	if got := withdrawnBridge(&api.BridgeSnapshot{Relay: &api.RelayConfig{Enabled: true}}); got.UserAccess != nil || got.SiteToSite != nil || got.Relay != nil {
 		t.Errorf("withdrawnBridge of a relay-only block = %+v, want an empty block", got)
+	}
+	// A withdrawn block withdraws the relay over TLS: the desktop relay child
+	// is left out, also from a block that carries nothing else.
+	if got := withdrawnBridge(src); got.DesktopRelay != nil {
+		t.Errorf("withdrawnBridge DesktopRelay = %+v, want nil", got.DesktopRelay)
+	}
+	if src.DesktopRelay == nil || src.DesktopRelay.Host != "relay.example.com" {
+		t.Errorf("withdrawnBridge changed its input's desktop relay: %+v", src.DesktopRelay)
+	}
+	if got := withdrawnBridge(&api.BridgeSnapshot{DesktopRelay: &api.DesktopRelayConfig{Host: "relay.example.com"}}); !reflect.DeepEqual(got, &api.BridgeSnapshot{}) {
+		t.Errorf("withdrawnBridge of a desktop-relay-only block = %+v, want an empty block", got)
 	}
 }

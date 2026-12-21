@@ -267,6 +267,75 @@ func TestStateSnapshot_CopiesIngressACME(t *testing.T) {
 	}
 }
 
+// TestStateSnapshot_CopiesDesktopRelay proves copyBridge keeps the
+// desktop_relay child, so a pull that carries it again reads as no bridge
+// drift, and clones the child and its acme member on both Update and Get. A
+// changed host, a block that went away and a block without acme are drift.
+func TestStateSnapshot_CopiesDesktopRelay(t *testing.T) {
+	block := func() *api.DesktopRelayConfig {
+		return &api.DesktopRelayConfig{
+			Host: "relay.example.com",
+			ACME: &api.IngressACME{DirectoryURL: "https://ca.example/dir", ContactEmail: "ops@example.com"},
+		}
+	}
+	snap := NewStateSnapshot()
+	desired := &api.NodeStateSnapshot{Bridge: &api.BridgeSnapshot{DesktopRelay: block()}}
+	snap.Update(desired)
+
+	got := snap.Get()
+	if diff := ComputeDiff(desired, &got); diff.BridgeChanged {
+		t.Fatalf("stored desktop relay = %+v, want %+v", got.Bridge.DesktopRelay, desired.Bridge.DesktopRelay)
+	}
+	if got.Bridge.DesktopRelay == desired.Bridge.DesktopRelay || got.Bridge.DesktopRelay.ACME == desired.Bridge.DesktopRelay.ACME {
+		t.Error("the stored desktop relay shares memory with the pulled block")
+	}
+
+	// Mutate the source after Update — snapshot must be unaffected.
+	desired.Bridge.DesktopRelay.Host = "mutated.example.com"
+	desired.Bridge.DesktopRelay.ACME.DirectoryURL = "https://mutated.example/dir"
+	got2 := snap.Get()
+	if got2.Bridge.DesktopRelay.Host != "relay.example.com" {
+		t.Error("the desktop relay block was not copied on Update")
+	}
+	if got2.Bridge.DesktopRelay.ACME.DirectoryURL != "https://ca.example/dir" {
+		t.Error("the desktop relay's acme member was not copied on Update")
+	}
+
+	// Mutate the returned value — snapshot must be unaffected.
+	got.Bridge.DesktopRelay.ACME.ContactEmail = "mutated@example.com"
+	if got3 := snap.Get(); got3.Bridge.DesktopRelay.ACME.ContactEmail != "ops@example.com" {
+		t.Error("Get did not return a copy of the desktop relay's acme member")
+	}
+
+	stored := snap.Get()
+	for _, tc := range []struct {
+		name string
+		next *api.DesktopRelayConfig
+	}{
+		{"another host", &api.DesktopRelayConfig{Host: "relay2.example.com", ACME: block().ACME}},
+		{"no acme", &api.DesktopRelayConfig{Host: "relay.example.com"}},
+		{"no block", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := &api.NodeStateSnapshot{Bridge: &api.BridgeSnapshot{DesktopRelay: tc.next}}
+			if diff := ComputeDiff(next, &stored); !diff.BridgeChanged {
+				t.Errorf("BridgeChanged = false for desktop relay %+v after %+v, want true", tc.next, stored.Bridge.DesktopRelay)
+			}
+		})
+	}
+
+	// A block without acme is kept without it.
+	bare := &api.NodeStateSnapshot{Bridge: &api.BridgeSnapshot{DesktopRelay: &api.DesktopRelayConfig{Host: "relay.example.com"}}}
+	snap.Update(bare)
+	got4 := snap.Get()
+	if got4.Bridge.DesktopRelay == nil || got4.Bridge.DesktopRelay.ACME != nil {
+		t.Errorf("stored desktop relay = %+v, want the host without acme", got4.Bridge.DesktopRelay)
+	}
+	if diff := ComputeDiff(bare, &got4); diff.BridgeChanged {
+		t.Errorf("BridgeChanged = true for the stored block without acme, want false")
+	}
+}
+
 // TestStateSnapshot_CopiesIngressClientAuth proves copyIngress clones each
 // rule's client_auth member on both Update and Get, so a stored rule never
 // shares its ClientAuth pointer with the rule it was copied from, and keeps a

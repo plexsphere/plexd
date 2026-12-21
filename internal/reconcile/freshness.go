@@ -310,12 +310,15 @@ func (r *Reconciler) safeWithdraw(ctx context.Context, handler WithdrawHandler) 
 	return handler(ctx)
 }
 
-// withdrawnBridge returns the bridge block of a withdrawn state: no relay and
-// no ingress, and the user access and site-to-site blocks with Enabled false
-// and their providers and tunnels kept. The managers keep the key file of
-// every provider and tunnel a block lists whatever Enabled says and delete
-// the others, so a nil child would delete every bridge key. A nil block
-// stays nil.
+// withdrawnBridge returns the bridge block of a withdrawn state: no relay, no
+// ingress and no desktop relay, and the user access and site-to-site blocks
+// with Enabled false and their providers and tunnels kept. The managers keep
+// the key file of every provider and tunnel a block lists whatever Enabled
+// says and delete the others, so a nil child would delete every bridge key.
+// Without the desktop relay block the bridge closes its relay over TLS, as
+// the contract's withdrawal of the bridge block asks; its relay over UDP
+// keeps its socket, and refuses every allocation once the withdrawn state
+// lists no peer. A nil block stays nil.
 func withdrawnBridge(b *api.BridgeSnapshot) *api.BridgeSnapshot {
 	if b == nil {
 		return nil

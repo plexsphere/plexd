@@ -120,11 +120,27 @@ func copyBridge(src *api.BridgeSnapshot) *api.BridgeSnapshot {
 		return nil
 	}
 	return &api.BridgeSnapshot{
-		Relay:      copyRelay(src.Relay),
-		UserAccess: copyUserAccess(src.UserAccess),
-		Ingress:    copyIngress(src.Ingress),
-		SiteToSite: copySiteToSite(src.SiteToSite),
+		Relay:        copyRelay(src.Relay),
+		UserAccess:   copyUserAccess(src.UserAccess),
+		Ingress:      copyIngress(src.Ingress),
+		SiteToSite:   copySiteToSite(src.SiteToSite),
+		DesktopRelay: copyDesktopRelay(src.DesktopRelay),
 	}
+}
+
+// copyDesktopRelay returns a deep copy of src, its acme member included. A
+// stored snapshot that dropped the block would make ComputeDiff report bridge
+// drift on every pull that carries it.
+func copyDesktopRelay(src *api.DesktopRelayConfig) *api.DesktopRelayConfig {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.ACME != nil {
+		acme := *src.ACME
+		cp.ACME = &acme
+	}
+	return &cp
 }
 
 func copyRelay(src *api.RelayConfig) *api.RelayConfig {
