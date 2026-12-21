@@ -1,11 +1,17 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pion/stun/v4"
+	"github.com/pion/turn/v5"
 )
 
 // The test vector of "The relay credential" in plexsphere's agent contract.
@@ -230,4 +236,111 @@ func TestDesktopRelayKey_Refuses(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDesktopRelayAuthenticate drives the TURN server's auth handler. It
+// admits the contract vector's username in the plexsphere realm for every
+// method pion asks it for, with the long-term key of the vector's
+// credential, and refuses another realm, which pion never compares itself,
+// an expired username and one that does not parse. Each refusal logs one
+// Debug line with its cause and no line holds the credential.
+func TestDesktopRelayAuthenticate(t *testing.T) {
+	newRelay := func(t *testing.T, now time.Time) (*DesktopRelay, *relayLog) {
+		t.Helper()
+		logger, logs := newRelayLogger()
+		r, err := NewDesktopRelay(DesktopRelayDeps{
+			NodeID:  desktopRelayVectorBridge,
+			NSK:     desktopRelayVectorNSK(),
+			UDPPort: DefaultDesktopRelayUDPPort,
+			MeshIP:  func() netip.Addr { return netip.MustParseAddr("10.99.0.1") },
+		}, logger)
+		if err != nil {
+			t.Fatalf("NewDesktopRelay: %v", err)
+		}
+		r.now = func() time.Time { return now }
+		return r, logs
+	}
+	client := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 50000}
+	wantKey := turn.GenerateAuthKey(desktopRelayVectorUsername, "plexsphere", desktopRelayVectorCredential)
+
+	t.Run("the vector in every method", func(t *testing.T) {
+		r, logs := newRelay(t, desktopRelayVectorNow)
+		for _, method := range []stun.Method{stun.MethodAllocate, stun.MethodRefresh, stun.MethodCreatePermission, stun.MethodChannelBind} {
+			userID, key, ok := r.authenticate(&turn.RequestAttributes{
+				Username: desktopRelayVectorUsername,
+				Realm:    "plexsphere",
+				SrcAddr:  client,
+				Method:   method,
+			})
+			if !ok || userID != desktopRelayVectorUsername || !bytes.Equal(key, wantKey) {
+				t.Errorf("%s: authenticate = %q, %x, %v, want the username, %x, true", method, userID, key, ok, wantKey)
+			}
+		}
+		if got := logs.String(); got != "" {
+			t.Errorf("an admitted request logged:\n%s", got)
+		}
+	})
+
+	expiry := time.Unix(desktopRelayVectorExpiry, 0)
+	tests := []struct {
+		name     string
+		username string
+		realm    string
+		now      time.Time
+		reason   string
+	}{
+		{"another realm", desktopRelayVectorUsername, "other", desktopRelayVectorNow, "realm"},
+		{"no realm", desktopRelayVectorUsername, "", desktopRelayVectorNow, "realm"},
+		{"the realm in uppercase", desktopRelayVectorUsername, "PLEXSPHERE", desktopRelayVectorNow, "realm"},
+		{"the realm with a space", desktopRelayVectorUsername, "plexsphere ", desktopRelayVectorNow, "realm"},
+		{"at its expiry", desktopRelayVectorUsername, "plexsphere", expiry, "username"},
+		{"after its expiry", desktopRelayVectorUsername, "plexsphere", expiry.Add(time.Hour), "username"},
+		{"no username", "", "plexsphere", desktopRelayVectorNow, "username"},
+		{"another version", "2" + desktopRelayVectorUsername[1:], "plexsphere", desktopRelayVectorNow, "username"},
+		{"an uppercase target", strings.ToUpper(desktopRelayVectorUsername), "plexsphere", desktopRelayVectorNow, "username"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, logs := newRelay(t, tt.now)
+			userID, key, ok := r.authenticate(&turn.RequestAttributes{
+				Username: tt.username,
+				Realm:    tt.realm,
+				SrcAddr:  client,
+				Method:   stun.MethodRefresh,
+			})
+			if ok || userID != "" || key != nil {
+				t.Errorf("authenticate = %q, %x, %v, want a refusal", userID, key, ok)
+			}
+			line := relayLogLine(t, logs, "desktop relay: request refused")
+			for _, want := range []string{"level=DEBUG", "component=bridge", "reason=" + tt.reason, "method=Refresh", "client=192.0.2.7:50000"} {
+				if !strings.Contains(line, want) {
+					t.Errorf("refusal line %q lacks %q", line, want)
+				}
+			}
+			if n := strings.Count(logs.String(), "\n"); n != 1 {
+				t.Errorf("a refusal logged %d lines, want 1:\n%s", n, logs.String())
+			}
+			if strings.Contains(logs.String(), desktopRelayVectorCredential) {
+				t.Errorf("the refusal line holds the credential")
+			}
+		})
+	}
+
+	// pion calls OnAuth with its verdict on the request's MESSAGE-INTEGRITY.
+	// A request whose credential does not match its username is refused
+	// there; the line names the username and never a credential.
+	t.Run("a credential that does not match", func(t *testing.T) {
+		r, logs := newRelay(t, desktopRelayVectorNow)
+		r.onAuth(client, nil, "UDP", desktopRelayVectorUsername, "plexsphere", "Allocate", true)
+		if got := logs.String(); got != "" {
+			t.Errorf("an admitted verdict logged:\n%s", got)
+		}
+		r.onAuth(client, nil, "UDP", desktopRelayVectorUsername, "plexsphere", "Allocate", false)
+		line := relayLogLine(t, logs, "desktop relay: request refused")
+		for _, want := range []string{"level=DEBUG", "reason=credential", "method=Allocate", "client=192.0.2.7:50000", "username=" + desktopRelayVectorUsername} {
+			if !strings.Contains(line, want) {
+				t.Errorf("refusal line %q lacks %q", line, want)
+			}
+		}
+	})
 }
