@@ -644,6 +644,79 @@ bridge:
 	}
 }
 
+// TestParseConfig_BridgeDesktopRelaySwitch pins bridge.desktop_relay_enabled
+// and the relay's two ports through the whole load. A bridge that sets no key
+// serves the relay on 3478 and 443, and `desktop_relay_enabled: false` is the
+// host operator's only way to keep the relay's ports closed, so it must
+// survive defaulting exactly as written. A node outside bridge mode may carry
+// false but not true, and a port outside 1 to 65535 is refused; both errors
+// name the key.
+func TestParseConfig_BridgeDesktopRelaySwitch(t *testing.T) {
+	const bridgeBlock = `
+api:
+  base_url: https://example.com
+mode: bridge
+bridge:
+  enabled: true
+  access_interface: eth1
+  access_subnets: ["10.0.0.0/24"]
+`
+	const nodeBlock = "api:\n  base_url: https://example.com\nmode: node\n"
+	tests := []struct {
+		name         string
+		yaml         string
+		wantNil      bool
+		wantOptedOut bool
+		wantUDP      int
+		wantTLS      int
+		wantErr      string
+	}{
+		{name: "no desktop relay key", yaml: bridgeBlock, wantNil: true, wantUDP: 3478, wantTLS: 443},
+		{name: "desktop_relay_enabled false", yaml: bridgeBlock + "  desktop_relay_enabled: false\n", wantOptedOut: true, wantUDP: 3478, wantTLS: 443},
+		{name: "desktop_relay_enabled true", yaml: bridgeBlock + "  desktop_relay_enabled: true\n", wantUDP: 3478, wantTLS: 443},
+		{name: "ports set", yaml: bridgeBlock + "  desktop_relay_udp_port: 13478\n  desktop_relay_tls_port: 8443\n", wantNil: true, wantUDP: 13478, wantTLS: 8443},
+		{name: "ports set to 0", yaml: bridgeBlock + "  desktop_relay_udp_port: 0\n  desktop_relay_tls_port: 0\n", wantNil: true, wantUDP: 3478, wantTLS: 443},
+		{name: "ports 1 and 65535", yaml: bridgeBlock + "  desktop_relay_udp_port: 1\n  desktop_relay_tls_port: 65535\n", wantNil: true, wantUDP: 1, wantTLS: 65535},
+		{name: "udp port 65536", yaml: bridgeBlock + "  desktop_relay_udp_port: 65536\n", wantNil: true, wantUDP: 65536, wantTLS: 443, wantErr: "bridge: config: desktop_relay_udp_port: 65536 is not 1 to 65535"},
+		{name: "udp port -1", yaml: bridgeBlock + "  desktop_relay_udp_port: -1\n", wantNil: true, wantUDP: -1, wantTLS: 443, wantErr: "bridge: config: desktop_relay_udp_port: -1 is not 1 to 65535"},
+		{name: "tls port 65536", yaml: bridgeBlock + "  desktop_relay_tls_port: 65536\n", wantNil: true, wantUDP: 3478, wantTLS: 65536, wantErr: "bridge: config: desktop_relay_tls_port: 65536 is not 1 to 65535"},
+		{name: "tls port -443 while opted out", yaml: bridgeBlock + "  desktop_relay_enabled: false\n  desktop_relay_tls_port: -443\n", wantOptedOut: true, wantUDP: 3478, wantTLS: -443, wantErr: "bridge: config: desktop_relay_tls_port: -443 is not 1 to 65535"},
+		{name: "mode node without a bridge block", yaml: nodeBlock, wantNil: true, wantUDP: 3478, wantTLS: 443},
+		{name: "mode node with desktop_relay_enabled false", yaml: nodeBlock + "bridge:\n  desktop_relay_enabled: false\n", wantOptedOut: true, wantUDP: 3478, wantTLS: 443},
+		{name: "mode node with desktop_relay_enabled true", yaml: nodeBlock + "bridge:\n  desktop_relay_enabled: true\n", wantUDP: 3478, wantTLS: 443, wantErr: "bridge: config: desktop_relay_enabled: true requires bridge mode to be enabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, found, err := ParseConfig(writeTemp(t, tt.yaml))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if !found {
+				t.Error("found = false, want true for an existing file")
+			}
+			if got := cfg.Bridge.DesktopRelayEnabled == nil; got != tt.wantNil {
+				t.Errorf("Bridge.DesktopRelayEnabled == nil is %v, want %v", got, tt.wantNil)
+			}
+			if got := cfg.Bridge.DesktopRelayOptedOut(); got != tt.wantOptedOut {
+				t.Errorf("Bridge.DesktopRelayOptedOut() = %v, want %v", got, tt.wantOptedOut)
+			}
+			if cfg.Bridge.DesktopRelayUDPPort != tt.wantUDP {
+				t.Errorf("Bridge.DesktopRelayUDPPort = %d, want %d", cfg.Bridge.DesktopRelayUDPPort, tt.wantUDP)
+			}
+			if cfg.Bridge.DesktopRelayTLSPort != tt.wantTLS {
+				t.Errorf("Bridge.DesktopRelayTLSPort = %d, want %d", cfg.Bridge.DesktopRelayTLSPort, tt.wantTLS)
+			}
+			err = cfg.Validate()
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("Validate() = %v, want nil", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Errorf("Validate() = %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // TestParseConfig_UplinkSection parses the uplink section, and checks that
 // the agent's Validate validates it and that a file without it validates as
 // before.

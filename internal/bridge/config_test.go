@@ -546,6 +546,179 @@ func TestConfig_Validate_IngressDisabled(t *testing.T) {
 	}
 }
 
+// The desktop relay serves without a key, so ApplyDefaults leaves the switch
+// unset and gives both ports their default; a set port is kept.
+func TestConfig_ApplyDefaults_DesktopRelayFields(t *testing.T) {
+	if DefaultDesktopRelayUDPPort != 3478 || DefaultDesktopRelayTLSPort != 443 {
+		t.Errorf("defaults = %d and %d, want 3478 and 443", DefaultDesktopRelayUDPPort, DefaultDesktopRelayTLSPort)
+	}
+
+	var cfg Config
+	cfg.ApplyDefaults()
+	if cfg.DesktopRelayEnabled != nil {
+		t.Errorf("DesktopRelayEnabled = %v, want it to stay nil after ApplyDefaults", *cfg.DesktopRelayEnabled)
+	}
+	if cfg.DesktopRelayOptedOut() {
+		t.Error("DesktopRelayOptedOut() = true after ApplyDefaults, want false: an unset switch serves")
+	}
+	if cfg.DesktopRelayUDPPort != 3478 {
+		t.Errorf("DesktopRelayUDPPort = %d, want 3478", cfg.DesktopRelayUDPPort)
+	}
+	if cfg.DesktopRelayTLSPort != 443 {
+		t.Errorf("DesktopRelayTLSPort = %d, want 443", cfg.DesktopRelayTLSPort)
+	}
+
+	set := Config{DesktopRelayUDPPort: 13478, DesktopRelayTLSPort: 8443}
+	set.ApplyDefaults()
+	if set.DesktopRelayUDPPort != 13478 || set.DesktopRelayTLSPort != 8443 {
+		t.Errorf("ports = %d and %d after ApplyDefaults, want the set values 13478 and 8443", set.DesktopRelayUDPPort, set.DesktopRelayTLSPort)
+	}
+}
+
+func TestConfig_DesktopRelayOptedOut(t *testing.T) {
+	tests := []struct {
+		name                string
+		desktopRelayEnabled *bool
+		want                bool
+	}{
+		{"nil serves", nil, false},
+		{"explicit true", BoolPtr(true), false},
+		{"explicit false opts out", BoolPtr(false), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{DesktopRelayEnabled: tt.desktopRelayEnabled}
+			if got := cfg.DesktopRelayOptedOut(); got != tt.want {
+				t.Errorf("DesktopRelayOptedOut() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// An unset switch is the default every node carries, so only an explicit true
+// is refused outside bridge mode, and the refusal names the key.
+func TestConfig_Validate_DesktopRelayWithoutBridge(t *testing.T) {
+	tests := []struct {
+		name                string
+		desktopRelayEnabled *bool
+		wantErr             string
+	}{
+		{"explicit true", BoolPtr(true), "bridge: config: desktop_relay_enabled: true requires bridge mode to be enabled"},
+		{"nil", nil, ""},
+		{"explicit false", BoolPtr(false), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Enabled:             false,
+				DesktopRelayEnabled: tt.desktopRelayEnabled,
+			}
+			err := cfg.Validate()
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("Validate() = %v, want nil", err)
+			case tt.wantErr != "" && err == nil:
+				t.Fatalf("Validate() = nil, want %q", tt.wantErr)
+			case tt.wantErr != "" && err.Error() != tt.wantErr:
+				t.Errorf("got %q, want %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfig_Validate_DesktopRelayInBridgeMode(t *testing.T) {
+	for name, enabled := range map[string]*bool{"nil": nil, "explicit true": BoolPtr(true), "explicit false": BoolPtr(false)} {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{
+				Enabled:             true,
+				AccessInterface:     "eth1",
+				AccessSubnets:       []string{"10.0.0.0/24"},
+				IngressEnabled:      BoolPtr(false),
+				DesktopRelayEnabled: enabled,
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// Both relay ports must be 1 to 65535 on a bridge, whether the relay serves
+// or is opted out; the refusal names the key. 0 is unset and takes the
+// default. Outside bridge mode the ports are not checked, as the bridge's
+// other values are not.
+func TestConfig_Validate_DesktopRelayPorts(t *testing.T) {
+	bridge := func(enabled *bool, udp, tls int) Config {
+		return Config{
+			Enabled:             true,
+			AccessInterface:     "eth1",
+			AccessSubnets:       []string{"10.0.0.0/24"},
+			IngressEnabled:      BoolPtr(false),
+			DesktopRelayEnabled: enabled,
+			DesktopRelayUDPPort: udp,
+			DesktopRelayTLSPort: tls,
+		}
+	}
+	for _, switchCase := range []struct {
+		name    string
+		enabled *bool
+	}{
+		{"switch unset", nil},
+		{"switch false", BoolPtr(false)},
+	} {
+		t.Run(switchCase.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name    string
+				udp     int
+				tls     int
+				wantErr string
+			}{
+				{"udp 65536", 65536, 443, "bridge: config: desktop_relay_udp_port: 65536 is not 1 to 65535"},
+				{"udp -1", -1, 443, "bridge: config: desktop_relay_udp_port: -1 is not 1 to 65535"},
+				{"udp -65535", -65535, 443, "bridge: config: desktop_relay_udp_port: -65535 is not 1 to 65535"},
+				{"tls 65536", 3478, 65536, "bridge: config: desktop_relay_tls_port: 65536 is not 1 to 65535"},
+				{"tls -1", 3478, -1, "bridge: config: desktop_relay_tls_port: -1 is not 1 to 65535"},
+				{"both out of range names udp first", 70000, 70000, "bridge: config: desktop_relay_udp_port: 70000 is not 1 to 65535"},
+				{"ports 1", 1, 1, ""},
+				{"ports 65535", 65535, 65535, ""},
+				{"defaults", 3478, 443, ""},
+				{"unset", 0, 0, ""},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					cfg := bridge(switchCase.enabled, tt.udp, tt.tls)
+					err := cfg.Validate()
+					switch {
+					case tt.wantErr == "" && err != nil:
+						t.Errorf("Validate() = %v, want nil", err)
+					case tt.wantErr != "" && err == nil:
+						t.Fatalf("Validate() = nil, want %q", tt.wantErr)
+					case tt.wantErr != "" && err.Error() != tt.wantErr:
+						t.Errorf("got %q, want %q", err.Error(), tt.wantErr)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("unset ports validate as their defaults", func(t *testing.T) {
+		cfg := bridge(nil, 0, 0)
+		cfg.ApplyDefaults()
+		if cfg.DesktopRelayUDPPort != 3478 || cfg.DesktopRelayTLSPort != 443 {
+			t.Errorf("ports = %d and %d after ApplyDefaults, want 3478 and 443", cfg.DesktopRelayUDPPort, cfg.DesktopRelayTLSPort)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() = %v, want nil", err)
+		}
+	})
+
+	t.Run("bridge disabled", func(t *testing.T) {
+		cfg := Config{DesktopRelayUDPPort: 65536, DesktopRelayTLSPort: -1}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() = %v, want nil: a node outside bridge mode serves no relay", err)
+		}
+	})
+}
+
 // The control plane delivers every site-to-site tunnel, so ApplyDefaults
 // leaves the local switch unset and gives the ignored keys no value.
 func TestConfig_ApplyDefaults_SiteToSiteFields(t *testing.T) {

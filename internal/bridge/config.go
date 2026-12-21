@@ -11,6 +11,14 @@ const (
 	DefaultMaxIngressRules    = 20
 	DefaultMaxIngressUDPFlows = 1024
 	DefaultIngressDialTimeout = 10 * time.Second
+
+	// DefaultDesktopRelayUDPPort is the port RFC 8656 assigns to TURN over
+	// UDP.
+	DefaultDesktopRelayUDPPort = 3478
+	// DefaultDesktopRelayTLSPort is the port of HTTPS rather than the 5349
+	// of TURN over TLS, because a network that admits outbound TLS alone
+	// admits it.
+	DefaultDesktopRelayTLSPort = 443
 )
 
 // Config holds the configuration for bridge mode.
@@ -69,8 +77,10 @@ type Config struct {
 
 	// IngressEnabled is the local switch for public ingress. nil and true serve
 	// the rules the state pull's bridge.ingress block enables; false opts the
-	// node out: plexd builds no ingress manager, opens no public listener
-	// whatever the pull says, and reports opted_out to the control plane.
+	// node out: plexd serves no ingress rule and opens no listener for one
+	// whatever the pull says, and reports opted_out to the control plane. The
+	// desktop relay has its own switch, DesktopRelayEnabled, so such a node
+	// may still open the relay's TLS port.
 	// Default: nil, which serves. An explicit true requires Enabled=true.
 	IngressEnabled *bool `yaml:"ingress_enabled"`
 
@@ -86,6 +96,27 @@ type Config struct {
 	// IngressDialTimeout is the timeout for dialing target mesh peers.
 	// Default: 10s. Minimum: 1s.
 	IngressDialTimeout time.Duration `yaml:"ingress_dial_timeout"`
+
+	// DesktopRelayEnabled is the local switch for the desktop relay, which
+	// carries the desktop streams of the mesh's Nodes for viewers that reach
+	// no Node directly: TURN over UDP on DesktopRelayUDPPort, and TURN over
+	// TLS on DesktopRelayTLSPort for the host the state pull's
+	// bridge.desktop_relay block names. nil and true serve; false opts the
+	// node out: plexd opens no relay socket and claims no TLS host whatever
+	// the pull says, and reports opted_out to the control plane. It alone
+	// governs the relay over both transports; IngressEnabled does not.
+	// Default: nil, which serves. An explicit true requires Enabled=true.
+	DesktopRelayEnabled *bool `yaml:"desktop_relay_enabled"`
+
+	// DesktopRelayUDPPort is the UDP port the desktop relay serves TURN on,
+	// on every address of the host.
+	// Default: 3478. 0 means the default.
+	DesktopRelayUDPPort int `yaml:"desktop_relay_udp_port"`
+
+	// DesktopRelayTLSPort is the TCP port the desktop relay serves TURN over
+	// TLS on, in the public ingress listener of that port.
+	// Default: 443. 0 means the default.
+	DesktopRelayTLSPort int `yaml:"desktop_relay_tls_port"`
 
 	// SiteToSiteEnabled is the local switch for site-to-site tunnels. nil and
 	// true serve the tunnels the state pull's bridge.site_to_site block
@@ -144,6 +175,13 @@ func (c *Config) natEnabled() bool {
 // exactly when IngressEnabled is set to false. An unset IngressEnabled serves.
 func (c *Config) IngressOptedOut() bool {
 	return c.IngressEnabled != nil && !*c.IngressEnabled
+}
+
+// DesktopRelayOptedOut reports whether the node opts out of the desktop
+// relay: true exactly when DesktopRelayEnabled is set to false. An unset
+// DesktopRelayEnabled serves.
+func (c Config) DesktopRelayOptedOut() bool {
+	return c.DesktopRelayEnabled != nil && !*c.DesktopRelayEnabled
 }
 
 // UserAccessOptedOut reports whether the node opts out of user access: true
@@ -219,6 +257,12 @@ func (c *Config) ApplyDefaults() {
 	if c.IngressDialTimeout == 0 {
 		c.IngressDialTimeout = DefaultIngressDialTimeout
 	}
+	if c.DesktopRelayUDPPort == 0 {
+		c.DesktopRelayUDPPort = DefaultDesktopRelayUDPPort
+	}
+	if c.DesktopRelayTLSPort == 0 {
+		c.DesktopRelayTLSPort = DefaultDesktopRelayTLSPort
+	}
 }
 
 // Validate checks that configuration values are acceptable. When bridge mode
@@ -249,6 +293,11 @@ func (c *Config) Validate() error {
 	if c.SiteToSiteEnabled != nil && *c.SiteToSiteEnabled && !c.Enabled {
 		return fmt.Errorf("bridge: config: site-to-site requires bridge mode to be enabled")
 	}
+	// Unlike the three refusals above, this one names its key, so the
+	// operator sees which line of the bridge block to change.
+	if c.DesktopRelayEnabled != nil && *c.DesktopRelayEnabled && !c.Enabled {
+		return fmt.Errorf("bridge: config: desktop_relay_enabled: true requires bridge mode to be enabled")
+	}
 	if !c.Enabled {
 		return nil
 	}
@@ -261,6 +310,20 @@ func (c *Config) Validate() error {
 	for _, subnet := range c.AccessSubnets {
 		if _, _, err := net.ParseCIDR(subnet); err != nil {
 			return fmt.Errorf("bridge: config: invalid CIDR %q: %w", subnet, err)
+		}
+	}
+	// The relay's ports are checked whether the relay is on or opted out, so
+	// that a wrong port surfaces before the switch is turned back on. 0 is
+	// unset: ApplyDefaults turns it into the default.
+	for _, p := range []struct {
+		key  string
+		port int
+	}{
+		{"desktop_relay_udp_port", c.DesktopRelayUDPPort},
+		{"desktop_relay_tls_port", c.DesktopRelayTLSPort},
+	} {
+		if p.port < 0 || p.port > 65535 {
+			return fmt.Errorf("bridge: config: %s: %d is not 1 to 65535", p.key, p.port)
 		}
 	}
 	if !c.IngressOptedOut() {
