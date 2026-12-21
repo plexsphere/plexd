@@ -837,10 +837,7 @@ func sameDesktopRelayClaim(a, b *DesktopRelayClaim) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Host != b.Host || a.Port != b.Port || (a.ACME == nil) != (b.ACME == nil) {
-		return false
-	}
-	return a.ACME == nil || *a.ACME == *b.ACME
+	return a.Host == b.Host && a.Port == b.Port && sameIngressACME(a.ACME, b.ACME)
 }
 
 // swapRelayAcceptLocked stores, for each listener whose table hands the relay

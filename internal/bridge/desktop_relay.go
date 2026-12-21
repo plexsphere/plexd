@@ -74,6 +74,15 @@ type DesktopRelayDeps struct {
 	// Status receives the state of the relay over UDP and the tls member;
 	// nil records nothing.
 	Status *DesktopRelayStatusTracker
+	// TLSPort is the TCP port the relay serves TURN over TLS on, under the
+	// host a pull's bridge.desktop_relay block names; 1 to 65535 when
+	// Ingress is set.
+	TLSPort int
+	// Ingress holds the listener of TLSPort, on which the relay claims its
+	// host, and ACME the account that orders the host's certificate. The
+	// relay serves no block over TLS without both.
+	Ingress *IngressManager
+	ACME    *ACMEManager
 }
 
 // DesktopRelay serves TURN (RFC 8656) for desktop streams: a viewer
@@ -88,6 +97,11 @@ type DesktopRelayDeps struct {
 // that address alone, for as long as the allocation lives. It caps the
 // allocations at desktopRelayMaxPerUsername per username and
 // desktopRelayMaxAllocations in all.
+//
+// The relay serves TURN over UDP on its UDP port, and over TLS under the host
+// a pull's bridge.desktop_relay block names, on the ingress listener of its
+// TLS port, with the certificate it orders for the host (see
+// desktopRelayTLS).
 //
 // DECISION: each transport has a turn.Server of its own, built by newServer
 // with one generator and one permission handler per transport over the
@@ -109,13 +123,20 @@ type DesktopRelay struct {
 	listenUDP  func(port int) (net.PacketConn, error)
 	listenMesh func(network string, addr netip.Addr) (*net.UDPConn, error)
 
+	// tls is the relay over TLS; nil without an ingress manager and an ACME
+	// account, and then a block is not served.
+	tls *desktopRelayTLS
+
 	// life serializes Start, RetryBind, Apply and Close, so a bind never
 	// runs beside a Close and nothing binds after it. It guards udp,
-	// udpFailed and closed.
+	// udpFailed, closed, tlsUnserved and the relay over TLS's claim.
 	life      sync.Mutex
 	udp       *turn.Server // the server over UDP; nil while unbound
 	udpFailed bool         // the last UDP bind failed and RetryBind tries again
 	closed    bool
+	// tlsUnserved is set while the pulls carry a block the relay cannot
+	// serve without the relay over TLS, so the Warn is logged once.
+	tlsUnserved bool
 
 	// mu guards the fields below. It is never held while the relay calls
 	// pion, the pinholes or a socket's Close: pion calls an allocation's
@@ -161,11 +182,16 @@ type desktopRelayClientKey struct {
 
 // NewDesktopRelay returns a desktop relay that is not serving. It derives the
 // relay key from deps.NSK and deps.NodeID and opens no socket; Start binds
-// the UDP port. It refuses a node id that is no canonical lowercase UUID, an
-// NSK that is not 32 bytes, a UDP port outside 1..65535 and a nil MeshIP.
+// the UDP port, and the first pull with a block claims the TLS port. It
+// refuses a node id that is no canonical lowercase UUID, an NSK that is not
+// 32 bytes, a UDP port outside 1..65535, a nil MeshIP, and with an ingress
+// manager a TLS port outside 1..65535.
 func NewDesktopRelay(deps DesktopRelayDeps, logger *slog.Logger) (*DesktopRelay, error) {
 	if deps.UDPPort < 1 || deps.UDPPort > 65535 {
 		return nil, fmt.Errorf("bridge: desktop relay: udp port %d is not 1 to 65535", deps.UDPPort)
+	}
+	if deps.Ingress != nil && (deps.TLSPort < 1 || deps.TLSPort > 65535) {
+		return nil, fmt.Errorf("bridge: desktop relay: tls port %d is not 1 to 65535", deps.TLSPort)
 	}
 	if deps.MeshIP == nil {
 		return nil, errors.New("bridge: desktop relay: no mesh address source")
@@ -197,6 +223,10 @@ func NewDesktopRelay(deps DesktopRelayDeps, logger *slog.Logger) (*DesktopRelay,
 	}
 	r.listenMesh = func(network string, addr netip.Addr) (*net.UDPConn, error) {
 		return listenDesktopRelayMesh(r.meshIface, network, addr)
+	}
+	// A nil *IngressManager in the interface would not be nil.
+	if deps.Ingress != nil && deps.ACME != nil {
+		r.tls = newDesktopRelayTLS(r, deps.Ingress, deps.ACME, deps.TLSPort)
 	}
 	return r, nil
 }
@@ -352,8 +382,18 @@ func (r *DesktopRelay) setUDP(state string) {
 // pull carries none, and peers its peers. The peers are the targets the relay
 // admits from now on, each at its mesh address. An allocation whose target
 // left the peers, or whose target's mesh address changed, ends at once, and
-// its pinhole closes with it; its viewer allocates again. A pull without a
-// block reports no tls member. Apply after Close does nothing.
+// its pinhole closes with it; its viewer allocates again. Apply after Close
+// does nothing.
+//
+// block is served over TLS (see desktopRelayTLS.apply): its host is claimed
+// on the ingress listener of the TLS port and its certificate ordered at
+// once, and a block of another host starts over. A pull without a block ends
+// the claim, closes its connections and their allocations, and reports no tls
+// member; the relay over UDP serves on. A failed bind of the claim's port is
+// returned, so the reconcile cycle fails; the ingress manager's next Apply
+// binds again. A relay without an ingress manager or an ACME account serves
+// no block: it logs one Warn while the pulls carry one, and reports no tls
+// member.
 func (r *DesktopRelay) Apply(block *api.DesktopRelayConfig, peers []api.SnapshotPeer) error {
 	r.life.Lock()
 	defer r.life.Unlock()
@@ -396,20 +436,30 @@ func (r *DesktopRelay) Apply(block *api.DesktopRelayConfig, peers []api.Snapshot
 		e.a.close(e.reason)
 	}
 
-	// The tls member reports the relay over TLS under block's host; a pull
-	// without the block has no relay over TLS and no tls member. The relay
-	// over TLS serves a block with a second server, built by
-	// newServer(desktopRelayTransportTLS, nil, ln) on its listener.
-	if block == nil && r.status != nil {
+	if r.tls != nil {
+		return r.tls.apply(block)
+	}
+	switch {
+	case block == nil:
+		r.tlsUnserved = false
+	case !r.tlsUnserved:
+		r.tlsUnserved = true
+		r.logger.Warn("desktop relay: tls host not served, the bridge has no ingress manager or acme account",
+			"host", block.Host,
+		)
+	}
+	if r.status != nil {
 		r.status.SetTLS(nil)
 	}
 	return nil
 }
 
-// Close stops the relay: it closes the server and its socket, ends every
-// allocation and closes every pinhole the relay opened. It sends no report and
-// leaves the status as it is. Apply and RetryBind do nothing afterwards, and a
-// second Close returns nil.
+// Close stops the relay: it closes the server over UDP and its socket, ends
+// the claim over TLS and the order of its certificate, closes the server over
+// TLS and every connection it accepted, ends every allocation and closes
+// every pinhole the relay opened. It sends no report and leaves the status as
+// it is. Apply and RetryBind do nothing afterwards, and a second Close returns
+// nil.
 func (r *DesktopRelay) Close() error {
 	r.life.Lock()
 	defer r.life.Unlock()
@@ -425,9 +475,16 @@ func (r *DesktopRelay) Close() error {
 	}
 	r.mu.Unlock()
 
-	var err error
+	var errs []error
+	if r.tls != nil {
+		if err := r.tls.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if r.udp != nil {
-		err = r.udp.Close()
+		if err := r.udp.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		r.udp = nil
 	}
 	// pion closes its allocations on a goroutine of its own once its socket
@@ -438,7 +495,7 @@ func (r *DesktopRelay) Close() error {
 		a.close("relay_closed")
 	}
 	r.closers.Wait()
-	if err != nil {
+	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("bridge: desktop relay: close: %w", err)
 	}
 	return nil
@@ -474,7 +531,9 @@ func (a *desktopRelayAlloc) close(reason string) { a.end(reason, false) }
 // end ends the allocation once, as close does. With background set it
 // closes the pinhole on a goroutine of its own while the relay serves, and
 // Close waits for that goroutine; after Close stopped the relay it closes
-// the pinhole before it returns.
+// the pinhole before it returns. The end of a client's last allocation over
+// TLS schedules the check of its connection for an allocation again (see
+// desktopRelayTLS.rearm).
 //
 // DECISION: no pinhole closes inside the once. pion calls the relayed
 // socket's Close with its allocation lock held
@@ -503,10 +562,14 @@ func (a *desktopRelayAlloc) end(reason string, background bool) {
 		if r.byRelay[a.local] == a {
 			delete(r.byRelay, a.local)
 		}
+		// idle is set when the client's last allocation over TLS ended, so
+		// its connection is checked for an allocation again.
+		var idle bool
 		if a.client != (desktopRelayClientKey{}) {
 			rest := slices.DeleteFunc(r.byClient[a.client], func(x *desktopRelayAlloc) bool { return x == a })
 			if len(rest) == 0 {
 				delete(r.byClient, a.client)
+				idle = a.transport == desktopRelayTransportTLS
 			} else {
 				r.byClient[a.client] = rest
 			}
@@ -519,6 +582,9 @@ func (a *desktopRelayAlloc) end(reason string, background bool) {
 			r.closers.Add(1)
 		}
 		r.mu.Unlock()
+		if idle && r.tls != nil {
+			r.tls.rearm(a.client)
+		}
 		if !background {
 			closeHere = true
 			return
