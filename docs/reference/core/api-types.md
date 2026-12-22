@@ -88,7 +88,7 @@ SSE `peer_*` events.
 | `BinaryChecksum` | `string`         | `"binary_checksum"` | SHA-256 of the running binary (64-char hex or 44-char base64 of 32 bytes) |
 | `BinaryVersion`  | `string`         | `"binary_version"`  | Build version (`dev` when unset); never empty |
 | `NATSummary`     | `map[string]any` | `"nat_summary"`     | Always a JSON object: `{}` before discovery, else `{"endpoint", "nat_type"}` |
-| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
+| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes`, `FeatureDesktopRelay` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
 | `ForwardingBlocked` | `[]ForwardingBlocked` | `"forwarding_blocked,omitempty"` | Each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, at most `MaxForwardingBlocked` entries sorted by `Path`, `ID`, `In` and `Out`; a nil or empty list leaves the member off |
 | `Platform` | `*NodePlatform` | `"platform,omitempty"` | The platform the node runs on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
 | `ControlPlanePath` | `*ControlPlanePath` | `"control_plane_path,omitempty"` | The path the node reaches the control plane on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
@@ -115,9 +115,12 @@ heartbeat declared it (see
 | `FeatureMeshReaddress` | `"mesh_readdress"` | The node applies a changed `NodeStateSnapshot.MeshIP` while it runs |
 | `FeatureAreaRoutes` | `"area_routes"` | The node applies `NodeStateSnapshot.Area`. The control plane shapes a node's peers by its Area only while the node's latest heartbeat declared it |
 | `FeatureAreaForwarding` | `"area_forwarding"` | The node also forwards between its peers as a border Node. The control plane counts a marked border Node active only while it declared both. Only a Linux node declares it |
+| `FeatureDesktopRelay` | `"desktop_relay"` | The node keeps to `SessionTargetDesktop.DirectPathDisabled`, fetches the relay offer for every attach (`FetchDesktopRelays`) and streams through a bridge's relay. In a Domain whose `desktop_direct_path_disabled` setting is on, the control plane issues a `desktop` session only on a node whose latest heartbeat declared it, and answers any other with `409 desktop_relay_not_served`. Only a Linux node on amd64 or arm64 that serves desktop sessions and whose WireGuard interface came up declares it |
 
-`plexd up` declares the three in this order, each only when the node can do it
-(see [Declaring the features](../networking/wireguard.md#declaring-the-features)).
+`plexd up` declares `FeatureMeshReaddress`, `FeatureAreaRoutes`,
+`FeatureDesktopRelay` and `FeatureAreaForwarding` in this order, each only when
+the node can do it (see
+[Declaring the features](../networking/wireguard.md#declaring-the-features)).
 
 **ForwardingBlocked**
 
@@ -395,17 +398,18 @@ A single inclusive destination port range (`from <= to`).
 
 **BridgeSnapshot**
 
-Carries the four bridge subtrees. Each child is present-but-nullable; there are
+Carries the five bridge subtrees. Each child is present-but-nullable; there are
 no base fields on the wire. `RelayConfig`, `RelayAssignment`, `RelayPeer`, `UserAccessConfig`,
 `UserAccessProvider`, `UserAccessDevice`, `IngressConfig`, `IngressRule`,
-`SiteToSiteConfig` and `SiteToSiteTunnel` follow below.
+`SiteToSiteConfig`, `SiteToSiteTunnel` and `DesktopRelayConfig` follow below.
 
 | Field        | Type                | JSON Tag           | Description                     |
 |--------------|---------------------|--------------------|---------------------------------|
 | `Relay`      | `*RelayConfig`      | `"relay"`          | Relay request: whether this bridge relays, on which UDP port, the peers whose first relay it is, and the Nodes it serves that are no peer of the pull |
 | `UserAccess` | `*UserAccessConfig` | `"user_access"`    | User access providers; `null` or absent serves no provider and deletes every provider's key file |
-| `Ingress`    | `*IngressConfig`    | `"ingress"`        | Public ingress rules; `null` or absent closes every public listener |
+| `Ingress`    | `*IngressConfig`    | `"ingress"`        | Public ingress rules; `null` or absent closes the listener of every rule |
 | `SiteToSite` | `*SiteToSiteConfig` | `"site_to_site"`   | Site-to-site tunnels; `null` or absent serves no tunnel and deletes every tunnel's key file |
+| `DesktopRelay` | `*DesktopRelayConfig` | `"desktop_relay"` | The host the bridge serves its desktop relay over TLS under, and the ACME account it obtains the host's certificate with. A control plane that predates the relay over TLS, and one whose bridge Resource has no desktop relay host, sends no child; `null` or absent means no relay over TLS. The relay over UDP needs no child |
 
 **RelayConfig**
 
@@ -499,21 +503,23 @@ zero UUID, the id the control plane accepts in a user access status report.
 The `bridge.ingress` block, the control plane's `NodeStateBridgeIngress`. A
 bridge serves its rules when `Enabled` is true and its local configuration does
 not opt out with `bridge.ingress_enabled: false`; a bridge that opts out opens
-no public listener whatever the block says and reports `opted_out` in its
-[ingress status report](#ingress-status). The block is applied whole. See
-[Public Ingress](/reference/bridge/public-ingress#activation).
+no listener for a rule whatever the block says and reports `opted_out` in its
+[ingress status report](#ingress-status). The desktop relay's TLS port is not a
+rule's: on a bridge that serves the desktop relay, a `DesktopRelayConfig` opens
+it whatever this block says. The block is
+applied whole. See [Public Ingress](/reference/bridge/public-ingress#activation).
 
 | Field     | Type            | JSON Tag           | Description                                |
 |-----------|-----------------|--------------------|--------------------------------------------|
-| `Enabled` | `bool`          | `"enabled"`        | The control plane's switch, `true` on every block it delivers. A block without the member decodes to `false`, and a block with `false` opens no public listener. No `omitempty`: a zero `IngressConfig` marshals with `"enabled":false` |
+| `Enabled` | `bool`          | `"enabled"`        | The control plane's switch, `true` on every block it delivers. A block without the member decodes to `false`, and a block with `false` opens no listener for a rule. No `omitempty`: a zero `IngressConfig` marshals with `"enabled":false` |
 | `Rules`   | `[]IngressRule` | `"rules"`          | Every rule of the bridge Resource, by slug ascending |
 | `ACME`    | `*IngressACME`  | `"acme,omitempty"` | The ACME account the block's `acme` rules share, the control plane's `NodeStateBridgeIngressACME`; present exactly when a rule has mode `acme`, nil otherwise |
 
 **IngressACME**
 
-The ACME account of a bridge's `acme` rules. A bridge accepts only an absolute
-https `DirectoryURL`, and only one its local `bridge.acme_directory_urls` lists
-when that list is not empty. See
+The ACME account of a bridge's `acme` rules and of its desktop relay's host. A
+bridge accepts only an absolute https `DirectoryURL`, and only one its local
+`bridge.acme_directory_urls` lists when that list is not empty. See
 [ACME and SNI Routing](/reference/bridge/acme-sni).
 
 | Field          | Type     | JSON Tag                    | Description                                  |
@@ -660,6 +666,21 @@ the value of a Secret.
 `ValidUserAccessProviderID`: a UUID in canonical form, in either case, other
 than the zero UUID, the id the control plane accepts in a site-to-site status
 report.
+
+**DesktopRelayConfig**
+
+The `bridge.desktop_relay` block, the control plane's
+`NodeStateBridgeDesktopRelay`: the host a bridge serves its desktop relay over
+TLS under. A bridge claims the host on the ingress listener of its
+`bridge.desktop_relay_tls_port` unless its local configuration opts out with
+`bridge.desktop_relay_enabled: false`, and reports the relay over TLS in the
+`tls` member of its [desktop relay status report](#desktop-relay-status). See
+[The Relay over TLS](../bridge/desktop-relay.md#the-relay-over-tls).
+
+| Field  | Type           | JSON Tag           | Description |
+|--------|----------------|--------------------|-------------|
+| `Host` | `string`       | `"host"`           | An exact DNS host name of at most 253 characters, in lowercase and never a wildcard. A host of one label is not claimed and logs a Warn, and the report's `tls` member names it with `certificate_not_ready` and `acme_not_issued` |
+| `ACME` | `*IngressACME` | `"acme,omitempty"` | The bridge's one ACME account, the account its `acme` ingress rules use and equal to `IngressConfig.ACME` when both are present; nil when no directory resolves, and the bridge then reports the certificate not ready |
 
 **NodeStateBlock**
 
@@ -2117,7 +2138,7 @@ entries of one rule with the same `reason` answer `400 invalid_ingress_status`.
 | Constant               | Value         | Description                                          |
 |------------------------|---------------|------------------------------------------------------|
 | `IngressStateEnabled`  | `"enabled"`   | The bridge's local configuration serves the public ingress rules the state pull enables: `bridge.ingress_enabled` is absent or `true` |
-| `IngressStateOptedOut` | `"opted_out"` | The bridge's local configuration, `bridge.ingress_enabled: false`, rules public ingress out: it opens no public listener whatever the pull says |
+| `IngressStateOptedOut` | `"opted_out"` | The bridge's local configuration, `bridge.ingress_enabled: false`, rules public ingress out: it opens no listener for a rule whatever the pull says. The desktop relay's TLS port has its own switch, `bridge.desktop_relay_enabled` |
 | `IngressListenerListening` | `"listening"` | The rule's listen port is bound |
 | `IngressListenerNotListening` | `"not_listening"` | The bridge does not listen for the rule; `ListenerReason` says why |
 | `IngressCertificateNotRequired` | `"not_required"` | A `passthrough` rule, which needs no certificate at the bridge |
@@ -2407,6 +2428,127 @@ The mode constants are also the values of `SessionTargetDesktop.Mode` (see
 | `(*ControlPlane).ReportDesktopStatus(ctx, nodeID string, req DesktopStatusRequest) (*DesktopStatusResponse, error)` | Sends `PUT /v1/nodes/{node_id}/desktop-status` with the request as JSON and returns the receipt. It path-escapes the node ID and validates nothing |
 | `IsDesktopStatusNotServed(err error) bool` | True for an `*APIError` with status `404` and any code but `desktop_status_node_gone`: the control plane has no route for the report. False for everything else, a `404 desktop_status_node_gone` and a `501 desktop_status_not_provisioned` included |
 
+## Desktop Relay Status
+
+### `PUT /v1/nodes/{node_id}/desktop-relay-status`
+
+Whether a bridge serves the desktop relay, over UDP and, while its pull carries
+`BridgeSnapshot.DesktopRelay`, over TLS. The control plane keeps the latest
+report per node, which ages after three heartbeat intervals, and offers a
+bridge in the [relay offer](#desktop-relay-offer) only while its report is
+fresh and reads `serving`. Its side is the "Desktop relay status" and "The
+relay over TLS" parts of the "Desktop sessions" section of plexsphere's agent
+contract. See
+[Control Plane API Endpoints](api-endpoints.md#desktop-relay-status) for the
+wire examples, the cadence and the error taxonomy, and
+[Desktop Relay Status Report](../bridge/desktop-relay.md#desktop-relay-status-report)
+for the reporter.
+
+**DesktopRelayStatusRequest**, the control plane's `DesktopRelayStatusReport`
+
+| Field     | Type                     | JSON Tag               | Description |
+|-----------|--------------------------|------------------------|-------------|
+| `State`   | `string`                 | `"state"`              | One of `DesktopRelayServing`, `DesktopRelayBindFailed` and `DesktopRelayOptedOut`; it describes the relay over UDP alone |
+| `UDPPort` | `int`                    | `"udp_port,omitempty"` | The relay's UDP port, 1 to 65535, required on `serving` and `bind_failed`. An opted-out report leaves it 0, so `omitempty` drops it exactly where it must be absent |
+| `TLS`     | `*DesktopRelayStatusTLS` | `"tls,omitempty"`      | The relay over TLS. The reporter sets it on a `serving` or `bind_failed` report while the pull carries `BridgeSnapshot.DesktopRelay`, never without the block or on `opted_out`; nil leaves the member off. A control plane that predates the relay over TLS refuses the member with `400 malformed_desktop_relay_status_request` |
+
+**DesktopRelayStatusTLS**, the control plane's `DesktopRelayStatusReportTLS`
+
+| Field    | Type     | JSON Tag             | Description |
+|----------|----------|----------------------|-------------|
+| `Host`   | `string` | `"host"`             | The host of the pull's `desktop_relay` block, an exact DNS host name |
+| `Port`   | `int`    | `"port"`             | The TCP port, 1 to 65535, the relay over TLS answers on, or would answer on, at the bridge's public address |
+| `State`  | `string` | `"state"`            | One of the `DesktopRelayTLS*` constants |
+| `Reason` | `string` | `"reason,omitempty"` | Why the certificate is not ready, a token of the ingress status's `certificate_reason` such as `acme_not_issued`. The control plane accepts it beside `DesktopRelayTLSCertificateNotReady` alone; empty leaves the member off |
+
+An empty body, an unknown member at the top or inside `tls`, a member of the
+wrong JSON type and data after the report answer
+`400 malformed_desktop_relay_status_request`. A missing or unknown state, a
+`udp_port` missing on `serving` or `bind_failed`, outside 1 to 65535 or present
+on `opted_out`, a `tls` on `opted_out`, and a `tls` that breaks its own rules
+answer `400 invalid_desktop_relay_status`. A body over 4 KiB answers
+`413 desktop_relay_status_body_too_large`. `ReportDesktopRelayStatus` checks
+none of this and sends the request as passed.
+
+**DesktopRelayStatusResponse** (`200 OK`)
+
+| Field        | Type        | JSON Tag        | Description                    |
+|--------------|-------------|-----------------|--------------------------------|
+| `AcceptedAt` | `time.Time` | `"accepted_at"` | Server receive time of the report |
+
+**Constants**
+
+| Constant | Value | Description |
+|---|---|---|
+| `DesktopRelayServing` | `"serving"` | The relay answers TURN over UDP on `UDPPort` |
+| `DesktopRelayBindFailed` | `"bind_failed"` | The relay's UDP socket could not be bound on `UDPPort`, so the relay does not answer |
+| `DesktopRelayOptedOut` | `"opted_out"` | The bridge's local configuration, `bridge.desktop_relay_enabled: false`, turns the relay off, over UDP and over TLS |
+| `DesktopRelayTLSServing` | `"serving"` | The relay answers TURN over TLS on `Port` under a certificate for `Host` |
+| `DesktopRelayTLSCertificateNotReady` | `"certificate_not_ready"` | The relay holds no certificate for `Host` yet; `Reason` may say why |
+| `DesktopRelayTLSBindFailed` | `"bind_failed"` | The relay could not bind `Port`, among them a port a `tcp` ingress rule without `sni_host` holds |
+
+**Client and classifier**
+
+| Function | Description |
+|---|---|
+| `(*ControlPlane).ReportDesktopRelayStatus(ctx, nodeID string, req DesktopRelayStatusRequest) (*DesktopRelayStatusResponse, error)` | Sends `PUT /v1/nodes/{node_id}/desktop-relay-status` with the request as JSON and returns the receipt. It path-escapes the node ID and validates nothing |
+| `IsDesktopRelayStatusNotServed(err error) bool` | True for an `*APIError` with status `404` and any code but `desktop_relay_status_node_gone`: the control plane has no route for the report, and so offers no relay. False for everything else, a `404 desktop_relay_status_node_gone` and a `501 desktop_relay_status_not_provisioned` included: the reporter keeps its cadence after a `501` as after any other failure |
+
+## Desktop Relay Offer
+
+### `GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays`
+
+The bridges whose relay may carry a desktop session's stream to this node, each
+with its TURN URLs, the username and its credential. plexd fetches the offer
+for each attach of a desktop session before it sends `ready`, and only on a
+node that declares `desktop_relay` (`FeatureDesktopRelay`). Its side is "The relay
+offer" part of the "Desktop sessions" section of plexsphere's agent contract.
+See
+[Control Plane API Endpoints](api-endpoints.md#get-v1-nodes-node-id-sessions-session-id-desktop-relays)
+for the answers and what plexd does with each.
+
+**DesktopRelayOfferResponse** (`200 OK`), the control plane's `DesktopRelayOfferResponse`
+
+| Field    | Type                  | JSON Tag   | Description |
+|----------|-----------------------|------------|-------------|
+| `Relays` | `[]DesktopRelayOffer` | `"relays"` | At most two entries; empty when no bridge relays the stream at that moment. The control plane never sends it as `null`, and `FetchDesktopRelays` returns a nil `Relays`, from a `null` or an absent member, as an empty slice |
+
+**DesktopRelayOffer**, the control plane's `DesktopRelayOffer`
+
+One bridge and what admits the stream at its relay. The node hands it on to the
+viewer as one ICE server with every URL unchanged, and keeps `NodeID` to name
+the bridge in `DesktopActivity.RelayNodeID`. A member the node does not know is
+ignored.
+
+| Field        | Type       | JSON Tag       | Description |
+|--------------|------------|----------------|-------------|
+| `NodeID`     | `string`   | `"node_id"`    | The bridge's node, a peer of the calling node in its pull |
+| `URLs`       | `[]string` | `"urls"`       | One `turn:` URL with `?transport=udp` per address of the bridge's public address, IPv4 first and IPv6 in brackets, and, while the bridge serves the relay over TLS, one `turns:` URL with `?transport=tcp` as the last; at most three |
+| `Username`   | `string`   | `"username"`   | `1:<expiry>:<session id>:<target node id>`, the same for every entry of one offer. TURN sends it in the clear |
+| `Credential` | `string`   | `"credential"` | The TURN password of `Username` at this bridge, the standard padded base64 of an HMAC-SHA256, its own for every entry |
+
+`Credential` is a bearer secret until the session's expiry, and neither the
+control plane nor plexd logs it. The types print without it:
+
+| Method | Output |
+|---|---|
+| `DesktopRelayOffer.LogValue() slog.Value` | A group of `node_id`, `urls` and `username` |
+| `DesktopRelayOffer.String() string` | `{NodeID:<id> URLs:[<urls>] Username:<username>}` for `%v`, `%+v` and `%s`, in the layout of `%+v`. fmt calls it for an entry inside a slice too, and so does slog's text handler, which prints a slice of entries through `%+v` |
+| `DesktopRelayOffer.GoString() string` | `api.DesktopRelayOffer{NodeID:"<id>", URLs:[]string{...}, Username:"<username>"}` for `%#v`, a Go composite literal that leaves `Credential` out |
+| `DesktopRelayOfferResponse.LogValue() slog.Value` | A group of `count` and one member per entry, keyed `0`, `1` and so on, each through `DesktopRelayOffer.LogValue` |
+
+So slog and fmt print an entry, a pointer to one, a slice of entries and a
+`DesktopRelayOfferResponse` without the credential. Two shapes still print it:
+slog's JSON handler marshals a bare `[]DesktopRelayOffer` with `encoding/json`,
+and fmt cannot call `String` on an entry held in an unexported field. Log the
+response or an entry, never its `Relays` slice or a struct that holds one.
+
+**Client**
+
+| Function | Description |
+|---|---|
+| `(*ControlPlane).FetchDesktopRelays(ctx, nodeID, sessionID string) (*DesktopRelayOfferResponse, error)` | Sends `GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays` without a body, both IDs path-escaped, and returns the offer with a nil `Relays` made empty. Every answer but `200` is returned as the error. `errors.Is(err, ErrServer)` holds for a `501` too, so a caller that retries a `5xx` leaves `501` out. Neither the call nor the client logs the response body |
+
 ## Key Rotation
 
 ### `POST /v1/keys/rotate`
@@ -2500,9 +2642,11 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 | `Mode`             | `string` | `"mode"`                        | One of the `DesktopMode*` values (see [Desktop Status](#desktop-status)) |
 | `User`             | `string` | `"user,omitempty"`              | The operating system user the new desktop is started for; always present for `new_desktop`, never for `current_screen` |
 | `ApprovalRequired` | `bool`   | `"approval_required,omitempty"` | The person at the node approves a `current_screen` session before the node streams its screen; a new desktop asks nobody. The control plane sends the member only when it is `true` |
+| `DirectPathDisabled` | `bool` | `"direct_path_disabled,omitempty"` | Keeps the stream off the direct path: the node offers a host candidate on its mesh interface alone and accepts desktop traffic from the mesh alone, so the stream runs through a bridge's relay or not at all. The control plane sends it only when it is `true`, and only to a node that declared `FeatureDesktopRelay` |
 
 The session token carries the same target, signed, and plexd reads the mode, the
-user and the need for approval from the token it verified.
+user, the need for approval and whether the direct path is disabled from the
+token it verified.
 
 **SessionKind constants**
 
@@ -2606,7 +2750,8 @@ the type has no `listener_endpoint`.
 | Field           | Type     | JSON Tag                     | Description                                             |
 |-----------------|----------|------------------------------|---------------------------------------------------------|
 | `Phase`         | `string` | `"phase"`                    | One of the `DesktopPhase*` values                       |
-| `Path`          | `string` | `"path,omitempty"`           | The path the stream runs over, always `DesktopPathDirect`; required on `stream_started` |
+| `Path`          | `string` | `"path,omitempty"`           | The path the stream runs over, `DesktopPathDirect` or `DesktopPathRelay`; required on `stream_started` |
+| `RelayNodeID`   | `string` | `"relay_node_id,omitempty"`  | The `node_id` of the relay offer entry whose bridge carries the selected candidate pair of a relayed stream; required on `stream_started` with `DesktopPathRelay` and refused with `DesktopPathDirect`. The control plane refuses one that names no bridge node of the session's Domain with `400 invalid_session_activity`, and one that is no UUID with `400 malformed_session_activity_request` |
 | `DeclineReason` | `string` | `"decline_reason,omitempty"` | One of the `DesktopDecline*` values; required on `session_declined` |
 | `DeclineDetail` | `string` | `"decline_detail,omitempty"` | Free text for the operator on a `session_declined` row: at most `MaxDesktopDeclineDetailChars` characters of UTF-8 without control characters, newline and tab included |
 | `TerminatedBy`  | `string` | `"terminated_by,omitempty"`  | One of the `TerminatedBy*` values; `session_ended` rows only |
@@ -2622,8 +2767,12 @@ the type has no `listener_endpoint`.
 | `DesktopPhaseSessionDeclined` | `session_declined` | The node serves no stream for an attach; `DeclineReason` says why |
 | `DesktopPhaseSessionEnded`    | `session_ended`    | Close of a desktop session   |
 
-`DesktopPathDirect` (`direct`) is the only path the contract defines: a
-peer-to-peer WebRTC connection between the viewer and the node.
+**DesktopPath constants**
+
+| Constant            | Value    | Description |
+|---------------------|----------|-------------|
+| `DesktopPathDirect` | `direct` | A peer-to-peer WebRTC connection between the viewer and the node with nothing relaying it |
+| `DesktopPathRelay`  | `relay`  | The stream runs through the relay of a bridge of the session's Domain; the row names the bridge in `RelayNodeID` |
 
 **DesktopDecline constants**
 
@@ -2642,9 +2791,23 @@ sends the viewer during the negotiation.
 | `DesktopDeclineScreenUnavailable`       | `screen_unavailable`         | it has no screen to share |
 | `DesktopDeclineUserUnknown`             | `user_unknown`               | the token of a `new_desktop` session names no `user`, or `/etc/passwd` does not list it |
 | `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`, with a detail that names what it lacks, or the token names a mode it does not serve |
+| `DesktopDeclineNoPath`                  | `no_path`                    | neither a direct path nor a bridge of the Domain carried the stream; the detail is one of the `DesktopNoPath*` values |
 
 `MaxDesktopDeclineDetailChars` (`256`) is the contract's limit on the detail of a
 decline, counted in characters and not in bytes.
+
+**DesktopNoPath constants**
+
+The details of a `no_path` decline. The contract fixes the first two, which a
+node sends before `ready`, in its place, when the target carries
+`direct_path_disabled` and the node holds no entry of a relay offer; it leaves
+the text of the third to the node.
+
+| Constant | Value | Description |
+|---|---|---|
+| `DesktopNoPathNoBridgeRelays` | `no bridge relays` | The control plane answered the relay offer's fetch with `relays: []` |
+| `DesktopNoPathOfferUnavailable` | `relay offer unavailable` | The fetch left the node without an offer: any answer but `200`, or a transport error. A node that declares no `desktop_relay` fetches nothing, and sends it for every attach whose token carries `direct_path_disabled` |
+| `DesktopNoPathNoCandidatePair` | `no candidate pair connected` | No candidate pair connected: ICE failed after `ready`, or was still checking at the 30 s limit. plexd also sends it, before `ready`, when the target carries `direct_path_disabled` and it could not open its socket on the mesh address |
 
 **TerminatedBy constants**
 

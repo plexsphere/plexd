@@ -39,6 +39,8 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 27 | `PUT` | `/v1/nodes/{node_id}/agent-settings-status` | Agent settings report, with the state of each setting key |
 | 28 | `GET` | `/v1/nodes/{node_id}/proxy-passwords/{password_id}` | Password of a delivered proxy (NSK-encrypted octet-stream) |
 | 29 | `PUT` | `/v1/nodes/{node_id}/desktop-status` | Desktop status report: whether the node serves `desktop` sessions, and in which modes |
+| 30 | `PUT` | `/v1/nodes/{node_id}/desktop-relay-status` | Desktop relay status report: whether the bridge serves the desktop relay over UDP and, while its pull names a relay host, over TLS (bridges) |
+| 31 | `GET` | `/v1/nodes/{node_id}/sessions/{session_id}/desktop-relays` | Relay offer of a desktop session: the bridges whose relay may carry the stream, each with its TURN URLs and credential |
 
 ## Registration & Identity
 
@@ -160,7 +162,7 @@ Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_second
   "binary_checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "binary_version": "1.2.3",
   "nat_summary": { "endpoint": "203.0.113.7:51820", "nat_type": "full_cone" },
-  "features": ["mesh_readdress", "area_routes", "area_forwarding"],
+  "features": ["mesh_readdress", "area_routes", "desktop_relay", "area_forwarding"],
   "forwarding_blocked": [
     {
       "path": "area_transit",
@@ -186,7 +188,7 @@ Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_second
 - `binary_checksum` — SHA-256 of the running binary, computed once at startup. Accepted as 64-char lowercase hex or 44-char standard base64 of 32 bytes.
 - `binary_version` — build version (`dev` when unset); never empty.
 - `nat_summary` — **always** a JSON object: `{}` before NAT discovery has produced a result, otherwise `{ "endpoint": <public endpoint>, "nat_type": <wire enum> }`. A `null` value is rejected.
-- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written or already reads `1`. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` alone. The list is fixed for the run, except `area_forwarding`, which plexd checks again for every heartbeat, so a switch it cannot write withdraws the feature from the next heartbeat once it reads `0`. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written or already reads `1`. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` alone. plexd declares `desktop_relay` on Linux on amd64 and arm64 when `tunnel.enabled` and `tunnel.desktop_sessions_enabled` allow desktop sessions and the WireGuard interface came up, so the relayed path has a mesh address to gather on; it lists it after `area_routes` and before `area_forwarding`. In a Domain whose `desktop_direct_path_disabled` setting is on, the control plane issues a `desktop` session only on a node whose latest heartbeat declared `desktop_relay`, and answers the request for one on any other node with `409 desktop_relay_not_served` (see [the relay offer](#get-v1-nodes-node-id-sessions-session-id-desktop-relays)). The list is fixed for the run, except `area_forwarding`, which plexd checks again for every heartbeat, so a switch it cannot write withdraws the feature from the next heartbeat once it reads `0`. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 - `forwarding_blocked`: each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, absent while nothing is blocked (`omitempty`). Only Linux sends it, from the last check of the [host firewall guard](../networking/host-firewall.md); macOS and Windows never do. An entry names the first blocker plexd did not open, with these members:
   - `path`: `area_transit`, `bridge_access`, `user_access` or `site_to_site`.
   - `id`: the provider ID of a `user_access` path and the tunnel ID of a `site_to_site` path, absent for the other two.
@@ -867,8 +869,10 @@ second target fails and whose bridge refused two of its clients:
 - `state`: required, one of `enabled` and `opted_out`. `enabled` means the
   local configuration serves the rules the pull enables:
   [`bridge.ingress_enabled`](configuration.md#bridge) is absent or `true`.
-  `opted_out` means `bridge.ingress_enabled: false`: the bridge opens no public
-  listener whatever the pull says.
+  `opted_out` means `bridge.ingress_enabled: false`: the bridge serves no
+  ingress rule whatever the pull says. The desktop relay has its own switch,
+  so such a bridge may still open the relay's TLS port (see
+  [Desktop Relay Status](#desktop-relay-status)).
 - `rules`: optional, at most 1,024 entries (`IngressStatusRule`), one per rule
   of the bridge's last applied block, in the order of the pull. An absent
   `rules`, a `null` and an empty array all mean no entries. An `opted_out`
@@ -1541,6 +1545,139 @@ the route: any code but `desktop_status_node_gone`. Unlike the classifiers of
 the bridge reports, it is false for the `501` of a deployment that has not wired
 the report, because that answer does not end it.
 
+## Desktop Relay Status
+
+### PUT /v1/nodes/{node_id}/desktop-relay-status
+
+Reports whether a bridge serves the desktop relay: TURN for the streams of
+`desktop` sessions over UDP and, while its pull carries
+[`bridge.desktop_relay`](#get-v1-nodes-node-id-state), over TLS under that
+block's host. The control plane offers a bridge in the
+[relay offer](#get-v1-nodes-node-id-sessions-session-id-desktop-relays) only
+while its latest report is fresh and reads `serving`, and the bridge has a
+public address. plexsphere's agent contract
+(`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere)
+describes the report in "Desktop relay status" and its `tls` member in "The
+relay over TLS", parts of its section "Desktop sessions". See
+[Desktop Relay Status Report](../bridge/desktop-relay.md#desktop-relay-status-report)
+for how plexd derives the state from its relay.
+
+**Request body** (`DesktopRelayStatusRequest`, at most 4 KiB) takes one of
+three shapes:
+
+```json
+{ "state": "serving", "udp_port": 3478 }
+```
+
+```json
+{ "state": "bind_failed", "udp_port": 3478 }
+```
+
+```json
+{ "state": "opted_out" }
+```
+
+A bridge whose pull carries a relay host adds `tls` to a `serving` or
+`bind_failed` report:
+
+```json
+{ "state": "serving", "udp_port": 3478, "tls": { "host": "relay.example.com", "port": 443, "state": "certificate_not_ready", "reason": "acme_not_issued" } }
+```
+
+- `state`: required, one of `serving`, `bind_failed` and `opted_out`, and it
+  describes the relay over UDP alone, whatever becomes of the relay over TLS.
+  `serving` means the relay answers TURN over UDP on `udp_port`;
+  `bind_failed`, that plexd could not bind `udp_port`, as when another socket
+  holds it; and `opted_out`, that
+  [`bridge.desktop_relay_enabled`](configuration.md#bridge) is `false`, which
+  turns off the relay over both transports.
+- `udp_port`: the relay's UDP port, `bridge.desktop_relay_udp_port`, 1..65535.
+  Required on `serving` and `bind_failed`, refused on `opted_out`, where plexd
+  leaves it out.
+- `tls`: the relay over TLS, `DesktopRelayStatusTLS`. plexd sends it with
+  every `serving` or `bind_failed` report while its last applied pull carried
+  a `bridge.desktop_relay` block whose host it claims or whose host is of one
+  label, and never on `opted_out`. For a host of one label, which it does not
+  claim, the member reads `certificate_not_ready` with `acme_not_issued`. It
+  carries `host`, the block's host in lowercase; `port`,
+  `bridge.desktop_relay_tls_port`; `state`, one of `serving`,
+  `certificate_not_ready` and `bind_failed`; and `reason` beside
+  `certificate_not_ready` alone. The reasons plexd sends are
+  `acme_not_issued`, `acme_directory_invalid`, `acme_directory_not_allowed`
+  and `acme_challenge_port_taken` (see
+  [Reported States](../bridge/desktop-relay.md#reported-states)).
+
+The control plane decodes the body with unknown members refused, of the report
+and of `tls`. An empty body, an unknown member, a member of the wrong type and
+data after the report answer `400 malformed_desktop_relay_status_request`. A
+missing or unknown `state`, a `udp_port` missing on `serving` or `bind_failed`,
+outside 1..65535 or present on `opted_out`, a `tls` on `opted_out`, and a `tls`
+that misses `host`, `port` or `state`, names a `host` that is no exact DNS host
+name, a `port` outside 1..65535 or a `state` outside its three, or carries a
+`reason` beside another state or outside the reason grammar
+`^[a-z][a-z0-9_]{0,62}$` answer `400 invalid_desktop_relay_status`. A `400`
+names the member in its `detail` and never repeats a value of the body.
+`ReportDesktopRelayStatus` validates nothing and sends the request as passed:
+the reporter builds only these shapes.
+
+**Response** (`200 OK`, `DesktopRelayStatusResponse`):
+
+```json
+{
+  "accepted_at": "2026-12-22T10:15:30.123Z"
+}
+```
+
+`accepted_at` is the server receive time of the report.
+
+**Cadence.** plexd reports from a loop of its own, started in bridge mode
+whether or not the bridge opts out. It sends the report at once when the loop
+starts, since step 5e of `plexd up` set the state before, then at once on every
+change of `state`, `udp_port` or the `tls` member, and once per
+`heartbeat.interval` (default 30s). The interval restarts after every report
+sent on a change, so an unchanged state never goes out twice in quick
+succession. Before each periodic report plexd binds the UDP port again while
+the last bind failed, so a port that was freed meanwhile reads `serving` in
+that report. A failed report is not retried within its tick; the next change or
+tick sends the state as it then is. plexd sends nothing at shutdown, because the
+contract has no stopped state, and a node outside bridge mode sends nothing at
+all.
+
+**Aging.** The control plane keeps the latest report per node, and nothing of
+it is sticky: a report is fresh for three heartbeat intervals of the node's
+Domain, 90 s under the default policy, and a bridge whose report aged is
+offered no more, whatever it reported. A node reports only for itself.
+
+**Errors** are RFC 9457 `application/problem+json` bodies with a machine-readable
+`code`. The `plexd behavior` column names the lines of
+[Logging](../bridge/desktop-relay.md#logging), each with `component=bridge`; no
+answer changes the cadence, and none touches the relay:
+
+| Status | Problem `code` | Meaning | plexd behavior |
+|---|---|---|---|
+| `200 OK` | — | Report stored; body is a `DesktopRelayStatusResponse` | Logged at Debug as `desktop relay status: accepted`; once at Info as `desktop relay status: control plane accepts desktop relay status reports` after a not-served run |
+| `400 Bad Request` | `malformed_desktop_relay_status_request` | The body is empty, is not one JSON object of the declared member types, carries a member other than `state`, `udp_port` and `tls`, carries a member inside `tls` other than `host`, `port`, `state` and `reason`, or carries data after the report | Logged at Warn as `desktop relay status: send failed` once per run of failures, then at Debug; the next change or tick sends the report again |
+| `400 Bad Request` | `invalid_desktop_relay_status` | The report breaks a rule of `state`, `udp_port` or `tls` above | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `401 Unauthorized` | `unauthorized`, `nsk_invalid`, `nsk_revoked` | NSK bearer credential missing, invalid, or revoked | Logged at Debug as `send failed`; the heartbeat names a refused node |
+| `403 Forbidden` | `node_id_mismatch` | The NSK belongs to a different node than the path | Logged at Debug as `send failed` |
+| `404 Not Found` | `desktop_relay_status_node_gone` | The node was removed while the report was in flight | Logged at Warn as `desktop relay status: rejected, this node was removed` on every send |
+| `404 Not Found` | any other, or none | A control plane that predates the report, and so offers no relay | Logged once per run at Info as `desktop relay status: control plane does not accept desktop relay status reports, retrying every interval`; plexd keeps reporting every interval and keeps serving the relay |
+| `413 Payload Too Large` | `desktop_relay_status_body_too_large` | Body exceeds 4 KiB | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `500 Internal Server Error` | `internal` | The report is not stored, and the stored status stays as it was | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `501 Not Implemented` | `desktop_relay_status_not_provisioned` | The deployment has not wired the desktop relay status | Logged at Warn as `send failed` once per run of failures, then at Debug |
+
+A transport error is logged as a `5xx` is. A control plane that predates the
+relay over TLS refuses a report with `tls` with
+`400 malformed_desktop_relay_status_request`, but it sends no
+`bridge.desktop_relay` block either, so plexd sends it no `tls`. While a
+deployment rolls out, a replica of the previous release can still answer that
+`400` to a bridge that holds the block; plexd keeps its cadence.
+
+`api.IsDesktopRelayStatusNotServed` classifies the `404` of a control plane
+without the route: any code but `desktop_relay_status_node_gone`. Unlike
+`api.IsRelayStatusNotServed`, it is false for a `501`, which the reporter logs
+as an ordinary failure.
+
 ## Edge PSK
 
 ### GET /v1/nodes/{node_id}/peers/{peer_node_id}/psk
@@ -1846,7 +1983,8 @@ the answer before it applies anything (see [Signed pull](#signed-pull)).
     },
     "user_access": null,
     "ingress": null,
-    "site_to_site": null
+    "site_to_site": null,
+    "desktop_relay": null
   },
   "state": {
     "metadata": [
@@ -2179,9 +2317,9 @@ A node outside bridge mode ignores the block. See
 sends as `true` on every block. A bridge serves the rules when `enabled` is
 true and its local configuration does not opt out with
 [`bridge.ingress_enabled: false`](configuration.md#bridge). A block whose
-`enabled` is false or absent opens no public listener, and a bridge that opts
-out opens none whatever the block says and reports `opted_out` with the
-[ingress status report](#ingress-status). Each rule carries
+`enabled` is false or absent opens no listener for a rule, and a bridge that
+opts out opens none for a rule whatever the block says and reports `opted_out`
+with the [ingress status report](#ingress-status). Each rule carries
 `id`, `slug`, `protocol` (`tcp` or `udp`; a rule without it is a `tcp` rule),
 `listen_port`, `mode` (`passthrough`, `terminate` or `acme`), an optional
 `sni_host`, `targets`, one to eight entries of a `node_id`, an `address` and a
@@ -2226,10 +2364,11 @@ the port number of a `tcp` rule, and forwards the datagrams of each client
 address and port on a flow of their own to the flow's target (see
 [Forwarding Datagrams](../bridge/public-ingress.md#forwarding-datagrams)).
 The block is whole,
-so a rule missing from a later pull is removed, and a `null` block closes every
-public listener. A failed bind fails the reconcile cycle, and the next pull
-retries it. A node outside bridge mode ignores the block. See
-[Public Ingress](../bridge/public-ingress.md).
+so a rule missing from a later pull is removed, and a `null` block closes the
+listener of every rule; a port that the desktop relay's TLS claim holds stays
+open for the claim (see `bridge.desktop_relay` below). A failed bind fails the
+reconcile cycle, and the next pull retries it. A node outside bridge mode
+ignores the block. See [Public Ingress](../bridge/public-ingress.md).
 
 `bridge.site_to_site` lists the site-to-site tunnels of the bridge Resource,
 by `slug` ascending, and carries `enabled`, the control plane's switch, which
@@ -2261,6 +2400,53 @@ shape since
 A node outside bridge mode ignores the block. See
 [Site-to-Site VPN](../bridge/site-to-site-vpn.md) and
 [Tunnel Providers](../bridge/tunnel-providers.md).
+
+`bridge.desktop_relay` names the host a bridge serves its desktop relay over
+TLS under, and the ACME account it obtains the host's certificate with, as the
+control plane's `NodeStateBridgeDesktopRelay`:
+
+```json
+"bridge": {
+  "desktop_relay": {
+    "host": "relay.example.com",
+    "acme": {
+      "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+      "contact_email": "ops@example.com"
+    }
+  }
+}
+```
+
+`host` is an exact DNS host name of at most 253 characters, in lowercase and
+never a wildcard. `acme` is the bridge's one ACME account, with the members of
+the `bridge.ingress` block's `acme` and equal to it when both are present; the
+control plane leaves it out when no directory resolves. The relay over UDP
+needs no block: a bridge serves it on `bridge.desktop_relay_udp_port` whatever
+the pull carries, unless
+[`bridge.desktop_relay_enabled: false`](configuration.md#bridge) opts the host
+out, which ignores the block too. With the block, the bridge claims the host on
+the public ingress listener of `bridge.desktop_relay_tls_port`, also when
+`bridge.ingress_enabled` is `false`, and orders the host's certificate through
+the ACME account at once, without waiting for a client. On a port it shares
+with `tcp` rules that name hosts, a ClientHello that names the relay host goes
+to the relay before every rule, a wildcard rule that covers the name included.
+The bridge orders it with the `acme` of the `bridge.ingress` block it last
+applied when that block carries one, and with this block's otherwise; the
+control plane sends both alike when the pull carries both. It reports the
+relay over TLS in the `tls` member of its
+[desktop relay status report](#desktop-relay-status): without either `acme`,
+the member reads `certificate_not_ready` with `acme_directory_invalid`. A block
+of another host starts over with the new host. An absent or `null` block, and a `null`
+`bridge`, end the claim, close the connections the relay accepted under it,
+take the host out of the ACME account and close the port when no ingress rule
+holds it; the relay over UDP serves on. A host the claim refuses, one of a
+single label or a wildcard, is not claimed and logs one Warn. For a host of a
+single label the report's `tls` member names it with `certificate_not_ready`
+and `acme_not_issued`, and a wildcard counts as no block. A failed
+bind of the TLS port fails the reconcile cycle, and the next pull applies the
+block again. A change of `host` or `acme` is bridge drift. A control plane
+that predates the relay over TLS sends no block, and a node outside bridge
+mode ignores it. See [The Relay over TLS](../bridge/desktop-relay.md#the-relay-over-tls).
 
 `reachability` is the control plane's own verdict about this node, derived from
 the heartbeats it has admitted. `state` is one of `healthy`, `stale`,
@@ -2341,7 +2527,7 @@ A `desktop` entry names the mode the node serves the session's attaches in:
   "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "kind": "desktop",
-  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true } },
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true } },
   "expires_at": "2026-12-14T14:00:00Z",
   "idle_timeout_seconds": 900
 }
@@ -2358,6 +2544,16 @@ must approve a `current_screen` session before the node streams the screen. A
 new desktop asks nobody, whatever the target says. The control plane
 sets it when it issues the session, from the Domain's `desktop_approval_required`
 setting, and signs it into the session token.
+`direct_path_disabled` is likewise present only when it is `true`: the node
+keeps the stream off the direct path. It offers one host candidate, on its mesh
+address, asks no STUN server for itself, and sends connectivity checks only to
+the mesh addresses of the bridges its
+[relay offer](#get-v1-nodes-node-id-sessions-session-id-desktop-relays) names,
+so the stream runs through a bridge's relay or the attach is declined with
+`no_path`. The control plane sets it at issuance from the Domain's
+`desktop_direct_path_disabled` setting, signs it into the session token, and
+issues such a session only on a node that declared `desktop_relay`. plexd reads
+it from the token it verified, as it reads the mode.
 
 `signing_key` is the key the node's Domain signs event envelopes, session
 tokens and state pulls with, as the "Domain signing key" section of plexsphere's agent contract
@@ -3143,13 +3339,34 @@ phases:
 | `session_ended` | `{"desktop":{"phase":"session_ended","terminated_by":"idle_timeout"}}` | when it stops serving the session |
 
 - `path` is required on `stream_started` and refused on every other phase.
-  `direct` is its only value: a peer-to-peer WebRTC connection between the
-  viewer and the node.
+  `direct` is a peer-to-peer WebRTC connection between the viewer and the node
+  with nothing relaying it, and `relay` runs through the relay of a bridge of
+  the session's Domain.
+- `relay_node_id` is required on `stream_started` with the path `relay`, and
+  refused with `direct` and on every other phase. plexd names `relay` with the
+  `node_id` of the relay offer entry whose bridge's mesh address the remote
+  candidate of the selected candidate pair sits at. A relayed remote candidate
+  at an address of no known bridge names the first entry whose bridge's mesh
+  address the node does not know, or reports `direct` when the node knows them
+  all, in both cases with one Warn:
+
+  ```json
+  {"desktop":{"phase":"stream_started","path":"relay","relay_node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1"}}
+  ```
+
 - `decline_reason` is required on `session_declined`, and `decline_detail` may
   add free text for the operator: at most 256 characters of UTF-8 without control
   characters, newline and tab included. Both are refused on every other phase.
-  [API Types](api-types.md#sessions) lists the ten reasons under
-  **DesktopDecline constants**.
+  [API Types](api-types.md#sessions) lists the eleven reasons under
+  **DesktopDecline constants**. `no_path` carries one of three details:
+  `no bridge relays` and `relay offer unavailable`, sent before `ready` and in
+  its place when the target carries `direct_path_disabled` and the attach holds
+  no offer entry, and `no candidate pair connected`, sent after `ready` when
+  ICE failed or was still checking at the 30 s limit, and before it when the
+  target carries `direct_path_disabled` and plexd could not open its socket on
+  the mesh address. A control plane that
+  predates the relay refuses a `no_path` row with
+  `400 invalid_session_activity`.
 - `terminated_by` belongs to `session_ended` alone and takes the four values of
   the tcp row, chosen by the same rules.
 
@@ -3173,8 +3390,8 @@ it, and one more for each later attach.
 |---|---|
 | `204 No Content` | Activity record accepted |
 | `400 Bad Request` (`malformed_session_activity`) | Body is unreadable, fails strict decoding, violates the one-of contract, mixes the ssh lifecycle and command shapes, or populates a member other than the session's kind |
-| `400 Bad Request` (`invalid_session_activity`) | A desktop row breaks a rule of its phase: an unknown phase, a member missing from its phase or sent on another, or a value outside the ones above |
-| `400 Bad Request` (`malformed_session_activity_request`) | The body of a desktop row passes 8 KiB |
+| `400 Bad Request` (`invalid_session_activity`) | A desktop row breaks a rule of its phase: an unknown phase, a member missing from its phase or sent on another, a value outside the ones above, or a `relay_node_id` that names no bridge node of the session's Domain |
+| `400 Bad Request` (`malformed_session_activity_request`) | The body of a desktop row passes 8 KiB, or carries a `relay_node_id` that is no UUID |
 | `403 Forbidden` (`nsk_node_mismatch`) | Record targets a node other than the caller's identity |
 | `404 Not Found` (`session_not_found`) | No session resolves for this node and session id |
 | `409 Conflict` (`session_already_revoked`) | The session has been revoked, and the row is not the one `session_ended` row such a session still records (see below) |
@@ -3233,8 +3450,8 @@ session onto the socket. For an ssh session each binary message carries raw SSH
 bytes in either direction, so SSH runs end to end between the client and plexd.
 
 For a desktop session the connection carries the negotiation that sets up the
-stream, and never the stream itself, which runs between the viewer and the node
-without the control plane. Each negotiation message is one UTF-8 JSON object on
+stream, and never the stream itself. The stream runs directly or through a
+bridge's relay, and never through the control plane. Each negotiation message is one UTF-8 JSON object on
 one line, at most 65,536 bytes including its newline. The line is the unit, not
 the WebSocket message: a line may span several binary messages, and plexd reads
 it across them. The viewer's first line, `hello`, carries the session token, so
@@ -3270,6 +3487,90 @@ Warn (`session connection to the control plane failed`).
 | `426 Upgrade Required` (`upgrade_required`) | The request is not a WebSocket upgrade |
 | `501 Not Implemented` (`access_attach_not_provisioned`) | The control plane does not serve session connections |
 | `502 Bad Gateway` (`session_connection_forward_failed`) | The control plane could not forward the connection to the replica the client is attached to |
+
+### GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays {#get-v1-nodes-node-id-sessions-session-id-desktop-relays}
+
+The relay offer of a desktop session: the bridges of the session's Domain whose
+relay may carry the stream to this node, each with its TURN URLs, a username
+and a credential its relay checks alone. plexd fetches it once per attach of a
+desktop session it serves, on a node that declares `desktop_relay` (Linux on
+amd64 or arm64, desktop sessions allowed, WireGuard up), after it accepted the
+session token of `hello` and opened the screen, which includes the approval of
+a session with `approval_required`, and before it sends `ready`. The request
+carries no body, and `{session_id}` is path-escaped. plexsphere's agent contract
+(`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere)
+describes it in "The relay offer" and derives the credential in "The relay
+credential".
+
+**Response** (`200 OK`, `DesktopRelayOfferResponse`):
+
+```json
+{
+  "relays": [
+    {
+      "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0c1",
+      "urls": ["turn:203.0.113.50:3478?transport=udp", "turn:[2001:db8::50]:3478?transport=udp", "turns:relay.example.com:443?transport=tcp"],
+      "username": "1:1797689600:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a0",
+      "credential": "iigpBjTtX3jwsoTyo7W9QzTq+WVX46JabqXrXZQ6voI="
+    }
+  ]
+}
+```
+
+- `relays`: at most 2 entries, `[]` when no bridge relays the stream at that
+  moment. The control plane never sends it as `null`; plexd reads a `null` or
+  an absent member as `[]`.
+- `node_id`: the bridge's node, a peer of the calling node in its pull. plexd
+  finds the bridge's mesh address among the peers of its last pull, and names
+  the entry with it in `relay_node_id`.
+- `urls`: one `turn:` URL with `?transport=udp` per address of the bridge's
+  public address, IPv4 first and IPv6 in brackets, and, while the bridge
+  serves the relay over TLS, one `turns:` URL with `?transport=tcp` as the
+  last; at most three.
+- `username`: `1:<expiry>:<session id>:<target node id>`, the same for every
+  entry of one offer. TURN sends it in the clear.
+- `credential`: the TURN password of `username` at this bridge, its own for
+  every entry, a bearer secret until the session's expiry.
+
+plexd drops an entry without `node_id`, `urls`, `username` or `credential`
+with one Warn, `desktop relay offer entry dropped`, that names the missing
+member and holds no credential; an offer left empty this way counts as
+`relays: []`. It ignores a member of an entry it does not know. Once it opened
+a socket on its mesh address, it hands each entry on to the viewer as one entry
+of `ready`'s `ice_servers`, after the node's STUN servers, with every URL
+unchanged, a `turns:` URL included, and lists `relay` in `paths`. Neither the
+client nor the session logs the body: `DesktopRelayOfferResponse` and
+`DesktopRelayOffer` print without the credential (see
+[API Types](api-types.md#desktop-relay-offer)).
+
+**Answers.** Each request ends after 5 s at the latest. plexd reads every
+answer but `200` as an attach without an offer, and asks again once only after
+a transport error, its own 5 s timeout included, or a `5xx` other than `501`:
+
+| Status | Problem `code` | Meaning | plexd behavior |
+|---|---|---|---|
+| `200 OK` | — | The offer, `[]` when no bridge relays the stream | Hands each usable entry on in `ready`; logged at Debug as `desktop relay offer fetched` |
+| `400 Bad Request` | `invalid_session_id` | The path's `session_id` is the zero UUID | Goes on without an offer after one request |
+| `401 Unauthorized` | `unauthorized`, `nsk_invalid`, `nsk_revoked` | NSK bearer credential missing, invalid, or revoked | Goes on without an offer after one request |
+| `403 Forbidden` | `node_id_mismatch` | The NSK belongs to a different node than the path | Goes on without an offer after one request |
+| `404 Not Found` | `session_not_found` | No `desktop` session of this node resolves for the id | Goes on without an offer after one request |
+| `404 Not Found` | any other, or none | A control plane that predates the offer | Goes on without an offer after one request |
+| `409 Conflict` | `session_already_revoked` | The session is revoked or expired | Goes on without an offer after one request; the revocation reaches the session through the pull and `session_revoked` |
+| `500 Internal Server Error` | `internal` | The offer could not be read | Asks once more, and goes on without an offer when that fails too |
+| `501 Not Implemented` | `desktop_relays_not_provisioned` | The deployment has not wired the offer | Goes on without an offer after one request |
+
+A `502`, `503` or `504` from a gateway in front of the control plane is asked
+again as a `500` is. A request the client holds back because the heartbeat
+parked the agent on a refused credential is not asked again. A fetch that ends
+without an offer is logged at Debug as `desktop relay offer unavailable`, with
+the number of requests and the error.
+
+An attach without an offer goes on as with an empty one: `ready` lists no
+`relay` in `paths`. With `direct_path_disabled` it is declined with `no_path`
+in place of `ready`: with the detail `no bridge relays` after `relays: []`, an
+answered offer without a usable entry included, and with `relay offer
+unavailable` after any other answer (see
+[Decline details](../desktop/desktop-sessions.md#decline-details)).
 
 ## Observability
 
