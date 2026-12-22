@@ -654,6 +654,13 @@ overview_is() {
         -m org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive 2>/dev/null)" = "(<$1>,)" ]
 }
 
+# gnome_started succeeds when the GNOME Shell of gnome-alice has finished
+# starting, which it logs once its start-up animation is over.
+gnome_started() {
+    node_sh 'pid=$(systemctl show -P MainPID gnome-alice.service)
+        journalctl --no-pager -o cat "_PID=${pid}" | grep "^GNOME Shell started at " >/dev/null'
+}
+
 # screen_gnome starts a GNOME session with a window in it, unless it runs.
 screen_gnome() {
     if is_active gnome-alice; then
@@ -664,9 +671,12 @@ screen_gnome() {
         -E XDG_CURRENT_DESKTOP=ubuntu:GNOME -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
         gnome-shell --headless --wayland --virtual-monitor 1280x720
     wait_until 60 "GNOME Shell answers" mutter_answers
-    # GNOME Shell opens its overview once it has started, and a window that
-    # comes before it ends up in there. This is the set-up of the screen, not
-    # input of a viewer, so it is closed over the bus.
+    # GNOME Shell opens its overview when it starts, and a window that comes
+    # before it ends up in there. This is the set-up of the screen, not input of
+    # a viewer, so it is closed over the bus. An overview closed during the
+    # start-up animation leaves the shell in it, under an actor that covers the
+    # screen and takes every click, so the start has to be over first.
+    wait_until 30 "GNOME Shell has finished starting" gnome_started
     wait_until 30 "GNOME Shell opens its overview when it has started" overview_is true
     as_alice gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell \
         -m org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive "<false>" >/dev/null \
