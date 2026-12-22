@@ -333,11 +333,14 @@ func architectureShutdownSequence() *Figure {
 	// mesh server: the bridge-mode parts, dashed, and the close of the
 	// Area forwarder, which runs on a Linux node in any mode, directly
 	// before the bridge teardown, so the forwarding switch drops before
-	// the bridge and the firewall rules go. f.frame places its title
+	// the bridge and the firewall rules go. The desktop relay closes
+	// first, while the ingress and ACME managers still serve and the
+	// Enforcer can still drop its pinholes. f.frame places its title
 	// when it is called, so the frame's x and width come from the widths
 	// of the states before it is drawn.
-	const forwarder = 4
+	const forwarder = 5
 	teardown := [][]Line{
+		{name("Desktop relay"), body("close")},
 		{name("Ingress"), body("teardown")},
 		{name("User access"), body("teardown")},
 		{name("Site-to-site"), body("teardown")},

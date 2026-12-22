@@ -63,6 +63,8 @@ const (
     FeatureAreaForwarding = "area_forwarding"
 )
 
+const FeatureDesktopRelay = "desktop_relay"
+
 type NodePlatform struct {
     OS           string `json:"os"`
     Arch         string `json:"arch"`
@@ -105,7 +107,16 @@ on every heartbeat. The list holds, in this order:
    has the route controller as its peer router, on Linux, macOS and Windows. A
    node with the host `/32` fallback declares it too. The control plane shapes
    a node's peers by its Area only while its latest heartbeat declared it.
-3. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
+3. `desktop_relay` (`api.FeatureDesktopRelay`), on Linux on amd64 and arm64
+   alone, the builds that serve desktop sessions, when `tunnel.enabled` and
+   `tunnel.desktop_sessions_enabled` allow desktop sessions and the WireGuard
+   interface came up, so the relayed path has the mesh address it gathers on.
+   It does not depend on `area_routes`. In a Domain whose
+   `desktop_direct_path_disabled` setting is on, the control plane issues a
+   `desktop` session only on a node whose latest heartbeat declared it (see
+   [the relay offer](api-endpoints.md#get-v1-nodes-node-id-sessions-session-id-desktop-relays)).
+   Other builds never declare it.
+4. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
    `area_routes` is declared, `wireguard.area_forwarding` is not `false`, and
    `ProbeTransit` finds that the forwarding switch of the mesh interface can
    be written, or cannot be written and already reads `1`. The control plane
@@ -115,8 +126,9 @@ on every heartbeat. The list holds, in this order:
    `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`
    at Info at start; macOS and Windows log nothing.
 
-A node that can do all three sends `["mesh_readdress","area_routes","area_forwarding"]`,
-and one whose WireGuard interface did not come up sends no `features` member.
+A node that can do all four sends
+`["mesh_readdress","area_routes","desktop_relay","area_forwarding"]`, and one
+whose WireGuard interface did not come up sends no `features` member.
 The list is fixed for the run, except `area_forwarding`: the request builder
 checks the switch again for every heartbeat and parked probe. A switch plexd
 cannot write that drops to `0` withdraws the feature from the next heartbeat
@@ -446,7 +458,7 @@ On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`
 
 ## Loops on the Heartbeat Interval
 
-`heartbeat.interval` paces eleven loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-seven-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
+`heartbeat.interval` paces twelve loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-seven-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
 
 | Loop | Package | Setter | Started by `plexd up` |
 |------|---------|--------|-----------------------|
@@ -456,6 +468,7 @@ On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`
 | `IngressStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Ingress Status Report](../bridge/public-ingress.md#ingress-status-report)) |
 | `UserAccessStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([User Access Status Report](../bridge/user-access-integration.md#user-access-status-report)) |
 | `SiteToSiteStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Site-to-Site Status Report](../bridge/site-to-site-vpn.md#site-to-site-status-report)) |
+| `DesktopRelayStatusReporter` | `internal/bridge` | `SetInterval` | Step 17d, in bridge mode ([Desktop Relay Status Report](../bridge/desktop-relay.md#desktop-relay-status-report)) |
 | `StatusReporter` | `internal/policy` | `SetInterval` | Step 17e, on every node ([Policy status report](../networking/network-policy.md#policy-status-report)) |
 | `Manager.RunRTTProbe` | `internal/wireguard` | `SetRTTProbeInterval` | Step 17f, when the WireGuard interface came up ([Round-trip probe](../networking/wireguard.md#round-trip-probe)) |
 | `Guard` | `internal/hostfw` | `SetInterval` | Step 17g, on Linux ([Host Firewall Guard](../networking/host-firewall.md)) |
