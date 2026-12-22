@@ -64,7 +64,7 @@ A `Path` is one direction: packets that arrive on `In` and leave through `Out`. 
 | `user_access` | The mesh interface to the provider's interface (`wg-ua-*`, `tailscale0`, NetBird's), and back | The provider ID | By `forwardIntoMesh`, once both of its steps succeeded, for the WireGuard and the vendor providers | By `stopProvider`, before it clears the provider's interface |
 | `site_to_site` | The mesh interface to the tunnel's link (`wg-s2s-*`, `xf-s2s-*`, `ov-s2s-*`), and back | The tunnel ID | By `bringUpLocked`, where it sets the tunnel's interface | By `stopTunnel`, beside `disableForwarding` |
 
-The relay, public ingress and shared subnets never meet the forward hook, so they get no path. The relay forwards through its socket or a tcx redirect (see [Kernel Forwarding](../bridge/nat-relay.md#kernel-forwarding)), ingress is a proxy in the plexd process, and a shared subnet adds only routes.
+The relay, the desktop relay, public ingress and shared subnets never meet the forward hook, so they get no path. The relay forwards through its socket or a tcx redirect (see [Kernel Forwarding](../bridge/nat-relay.md#kernel-forwarding)), the desktop relay copies datagrams in the plexd process between a viewer's TURN connection, over UDP or TLS, and the allocation's relayed socket on the bridge's mesh address (see [Desktop Relay](../bridge/desktop-relay.md#data-flow)), ingress is a proxy in the plexd process, and a shared subnet adds only routes.
 
 `plexd up` adds the `area_transit` path on every Linux node once it declares `area_forwarding`, whatever the pull's `border` says, and keeps it until shutdown, also when a later heartbeat withdraws the feature. The pull's `border` is the active state, which the control plane derives from the mark and the declared feature, so a node that dropped its report whenever `border` turned false would flap in and out of the border order. The accept has no effect on a node that forwards nothing between peers: its transit drop and a lowered forwarding switch still stop transit (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
 
@@ -177,7 +177,7 @@ With `policy.enabled: false` the host firewall decides what the node forwards, a
 
 ## The Input Port
 
-The [uplink listener](./uplink-node.md) is a listener plexd serves to hosts outside the mesh, and a host firewall's input chain can drop its connections as a forward chain drops a path. The guard holds one input port and opens it the way it opens a path:
+The [uplink listener](./uplink-node.md) is a listener plexd serves to hosts outside the mesh, and a host firewall's input chain can drop its connections as a forward chain drops a path. The guard holds one input port and opens it the way it opens a path. It opens nothing for the desktop relay: the relay's UDP port and TLS port are left to the host firewall's operator (see [Ports and the Host Firewall](../bridge/desktop-relay.md#ports-and-the-host-firewall)). The input port is set through `InputPorts`:
 
 ```go
 type InputPort struct {
