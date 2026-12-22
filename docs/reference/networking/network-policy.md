@@ -65,6 +65,7 @@ type FirewallRule struct {
     DstIP     string // destination IP (CIDR or single IP); "" matches every address
     Port      int    // destination port (0 = any)
     PortTo    int    // inclusive end of a destination port range, 0 means single-Port match
+    SrcPort   int    // source port (0 = any); tcp or udp only
     Protocol  string // "tcp", "udp", "icmp", or "" (any)
     Action    string // "allow" or "deny"
     LogTag    string // when set, the backend reports the connections the rule admits
@@ -73,7 +74,9 @@ type FirewallRule struct {
 
 `PortTo` carries the inclusive end of a destination port range, mapping to an nftables range match; `0` means a single-port match on `Port`.
 
-An address field holds a prefix or a single address, IPv4 or IPv6. The two fields of a rule name one family, and a rule with both empty matches both families. `0.0.0.0/0` and `::/0` match every address of their family and nothing of the other. The engine builds `allow` rules and one `deny`, the default deny, which carries no address.
+`SrcPort` matches one source port, never a range, and `0` matches every source port. The engine sets none, because a policy rule names the ports of its destination only. The outbound allow of a [pinhole](#openpinhole) sets it, so that the allow matches only what plexd's own socket sends.
+
+An address field holds a prefix or a single address, IPv4 or IPv6. The two fields of a rule name one family, and a rule with both empty matches both families. `0.0.0.0/0` and `::/0` match every address of their family and nothing of the other. The engine builds `allow` rules and one `deny`, the default deny, which carries no address. The Enforcer adds the two allows of every open [pinhole](#openpinhole) between the engine's rules and the default deny.
 
 `LogTag`, when set, asks the backend to report each connection the rule admits, carrying the tag; see [Connection logging](#connection-logging). Only an allow carries one. The engine sets none: the `Enforcer` tags the rules with `log: true` when it applies them; see [Log tags and rule order](#log-tags-and-rule-order).
 
@@ -88,6 +91,8 @@ A backend applies each rule in both directions: to what arrives on `Interface`, 
 | `Protocol` | Must be `""`, `"tcp"`, `"udp"`, or `"icmp"`   | `policy: firewall rule: invalid protocol "..."`                  |
 | `Port`     | Requires `tcp`/`udp` if > 0                   | `policy: firewall rule: port N requires protocol tcp or udp`     |
 | `PortTo`   | Requires a start port and `Port ≤ PortTo ≤ 65535` | `policy: firewall rule: port range end N requires a start port` / `... invalid port range end N` |
+| `SrcPort`  | Must be 0–65535                               | `policy: firewall rule: invalid source port N`                   |
+| `SrcPort`  | Requires `tcp`/`udp` if > 0                   | `policy: firewall rule: source port N requires protocol tcp or udp` |
 | `SrcIP`, `DstIP` | Empty, or a prefix or address without a zone | `policy: firewall rule: invalid IP address "..."`          |
 | `SrcIP`, `DstIP` | Not an IPv4-mapped IPv6 address such as `::ffff:10.0.0.1` | `policy: firewall rule: IPv4-mapped IPv6 address "..."` |
 | `SrcIP`, `DstIP` | Both of one family when both are set  | `policy: firewall rule: source "..." and destination "..." differ in address family` |
@@ -158,7 +163,7 @@ type DropCounter interface {
 }
 ```
 
-`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, and a backend leaves the drops of its [transit rules](#transitcontroller) out, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install.
+`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, and a backend leaves the drops of its [transit rules](#transitcontroller) out, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install, the apply that opens or closes a [pinhole](#openpinhole) included.
 
 | Platform | Backend | Counts |
 |---|---|---|
@@ -257,10 +262,11 @@ func NewEnforcer(
 | `Sync`              | `(desired *api.PolicySnapshot, iface string)`                 | Brings the firewall to the policy block of a pull and records the outcome; see [Sync](#sync) |
 | `Withdraw`          | `(iface string) error`                                        | Installs the default deny alone and forgets every pull's block, for a node whose desired state passed its maximum age; see [Withdraw](#withdraw) |
 | `SetTransit`        | `(iface string, mode TransitMode) error`                      | Sets what the firewall does, ahead of the rules, with a packet that arrives on `iface` and leaves through it, and applies the installed ruleset again; see [SetTransit](#settransit) |
+| `OpenPinhole`       | `(p Pinhole) (close func(), err error)`                       | Adds two UDP allows between one socket of plexd's and one peer ahead of the default deny and applies the installed ruleset again; `close` removes them; see [OpenPinhole](#openpinhole) |
 | `Status`            | `() Status`                                                   | A deep copy of the Enforcer's record; the zero `Status` before the first `Sync`; see [Status and Changed](#status-and-changed) |
 | `Changed`           | `() <-chan struct{}`                                          | A channel of capacity 1 that `Sync` signals when the reported state moves |
 | `DropCounts`        | `() (packets, bytes uint64, ok bool)`                         | What the installed ruleset's default deny dropped since it was installed; see [DropCounts](#dropcounts) |
-| `Teardown`          | `() error`                                                    | Flushes and deletes firewall chain; safe with nil firewall. Clears the record of the installed and the applied ruleset, and closes the Enforcer: a later `Sync` or `ApplyFirewallRules` touches the backend no more |
+| `Teardown`          | `() error`                                                    | Flushes and deletes firewall chain; safe with nil firewall. Clears the record of the installed and the applied ruleset, forgets every open pinhole, and closes the Enforcer: a later `Sync`, `ApplyFirewallRules` or `OpenPinhole` touches the backend no more |
 | `ConnLogger`        | `() *ConnLogger`                                              | The logger that writes a line for each connection a logged rule admits; see [Connection logging](#connection-logging) |
 | `AdmitsTCPDial`     | `(src netip.Addr, dst netip.AddrPort) (admitted, enforced bool)` | Whether the ruleset the backend holds lets a socket of the node send TCP from `src`, the node's mesh address, to `dst`; see below |
 | `AdmitsUDPDial`     | `(src netip.Addr, dst netip.AddrPort) (admitted, enforced bool)` | Whether the ruleset the backend holds lets a socket of the node send UDP datagrams from `src`, the node's mesh address, to `dst`; see below |
@@ -269,9 +275,9 @@ The `bool` exists so callers cannot log an enforcement that never happened: both
 
 Before the backend gets the rules, `ApplyFirewallRules` tags the logged ones and moves them ahead of the others; see [Log tags and rule order](#log-tags-and-rule-order).
 
-`Sync`, `Withdraw`, `ApplyFirewallRules`, `SetTransit`, `Teardown` and `DropCounts` hold one lock across their backend calls, so the record always describes what the backend holds, and `Status` reads it under the same lock.
+`Sync`, `Withdraw`, `ApplyFirewallRules`, `SetTransit`, `OpenPinhole` and the close it returns, `Teardown` and `DropCounts` hold one lock across their backend calls, so the record always describes what the backend holds, and `Status` reads it under the same lock.
 
-`AdmitsTCPDial` and `AdmitsUDPDial` enforce nothing: the kernel does. They answer from the rule list of the last apply the backend accepted, which `ApplyFirewallRules` keeps beside the policy it records, so a refused apply leaves the answer of the ruleset still in force, and a pull that `Sync` adopts without a kernel call carries the same fingerprint and so the same rules. `AdmitsTCPDial` returns `admitted` when one `allow` rule matches `ConnEvent{Src: src, Dst: dst.Addr(), Protocol: tcp, DstPort: dst.Port()}`, and `AdmitsUDPDial` when one matches the same event with `Protocol: udp`, as the connection logger matches an event. A `tcp` rule therefore admits no UDP dial and a `udp` rule no TCP dial, and a rule for every protocol, which a policy rule with protocol `any` compiles to, admits both. The default deny alone, which the startup baseline and a pull with `policy: null` install, admits nothing. `enforced` is false, and `admitted` true, while enforcement is disabled, no backend exists, no ruleset is installed, or the Enforcer is closed. The two share one unexported helper. The bridge's ingress manager asks `AdmitsTCPDial` after a dial to the target of a `tcp` ingress rule failed, and `AdmitsUDPDial` after a send to the target of a `udp` rule failed, to report the dial as `policy_denied` (see [Rule Entries](../bridge/public-ingress.md#rule-entries)).
+`AdmitsTCPDial` and `AdmitsUDPDial` enforce nothing: the kernel does. They answer from the rule list of the last apply the backend accepted, which `ApplyFirewallRules` keeps beside the policy it records, so a refused apply leaves the answer of the ruleset still in force, and a pull that `Sync` adopts without a kernel call carries the same fingerprint and so the same rules. `AdmitsTCPDial` returns `admitted` when one `allow` rule matches `ConnEvent{Src: src, Dst: dst.Addr(), Protocol: tcp, DstPort: dst.Port()}`, and `AdmitsUDPDial` when one matches the same event with `Protocol: udp`, as the connection logger matches an event. A `tcp` rule therefore admits no UDP dial and a `udp` rule no TCP dial, and a rule for every protocol, which a policy rule with protocol `any` compiles to, admits both. A rule with a `SrcPort`, such as the outbound allow of a pinhole, admits no dial of either protocol, because a dial has no source port before it is made. The default deny alone, which the startup baseline and a pull with `policy: null` install, admits nothing. `enforced` is false, and `admitted` true, while enforcement is disabled, no backend exists, no ruleset is installed, or the Enforcer is closed. The two share one unexported helper. The bridge's ingress manager asks `AdmitsTCPDial` after a dial to the target of a `tcp` ingress rule failed, and `AdmitsUDPDial` after a send to the target of a `udp` rule failed, to report the dial as `policy_denied` (see [Rule Entries](../bridge/public-ingress.md#rule-entries)).
 
 ### Preflight
 
@@ -291,7 +297,7 @@ func (e *Enforcer) Sync(desired *api.PolicySnapshot, iface string)
 
 1. It stores a copy of `desired` as `Received` and sets `Synced`.
 2. With enforcement disabled (`policy.enabled: false`) it records the enforcement `disabled`, and without a firewall backend `unavailable`. Either way it clears the applied and the rejected block and touches nothing else. Otherwise the enforcement is `enforcing`.
-3. When a ruleset is installed and `desired` is the same block, both `nil` or both with the same non-empty fingerprint, it makes no kernel call. It records `desired` as applied and clears the rejection. This is how a first pull with `policy: null` is recorded as applied over the startup baseline, and how a pull that changes only `revision_id` or `revisions` under an unchanged fingerprint is adopted. The `ConnLogger` is not told, so connection lines keep the `revision_id` of the install they came from.
+3. When a ruleset is installed and `desired` is the same block, both `nil` or both with the same non-empty fingerprint, it makes no kernel call. It records `desired` as applied and clears the rejection. This is how a first pull with `policy: null` is recorded as applied over the startup baseline, and how a pull that changes only `revision_id` or `revisions` under an unchanged fingerprint is adopted. The `ConnLogger` is not told, so connection lines keep the `revision_id` of the install they came from. After the opening or the close of a pinhole failed to apply, it applies the same block again first, on every pull until an apply succeeds, and adopts the block whatever that apply's outcome; see [OpenPinhole](#openpinhole).
 4. When nothing is installed and `desired` is `nil`, it does nothing. That is the node whose startup skipped the baseline because no interface carried the mesh address under the mesh name.
 5. Otherwise it calls `ApplyFirewallRules(desired, iface)`. A block without a fingerprint is never the installed one, so it reaches this step on every pull and logs `policy snapshot carries no fingerprint, ruleset rebuilds every cycle` at Warn with `revision_id`.
 6. On success it records `desired` as applied, clears the rejection, and logs `policy ruleset applied` at Info with `revision_id`, `fingerprint` and `rules`, the rule count.
@@ -315,7 +321,7 @@ The reconciler calls `Withdraw` through its withdraw handler when the node's las
 
 After a withdrawal `Synced` is false, so the status reporter sends nothing (see [When a report is sent](#when-a-report-is-sent)) and no report claims an applied ruleset, and `GET /v1/policies` answers as before the first pull. `Withdraw` signals no `Changed`. The next pull's `Sync` is a first one: it sets `Synced`, signals `Changed`, and applies the pull's block over the default deny. A pull with `policy: null` finds the default deny installed and is recorded as applied with no kernel call.
 
-The default deny that `Withdraw` installs keeps the transit rules of the mode the Enforcer holds (see [SetTransit](#settransit)), and the withdrawal then hands the reconcile handlers a snapshot without an `area` block, whose handler sets the mode back to `TransitUnset`.
+The default deny that `Withdraw` installs keeps the transit rules of the mode the Enforcer holds (see [SetTransit](#settransit)) and the allows of the open pinholes (see [OpenPinhole](#openpinhole)), and the withdrawal then hands the reconcile handlers a snapshot without an `area` block, whose handler sets the mode back to `TransitUnset`.
 
 ### SetTransit
 
@@ -331,6 +337,77 @@ The [Area forwarder](./wireguard.md#forwarding-on-a-border-node) calls `SetTrans
 4. A failed apply hands the backend the old mode back, leaves the mode the Enforcer holds as it was and returns `policy: transit: <cause>`, so the next call with the new mode applies again. The chains stay as they were, because every backend replaces a chain whole or leaves it.
 
 The backend keeps the mode, so every later `Sync`, `ApplyFirewallRules` and `Withdraw` keeps the transit rules of the mode held. The apply `SetTransit` runs is an install like any other, which restarts the drop counts, and it changes nothing that `Status` reports.
+
+### OpenPinhole
+
+```go
+type Pinhole struct {
+    Interface string         // the interface the policy's rules are built for: the OS name of the WireGuard interface, utunN on macOS
+    Local     netip.AddrPort // plexd's own socket, its address and port
+    Remote    netip.Addr     // the one peer
+}
+
+func (e *Enforcer) OpenPinhole(p Pinhole) (close func(), err error)
+```
+
+A pinhole opens the mesh firewall for UDP between one socket of plexd's and one peer, in both directions, until its `close` runs. The relayed path of a desktop stream needs it: the control plane compiles no policy rule for the leg between a bridge's relay and the Node, and the default deny would drop that leg. There is no fixed port and no standing exemption. Two callers open pinholes:
+
+- On a bridge, the [desktop relay](../bridge/desktop-relay.md#pinholes-on-the-bridge) opens one per allocation, from the allocation's relayed socket on the bridge's mesh address toward the Node the allocation reaches, and closes it with the allocation.
+- On a Linux Node, a desktop attach that offers the relayed path opens one from its socket on the mesh address toward each offered bridge whose mesh address it knows, and closes them when the stream ends; see [Desktop Sessions](../desktop/desktop-sessions.md#ports-and-traffic).
+
+`plexd up` passes the OS name of the WireGuard interface as `Interface`, the name the policy's rules are built for.
+
+A pinhole is two allows, both for `udp` on `Interface`:
+
+| Allow | `SrcIP` | `DstIP` | `SrcPort` | `Port` |
+|---|---|---|---|---|
+| in | `Remote` | the address of `Local` | any | the port of `Local` |
+| out | the address of `Local` | `Remote` | the port of `Local` | any |
+
+A pinhole names no remote port. On the bridge, TURN permissions are per address (RFC 8656 section 9), so the Node's port is unknown when the allocation is made, and on the Node the port of the bridge's relayed socket is known only from the viewer's candidates. The local socket is plexd's own, so no other process can use the opening.
+
+Every apply inserts the allows between the policy's rules and the default deny: the inbound allows of all pinholes first, in the order the pinholes were opened, then the outbound allows in the same order. The inbound allows name no source port, so on Linux they join the policy's trailing run of [set rules](./nftables-firewall.md#rule-sets), and a mesh packet costs a set lookup however many pinholes are open. Each outbound allow names a source port, which no set key holds, so it stays a rule of its own.
+
+`OpenPinhole` decides in this order:
+
+1. With enforcement disabled (`policy.enabled: false`), without a firewall backend, or on a closed Enforcer, it makes no backend call, holds nothing, and returns a `close` that does nothing and a nil error, whatever `p` holds. Such a node has no default deny to open, so it logs no pinhole failure.
+2. It unmaps an IPv4-mapped address in `Local` and `Remote`, since a socket bound to an IPv4 address may report its address mapped.
+3. It refuses a pinhole that would open more than one socket toward one peer: an empty `Interface`, an invalid or unspecified address, and local port 0, which as a rule's port means every port. It refuses what `FirewallRule.Validate` refuses of the two allows as well, such as a local and a remote address of different families.
+4. While a ruleset is installed, it refuses a pinhole whose `Interface` is not the interface that ruleset was built for.
+5. It holds the pinhole. While a ruleset is installed, it applies that ruleset again with the pinhole's allows. A failed apply returns its error and holds nothing, but the backend may hold the pinhole's allows all the same: WFP adds the new filters before it deletes the old ones, and when the delete fails the new filters stay installed. So a failed opening, like a failed close, marks the pinholes stale: the next apply that succeeds removes the allows, and until then [`Sync`](#sync) applies even the block that is installed, on every pull. Without an installed ruleset it makes no backend call, and the first apply carries the pinhole.
+
+Every refusal and a failed apply return an error behind `policy: pinhole: `:
+
+| Cause | Error |
+|---|---|
+| Empty `Interface` | `policy: pinhole: interface name is empty` |
+| Invalid `Local` address | `policy: pinhole: invalid local address` |
+| Unspecified `Local` address | `policy: pinhole: unspecified local address <addr>` |
+| `Local` port 0 | `policy: pinhole: local port 0 would open every port` |
+| Invalid `Remote` | `policy: pinhole: invalid remote address` |
+| Unspecified `Remote` | `policy: pinhole: unspecified remote address <addr>` |
+| An allow `FirewallRule.Validate` refuses | `policy: pinhole: policy: firewall rule: ...` |
+| Another interface than the installed ruleset's | `policy: pinhole: interface "<name>" is not the policy's interface "<name>"` |
+| A failed apply | `policy: pinhole: policy: enforce: ...` |
+
+The returned `close` is never nil, so a caller can defer it whatever the error, and a second call does nothing. It forgets the pinhole and applies the installed ruleset without its allows. It makes no backend call on a closed Enforcer, without an installed ruleset, or for a pinhole the installed ruleset left out. When that apply fails, `close` logs a Warn and forgets the pinhole all the same, and the backend may still hold its allows. The next apply that succeeds removes them: until then [`Sync`](#sync) applies even the block that is installed, on every pull. When that apply fails, `Sync` logs a Warn the first time and Debug for every repeat, and adopts the block all the same, because the backend holds the block's rules whatever the outcome. Such a failure rejects nothing and logs no Error.
+
+The Enforcer holds a pinhole until its `close` runs, so every apply in between carries its allows: those of `Sync`, `ApplyFirewallRules`, `Withdraw` and `SetTransit`. `Teardown` forgets every pinhole, and a `close` after it does nothing.
+
+An apply carries the allows of the pinholes on the interface it builds the rules for, and no others. Only a pinhole opened before the first apply can name another interface, since `OpenPinhole` has no installed ruleset to check it against then. Such a pinhole stays out of every apply for another interface, with one Warn, until its `close`, so a name no backend resolves never fails the applies of the policy.
+
+An opening and a closing are one apply each. Each is an install, which restarts the [drop counts](#dropcounts), and each logs its `applied firewall rules` line at Debug, so a stream adds no Info line. Neither changes what `Status` reports or signals `Changed`.
+
+A closed pinhole stops every new flow at once. On Linux the replies of a flow that ran while it was open still pass until connection tracking forgets the flow, as after the removal of any rule (see [Connection Tracking](./nftables-firewall.md#connection-tracking)). The owner closes its socket together with the pinhole.
+
+The pinhole lines carry `component=policy`:
+
+| Level | Message | Keys |
+|---|---|---|
+| `Debug` | `applied firewall rules` | `count`, `chain`; the apply of an opening, a closing, or the apply `Sync` repeats after a failed opening or close. Every other apply logs this line at Info |
+| `Warn` | `policy pinhole close not applied, the next apply removes it` | `interface`, `local`, `remote`, `error` |
+| `Warn`, `Debug` | `policy pinhole change still not applied, the next pull applies again` | `fingerprint`, `error`; at Warn for the first failure of the apply `Sync` repeats, at Debug for every repeat until an apply succeeds |
+| `Warn` | `policy pinhole left out, its interface is not the policy's` | `interface`, `policy_interface`, `local`, `remote`; once per pinhole |
 
 ### Status and Changed
 
@@ -365,11 +442,11 @@ The read holds the Enforcer's lock, so the counts always belong to the install i
 
 ### Behavior by State
 
-| `IsEnabled()` | `firewall` | `Preflight`                  | `ApplyFirewallRules`          | `Sync`                                         | `Teardown`          |
-|---------------|------------|------------------------------|-------------------------------|------------------------------------------------|---------------------|
-| `true`        | non-nil    | Backend probed               | Rules applied, `(true, nil)`  | Records `enforcing`; applies the block when it is not the installed one | Chain removed       |
-| `true`        | `nil`      | No-op, `nil`                 | No-op, `(false, nil)`         | Records `unavailable`; no backend call         | No-op               |
-| `false`       | any        | No-op, `nil`                 | No-op, `(false, nil)`         | Records `disabled`; no backend call            | No-op/chain removed |
+| `IsEnabled()` | `firewall` | `Preflight`                  | `ApplyFirewallRules`          | `Sync`                                         | `OpenPinhole`       | `Teardown`          |
+|---------------|------------|------------------------------|-------------------------------|------------------------------------------------|---------------------|---------------------|
+| `true`        | non-nil    | Backend probed               | Rules applied, `(true, nil)`  | Records `enforcing`; applies the block when it is not the installed one | Applies the installed ruleset with the pinhole's allows | Chain removed       |
+| `true`        | `nil`      | No-op, `nil`                 | No-op, `(false, nil)`         | Records `unavailable`; no backend call         | No-op, a `close` that does nothing, `nil` | No-op               |
+| `false`       | any        | No-op, `nil`                 | No-op, `(false, nil)`         | Records `disabled`; no backend call            | No-op, a `close` that does nothing, `nil` | No-op/chain removed |
 
 ### Error Prefixes
 
@@ -379,6 +456,7 @@ The read holds the Enforcer's lock, so the counts always belong to the install i
 | `ApplyFirewallRules`| `policy: enforce: `  |
 | `Withdraw`          | `policy: withdraw: ` |
 | `SetTransit`        | `policy: transit: `  |
+| `OpenPinhole`       | `policy: pinhole: `  |
 | `Teardown`          | `policy: teardown: ` |
 
 A ruleset the engine refuses to translate is additionally wrapped in the sentinel `ErrInvalidRuleset`, so callers can distinguish a permanently broken revision (`errors.Is(err, policy.ErrInvalidRuleset)`) from a transient netlink failure. The backend is never touched in that case — the previously installed chain stays in place. `Sync` records both kinds as a rejection and uses the sentinel only to choose its Error line.
@@ -466,6 +544,7 @@ dispatcher.Register(api.EventPolicyUpdated, policy.HandlePolicyUpdated(reconcile
 - On Linux a border Node of an Area forwards a packet that arrives on the mesh interface from one peer and leaves through it to another ahead of its own ruleset, with the source unchanged: its [transit accept](./nftables-firewall.md#transit-rules) passes the packet before any policy rule or the default deny sees it. The sender's ruleset applies on the way out and the destination's on the way in, so the destination's ruleset judges the original sender, not the border Node. Every other Linux node that applies Areas drops such a packet ahead of its ruleset. The drop counts stay those of the default deny, because the transit drops are not counted. macOS and Windows render no transit rule (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
 - What the node forwards into the mesh is not filtered on its way out: traffic from a user-access client, a site-to-site peer or a host behind a bridge, and on Linux a container or Pod masqueraded onto the node's mesh address. On Linux the output chain also lets out unfiltered what leaves the mesh interface from a source that is not one of its addresses, such as a Pod's packet IPVS sends to a Service endpoint behind the mesh; see [Connection Tracking](./nftables-firewall.md#connection-tracking).
 - plexd's relay liveness probe, UDP to port 9 (`RelayProbePort`), leaves the mesh interface without a rule on every platform; see [Relay liveness probe](./wireguard.md#relay-liveness-probe). Its round-trip probe, UDP to port 7911 (`RTTProbePort`), passes the mesh interface without a rule in both directions on every platform, what the node sends and what arrives for it, but never what it forwards; see [Round-trip probe](./wireguard.md#round-trip-probe).
+- The relayed path of a desktop stream passes through a [pinhole](#openpinhole) at each end: UDP between one socket of plexd's and one peer, opened for one allocation on the bridge and for one stream on the Node, and closed with it. No policy rule names that leg.
 - A rule with `log: true` makes plexd log each connection it allows, at a bounded rate, on Linux, macOS and Windows; Windows does not log the connections it forwards; see [Connection logging](#connection-logging).
 - Every rule is an allow and rule order carries no meaning. The default stance is **deny-all**: the ruleset always ends with a default-deny rule that covers IPv4 and IPv6, and a `null` policy applies the default-deny-only ruleset.
 - Rules may name IPv4 or IPv6 prefixes on Linux, macOS and Windows. A peer's allowed IPs are its IPv4 mesh address and the IPv4 [routed subnets](./wireguard.md#routed-subnets) the node accepted today, so an IPv6 rule governs IPv6 traffic only once the mesh carries it.
@@ -502,8 +581,9 @@ After `BuildFirewallRules` succeeds, `Enforcer.ApplyFirewallRules`:
 1. increments a generation counter, which counts the applies that got past the engine since plexd started;
 2. gives every rule with `log: true` the `LogTag` `"<generation>/<index>"`, the index being the rule's position in the policy's `rules`;
 3. moves the tagged rules ahead of the untagged ones and keeps the order within each group, so the default deny stays last;
-4. hands the rules and the policy's `revision_id` to `ConnLogger.SetRuleset` before the backend gets them, so an event the kernel produces right after the apply finds its rule;
-5. calls `EnsureChain` and `ApplyRules`. When either fails, it calls `ConnLogger.Revert`, so repeated failures never push the tags of the installed ruleset out of the logger.
+4. inserts the untagged allows of the open [pinholes](#openpinhole) ahead of the default deny;
+5. hands the rules and the policy's `revision_id` to `ConnLogger.SetRuleset` before the backend gets them, so an event the kernel produces right after the apply finds its rule;
+6. calls `EnsureChain` and `ApplyRules`. When either fails, it calls `ConnLogger.Revert`, so repeated failures never push the tags of the installed ruleset out of the logger.
 
 With enforcement disabled or no backend it returns before step 1. The generation changes with every apply, so a tag from one ruleset never names a rule of another. The backend hands the tag back with each event, and the `ConnLogger` turns it into the line's `revision_id` and `rule`, so the line never shows it.
 
@@ -647,7 +727,7 @@ An error that arrives once the reporter's context is done is the shutdown itself
 
 Linux and macOS send `drops`. Windows never does: WFP keeps no per-filter counters and its drop events carry no byte count, so the contract's required `bytes` could not be filled. [DropCounter](#dropcounter) lists what each backend counts. `drops` is what the default deny dropped: the transit drops of a Linux node that applies Areas are left out, because neither belongs to the policy (see [Transit Rules](./nftables-firewall.md#transit-rules)). On every platform `drops` is left out while enforcement is disabled or unavailable and while nothing is installed.
 
-The counters start from 0 at every install, and the control plane reads a value below the previous one as a restart of the count. Within one install a failed read sends the counts read last; see [DropCounts](#dropcounts).
+The counters start from 0 at every install, and the control plane reads a value below the previous one as a restart of the count. Opening and closing a [pinhole](#openpinhole) are installs too. The count therefore restarts with every allocation on a bridge that relays desktop streams. On a Linux Node it restarts with every desktop attach that offers the relayed path toward a bridge whose mesh address the Node knows, whatever path the stream then takes. Within one install a failed read sends the counts read last; see [DropCounts](#dropcounts).
 
 ## Integration Points
 
@@ -698,4 +778,4 @@ if err := enforcer.Teardown(); err != nil {
 }
 ```
 
-`Teardown` also clears the Enforcer's record of the installed and the applied ruleset, so `Status` no longer claims a ruleset the backend dropped, and it closes the Enforcer. `plexd up` tears the chain down before it waits for the reconciler, which can still be inside a cycle whose pull it fetched before the shutdown; a closed Enforcer makes the `Sync` of that pull, and any `ApplyFirewallRules`, a no-op, so the chain is not installed again. The status reporter sends no report at shutdown: `Run` returns `nil` when its context ends, and the control plane keeps the last report.
+`Teardown` also clears the Enforcer's record of the installed and the applied ruleset, so `Status` no longer claims a ruleset the backend dropped, forgets every open pinhole, and closes the Enforcer. `plexd up` tears the chain down before it waits for the reconciler, which can still be inside a cycle whose pull it fetched before the shutdown; a closed Enforcer makes the `Sync` of that pull, and any `ApplyFirewallRules`, a no-op, so the chain is not installed again. The status reporter sends no report at shutdown: `Run` returns `nil` when its context ends, and the control plane keeps the last report.
