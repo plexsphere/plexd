@@ -44,7 +44,8 @@ more than the contract hides exactly the defects the suite exists to catch. The
 first three gates were added after a release shipped past them; the handshake
 report, the edge PSK route, the endpoint candidates route, the hook version
 route, the policy status report, the ingress status report, the user access
-status report and the desktop status report were gated from the start:
+status report, the desktop status report, the desktop relay status report and
+the relay offer were gated from the start:
 
 - **`PUT /v1/nodes/{id}/capabilities`** caps the body at 1 MiB
   (`413 capabilities_body_too_large`), strict-decodes a `CapabilityManifestRequest`
@@ -199,6 +200,22 @@ status report and the desktop status report were gated from the start:
   outside `enabled` and `opted_out`, an unknown or repeated mode, an `enabled`
   report without a mode and an `opted_out` one with a mode. See
   [the route](#put-v1-nodes-id-desktop-status).
+- **`PUT /v1/nodes/{id}/desktop-relay-status`** answers `403 node_id_mismatch`
+  for an `id` other than the registered node, caps the body at 4 KiB
+  (`413 desktop_relay_status_body_too_large`) and strict-decodes it. It answers
+  `400 malformed_desktop_relay_status_request` for a body that is not one JSON
+  object of the declared member types, an unknown member at the top or inside
+  `tls`, and data after the report; and `400 invalid_desktop_relay_status` for
+  a missing `state`, a `state` outside `serving`, `bind_failed` and
+  `opted_out`, a `udp_port` or `tls` on `opted_out`, a missing `udp_port`
+  otherwise, a port outside 1 to 65535, and a `tls` member that breaks its own
+  rules. See [the route](#put-v1-nodes-id-desktop-relay-status).
+- **`GET /v1/nodes/{id}/sessions/{sid}/desktop-relays`** answers
+  `403 node_id_mismatch` for an `id` other than the registered node,
+  `400 invalid_session_id` for the zero UUID, `404 session_not_found` for an
+  id that resolves to no `desktop` session, and `409 session_already_revoked`
+  for a desktop session that drained out of the sessions block or expired. See
+  [the route](#get-v1-nodes-id-sessions-sid-desktop-relays).
 - **`GET /v1/nodes/{id}/hooks/{name}/versions/{version}`** answers
   `403 node_id_mismatch` for an `id` other than the registered node, then
   `404 hook_not_assigned` for a pair the state fixture's `hooks` block does not
@@ -1185,6 +1202,73 @@ Enforces the desktop status report contract (section "Desktop sessions" of the c
 
 **Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`. The mock never answers the contract's `404 desktop_status_node_gone`, `500` and `501 desktop_status_not_provisioned`.
 
+### `PUT /v1/nodes/{id}/desktop-relay-status`
+
+Enforces the desktop relay status report contract (section "Desktop relay status" of the control plane's `plexd-agent-contract.md`, read at plexsphere `22ca4725e5`) in the control plane's order. A node in bridge mode sends the report, as [Desktop Relay Status Report](../bridge/desktop-relay.md#desktop-relay-status-report) describes. `handleDesktopRelayStatus` captures the body under `desktop-relay-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/desktop-relay-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured, and neither is the body of a request for another node.
+
+**Validation order.** The handler returns at the first failure:
+
+1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
+2. **Body size** → `413` `desktop_relay_status_body_too_large` if the body exceeds 4 KiB (4,096 bytes), read through `http.MaxBytesReader`. A body that fails to read for another reason is a `400` `malformed_desktop_relay_status_request` with the `detail` `invalid request body`.
+3. **Body decode** → `400` `malformed_desktop_relay_status_request` for an empty or `null` body, a body that is not one JSON object, a member of the wrong JSON type, a member other than `state`, `udp_port` and `tls`, a member inside `tls` other than `host`, `port`, `state` and `reason`, or data after the report. A port decodes from a JSON integer literal alone: a string, a boolean, a fraction such as `3478.0` and an exponent such as `3e3` are refused here, while every integer decodes, one beyond the int64 range included, and is judged in step 4. The `detail` is one fixed sentence that names the members a report may carry. Every member is a pointer, so a member sent as `null` reads as left out.
+4. **Rules of the report** → `400` `invalid_desktop_relay_status`, checked in this order: a missing `state`; on `opted_out`, a `udp_port`, then a `tls`; a `state` other than `serving`, `bind_failed` and `opted_out`; a missing `udp_port`; a `udp_port` outside 1 to 65535. A report with a `tls` member goes on with it: a missing `host`, `port` or `state`, in that order; a `host` that is no exact DNS host name; a `port` outside 1 to 65535; a `state` other than `serving`, `certificate_not_ready` and `bind_failed`; a `reason` beside another state than `certificate_not_ready`; and a `reason` that does not match `^[a-z][a-z0-9_]{0,62}$`. The host rule is the mock's own copy of the control plane's: once surrounding white space is trimmed, 1 to 253 bytes of dot-separated labels of 1 to 63 letters, digits and hyphens, none of which starts or ends with a hyphen. A wildcard, an empty label and a trailing dot are refused, while uppercase and a single label pass. The `detail` names the member and the rule, such as `udp_port must be absent while state is opted_out`, and never repeats a value.
+
+**Request body:**
+
+```json
+{ "state": "serving", "udp_port": 3478, "tls": { "host": "relay.example.com", "port": 443, "state": "certificate_not_ready", "reason": "acme_not_issued" } }
+```
+
+**Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}`. The mock keeps no report, so no report changes the relay offer: the offer names the bridges [`POST /test/configure-desktop-relays`](#post-test-configure-desktop-relays) configured.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`). Every answer of the handler carries `Cache-Control: no-store`.
+
+**Counter:** Increments `desktop_relay_status_count` only when every check passes.
+
+**Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`. The mock never answers the contract's `404 desktop_relay_status_node_gone`, `500` and `501 desktop_relay_status_not_provisioned`.
+
+### `GET /v1/nodes/{id}/sessions/{sid}/desktop-relays`
+
+Serves the relay offer of a desktop session (section "The relay offer" of the control plane's `plexd-agent-contract.md`, read at plexsphere `22ca4725e5`): the bridges [`POST /test/configure-desktop-relays`](#post-test-configure-desktop-relays) configured, each with its TURN URLs, the username and a credential of its own. A node fetches the offer for an attach before it sends `ready`, as [Data Flow](../bridge/desktop-relay.md#data-flow) describes.
+
+**Answer order.** The handler returns at the first refusal:
+
+1. `403` `node_id_mismatch` if `id` is not the registered node.
+2. The answer `POST /test/configure-desktop-relays` armed, with its status and code and the `detail` `POST /test/configure-desktop-relays armed this answer`. The fetch spends one of the fetches the answer was armed for.
+3. `400` `invalid_session_id` if `sid` is the zero UUID.
+4. `404` `session_not_found` if no `desktop` session resolves for `sid`: an id never configured, and one of another kind.
+5. `409` `session_already_revoked` if the desktop session drained out of the [sessions block](#post-test-configure-state) since it was configured, or its `expires_at` has passed.
+
+**Response:** `200 OK` with one entry per configured bridge, in the order configured:
+
+```json
+{
+  "relays": [
+    {
+      "node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+      "urls": ["turn:203.0.113.50:3478?transport=udp"],
+      "username": "1:<expires_at in Unix seconds>:<sid>:0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3",
+      "credential": "<44 characters of standard padded base64>"
+    }
+  ]
+}
+```
+
+- `relays` is never `null`, and `[]` while no bridge is configured, the default.
+- `node_id` and `urls` are the configured ones, every URL unchanged.
+- `username` is `1:<expiry>:<session id>:<target node id>` with the session's `expires_at` in Unix seconds, the fraction dropped, `sid` as the path carries it and the mock's node as the target. Every entry of one offer carries the same username.
+- `credential` is the standard padded base64 of the HMAC-SHA256 of the username under the relay key of that entry's bridge. The mock derives the key from its own NSK, the `nsk` that registration returns: HKDF-SHA256 with the NSK as input keying material, the 16 bytes of the bridge's node id as salt and the info `plexsphere-desktop-relay-v1`, 32 bytes long. The control plane derives it from the bridge node's NSK. The mock serves one node and holds one NSK, so a stand-in bridge derives its key from the same NSK, as the [desktop suite's stand-in bridge](desktop-e2e-test.md#the-stand-in-bridge) does.
+
+`desktopRelayUsername`, `desktopRelayKey` and `desktopRelayCredential` are the mock's own copy of section "The relay credential" rather than the bridge's code, and `TestDesktopRelayCredential_AgentContractVector` pins them to the contract's example. A failed derivation, which the configure route's checks make unreachable, answers `500` `internal` with the fixed `detail` `the mock could not derive a relay credential`.
+
+A session id that is no UUID is served like any other, because the desktop suite's earlier sessions carry such ids and the session routes take them; only the zero UUID is refused. A bridge refuses the username of such a session, so a suite that streams through a relay names its session by a canonical lowercase UUID. The mock never logs an offer: the credential is a bearer secret until the session expires.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`). Every answer of the handler carries `Cache-Control: no-store`.
+
+**Counter:** Increments `desktop_relays_fetch_count` on every fetch the handler answers, its refusals and armed answers included, so a suite counts the requests a node made.
+
+**Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication) and counts on no relay counter. Returns `405` if the HTTP method is not `GET`. Beside the unreachable `500` above, the mock answers the contract's `500 internal`, `501 desktop_relays_not_provisioned` and a `404` with another code only when a test armed one.
+
 ### `GET /v1/nodes/{id}/proxy-passwords/{password_id}`
 
 Enforces the proxy password fetch contract (`GetNodeProxyPassword` of the control plane, read at plexsphere `c38275f0`) for the passwords [`POST /test/configure-proxy-passwords`](#post-test-configure-proxy-passwords) configured: the password sealed with AES-256-GCM under the mock NSK, the `nsk` that registration returns, with the contract's additional authenticated data, as the raw response body. The mock serves every configured id, whatever the state fixture's `agent_settings` block names. The control plane serves only the password of the proxy now effective for the node and answers every other id with the same `404`.
@@ -1270,7 +1354,8 @@ A configured `tamper` spoils one check plexd makes before it installs a version:
 
 Returns the active `NodeStateSnapshot` fixture built by `newStateFixture`. By
 default it is an enriched envelope containing two peers, a merged policy with three
-rules, the `reachability` projection, all four bridge subtrees, the `state`
+rules, the `reachability` projection, all five bridge subtrees, four of them
+populated and `desktop_relay` `null`, the `state`
 and `reports` blocks (which mirror one another), and empty `executions`,
 `sessions`, `secrets` and `shared_subnets` blocks.
 It also carries a `dns` block that names the node and both peers, holds eight records, and carries a `forwarding` member with two empty lists.
@@ -1306,6 +1391,7 @@ address.
 | `bridge.user_access` | `enabled: true`, 2 providers in the delivered shape: `field-team` (`...a0e1`), `wireguard` on port 51821 with the pool `10.98.0.0/24`, at most 64 devices and one device `alice-laptop` at `10.98.0.2`; and `tailnet` (`...a0e2`), `tailscale` with the Secret `ts-join`. No suite serves this block to a bridge: the systemd suite's bridge phases replace it |
 | `bridge.ingress` | `enabled: true`, 1 rule, `web`: `protocol` `tcp`, port 443, `passthrough`, `sni_host` `web.e2e.internal`, target peer `...a0b1` at its mesh IP `10.99.0.2` port 8443. The rule carries `protocol` and `targets`, as the control plane sends them on every rule: its one target and the deprecated `target_node_id`, `target_address` and `target_port` name the same target. The Docker and Kubernetes suites run node mode and ignore it; the systemd suite's ingress phase serves a block of its own |
 | `bridge.site_to_site` | `enabled: true`, 2 tunnels in the delivered shape: `branch-berlin` (`...a0e1`), `wireguard` on port 51830 to `vpn.branch.example.com:51820` for `10.20.0.0/16` with the Secret `branch-berlin-psk`; and `dc-east` (`...a0e2`), `ipsec` to `203.0.113.10:500` for `10.30.0.0/16` and `10.31.0.0/16` with the Secret `dc-east-ike`. No suite serves this block to a bridge: the systemd suite sets it to `null` before its node becomes one |
+| `bridge.desktop_relay` | `null`, what a control plane serves for a bridge Resource without a desktop relay host: no relay over TLS is asked for, and the relay over UDP needs no block. `GET /v1/nodes/{id}/state` serves the member always, as `null` when the configured bridge block has none. `POST /test/configure-state` stores a block as configured, the contract's `{"host", "acme"}`, a `host` alone, or `null`. The systemd suite's phase 16 keeps the member of the live state when it serves its ingress block, and its phase 17 splices `{"host": "relay.ingress.e2e.test", "acme": …}` with Pebble's directory and later `null`. See [The Relay over TLS](../bridge/desktop-relay.md#the-relay-over-tls) |
 | `state` / `reports` | `metadata` (2 entries), `data` (2 entries), `reports` (`[]`) |
 | `executions` | `[]` — no dispatch queued; phases configure entries explicitly |
 | `sessions` | `[]` — no session issued; phases configure entries explicitly |
@@ -1317,8 +1403,8 @@ address.
 | `shared_subnets` | `[]`: the fixture has no shared subnet. `GET /v1/nodes/{id}/state` serves a nil list as `[]`, never `null`, as the contract never sends `null` for the block. The Docker suite's phase `12e` splices an entry in its step `(h1)`. See [Shared subnets](../networking/wireguard.md#shared-subnets) |
 | `area` | `null`, what the control plane serves a node in a Domain without Areas, or one that does not declare `area_routes`: the Areas do not shape the node. A block `POST /test/configure-state` stores is served as configured, and a block with a member `api.NodeStateArea` does not know is refused with `400`. The Docker suite's phase `12i` and the systemd suite's Area section splice blocks of their own. See [Area routes](../networking/wireguard.md#area-routes) |
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
-| `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 21 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
-| `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phase 25 configures blocks of its own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
+| `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 22 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
+| `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phase 26 configures blocks of its own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
 | `plexd_release` | `null`, what a control plane that pins no release, or predates the block, sends: no version is pinned, and `service.upgrade` needs a `checksum` and downloads from `/releases`. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured; the Docker suite's phase 19 pins `v9.9.7` at [`/downloads/plexd`](#get-downloads-plexd-asset) for its fourth and fifth dispatch and then sets `null` again |
 
 The `dns` block names the node at its current mesh address, the one
@@ -1532,7 +1618,8 @@ answers `applied`.
           "auth_secret_name": "dc-east-ike"
         }
       ]
-    }
+    },
+    "desktop_relay": null
   },
   "state": {
     "metadata": [
@@ -1863,8 +1950,8 @@ that phase:
 | Phase | Members beside `phase` |
 |---|---|
 | `session_started`, `session_active`, `stream_ended` | none |
-| `stream_started` | `path`, required, always `direct` |
-| `session_declined` | `decline_reason`, required, one of the contract's ten reasons; `decline_detail`, optional, at most 256 characters and no control character, newline and tab included |
+| `stream_started` | `path`, required, `direct` or `relay`; `relay_node_id`, required beside `relay` and refused beside `direct`: a canonical lowercase UUID of a peer of the state fixture, `...a0b1` or `...a0b2`, and never the mock's own node |
+| `session_declined` | `decline_reason`, required, one of the contract's eleven reasons, `no_path` among them; `decline_detail`, optional, at most 256 characters and no control character, newline and tab included |
 | `session_ended` | `terminated_by`, optional, one of `ttl_expired`, `idle_timeout`, `plexd_close` and `operator_revoke` |
 
 Any other phase, a member on a phase that does not take it, and a missing
@@ -1873,14 +1960,29 @@ required one are a `400 malformed_session_activity`. The mock decodes the
 out, as the control plane does, so a `stream_ended` row with `"path": ""` is a
 `400` too. A member sent as `null` reads as left out.
 
+The rules of the relayed path follow section "Desktop activity rows" of the
+control plane's `plexd-agent-contract.md`, read at plexsphere `22ca4725e5`. The
+contract wants `relay_node_id` to name the node of a bridge Resource of the
+session's Domain. The mock has no Resources, so `validDesktopRelayNodeID` takes
+the fixture's peers as the bridge nodes, whatever peers a later pull lists:
+they are what a suite's stand-in bridge poses as. A `no_path` decline from
+plexd carries one of the details `no bridge relays`, `relay offer unavailable`
+and `no candidate pair connected`; the mock checks the length and the
+characters of a detail, not its text.
+
 The contract caps the body at 8 KiB and gives these refusals codes of its own.
 The mock keeps its cap and its codes for every kind:
 
 | Case | Contract | Mock |
 |---|---|---|
-| A row that breaks the table, or whose member does not match the session's `kind` | `400 invalid_session_activity` | `400 malformed_session_activity` |
+| A row that breaks the table, or whose member does not match the session's `kind`, or whose `relay_node_id` names no bridge node of the session's Domain | `400 invalid_session_activity` | `400 malformed_session_activity` |
 | A body that does not decode, sets no or more than one member, or exceeds the cap | `400 malformed_session_activity_request` | `400 malformed_session_activity` |
+| A `relay_node_id` that is no UUID | `400 malformed_session_activity_request` | `400 malformed_session_activity` |
 | Any row but the ending one on an expired session | `409 session_already_revoked` | `409 session_expired` |
+
+`validDesktopActivity` records the decision to keep this drift for the rows of
+the relayed path too: it predates the relayed path, plexd posts a row once
+whatever the code, and it is left out of scope.
 
 ### `GET /v1/nodes/{id}/sessions/{sid}/connections/{cid}`
 
@@ -2100,6 +2202,8 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "local_metrics_count": 0,
   "local_logs_count": 0,
   "local_audit_count": 0,
+  "desktop_relay_status_count": 0,
+  "desktop_relays_fetch_count": 0,
   "unauthorized_count": 0,
   "signed_pull_count": 0,
   "nonced_pull_count": 0,
@@ -2596,6 +2700,7 @@ signed with the Domain key.
 | `allowed_commands` | optional, `ssh` only |
 | `mode` | required for `desktop`, `current_screen` or `new_desktop`, and refused for `ssh` |
 | `approval_required` | optional, `desktop` only |
+| `direct_path_disabled` | optional, `desktop` only: the token turns the direct path off, so the stream has the relayed path alone |
 | `ttl_seconds` | required, 1 to 3600 |
 
 **Response:** `200 OK` with `{"token": "<header>.<claims>.<signature>"}`. The
@@ -2607,8 +2712,12 @@ The claims are `iss` `plexsphere://domain/e2e`, `aud` `resource://e2e`, `sub`
 and `exp` in Unix seconds, with `iat` and `nbf` now and `exp` now plus
 `ttl_seconds`. The `target` of an `ssh` token is
 `{"kind":"ssh","user":…,"allowed_commands":…}`. The one of a `desktop` token is
-`{"kind":"desktop","mode":…}`, with `user` only for `new_desktop` and
-`approval_required` only when it is `true`.
+`{"kind":"desktop","mode":…}`, with `user` only for `new_desktop`, and
+`approval_required` and `direct_path_disabled` each only when it is `true`,
+flat beside `kind` as the control plane signs them. An `ssh` body with a
+`mode`, or with `approval_required` or `direct_path_disabled` set to `true`, is
+refused with the `error` `mode, approval_required and direct_path_disabled
+belong to a desktop token`.
 
 The route does not look at the sessions block, so a test mints a token for a
 session, a mode or an approval the block does not carry and proves that plexd
@@ -2691,6 +2800,64 @@ Makes [`POST /v1/nodes/{id}/sessions/{sid}`](#post-v1-nodes-id-sessions-sid) ans
 - The request body is captured and retrievable via `GET /test/last-request/configure_session_activity`.
 
 **Error:** Returns `400` if the body is not valid JSON, contains an unknown field, names a `phase` that is none of the six, or carries a `status` outside 400 to 599, and leaves the configured answer as it was. Returns `405` if the HTTP method is not `POST`.
+
+### `POST /test/configure-desktop-relays`
+
+Sets what [`GET /v1/nodes/{id}/sessions/{sid}/desktop-relays`](#get-v1-nodes-id-sessions-sid-desktop-relays) answers. The offer takes its bridges from this route alone: neither the state fixture nor a [desktop relay status report](#put-v1-nodes-id-desktop-relay-status) changes it.
+
+**Request body:** one of three bodies, strict-decoded.
+
+```json
+{"relays": [{"node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1", "urls": ["turn:203.0.113.50:3478?transport=udp"]}]}
+```
+
+```json
+{"status": 500, "code": "internal", "times": 2}
+```
+
+```json
+{}
+```
+
+**Response:** `204 No Content`.
+
+**Behavior:**
+
+- `relays` replaces the bridges the offer names. An answer armed before stays armed.
+- `status` and `code` arm an answer in place of the offer, for the next `times` fetches, or for every fetch when `times` is `0` or left out, until the next call. The bridges stay configured, and the offer names them again once the answer is spent.
+- `{}` ends an armed answer and leaves no bridge configured, the default.
+- The request body is captured and retrievable via `GET /test/last-request/configure_desktop_relays`.
+
+**Error:** Returns `400` with an `error` member and changes nothing when:
+
+- the body is not one JSON object, carries an unknown member, a member sent as `null` or data after the object, or carries `relays` beside `status`, `code` or `times` (`relays and an armed answer are two bodies; send them one at a time`);
+- `relays` holds more than 2 entries, an entry's `node_id` is no canonical lowercase UUID other than the zero UUID, names the mock's own node or repeats the `node_id` of an earlier entry, or an entry holds fewer than 1 or more than 3 URLs or a URL that does not start with `turn:` or `turns:` followed by more;
+- `status` is missing or outside 400 to 599, `code` is missing or empty, or `times` is negative.
+
+Returns `405` if the HTTP method is not `POST`.
+
+### `POST /test/desktop-relay-credential`
+
+Derives the username and the credential of a relayed stream as the [offer route](#get-v1-nodes-id-sessions-sid-desktop-relays) does, for a target the suite names. The offer always names the mock's own node as the target, so a suite whose plexd under test is the bridge takes a credential for one of its mesh peers from here, and the NSK never leaves the mock. The systemd suite's phase 17 hands the answer to [`turnprobe`](#turnprobe).
+
+**Request body:** strict-decoded: an unknown field is a `400`.
+
+```json
+{
+  "bridge_node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3",
+  "target_node_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
+  "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f9",
+  "expires_at": "2026-12-22T12:10:00Z"
+}
+```
+
+**Response:** `200 OK` with `{"username": "1:<expires_at in Unix seconds>:<session_id>:<target_node_id>", "credential": "<44 characters>"}` and `Cache-Control: no-store`. The credential is that of the username at `bridge_node_id`, derived from the mock's NSK as the offer route derives one. The mock logs neither member.
+
+**Behavior:**
+
+- The request body is captured and retrievable via `GET /test/last-request/desktop_relay_credential`. It holds no secret.
+
+**Error:** Returns `400` with an `error` member if the body is not valid JSON, contains an unknown field or data after the object, names an id that is no canonical lowercase UUID other than the zero UUID, which a bridge would refuse (`<member> must be a canonical lowercase UUID other than the zero UUID`), or carries an `expires_at` that is missing or not after 1970-01-01T00:00:00Z. Returns `405` if the HTTP method is not `POST`.
 
 ### `POST /test/rotate-signing-key`
 
@@ -2815,6 +2982,8 @@ Returns the raw request body captured from the last call to the specified endpoi
 **Path parameter:** `endpoint` — the capture key (e.g., `register`, `heartbeat`, `inject_event`).
 
 The desktop status report captures under `desktop-status`, the last report of `PUT /v1/nodes/{id}/desktop-status`.
+
+The desktop relay routes capture under `desktop-relay-status`, the last report of `PUT /v1/nodes/{id}/desktop-relay-status`, `configure_desktop_relays`, the last body of `POST /test/configure-desktop-relays`, and `desktop_relay_credential`, the last body of `POST /test/desktop-relay-credential`. The relay offer route captures nothing.
 
 The agent settings routes capture under `agent-settings-status`, the last report of `PUT /v1/nodes/{id}/agent-settings-status`, and `configure_proxy_passwords`, the last body of `POST /test/configure-proxy-passwords`.
 
@@ -3024,6 +3193,8 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `uplink_access_key_count` | `GET /v1/nodes/{id}/uplinks/{uplink_node_id}/access-keys/{key_id}` (served `200` envelopes only) |
 | `agent_settings_status_count` | `PUT /v1/nodes/{id}/agent-settings-status` (accepted reports only, `200`) |
 | `desktop_status_count` | `PUT /v1/nodes/{id}/desktop-status` (accepted reports only, `200`) |
+| `desktop_relay_status_count` | `PUT /v1/nodes/{id}/desktop-relay-status` (accepted reports only, `200`) |
+| `desktop_relays_fetch_count` | `GET /v1/nodes/{id}/sessions/{sid}/desktop-relays` (every fetch the handler answers, its refusals and armed answers included; a request the bearer-envelope gate refuses does not count) |
 | `proxy_password_count` | `GET /v1/nodes/{id}/proxy-passwords/{password_id}` (served `200` envelopes only) |
 | `hook_fetch_count` | `GET /v1/nodes/{id}/hooks/{name}/versions/{version}` (served `200` versions only) |
 | `inject_event_count` | `POST /test/inject-event` |
@@ -3060,7 +3231,9 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `UserAccessConfig` / `UserAccessProvider` / `UserAccessDevice` — `internal/api.UserAccessConfig` / `internal/api.UserAccessProvider` / `internal/api.UserAccessDevice`
 - `IngressConfig` / `IngressRule` — `internal/api.IngressConfig` / `internal/api.IngressRule`
 - `SiteToSiteConfig` / `SiteToSiteTunnel` — `internal/api.SiteToSiteConfig` / `internal/api.SiteToSiteTunnel`
-- `DesktopStatusResponse` matches `internal/api.DesktopStatusResponse`. The desktop status report and the `desktop` member of a session activity row decode into mock-local structs with the members of `internal/api.DesktopStatusRequest` and `internal/api.DesktopActivity`.
+- `DesktopStatusResponse` matches `internal/api.DesktopStatusResponse`. The desktop status report and the `desktop` member of a session activity row decode into mock-local structs with the members of `internal/api.DesktopStatusRequest` and `internal/api.DesktopActivity`, `relay_node_id` among them.
+- `DesktopRelayConfig` matches `internal/api.DesktopRelayConfig`, the `desktop_relay` member of `BridgeSnapshot`.
+- `DesktopRelayStatusResponse` matches `internal/api.DesktopRelayStatusResponse`, and the relay offer `internal/api.DesktopRelayOfferResponse` with its `internal/api.DesktopRelayOffer` entries. The desktop relay status report decodes into mock-local structs with the members of `internal/api.DesktopRelayStatusRequest` and `internal/api.DesktopRelayStatusTLS`.
 - `AgentSettingsStatusResponse` matches `internal/api.AgentSettingsStatusResponse`. The agent settings report itself decodes into a mock-local struct with the members of `internal/api.AgentSettingsStatusRequest` and `internal/api.AgentSettingReportEntry`.
 
 ## Dockerfile
@@ -3069,7 +3242,7 @@ Multi-stage build at `test/e2e/mockapi/Dockerfile`.
 
 | Stage | Image | Purpose |
 |-------|-------|---------|
-| Builder | `golang:1.27-alpine` | Compile the mock server binary |
+| Builder | `golang:1.27-alpine` | Compile the mock server binary and [`turnprobe`](#turnprobe) |
 | Runtime | `gcr.io/distroless/static-debian12` | Minimal runtime with no shell |
 
 ### Build
@@ -3096,6 +3269,7 @@ docker buildx build -f test/e2e/mockapi/Dockerfile \
 | Exposed ports | `8080` (HTTP), `8443` (TLS), `8444` (control plane TLS, with `-api-tls-addr :8444`) |
 | Entrypoint | `/usr/local/bin/mockapi` |
 | Default CMD | `["-addr", ":8080"]` |
+| Other binaries | `/turnprobe`, owned by `65534:65534`, which the systemd suite runs with `docker exec <mock container> /turnprobe` |
 
 Override the listen address:
 
@@ -3112,8 +3286,41 @@ docker run mockapi:latest -addr :8080 -dns-addr :53
 ### Build Optimizations
 
 - **Module cache layer**: `go.mod` and `go.sum` are copied and downloaded before the full source, so source-only changes reuse the cached module layer.
-- **Static binary**: Built with `CGO_ENABLED=0` and ldflags `-s -w` for minimal size.
+- **Static binary**: Built with `CGO_ENABLED=0` and ldflags `-s -w` for minimal size. `turnprobe` is built the same way in a second `RUN` of the builder stage.
 - **Distroless base**: No shell or package manager in the runtime image.
+
+### turnprobe
+
+`test/e2e/turnprobe` is the TURN client of the systemd suite's [desktop relay phase](systemd-e2e-test.md#_17-desktop-relay-on-a-bridge). It speaks to a bridge's desktop relay over UDP or TLS as a viewer's browser does, with pion/turn/v5: it allocates a relayed address, creates a permission for one peer, relays one datagram to it and checks that the relay did what the suite expects. It goes only as far as `-expect` needs: `allocate-refused` and `unreachable` end after the Allocate, and `permission-refused` after the CreatePermission.
+
+| Flag | Meaning |
+|---|---|
+| `-server host:port` | the TURN server, required |
+| `-transport udp\|tls` | `udp` (default), or TLS over TCP |
+| `-server-name name` | with `tls` only: the name the ClientHello sends and the certificate must hold; empty is the host of `-server` |
+| `-ca file` | with `tls` only: a PEM file of the roots the certificate must chain to, such as `/dev/stdin`; empty is the system's roots |
+| `-username`, `-credential` | the long-term credential, both required; the credential is never printed |
+| `-peer ip:port` | the address the relayed datagram goes to, a UDP echo for `-expect echo`; required, and its port is not 0 |
+| `-expect outcome` | the outcome that passes, required: `echo`, `allocate-refused`, `permission-refused` or `unreachable` |
+| `-timeout d` | the limit of the whole probe, positive; 10s by default |
+
+The outcomes:
+
+- `echo`: the Allocate and the CreatePermission for `-peer` succeed, and a datagram sent from the relayed address to `-peer` comes back with the same bytes. The probe sends it again every second until the limit.
+- `allocate-refused`: the server answers the Allocate with an error response.
+- `permission-refused`: the Allocate succeeds, and the server answers the CreatePermission for `-peer` with an error response.
+- `unreachable`: nothing listens on `-server`, so the kernel refuses the datagram with an ICMP port unreachable or the connection with a reset. The UDP socket is connected so that the kernel's refusal reaches the probe as `ECONNREFUSED`. An Allocate without an answer is no refusal, since a firewall that drops looks the same, and an error response is none either, since it shows that a relay listens.
+
+The probe prints one line to standard output and exits 0 when it saw the expected outcome, prints `turnprobe: want <expect>, got <what it saw>` to standard error and exits 1 otherwise, and exits 2 on a usage error. The lines of the four outcomes are:
+
+```text
+turnprobe: echo ok over <udp|tls>: relayed address <ip:port>, peer <ip:port>
+turnprobe: allocate refused: error <code>[ <reason>]
+turnprobe: permission for <ip> refused on relayed address <ip:port>: error <code>[ <reason>]
+turnprobe: nothing listens on <server>: <error>
+```
+
+What it saw otherwise reads, for example, `no connection to <server>: …`, `allocated relayed address <ip:port>`, `permission for <ip> granted on relayed address <ip:port>` or `no echo from <peer> through relayed address <ip:port>: no answer within <timeout>`. The realm comes from the server's `401`, as it does for every pion client. pion's server sends its `401` and `403` without a reason phrase, so those read `error 401` and `error 403`.
 
 ## Usage in Tests
 
@@ -3149,5 +3356,6 @@ defer ts.Close()
 - CLI entry point: `test/e2e/mockapi/cmd/mockapi/main.go`
 - DNS stub: `test/e2e/mockapi/dnsstub.go`
 - CONNECT proxies: `internal/proxytest/proxytest.go`
-- Tests: `test/e2e/mockapi/mockapi_test.go`, `test/e2e/mockapi/dnsstub_test.go`, `test/e2e/mockapi/cmd/mockapi/main_test.go`
+- TURN probe: `test/e2e/turnprobe/main.go`
+- Tests: `test/e2e/mockapi/mockapi_test.go`, `test/e2e/mockapi/dnsstub_test.go`, `test/e2e/mockapi/cmd/mockapi/main_test.go`, `test/e2e/turnprobe/main_test.go`
 - Dockerfile: `test/e2e/mockapi/Dockerfile`
