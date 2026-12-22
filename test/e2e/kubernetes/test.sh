@@ -35,6 +35,9 @@ HOOK_DOCKERFILE="${SCRIPT_DIR}/Dockerfile.hook"
 # containerd.
 KIND_NODE="${CLUSTER_NAME}-control-plane"
 PF_PID=""
+# What kubectl port-forward printed, and the seconds it gets to answer.
+PF_LOG=""
+PF_TIMEOUT=30
 TEST_FAILED=1
 
 # --- Helper: fetch a single counter value from a JSON response ---
@@ -92,6 +95,10 @@ print_counter_results() {
 # --- Diagnostics function ---
 print_diagnostics() {
     echo "--- Diagnostics ---"
+    if [ -n "${PF_LOG}" ]; then
+        echo "==> port-forward output:"
+        grep -v '^Handling connection for ' "${PF_LOG}" || echo "(none)"
+    fi
     echo "==> Pod status:"
     kubectl -n "${NAMESPACE}" get pods -o wide 2>/dev/null || true
     echo "==> PlexdHook Jobs and their pods:"
@@ -147,6 +154,33 @@ assert_probe_health() {
     echo "  PASS: no liveness-probe failure events for plexd pods"
 }
 
+# --- Helper: forward localhost:18080 to the mock and wait until it answers ---
+# The Docker and systemd suites publish their mock on the same host port, so an
+# answer alone does not show that the tunnel is up: kubectl's own line has to be
+# there first.
+start_port_forward() {
+    local start=${SECONDS} rc=0
+    PF_LOG=$(mktemp "${TMPDIR:-/tmp}/plexd-k8s-e2e-port-forward.XXXXXX")
+    kubectl -n "${NAMESPACE}" port-forward svc/mock-api 18080:8080 >"${PF_LOG}" 2>&1 &
+    PF_PID=$!
+    until grep -q '^Forwarding from 127\.0\.0\.1:18080 ' "${PF_LOG}" \
+        && curl -sf --max-time 2 -o /dev/null "http://localhost:18080/v1/health"; do
+        if ! kill -0 "${PF_PID}" 2>/dev/null; then
+            wait "${PF_PID}" || rc=$?
+            echo "FAIL: kubectl port-forward to svc/mock-api exited with status ${rc} before localhost:18080 answered"
+            print_diagnostics
+            exit 1
+        fi
+        if [ $((SECONDS - start)) -ge "${PF_TIMEOUT}" ]; then
+            echo "FAIL: kubectl port-forward to svc/mock-api did not answer on localhost:18080 within ${PF_TIMEOUT}s"
+            print_diagnostics
+            exit 1
+        fi
+        sleep 0.2
+    done
+    echo "  port-forward answers on localhost:18080 after $((SECONDS - start))s"
+}
+
 cleanup() {
     echo "--- Cleaning up ---"
     if [ -n "${PF_PID}" ] && kill -0 "${PF_PID}" 2>/dev/null; then
@@ -156,6 +190,7 @@ cleanup() {
     if [ "${TEST_FAILED}" -ne 0 ]; then
         print_diagnostics
     fi
+    [ -z "${PF_LOG}" ] || rm -f "${PF_LOG}"
     kind delete cluster --name "${CLUSTER_NAME}" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -361,9 +396,7 @@ fi
 
 # --- Port-forward and assertions ---
 echo "=== Starting port-forward to mock-api ==="
-kubectl -n "${NAMESPACE}" port-forward svc/mock-api 18080:8080 &
-PF_PID=$!
-sleep 2
+start_port_forward
 
 # ===================================================================
 # Phase 1: Initial assertion polling (all 8 counters >= 1)
