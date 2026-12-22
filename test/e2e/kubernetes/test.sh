@@ -408,7 +408,7 @@ ASSERT_URL="http://localhost:18080/test/assertions"
 # not the NSK bearer envelope, as the control plane does. A phase that drives
 # such a route itself presents the same envelope, fetched from the fixture so
 # the node id and secret keep a single definition.
-MOCK_BEARER=$(curl -sf "http://localhost:18080/test/bearer" | jq -r '.bearer // empty')
+MOCK_BEARER=$(curl -sf "http://localhost:18080/test/bearer" 2>/dev/null | jq -r '.bearer // empty' || true)
 if [ -z "${MOCK_BEARER}" ]; then
     echo "FAIL: could not read the mock's bearer envelope from /test/bearer"
     print_diagnostics
