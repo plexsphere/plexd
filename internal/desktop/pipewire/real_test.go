@@ -153,6 +153,11 @@ func TestPipeWire_Real(t *testing.T) {
 		t.Errorf("%d pictures arrived for 100 moves of the pointer", pictures)
 	}
 
+	// The panel of GNOME Shell shows the time, so a new minute changes the
+	// picture. The screen settles and stays still within one minute.
+	if left := time.Minute - time.Duration(time.Now().UnixNano())%time.Minute; left < 5*time.Second {
+		time.Sleep(left)
+	}
 	settle(s)
 	busy := processorTime(t)
 	select {
