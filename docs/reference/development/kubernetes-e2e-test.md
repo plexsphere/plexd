@@ -62,7 +62,7 @@ The DaemonSet manifest is patched at apply time using `--dry-run=client -o yaml 
 
 ### 6. Port-forward and initial assertions
 
-Port-forward from `localhost:18080` to `svc/mock-api:8080` is started in the background. The script polls `GET /test/assertions` every 5 seconds for up to 60 seconds until all 8 counters are >= 1.
+Port-forward from `localhost:18080` to `svc/mock-api:8080` is started in the background. The script waits up to 30 seconds until `kubectl` reports the forward on `127.0.0.1:18080` and `GET /v1/health` answers through it. If `kubectl` exits before that, or the 30 seconds pass, the run fails with a `FAIL` line and `kubectl`'s output. The script then polls `GET /test/assertions` every 5 seconds for up to 60 seconds until all 8 counters are >= 1.
 
 ### 7. Request body validation
 
@@ -112,7 +112,7 @@ Polls `GET /test/assertions` until `local_metrics_count`, `local_logs_count`, an
 
 ### 12. Cleanup
 
-The `cleanup` function runs on `EXIT` trap (both success and failure). It kills the port-forward process, prints diagnostics, and deletes the kind cluster.
+The `cleanup` function runs on `EXIT` trap (both success and failure). It kills the port-forward process, prints diagnostics on failure, removes the temporary file that holds the port-forward's output, and deletes the kind cluster.
 
 ## Assertion Logic
 
@@ -247,7 +247,16 @@ A hook pod waiting in `ErrImagePull` or `ImagePullBackOff` means the kubelet tri
 
 **Port-forward not reachable:**
 
-The script waits 2 seconds after starting the port-forward. If `curl` fails, check that mock-api is healthy:
+The run ends with one of two `FAIL` lines, followed by the diagnostics. Their first section, `==> port-forward output:`, shows what `kubectl` printed.
+
+`FAIL: kubectl port-forward to svc/mock-api exited with status 1 before localhost:18080 answered` means that `kubectl` gave up. Common causes and what `kubectl` reports for them:
+- `address already in use`: another program holds host port 18080, for example a Docker or systemd suite that is still running.
+- `services "mock-api" not found`: the Service is missing from the namespace.
+- `pod is not running`: the mock-api pod has not started yet or has ended.
+
+`FAIL: kubectl port-forward to svc/mock-api did not answer on localhost:18080 within 30s` means that `kubectl` kept running, but no request got through. If its only line is `Forwarding from [::1]:18080 -> 8080`, another program holds port 18080 on `127.0.0.1`.
+
+Check that mock-api is healthy:
 
 ```bash
 kubectl -n plexd-e2e get pods -l app.kubernetes.io/name=mock-api
@@ -267,6 +276,7 @@ On any failure, the `print_diagnostics` function outputs:
 
 | Command | Purpose |
 |---------|---------|
+| `kubectl port-forward -n plexd-e2e svc/mock-api 18080:8080` | What the port-forward has printed, without its `Handling connection` lines; shown once the port-forward has started |
 | `kubectl get pods -n plexd-e2e -o wide` | Pod status and node assignment |
 | `kubectl get jobs,pods -n plexd-e2e -o wide` | PlexdHook Jobs beside the pods they run |
 | `kubectl describe jobs -n plexd-e2e` | PlexdHook Job conditions and events |
