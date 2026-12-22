@@ -90,7 +90,10 @@ func textWidth(l Line) float64 {
 func blockSize(lines []Line) (w, h float64) {
 	for _, l := range lines {
 		w = max(w, textWidth(l))
-		h += l.Size * lineHeight
+		// The conversion keeps the compiler from fusing the product into
+		// the sum, which it may do on arm64: a height that is a whole
+		// number on amd64 would then round up to the next one.
+		h += float64(l.Size * lineHeight)
 	}
 	return w, h
 }
