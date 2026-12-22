@@ -14,7 +14,7 @@ All OS-level routing and forwarding operations go through a `RouteController` in
 
 ![Traffic between the mesh peers and the subnets of the external network passes in both directions through the WireGuard interface plexd0, the IP forwarding and NAT of the host kernel, and the access-side interface eth1. Beside the path, the Bridge Manager carries no packets: through the RouteController it programs IP forwarding with sysctl and NAT with nftables.](../../diagrams/bridge-mode-data-flow.svg)
 
-Access-subnet routes come from **local YAML config** (`Config.AccessSubnets`), programmed by the `Manager` at bridge setup via `RouteController`. The old `bridge_config` block (`access_subnets`/`enable_nat`/`enable_forwarding`) no longer rides the state snapshot, and the top-level bridge routes reconcile handler has been removed. The snapshot's `bridge` subtree carries only the four feature children (`relay`, `user_access`, `ingress`, `site_to_site`), each reconciled by its own handler. `HandleBridgeConfigUpdated` still triggers an immediate reconciliation on `bridge_config_updated` SSE events.
+Access-subnet routes come from **local YAML config** (`Config.AccessSubnets`), programmed by the `Manager` at bridge setup via `RouteController`. The old `bridge_config` block (`access_subnets`/`enable_nat`/`enable_forwarding`) no longer rides the state snapshot, and the top-level bridge routes reconcile handler has been removed. The snapshot's `bridge` subtree carries only the five feature children (`relay`, `user_access`, `ingress`, `site_to_site`, `desktop_relay`), each reconciled by its own handler. `HandleBridgeConfigUpdated` still triggers an immediate reconciliation on `bridge_config_updated` SSE events.
 
 ## Config
 
@@ -239,17 +239,18 @@ dispatcher.Register(api.EventBridgeConfigUpdated, bridge.HandleBridgeConfigUpdat
 
 ### Reconciliation Loop
 
-The bridge feature sub-handlers plug into `internal/reconcile` alongside the WireGuard and policy handlers. There is no longer a top-level bridge handler. `plexd up` registers the relay handler whenever bridge mode runs, with `bridgeMgr.Relay()`, which is nil when `bridge.relay_enabled` is false, and `bridgeMgr.RelayStatusTracker()`, in which the handler records the relay's state for the [relay status report](nat-relay.md#relay-status-report). Without a relay the handler only warns and records `not_consented` when a pull enables the relay (see [NAT Relay](nat-relay.md#relayreconcilehandler)). The ingress handler is also registered whenever bridge mode runs, with a nil ingress manager on a bridge that opts out with `bridge.ingress_enabled: false`, where it only warns when a pull enables ingress with rules (see [IngressReconcileHandler](public-ingress.md#ingressreconcilehandler)). The ingress secret inventory handler is registered only when the ingress manager exists. The user access handlers follow the same pattern: the reconcile handler runs whenever bridge mode does, with a nil user access manager on a bridge that opts out with `bridge.user_access_enabled: false`, and the pull handler only when the manager exists (see [UserAccessReconcileHandler](user-access-integration.md#useraccessreconcilehandler)). So do the site-to-site handlers: `SiteToSiteReconcileHandler` runs whenever bridge mode does, with a nil site-to-site manager on a bridge that opts out with `bridge.site_to_site_enabled: false`, where it only warns when a pull enables tunnels, and `SiteToSitePullHandler` only when the manager exists (see [SiteToSiteReconcileHandler](site-to-site-vpn.md#sitetositereconcilehandler)):
+The bridge feature sub-handlers plug into `internal/reconcile` alongside the WireGuard and policy handlers. There is no longer a top-level bridge handler. `plexd up` registers the relay handler whenever bridge mode runs, with `bridgeMgr.Relay()`, which is nil when `bridge.relay_enabled` is false, and `bridgeMgr.RelayStatusTracker()`, in which the handler records the relay's state for the [relay status report](nat-relay.md#relay-status-report). Without a relay the handler only warns and records `not_consented` when a pull enables the relay (see [NAT Relay](nat-relay.md#relayreconcilehandler)). The ingress handler is also registered whenever bridge mode runs, with a nil ingress manager on a bridge that opts out with `bridge.ingress_enabled: false`, where it only warns when a pull enables ingress with rules (see [IngressReconcileHandler](public-ingress.md#ingressreconcilehandler)). The handler gets nil there also when the desktop relay holds an ingress manager for its claim. The ingress secret inventory handler is registered only when the ingress manager serves rules. `DesktopRelayReconcileHandler` follows right after the ingress handler, with the desktop relay, which is nil on a bridge that opts out with `bridge.desktop_relay_enabled: false`, where the handler touches nothing (see [DesktopRelayReconcileHandler](desktop-relay.md#desktoprelayreconcilehandler)). The reconciler calls its handlers in the order they were registered, and the ingress handler must run first: a cycle applies the rules before the relay sets its claim on the same listeners, so a port the rules freed is reported free in the same cycle. The user access handlers follow the same pattern: the reconcile handler runs whenever bridge mode does, with a nil user access manager on a bridge that opts out with `bridge.user_access_enabled: false`, and the pull handler only when the manager exists (see [UserAccessReconcileHandler](user-access-integration.md#useraccessreconcilehandler)). So do the site-to-site handlers: `SiteToSiteReconcileHandler` runs whenever bridge mode does, with a nil site-to-site manager on a bridge that opts out with `bridge.site_to_site_enabled: false`, where it only warns when a pull enables tunnels, and `SiteToSitePullHandler` only when the manager exists (see [SiteToSiteReconcileHandler](site-to-site-vpn.md#sitetositereconcilehandler)):
 
 ```go
 r := reconcile.NewReconciler(client, reconcile.Config{}, logger)
 r.RegisterHandler(wireguard.ReconcileHandler(wgMgr))
 r.RegisterDispatchHandler(policy.DispatchHandler(enforcer, "plexd0"))
 r.RegisterHandler(bridge.RelayReconcileHandler(bridgeMgr.Relay(), bridgeMgr.RelayStatusTracker(), logger)) // relay may be nil
-if ingressMgr != nil {
-    r.RegisterDispatchHandler(bridge.IngressSecretInventoryHandler(ingressMgr))
+if ingressRules != nil {
+    r.RegisterDispatchHandler(bridge.IngressSecretInventoryHandler(ingressRules))
 }
-r.RegisterHandler(bridge.IngressReconcileHandler(ingressMgr, logger)) // ingressMgr is nil on an opted-out bridge
+r.RegisterHandler(bridge.IngressReconcileHandler(ingressRules, logger)) // ingressRules is nil on an opted-out bridge
+r.RegisterHandler(bridge.DesktopRelayReconcileHandler(desktopRelay, logger)) // after the ingress handler; desktopRelay may be nil
 if uaMgr != nil {
     r.RegisterDispatchHandler(bridge.UserAccessPullHandler(uaMgr))
 }
@@ -262,13 +263,13 @@ r.RegisterHandler(bridge.SiteToSiteReconcileHandler(s2sMgr, logger)) // s2sMgr i
 
 ### SSE Real-Time Updates
 
-`HandleBridgeConfigUpdated` triggers reconciliation when the control plane pushes a `bridge_config_updated` event. The reconciliation cycle then pulls fresh state and re-evaluates the four bridge subtrees.
+`HandleBridgeConfigUpdated` triggers reconciliation when the control plane pushes a `bridge_config_updated` event. The reconciliation cycle then pulls fresh state and re-evaluates the five bridge subtrees.
 
 ### Control Plane Types
 
 | Type                           | Package        | Usage                                                     |
 |--------------------------------|----------------|-----------------------------------------------------------|
-| `api.BridgeSnapshot`           | `internal/api` | The snapshot `bridge` subtree (`relay`, `user_access`, `ingress`, `site_to_site`) |
+| `api.BridgeSnapshot`           | `internal/api` | The snapshot `bridge` subtree (`relay`, `user_access`, `ingress`, `site_to_site`, `desktop_relay`) |
 | `api.BridgeInfo`               | `internal/api` | Bridge status reported in heartbeats                      |
 | `api.NodeStateSnapshot`        | `internal/api` | Desired-state envelope (contains `Bridge`)                |
 | `api.HeartbeatRequest`         | `internal/api` | Heartbeat payload (contains `BridgeInfo`)                 |
