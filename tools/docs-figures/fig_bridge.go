@@ -1,6 +1,6 @@
 package main
 
-// bridgeFigures are the bridge- figures of bridge mode, the relay, the route controllers and public ingress.
+// bridgeFigures are the bridge- figures of bridge mode, the relay, the route controllers, public ingress and the desktop relay.
 var bridgeFigures = []func() *Figure{
 	bridgeModeDataFlow,
 	bridgeNATRelay,
@@ -8,6 +8,7 @@ var bridgeFigures = []func() *Figure{
 	bridgeRouteControllersMacOSWindows,
 	bridgePublicIngress,
 	bridgeACMESNIRouting,
+	bridgeDesktopRelay,
 }
 
 // brgSub is a bold sub-heading inside a box, in the size of a body line.
@@ -401,5 +402,87 @@ func bridgeACMESNIRouting() *Figure {
 	stemX := term.x + term.w - 40
 	f.arrow(refuse, term.topAt(stemX), closed.bottomAt(stemX))
 	fr.h = outY + outH + 30 - fr.y
+	return f
+}
+
+// bridgeDesktopRelay draws how the desktop relay of a bridge carries a
+// desktop stream between a viewer and a Node, for
+// docs/reference/bridge/desktop-relay.md. The viewer's leg is TURN over
+// the UDP socket on the wildcard address or over the TLS claim
+// IngressManager holds on its port; one turn.Server per transport
+// checks the credential with the relay key, the quota and each
+// permission. The Node's leg is plain UDP from the relayed socket on the
+// bridge's mesh address through plexd0 to the Node's mesh socket, with a
+// pinhole at both ends; DTLS and SRTP run end to end through both legs.
+// The state pull hands the relay its peers and the TLS host, and
+// ACMEManager the certificate IngressManager serves.
+func bridgeDesktopRelay() *Figure {
+	f := &Figure{Name: "bridge-desktop-relay", Title: "How a bridge relays a desktop stream between a viewer and a Node"}
+	const rowH, sideX, sideW = 100.0, 740.0, 330.0
+	viewer := f.actor(spec{x: 100, y: 0, w: 420, h: 76, lines: []Line{name("Viewer"), body("browser")}})
+	fr := f.frame(roleSubstrate, 0, 150, 0, 0, "", "Bridge node", "")
+
+	// The public side: both transports reach a turn.Server of their own.
+	udp := f.box(roleAgent, spec{x: 40, y: 230, w: 260, h: rowH, lines: []Line{
+		name("UDP socket"), code(":3478"), body("wildcard address"),
+	}})
+	ing := f.box(roleAgent, spec{x: 360, y: 230, w: 260, h: rowH, lines: []Line{
+		codeName("IngressManager"), body("TLS claim on :443"), code("relayHost first"),
+	}})
+	f.arrow(both, viewer.bottomAt(200), udp.topAt(200))
+	f.labelRight(pt{200, 113}, body("TURN over UDP"))
+	f.arrow(both, viewer.bottomAt(ing.cx()), ing.top())
+	f.labelRight(pt{ing.cx(), 113}, body("TURN over TLS"))
+	acme := f.box(roleAgent, spec{x: sideX, y: 230, w: sideW, h: rowH, lines: []Line{
+		codeName("ACMEManager"), body("TLS-ALPN-01 on :443"),
+	}})
+	f.arrow(secretFlow, acme.left(), ing.right())
+	f.label(pt{(ing.x + ing.w + acme.x) / 2, ing.cy()}, body("certificate"))
+
+	turn := f.filled(roleAgent, spec{x: 120, y: 410, w: 480, h: rowH, lines: []Line{
+		codeName("turn.Server"), body("one per transport"), body("credential, quota, permission"),
+	}})
+	f.arrow(both, udp.bottomAt(200), turn.topAt(200))
+	f.arrow(both, ing.bottom(), turn.topAt(ing.cx()))
+	key := f.store(roleSecret, spec{x: sideX, y: 410, w: sideW, h: rowH, lines: []Line{
+		name("relay key"), body("HKDF from the NSK"),
+	}})
+	f.arrow(secretFlow, key.left(), turn.right())
+
+	// The mesh side: one relayed socket per allocation, and a pinhole
+	// for it on the bridge.
+	relayed := f.box(roleAgent, spec{x: 40, y: 590, w: 300, h: rowH, lines: []Line{
+		name("relayed socket"), body("one per allocation,"), body("on the mesh address"),
+	}})
+	f.arrow(both, turn.bottomAt(relayed.cx()), relayed.top())
+	f.labelRight(pt{relayed.cx(), (turn.y + turn.h + relayed.y) / 2}, code("AllocatePacketConn"))
+	enf := f.box(roleAgent, spec{x: sideX, y: 590, w: sideW, h: rowH, lines: []Line{
+		codeName("Enforcer"), body("pinhole per allocation"),
+	}})
+	f.arrow(call, relayed.right(), enf.left())
+	f.label(pt{(relayed.x + relayed.w + enf.x) / 2, relayed.cy()}, code("OpenPinhole"))
+	wg := f.box(roleSubstrate, spec{x: 40, y: 770, w: 300, h: 80, lines: []Line{
+		name("WireGuard interface"), code("plexd0"),
+	}})
+	f.arrow(both, relayed.bottom(), wg.top())
+
+	// The state pull drives the relay: its peers and the TLS host.
+	pull := f.sheet(roleCore, spec{x: 400, y: 770, w: 290, h: 80, lines: []Line{
+		name("state pull"), code("bridge.desktop_relay, peers"),
+	}})
+	h := f.box(roleAgent, spec{x: sideX, y: 770, w: sideW, h: 80, lines: []Line{codeName("DesktopRelayReconcileHandler")}})
+	apply := f.box(roleAgent, spec{x: sideX, y: 910, w: sideW, h: 80, lines: []Line{
+		codeName("DesktopRelay.Apply"), body("peers and the TLS host"),
+	}})
+	f.arrow(flow, pull.right(), h.left())
+	f.arrow(flow, h.bottom(), apply.top())
+	fr.w = sideX + sideW + 40 - fr.x
+	fr.h = apply.y + apply.h + 30 - fr.y
+
+	target := f.box(roleAgent, spec{x: 40, y: fr.y + fr.h + 100, w: 300, h: 80, lines: []Line{
+		name("Target Node"), body("mesh socket, pinhole"),
+	}})
+	f.arrow(both, wg.bottom(), target.top())
+	f.labelRight(pt{wg.cx(), (fr.y + fr.h + target.y) / 2}, body("UDP, mesh address to mesh address"), body("DTLS and SRTP end to end"))
 	return f
 }
