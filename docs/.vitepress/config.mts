@@ -123,6 +123,7 @@ export default defineConfig({
               { text: 'VPN Providers', link: '/reference/bridge/vpn-providers' },
               { text: 'Public Ingress', link: '/reference/bridge/public-ingress' },
               { text: 'ACME & SNI Routing', link: '/reference/bridge/acme-sni' },
+              { text: 'Desktop Relay', link: '/reference/bridge/desktop-relay' },
               { text: 'Site-to-Site VPN', link: '/reference/bridge/site-to-site-vpn' },
               { text: 'Tunnel Providers', link: '/reference/bridge/tunnel-providers' },
               { text: 'Netlink Route Controller', link: '/reference/bridge/netlink-route-controller' },

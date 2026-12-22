@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1190" height="1280" viewBox="0 0 1190 1280" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="How a bridge relays a desktop stream between a viewer and a Node">
+<title>How a bridge relays a desktop stream between a viewer and a Node</title>
+<rect width="1190" height="1280" fill="#F6F5F1"/>
+<rect x="140" y="40" width="420" height="76" rx="4" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="350" y="74.8" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">Viewer</text>
+<text x="350" y="95.95" font-size="17" fill="#55606E" text-anchor="middle">browser</text>
+<rect x="40" y="190" width="1110" height="870" rx="12" fill="#FBEFE3" stroke="#C9620F" stroke-width="2"/>
+<text x="56" y="223.2" font-size="22" font-weight="700" fill="#2B3440">Bridge node</text>
+<rect x="80" y="270" width="260" height="100" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="210" y="307.2" font-size="20" font-weight="700" fill="#1E6B40" text-anchor="middle">UDP socket</text>
+<text x="210" y="327.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:3478</text>
+<text x="210" y="347.55" font-size="17" fill="#55606E" text-anchor="middle">wildcard address</text>
+<rect x="400" y="270" width="260" height="100" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="530" y="306.15" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">IngressManager</text>
+<text x="530" y="326.55" font-size="17" fill="#55606E" text-anchor="middle">TLS claim on :443</text>
+<text x="530" y="346" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">relayHost first</text>
+<polyline points="240,125 240,261" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="240,270 234,257 246,257" fill="#2F8A57"/>
+<polygon points="240,116 246,129 234,129" fill="#2F8A57"/>
+<text x="250" y="158.95" font-size="17" fill="#55606E">TURN over UDP</text>
+<polyline points="530,125 530,261" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="530,270 524,257 536,257" fill="#2F8A57"/>
+<polygon points="530,116 536,129 524,129" fill="#2F8A57"/>
+<text x="540" y="158.95" font-size="17" fill="#55606E">TURN over TLS</text>
+<rect x="780" y="270" width="330" height="100" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="945" y="315.75" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">ACMEManager</text>
+<text x="945" y="336.15" font-size="17" fill="#55606E" text-anchor="middle">TLS-ALPN-01 on :443</text>
+<polyline points="780,320 669,320" fill="none" stroke="#B0387F" stroke-width="2.5"/>
+<polygon points="660,320 673,314 673,326" fill="#B0387F"/>
+<text x="720" y="309.45" font-size="17" fill="#55606E" text-anchor="middle">certificate</text>
+<rect x="160" y="450" width="480" height="100" rx="8" fill="#E6F1EA" stroke="#2F8A57" stroke-width="2"/>
+<text x="400" y="485.55" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">turn.Server</text>
+<text x="400" y="505.95" font-size="17" fill="#55606E" text-anchor="middle">one per transport</text>
+<text x="400" y="526.35" font-size="17" fill="#55606E" text-anchor="middle">credential, quota, permission</text>
+<polyline points="240,379 240,441" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="240,450 234,437 246,437" fill="#2F8A57"/>
+<polygon points="240,370 246,383 234,383" fill="#2F8A57"/>
+<polyline points="530,379 530,441" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="530,450 524,437 536,437" fill="#2F8A57"/>
+<polygon points="530,370 536,383 524,383" fill="#2F8A57"/>
+<path d="M780 461C780 446.33 1110 446.33 1110 461V539C1110 553.67 780 553.67 780 539Z" fill="#F7E8F0" stroke="#B0387F" stroke-width="2"/>
+<path d="M780 461C780 472 1110 472 1110 461" fill="none" stroke="#B0387F" stroke-width="2"/>
+<text x="945" y="505.05" font-size="20" font-weight="700" fill="#8A2B63" text-anchor="middle">relay key</text>
+<text x="945" y="526.2" font-size="17" fill="#55606E" text-anchor="middle">HKDF from the NSK</text>
+<polyline points="780,500 649,500" fill="none" stroke="#B0387F" stroke-width="2.5"/>
+<polygon points="640,500 653,494 653,506" fill="#B0387F"/>
+<rect x="80" y="630" width="300" height="100" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="230" y="666.6" font-size="20" font-weight="700" fill="#1E6B40" text-anchor="middle">relayed socket</text>
+<text x="230" y="687.75" font-size="17" fill="#55606E" text-anchor="middle">one per allocation,</text>
+<text x="230" y="708.15" font-size="17" fill="#55606E" text-anchor="middle">on the mesh address</text>
+<polyline points="230,559 230,621" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="230,630 224,617 236,617" fill="#2F8A57"/>
+<polygon points="230,550 236,563 224,563" fill="#2F8A57"/>
+<text x="240" y="595.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E">AllocatePacketConn</text>
+<rect x="780" y="630" width="330" height="100" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="945" y="675.75" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">Enforcer</text>
+<text x="945" y="696.15" font-size="17" fill="#55606E" text-anchor="middle">pinhole per allocation</text>
+<polyline points="380,680 771,680" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="780,680 767,686 767,674" fill="#2457C5"/>
+<text x="580" y="669.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">OpenPinhole</text>
+<rect x="80" y="810" width="300" height="80" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="230" y="847.4" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">WireGuard interface</text>
+<text x="230" y="867.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">plexd0</text>
+<polyline points="230,739 230,801" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="230,810 224,797 236,797" fill="#2F8A57"/>
+<polygon points="230,730 236,743 224,743" fill="#2F8A57"/>
+<path d="M440 810H716L730 824V890H440Z" fill="#FDFCF9" stroke="#2457C5" stroke-width="2"/>
+<path d="M716 810V824H730" fill="none" stroke="#2457C5" stroke-width="2"/>
+<text x="585" y="847.4" font-size="20" font-weight="700" fill="#1D47A6" text-anchor="middle">state pull</text>
+<text x="585" y="867.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">bridge.desktop_relay, peers</text>
+<rect x="780" y="810" width="330" height="80" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="945" y="855.95" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">DesktopRelayReconcileHandler</text>
+<rect x="780" y="950" width="330" height="80" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="945" y="985.75" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">DesktopRelay.Apply</text>
+<text x="945" y="1006.15" font-size="17" fill="#55606E" text-anchor="middle">peers and the TLS host</text>
+<polyline points="730,850 771,850" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="780,850 767,856 767,844" fill="#3A4452"/>
+<polyline points="945,890 945,941" fill="none" stroke="#3A4452" stroke-width="2.5"/>
+<polygon points="945,950 939,937 951,937" fill="#3A4452"/>
+<rect x="80" y="1160" width="300" height="80" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="230" y="1196.8" font-size="20" font-weight="700" fill="#1E6B40" text-anchor="middle">Target Node</text>
+<text x="230" y="1217.95" font-size="17" fill="#55606E" text-anchor="middle">mesh socket, pinhole</text>
+<polyline points="230,899 230,1151" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="230,1160 224,1147 236,1147" fill="#2F8A57"/>
+<polygon points="230,890 236,903 224,903" fill="#2F8A57"/>
+<text x="240" y="1105.75" font-size="17" fill="#55606E">UDP, mesh address to mesh address</text>
+<text x="240" y="1126.15" font-size="17" fill="#55606E">DTLS and SRTP end to end</text>
+</svg>
