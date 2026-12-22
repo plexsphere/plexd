@@ -76,7 +76,7 @@ func developmentKubernetesTopology() *Figure {
 	return f
 }
 
-// developmentSystemdTopology draws the seven containers of the systemd
+// developmentSystemdTopology draws the nine containers of the systemd
 // end-to-end test on their network, for
 // docs/reference/development/systemd-e2e-test.md (Container Topology).
 func developmentSystemdTopology() *Figure {
@@ -84,13 +84,15 @@ func developmentSystemdTopology() *Figure {
 	net := f.frame(roleNeutral, 0, 0, 0, 0, "", "plexd-systemd-e2e", "Docker network")
 	const y = 70.0
 	mock := f.box(roleCore, spec{x: 30, y: y + 30, w: 200, lines: []Line{
-		name("mock-api"), code(":8080 (HTTP)"), code(":8443 (TLS)"), code("/v1/health"),
+		name("mock-api"), code(":8080 (HTTP)"), code(":8443 (TLS)"), code("/v1/health"), body("turnprobe"),
 	}})
-	host := f.frame(roleSubstrate, 330, y, 330, 0, "", "systemd container", "")
+	// The systemd container stands far enough right of mock-api for three
+	// lanes of WireGuard tunnels between them.
+	host := f.frame(roleSubstrate, 378, y, 330, 0, "", "systemd container", "")
 	f.text(host.x+16, host.y+48, "left", body("Ubuntu 24.04, systemd PID 1"))
 	// plexd.service is tall enough that the WireGuard tunnels of the
-	// user access phase leave it below the calls of the other phases.
-	plexd := f.box(roleAgent, spec{x: host.x + 30, y: host.y + 88, w: host.w - 60, h: 108, lines: []Line{
+	// bridge phases leave it below the calls of the other phases.
+	plexd := f.box(roleAgent, spec{x: host.x + 30, y: host.y + 88, w: host.w - 60, h: 116, lines: []Line{
 		codeName("plexd.service"), body("managed by systemd"),
 	}})
 	host.h = plexd.y + plexd.h + 24 - host.y
@@ -102,6 +104,11 @@ func developmentSystemdTopology() *Figure {
 	target.y = top - target.h/2
 
 	f.arrow(call, plexd.leftAt(top), mock.rightAt(top))
+	// The desktop relay phase: turnprobe in mock-api reaches the bridge's
+	// relay over TURN, above the calls and below the container's title.
+	turn := top - 24
+	f.arrow(call, mock.rightAt(turn), plexd.leftAt(turn))
+	f.label(pt{(mock.x + mock.w + host.x) / 2, turn}, body("TURN"), code(":3478, :443"))
 	up, down := top-14, top+14
 	f.arrow(call, plexd.rightAt(up), target.leftAt(up))
 	f.label(pt{(host.x + host.w + target.x) / 2, up}, body("rule targets"))
@@ -127,7 +134,7 @@ func developmentSystemdTopology() *Figure {
 	meshNode := f.box(roleSubstrate, spec{x: target.x, y: pebble.y, w: target.w, lines: []Line{
 		name("mesh node"), code("wg0 10.99.0.3"), code(":7101 (nc -l)"),
 	}})
-	wg := plexd.y + plexd.h - 14
+	wg := plexd.y + plexd.h - 22
 	left, right := (mock.x+mock.w+host.x)/2, target.x-25
 	f.arrow(both, plexd.leftAt(wg), pt{left, wg}, pt{left, device.cy()}, device.right())
 	f.labelLeft(pt{left, (wg + device.cy()) / 2}, body("WireGuard"), code(":51900 (wg-ua-…)"))
@@ -159,7 +166,19 @@ func developmentSystemdTopology() *Figure {
 	f.arrow(both, plexd.leftAt(areaWG), pt{areaLane, areaWG}, pt{areaLane, area.cy()}, area.right())
 	f.labelLeft(pt{areaLane, (device.y + device.h + area.y) / 2}, body("WireGuard"), code("plexd0 :51820"))
 
+	// The desktop relay phase: the relay peer is the fixture's peer
+	// ...a0b1 on plexd0 before the Area phase, and the target of the
+	// relay's allocations. Its tunnel leaves plexd.service below the area
+	// node's and turns down a lane inside the area node's, and its label
+	// sits in the gap between the area node and the relay peer.
+	relay := f.box(roleSubstrate, spec{x: mock.x, y: area.y + area.h + 90, w: mock.w, lines: []Line{
+		name("relay peer"), code("wg0 10.99.0.2"), code("udp :7311 (echo)"), code("udp :7312 (sink)"),
+	}})
+	relayWG, relayLane := areaWG+8, areaLane+24
+	f.arrow(both, plexd.leftAt(relayWG), pt{relayLane, relayWG}, pt{relayLane, relay.cy()}, relay.right())
+	f.labelLeft(pt{relayLane, (area.y + area.h + relay.y) / 2}, body("WireGuard"), code("plexd0 :51820"))
+
 	net.w = target.x + target.w + 30
-	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h, area.y+area.h) + 30
+	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h, area.y+area.h, relay.y+relay.h) + 30
 	return f
 }

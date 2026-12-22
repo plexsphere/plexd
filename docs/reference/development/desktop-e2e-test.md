@@ -5,7 +5,7 @@ package: test/e2e/desktop
 
 # Desktop E2E Test
 
-Runs plexd, its session helper and its screen agent the way a Node with a screen runs them, and checks the [desktop sessions](../desktop/desktop-sessions.md) of plexsphere/plexd#289 and the [new desktops](../desktop/desktop-sessions.md#new-desktops) of plexsphere/plexd#291 criterion by criterion. The Node is an Ubuntu 26.04 container with systemd and logind, in which real sessions on `seat0` hold the screen: an Xvfb, or a headless GNOME Shell on Wayland. New desktops start there as plexd starts them on a Node: XFCE on Xvfb, or a headless GNOME Shell, in a logind session without a seat. The [mock API](mock-api-server.md) is the control plane. A viewer in a container of its own attaches through the mock's relay, receives the stream over WebRTC and decodes it.
+Runs plexd, its session helper and its screen agent the way a Node with a screen runs them, and checks the [desktop sessions](../desktop/desktop-sessions.md) of plexsphere/plexd#289, the [new desktops](../desktop/desktop-sessions.md#new-desktops) of plexsphere/plexd#291 and the Node's side of the [desktop relay](../bridge/desktop-relay.md) of plexsphere/plexd#290 criterion by criterion. The Node is an Ubuntu 26.04 container with systemd and logind, in which real sessions on `seat0` hold the screen: an Xvfb, or a headless GNOME Shell on Wayland. New desktops start there as plexd starts them on a Node: XFCE on Xvfb, or a headless GNOME Shell, in a logind session without a seat. The [mock API](mock-api-server.md) is the control plane. A viewer in a container of its own attaches through the mock's relay, receives the stream over WebRTC and decodes it. The relay phases add a [stand-in bridge](#the-stand-in-bridge) that serves plexd's desktop relay over TURN, through which a viewer's stream reaches the Node's mesh address.
 
 ## Running it
 
@@ -20,12 +20,13 @@ The script needs `docker`, `curl` and `jq` on the host, and no Go: everything bu
 
 ## Images
 
-`test/e2e/desktop/Dockerfile` has three stages. The script passes the `go` version of `go.mod` as `GO_VERSION`.
+`test/e2e/desktop/Dockerfile` has four stages. The script passes the `go` version of `go.mod` as `GO_VERSION`.
 
 | Stage | Base | What it holds |
 |---|---|---|
-| `build` | `golang:${GO_VERSION}-alpine` | Builds plexd, the mock API, the viewer and the X11 test window statically, and compiles the tests of `./internal/desktop/...`, `./internal/tunnel` and `./cmd/plexd/cmd` with `go test -c` |
+| `build` | `golang:${GO_VERSION}-alpine` | Builds plexd, the mock API, the viewer, the stand-in bridge `relaybridge` and the X11 test window statically, and compiles the tests of `./internal/desktop/...`, `./internal/tunnel` and `./cmd/plexd/cmd` with `go test -c` |
 | `peers`, tagged `plexd-desktop-peers:e2e` | `gcr.io/distroless/static-debian12` | The mock API and the viewer |
+| `bridge`, tagged `plexd-desktop-bridge:e2e` | `alpine:3.22` | `relaybridge`, and `wireguard-tools`, `iproute2`, `nftables` and `openssl`. The Node image has neither `wg` nor `nft`, so the suite also reads the Node's WireGuard and nftables state with this image, from a container in the Node's network namespace |
 | `node`, tagged `plexd-desktop-node:e2e` | `ubuntu:26.04` | systemd and logind, `libpam-systemd`, `dbus-user-session`, GNOME Shell 50.1, PipeWire and WirePlumber, Xvfb, `xdotool`, `xclip`, `x11-utils` and `x11-xserver-utils`, and XFCE for new desktops: `xfce4-session`, `xfwm4`, `xfce4-panel` and `xfdesktop4`; the users `alice` (1000), `bob` (1001), `mallory` (1002), `locked` (1003), whose password is locked and whose account expired in 1970, so that PAM's `login` service refuses it a session, and `greeter`; plexd's units from `deploy/systemd`; the compiled tests in `/opt/tests` |
 
 The node image masks the units of udev, sysctl, kernel modules, timers and getty. logind is not masked.
@@ -38,8 +39,10 @@ The node image masks the units of udev, sysctl, kernel modules, timers and getty
 | `plexd-e2e-desktop-viewer` | `plexd-desktop-peers:e2e` | The viewer, with its control API on port 9000 |
 | `plexd-e2e-desktop-victim` | `plexd-desktop-peers:e2e` | A second viewer, which the phase `viewer-killed` kills |
 | `plexd-e2e-desktop-node` | `plexd-desktop-node:e2e` | The Node: systemd as PID 1, plexd, `plexd-session-helper.socket` and the sessions on `seat0` |
+| `plexd-e2e-desktop-bridge` | `plexd-desktop-bridge:e2e` | The [stand-in bridge](#the-stand-in-bridge) of a relay phase, with `NET_ADMIN`: `relaybridge`, and a `wg0` that peers with the Node's `plexd0` |
+| `plexd-e2e-desktop-relay-viewer` | `plexd-desktop-peers:e2e` | The viewer with `-relay-only`, which the phases `relay` and `relay-no-path` attach with |
 
-All four share the network `plexd-e2e-desktop`. The names, the network and the ports are the suite's own, and Docker picks the host ports, so the suite runs beside the other suites. Ports are published on `127.0.0.1` only. The setup also adds a bridge named `docker0` with `172.31.99.1/24` to the Node, so that `x11-picture` can show that no candidate names it.
+All six share the network `plexd-e2e-desktop`. The stand-in bridge and the relay viewer live from the start to the end of one relay phase. Containers of the bridge image that the suite runs with `--rm --network container:plexd-e2e-desktop-node --cap-add NET_ADMIN` read `wg show plexd0` and the Node's mesh chains, and end with the command. The names, the network and the ports are the suite's own, and Docker picks the host ports, so the suite runs beside the other suites. Ports are published on `127.0.0.1` only. The setup also adds a bridge named `docker0` with `172.31.99.1/24` to the Node, so that `x11-picture` can show that no candidate names it.
 
 ### The Node container
 
@@ -54,6 +57,37 @@ A safety run with `--network none` listed the host's `/dev` and compared the che
 
 The suite starts each session as a display manager does: a `systemd-run` unit with `PAMName=login`, which logind takes as a session of the user and activates. The commands are Xvfb for X11 user and sign-in screens, `gnome-shell --headless --wayland` for GNOME, and `sleep` stand-ins for a text console, a KDE Wayland session and a Wayland sign-in screen, whose `Type`, `Class` and `Desktop` the unit sets. Every X screen on `seat0` is 1600x900; a new desktop is 1920x1080. The suite drives the lock screen of GNOME with logind's `SetLockedHint`, because GNOME's real lock screen does not run without GDM.
 
+### The stand-in bridge
+
+`test/e2e/desktop/relaybridge` runs plexd's desktop relay, `bridge.NewDesktopRelay` of `internal/bridge`, the way a bridge of the fixture's mesh serves it over UDP: a viewer allocates a relayed address on the bridge's mesh address and reaches the Node through it. It is no plexd in bridge mode. It serves no [relay over TLS](../bridge/desktop-relay.md#the-relay-over-tls), since it has neither an ingress listener nor an ACME account. It opens no pinhole, since its container runs no plexd firewall: the pinhole under test is the Node's. It sends no status report, since the mock takes reports from its own node alone.
+
+| Flag | Meaning |
+|---|---|
+| `-bearer` | The mock's bearer envelope from `GET /test/bearer`, required. The relay key is derived from its NSK, which no line the program writes holds |
+| `-node-id` | The node id the bridge poses as, from which the relay key is derived: `...a0b1` by default, the fixture's peer at `10.99.0.2` |
+| `-mesh-iface` | The mesh interface each relayed socket is bound to, `wg0` by default |
+| `-mesh-addr` | The bridge's mesh address, on which each relayed address lies, `10.99.0.2` by default |
+| `-udp-port` | The UDP port TURN is served on, on every address, 3478 by default |
+| `-peer <node id>=<mesh ip>` | A target the relay admits, as the peers of a pull list it; repeatable. The default is the mock's node at `10.99.0.1` |
+
+The mock serves one node and derives the credential of every bridge it offers from its one NSK, so the stand-in takes that NSK from the bearer envelope, and the fixture keeps one source of the key (see [the relay offer](mock-api-server.md#get-v1-nodes-id-sessions-sid-desktop-relays)). It logs to standard error in slog's text format at Debug, the relay's own lines with `component=bridge` among them, and the suite reads them with `docker logs`. It serves until `SIGTERM` or `SIGINT`, then closes every allocation and exits 0. It exits 1 when the relay does not serve and 2 on a usage error. Its own lines carry `component=relaybridge`:
+
+| Level | Message | Keys |
+|---|---|---|
+| Info | `relaybridge serving` | `node_id`, `udp_port`, `mesh_address`, `mesh_interface`, `peers` (their number) |
+| Info | `relaybridge stopped` | none |
+| Error | `relaybridge failed` | `error` |
+
+`relay_setup` in `test.sh` makes the state of a relay phase:
+
+1. It keeps the `peers` and the `policy` the mock serves.
+2. It starts the stand-in with `-bearer`, `-node-id ...a0b1`, `-mesh-iface wg0`, `-mesh-addr 10.99.0.2` and `-peer <the Node>=10.99.0.1`.
+3. It builds the bridge's `wg0` as the systemd suite's mesh setup does: a key of its own, the edge PSK the mock derives for `...a0b1`, the SHA-256 of `mock-edge-psk|<peer node id>`, the Node's `plexd0` as its one peer at the Node's container address and listen port with the allowed IPs `10.99.0.1/32`, and the address `10.99.0.2/24`.
+4. It serves a state in which peer `...a0b1` carries the bridge's public key and the endpoint `<bridge address>:51820`, without `endpoint_candidates` and `fallback_endpoint`, and `policy` is `null`, and publishes `node_state_updated`.
+5. It waits up to 60 s for a handshake of `wg0` with the Node, and up to 30 s until no rule of the Node's mesh chains names an address of `10.99.0.`. It then checks that both chains hold a `drop`, the default deny, and waits up to 15 s for `relaybridge serving`.
+
+The relay's TURN URL is then `turn:<bridge address>:3478?transport=udp`, and a phase offers it with [`POST /test/configure-desktop-relays`](mock-api-server.md#post-test-configure-desktop-relays). `relay_teardown` undoes it all: the mock offers no relay, the Node gets the kept peers and policy back, the suite waits up to 30 s until a rule of the mesh chains names `10.99.0.0`, as the allows of the fixture's policy do, and the stand-in bridge and the relay viewer are removed. Each relay phase therefore runs alone.
+
 ## The viewer and the test windows
 
 `test/e2e/desktop/viewer` is a viewer written in Go that shares no code with plexd. It attaches through the mock's relay, speaks the contract's negotiation and decodes VP9 with govpx. It uses an RTP assembler of its own, because pion's sample builder holds back the last frame of a still screen. Its control API on port 9000:
@@ -62,12 +96,16 @@ The suite starts each session as a display manager does: a `systemd-run` unit wi
 |---|---|
 | `GET /` | Answers once the viewer is ready |
 | `POST /{name}` | Starts an attach under the name, with `address`, `token` and an optional `protocol` |
-| `GET /{name}` | The report of the attach: `state`, `messages`, `decline_reason`, `decline_detail`, `ready`, `candidates`, `ended_reasons`, `clipboard`, `frames`, `key_frames`, `lost`, `width` and `height` |
+| `GET /{name}` | The report of the attach: `state`, `messages`, `decline_reason`, `decline_detail`, `ready`, `candidates`, `node_candidates`, `selected`, `ended_reasons`, `clipboard`, `frames`, `key_frames`, `lost`, `width` and `height` |
 | `GET /{name}/picture` | The latest picture as PNG |
 | `GET /{name}/pixel?x=&y=` | The colour at a place, as `#rrggbb` |
 | `POST /{name}/input` | Sends one raw message per line on the `input` channel, invalid ones included |
 | `POST /{name}/clipboard` | Sends the raw body on the `clipboard` channel, oversized ones included |
 | `DELETE /{name}` | Closes the viewer's end |
+
+The viewer hands each entry of the ready message's `ice_servers` to pion with its `urls` and `username`, and with its `credential` as a password when the entry carries one. `candidates` holds the address of each candidate the node trickled, and `node_candidates` its type (`host`, `srflx`, `prflx` or `relay`) and address, in the order they came. `selected` is the candidate pair ICE selected, read when the peer connection connected: the `type`, `address` and `port` of the viewer's candidate as `local` and of the node's as `remote`. It stays after the stream ended. When the stream runs through a TURN server, `local` is a relay candidate at the server's relayed address.
+
+With `-relay-only` every attach gathers relay candidates alone, as a browser whose `iceTransportPolicy` is `relay` does, so its stream comes up through a TURN server of the ready message or not at all.
 
 `test/e2e/desktop/xwindow` is an X11 window with four coloured fields and a magenta 24x24 cursor. It prints `ready` and a line for each key, text and button it receives. `-pressed` prints the keys the X server holds down, and `-close NAME` closes a window with `WM_DELETE_WINDOW`, as a window manager does.
 
@@ -79,7 +117,7 @@ The suite starts each session as a display manager does: a `systemd-run` unit wi
 |---|---|
 | `status` | The status report's body after a plain start, `{"modes":["current_screen","new_desktop"],"state":"enabled"}`, and `{"state":"opted_out"}` with `desktop_sessions_enabled: false` and with `tunnel.enabled: false` |
 | `opt-out` | One `session_declined` row with `turned_off` for an entry across repeated pulls, and `turned_off` for an attach, with a row of its own |
-| `x11-picture` | The colours of the window at their places, the cursor drawn in and following, no frame in 5 s while nothing changes, and no candidate on loopback, the mesh interface or `docker0` |
+| `x11-picture` | The colours of the window at their places, the cursor drawn in and following, no frame in 5 s while nothing changes, and, while the mock offers no relay, no candidate on loopback, the mesh interface or `docker0` |
 | `x11-notice` | No notice before the attach; the notice window at the top while streaming, in the picture and not focused; gone after the end |
 | `x11-input` | Typing with Shift, moving, clicking within 1 pixel, scrolling (120 pixels are 2 steps, 60 back are 1), invalid messages dropped, and a held key released when the viewer leaves |
 | `x11-clipboard` | No text on attach, non-ASCII text both ways, more than 16,384 bytes dropped both ways, and the next text passes |
@@ -102,10 +140,13 @@ The suite starts each session as a display manager does: a `systemd-run` unit wi
 | `new-refusals` | The viewer's detail and the last `session_declined` row for a user that does not exist (`user_unknown`), for `locked`, whom PAM refuses, for `new_desktop_session: kde` written without a restart of plexd, for a plexd binary that `alice` cannot execute, whose shell line the desktop's journal has, and for a stopped `plexd-session-helper.socket` with its socket file removed; with the socket back the attach gets a desktop |
 | `new-gnome` | With `new_desktop_session: gnome` an attach for `bob` connects within 70 s and shows a 1920x1080 picture of `gnome-shell --headless --wayland --virtual-monitor 1920x1080` in the unit's logind session, without a seat, and nothing is left of it within 15 s after its session left the pull; with `bob`'s GNOME Shell on `seat0` an attach is declined with `user "bob" already runs GNOME Shell, which runs once per user`, and no frame reaches the viewer |
 | `new-privileges` | The X authority file has mode 0600 and belongs to `alice`, `/run/plexd-desktops` has mode 0700 and belongs to root; `xdpyinfo` reaches the display with the file and neither as `bob` nor as root without it; the agent's uid and gid are 1000 with no effective capabilities, its cgroup is the scope of its logind session, and every process there runs as `alice`; no token piece and not the cookie on any command line, in any environment or in any journal line |
+| `relay` | With the stand-in bridge, the relay viewer and the bridge in the offer, under the default deny: plexd declares `desktop_relay` in a heartbeat within 35 s; the attach fetches the offer exactly once; `ready` offers the paths `direct` and `relay` and lists the STUN servers, each an entry of one `stun:` URL and nothing else, and then the bridge at its TURN URL with a username and a credential; the selected pair is the viewer's relay candidate at `10.99.0.2` and the node's mesh address `10.99.0.1`, a host candidate among the node's; the stand-in bridge logs `desktop relay: allocation created` with the session, the Node as `target_node_id` and `transport=udp`; while the stream runs, each of the Node's mesh chains holds a rule that names `10.99.0.2` and `sport <port>` with the port of the node's selected candidate, the [pinhole](../networking/network-policy.md#openpinhole) of its mesh socket; the rows are `session_started`, `stream_started` and `stream_ended`, and the one `stream_started` row the mock took names the path `relay` and `relay_node_id` `...a0b1`; within 15 s of the end no rule of the mesh chains names `10.99.0.2` |
+| `relay-only` | The offer names the stand-in bridge, and the default viewer, which gathers every candidate it can, attaches with a token that carries `direct_path_disabled`: the attach fetches the offer once; the node's only candidate is a host candidate on its mesh address `10.99.0.1`, so the restriction is the node's; `ready` offers the path `relay` alone; the selected pair is the viewer's relay candidate and the node's mesh address, and the `stream_started` row names the path `relay` and the bridge. With the offer `{"relays": []}` the next attach is declined with `no_path` and `no bridge relays` after one fetch; with the offer answered `500 internal` twice it is declined with `relay offer unavailable` after two fetches, the request and its one retry. Either decline comes in place of `ready`, so the viewer reads `declined` alone, and the rows end with two `session_declined(no_path)` |
+| `relay-no-path` | With the relay viewer and the bridge in the offer, the stand-in bridge's container stopped before the attach: within 20 s the Node's mesh chains hold a pinhole toward `10.99.0.2`; within 50 s of the attach the node declines with `no_path` and `no candidate pair connected` after `ready` and `offer`, and the last row repeats the decline; within 15 s of the decline no rule of the mesh chains names `10.99.0.2` |
 | `real` | The gated Go tests that need an X server, a D-Bus daemon, GNOME or root, run inside the Node |
-| `journals` | No 24-character piece of any session token's claims or signature in any journal, read with `journalctl -o verbose`, and no crash. It needs an earlier phase that minted a token, so it fails on purpose when it runs alone |
+| `journals` | No 24-character piece of any session token's claims or signature, and neither the first nor the last 24 characters of a relay credential a `ready` message carried, in any journal, read with `journalctl -o verbose`, and no crash. It needs an earlier phase that minted a token, so it fails on purpose when it runs alone |
 
-The suite notes pieces of every token it mints in a file outside `LOG_DIR`, which CI uploads, and removes the file at the end.
+The suite notes pieces of every token it mints, and of every relay credential the relay phases read from a `ready` message, in a file outside `LOG_DIR`, which CI uploads, and removes the file at the end.
 
 ### The phase real
 
@@ -129,16 +170,19 @@ An exit trap writes what every container knows to `LOG_DIR` on every way out, th
 
 | File | Contents |
 |---|---|
-| `<container>.log` | `docker logs` of the mock, the viewers and the Node |
+| `<container>.log` | `docker logs` of the mock, the viewers, the stand-in bridge and the Node |
+| `<container>-<phase>.log` | `docker logs` of the stand-in bridge and of the relay viewer at the end of each relay phase, which removes them |
+| `bridge-wg.log` | `wg show wg0` of the stand-in bridge |
+| `node-wg.log`, `mesh-chains.log` | `wg show plexd0` of the Node, and its `plexd-mesh-input` and `plexd-mesh-output` chains as `nft` lists them, read from the Node's network namespace; written only when the bridge image exists |
 | `journal.log` | The Node's whole journal |
 | `journal-plexd.log` | The journal of `plexd` and of `plexd-session-helper@*` |
 | `journal-desktop.log` | The journal of the new desktops under the identifier `plexd-desktop`: their agents and the desktops' programs |
 | `sessions.log` | logind's sessions, `seat0`'s status, the keeper sockets in `/run/plexd-desktops` and the Node's processes |
 | `windows.log` | What the test windows printed |
 | `real-tests.log` | The output of the gated tests of the phase `real` |
-| `viewer-a.json`, `viewer-b.json`, `viewer-a.png`, `viewer-b.png` | The reports and the last pictures of the attaches `a` and `b` |
+| `viewer-a.json`, `viewer-b.json`, `viewer-a.png`, `viewer-b.png` | The reports and the last pictures of the attaches `a` and `b`. A report leaves out the `credential` of every `ice_servers` entry, since the ready message of a relayed attach holds TURN credentials |
 
-On a failure the script prints the last 60 lines of plexd's and the helper's journal and the last 20 lines of the viewer.
+On a failure the script prints the last 60 lines of plexd's and the helper's journal, the last 20 lines of the viewer, and the last 20 lines of the stand-in bridge when it logged anything.
 
 ## CI
 
@@ -151,6 +195,7 @@ Measured on the development host while other work loaded it, at a load average o
 - A cold build of the Node image (`docker build --no-cache`) took 440 s: 176 s for the apt layer, 78 s to download the Go modules and build, 34 s for the test users and 198 s to export. With the apt layer cached and Go changed, a build took 57 to 101 s; fully cached, 9 s.
 - The Node image is 1.75 GB on disk and 471 MB compressed with gzip; the peers image is 37.5 MB.
 - A full run of the suite took 520 s, 419 s of it after the images were built. The longest phases were `new-endings` (77 s), `approval` (65 s), `real` (53 s), `unreadable` (36 s) and `endings` (34 s).
+- With the three relay phases, a run whose images were already built took 413 s. `relay` took 9 s, `relay-only` 6 s and `relay-no-path` 21 s, 16 s of it until the decline.
 
 A cold CI run is estimated at about 15 minutes from these numbers; the job's timeout is 45 minutes.
 
@@ -159,10 +204,13 @@ A cold CI run is estimated at about 15 minutes from these numbers; the job's tim
 - `gnome-approval` clicks GNOME 50.1's notification list at fixed coordinates: the unfold button at (625,73) and `Allow` at (377,178). A GNOME update that moves them breaks the phase.
 - GNOME's lock screen is driven with `SetLockedHint`, not with GNOME's own lock, which needs GDM.
 - Every session runs without a GPU.
+- The stand-in bridge is `bridge.NewDesktopRelay` in `relaybridge`, not plexd in bridge mode. The relay phases prove the Node's side of the relayed path: the offer, the candidates, the Node's pinhole, the declines and the rows. A bridge's own pinholes, its status report and its relay over TLS are checked by the [systemd suite's phase 17](systemd-e2e-test.md#_17-desktop-relay-on-a-bridge), which runs plexd as the bridge.
+- Every relayed stream of this suite runs over UDP, since the stand-in serves no relay over TLS.
 
 ## See Also
 
 - [Desktop Sessions](../desktop/desktop-sessions.md)
+- [Desktop Relay](../bridge/desktop-relay.md)
 - [E2E Workflow](e2e-workflow.md)
 - [Mock API Server](mock-api-server.md)
 - [Systemd E2E Test](systemd-e2e-test.md)

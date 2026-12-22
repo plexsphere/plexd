@@ -1,77 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1170" height="777" viewBox="0 0 1170 777" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Containers of the systemd end-to-end test">
+<svg xmlns="http://www.w3.org/2000/svg" width="1218" height="977" viewBox="0 0 1218 977" font-family="'IBM Plex Sans', Arial, Helvetica, sans-serif" role="img" aria-label="Containers of the systemd end-to-end test">
 <title>Containers of the systemd end-to-end test</title>
-<rect width="1170" height="777" fill="#F6F5F1"/>
-<rect x="40" y="40" width="1090" height="697" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
+<rect width="1218" height="977" fill="#F6F5F1"/>
+<rect x="40" y="40" width="1138" height="897" rx="12" fill="#EEF0F3" stroke="#7D8794" stroke-width="2"/>
 <text x="56" y="73.2" font-size="22" font-weight="700" fill="#2B3440">plexd-systemd-e2e</text>
 <text x="311" y="71.45" font-size="17" fill="#55606E">Docker network</text>
-<rect x="70" y="181" width="200" height="102" rx="8" fill="#FDFCF9" stroke="#2457C5" stroke-width="2"/>
-<text x="170" y="210.2" font-size="20" font-weight="700" fill="#1D47A6" text-anchor="middle">mock-api</text>
-<text x="170" y="230.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:8080 (HTTP)</text>
-<text x="170" y="249.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:8443 (TLS)</text>
-<text x="170" y="268.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">/v1/health</text>
-<rect x="370" y="110" width="330" height="220" rx="12" fill="#FBEFE3" stroke="#C9620F" stroke-width="2"/>
-<text x="386" y="143.2" font-size="22" font-weight="700" fill="#2B3440">systemd container</text>
-<text x="386" y="174.45" font-size="17" fill="#55606E">Ubuntu 24.04, systemd PID 1</text>
-<rect x="400" y="198" width="270" height="108" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
-<text x="535" y="247.75" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">plexd.service</text>
-<text x="535" y="268.15" font-size="17" fill="#55606E" text-anchor="middle">managed by systemd</text>
-<rect x="850" y="180.5" width="250" height="103" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
-<text x="975" y="209.6" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">ingress target</text>
-<text x="975" y="229.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:9441-9443 (TLS)</text>
-<text x="975" y="249" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:9022 (banner)</text>
-<text x="975" y="269.15" font-size="17" fill="#55606E" text-anchor="middle">openssl, nc</text>
-<polyline points="400,232 279,232" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="270,232 283,226 283,238" fill="#2457C5"/>
-<polyline points="670,218 841,218" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="850,218 837,224 837,212" fill="#2457C5"/>
-<text x="775" y="207.45" font-size="17" fill="#55606E" text-anchor="middle">rule targets</text>
-<polyline points="850,246 679,246" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="670,246 683,240 683,252" fill="#2457C5"/>
-<text x="775" y="268.45" font-size="17" fill="#55606E" text-anchor="middle">probes</text>
-<rect x="390" y="450" width="290" height="84" rx="8" fill="#FDFCF9" stroke="#5E43A8" stroke-width="2"/>
-<text x="535" y="479.2" font-size="20" font-weight="700" fill="#4B3592" text-anchor="middle">pebble</text>
-<text x="535" y="499.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:14000 (ACME, HTTPS)</text>
-<text x="535" y="519.55" font-size="17" fill="#55606E" text-anchor="middle">Let's Encrypt test CA</text>
-<polyline points="465,306 465,441" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="465,450 459,437 471,437" fill="#2457C5"/>
-<text x="455" y="383.95" font-size="17" fill="#55606E" text-anchor="end">ACME</text>
-<polyline points="605,450 605,315" fill="none" stroke="#2457C5" stroke-width="2.5"/>
-<polygon points="605,306 611,319 599,319" fill="#2457C5"/>
-<text x="615" y="383.95" font-size="17" fill="#55606E">TLS-ALPN-01 on :443</text>
-<rect x="70" y="450" width="200" height="84" rx="4" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
-<text x="170" y="479.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">device</text>
-<text x="170" y="499.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.77.0.2</text>
-<text x="170" y="519.55" font-size="17" fill="#55606E" text-anchor="middle">nc probe</text>
-<rect x="850" y="450" width="250" height="83" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
-<text x="975" y="479.3" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">mesh node</text>
-<text x="975" y="499.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.3</text>
-<text x="975" y="518.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:7101 (nc -l)</text>
-<polyline points="391,292 320,292 320,492 279,492" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
-<polygon points="270,492 283,486 283,498" fill="#2F8A57"/>
-<polygon points="400,292 387,298 387,286" fill="#2F8A57"/>
-<text x="310" y="388.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
-<text x="310" y="407.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">:51900 (wg-ua-…)</text>
-<polyline points="679,292 825,292 825,491.5 841,491.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
-<polygon points="850,491.5 837,497.5 837,485.5" fill="#2F8A57"/>
-<polygon points="670,292 683,286 683,298" fill="#2F8A57"/>
-<text x="835" y="388.1" font-size="17" fill="#55606E">WireGuard</text>
-<text x="835" y="407.55" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E">plexd0 :51820</text>
-<rect x="850" y="583" width="250" height="83" rx="8" fill="#FDFCF9" stroke="#5E43A8" stroke-width="2"/>
-<text x="975" y="612.3" font-size="20" font-weight="700" fill="#4B3592" text-anchor="middle">site</text>
-<text x="975" y="632.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.40.0.1/16</text>
-<text x="975" y="651.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:7201 (nc -l)</text>
-<polyline points="679,300 801,300 801,624.5 841,624.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
-<polygon points="850,624.5 837,630.5 837,618.5" fill="#2F8A57"/>
-<polygon points="670,300 683,294 683,306" fill="#2F8A57"/>
-<text x="791" y="575.1" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
-<text x="791" y="594.55" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">:51930 (wg-s2s-…)</text>
-<rect x="70" y="624" width="200" height="83" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
-<text x="170" y="653.3" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">area node</text>
-<text x="170" y="673.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.2</text>
-<text x="170" y="692.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">10.62.0.1 :7301</text>
-<polyline points="391,300 344,300 344,665.5 279,665.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
-<polygon points="270,665.5 283,659.5 283,671.5" fill="#2F8A57"/>
-<polygon points="400,300 387,306 387,294" fill="#2F8A57"/>
-<text x="334" y="575.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
-<text x="334" y="594.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">plexd0 :51820</text>
+<rect x="70" y="175" width="200" height="122" rx="8" fill="#FDFCF9" stroke="#2457C5" stroke-width="2"/>
+<text x="170" y="204" font-size="20" font-weight="700" fill="#1D47A6" text-anchor="middle">mock-api</text>
+<text x="170" y="224.2" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:8080 (HTTP)</text>
+<text x="170" y="243.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:8443 (TLS)</text>
+<text x="170" y="262.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">/v1/health</text>
+<text x="170" y="282.75" font-size="17" fill="#55606E" text-anchor="middle">turnprobe</text>
+<rect x="418" y="110" width="330" height="228" rx="12" fill="#FBEFE3" stroke="#C9620F" stroke-width="2"/>
+<text x="434" y="143.2" font-size="22" font-weight="700" fill="#2B3440">systemd container</text>
+<text x="434" y="174.45" font-size="17" fill="#55606E">Ubuntu 24.04, systemd PID 1</text>
+<rect x="448" y="198" width="270" height="116" rx="8" fill="#FDFCF9" stroke="#2F8A57" stroke-width="2"/>
+<text x="583" y="251.75" font-size="17" font-weight="700" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#1E6B40" text-anchor="middle">plexd.service</text>
+<text x="583" y="272.15" font-size="17" fill="#55606E" text-anchor="middle">managed by systemd</text>
+<rect x="898" y="184.5" width="250" height="103" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="1023" y="213.6" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">ingress target</text>
+<text x="1023" y="233.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:9441-9443 (TLS)</text>
+<text x="1023" y="253" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:9022 (banner)</text>
+<text x="1023" y="273.15" font-size="17" fill="#55606E" text-anchor="middle">openssl, nc</text>
+<polyline points="448,236 279,236" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="270,236 283,230 283,242" fill="#2457C5"/>
+<polyline points="270,212 439,212" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="448,212 435,218 435,206" fill="#2457C5"/>
+<text x="344" y="182.35" font-size="17" fill="#55606E" text-anchor="middle">TURN</text>
+<text x="344" y="201.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:3478, :443</text>
+<polyline points="718,222 889,222" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="898,222 885,228 885,216" fill="#2457C5"/>
+<text x="823" y="211.45" font-size="17" fill="#55606E" text-anchor="middle">rule targets</text>
+<polyline points="898,250 727,250" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="718,250 731,244 731,256" fill="#2457C5"/>
+<text x="823" y="272.45" font-size="17" fill="#55606E" text-anchor="middle">probes</text>
+<rect x="438" y="458" width="290" height="84" rx="8" fill="#FDFCF9" stroke="#5E43A8" stroke-width="2"/>
+<text x="583" y="487.2" font-size="20" font-weight="700" fill="#4B3592" text-anchor="middle">pebble</text>
+<text x="583" y="507.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:14000 (ACME, HTTPS)</text>
+<text x="583" y="527.55" font-size="17" fill="#55606E" text-anchor="middle">Let's Encrypt test CA</text>
+<polyline points="513,314 513,449" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="513,458 507,445 519,445" fill="#2457C5"/>
+<text x="503" y="391.95" font-size="17" fill="#55606E" text-anchor="end">ACME</text>
+<polyline points="653,458 653,323" fill="none" stroke="#2457C5" stroke-width="2.5"/>
+<polygon points="653,314 659,327 647,327" fill="#2457C5"/>
+<text x="663" y="391.95" font-size="17" fill="#55606E">TLS-ALPN-01 on :443</text>
+<rect x="70" y="458" width="200" height="84" rx="4" fill="#FDFCF9" stroke="#3A4452" stroke-width="2"/>
+<text x="170" y="487.2" font-size="20" font-weight="700" fill="#2B3440" text-anchor="middle">device</text>
+<text x="170" y="507.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.77.0.2</text>
+<text x="170" y="527.55" font-size="17" fill="#55606E" text-anchor="middle">nc probe</text>
+<rect x="898" y="458" width="250" height="83" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="1023" y="487.3" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">mesh node</text>
+<text x="1023" y="507.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.3</text>
+<text x="1023" y="526.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:7101 (nc -l)</text>
+<polyline points="439,292 344,292 344,500 279,500" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="270,500 283,494 283,506" fill="#2F8A57"/>
+<polygon points="448,292 435,298 435,286" fill="#2F8A57"/>
+<text x="334" y="392.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
+<text x="334" y="411.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">:51900 (wg-ua-…)</text>
+<polyline points="727,292 873,292 873,499.5 889,499.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="898,499.5 885,505.5 885,493.5" fill="#2F8A57"/>
+<polygon points="718,292 731,286 731,298" fill="#2F8A57"/>
+<text x="883" y="392.1" font-size="17" fill="#55606E">WireGuard</text>
+<text x="883" y="411.55" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E">plexd0 :51820</text>
+<rect x="898" y="591" width="250" height="83" rx="8" fill="#FDFCF9" stroke="#5E43A8" stroke-width="2"/>
+<text x="1023" y="620.3" font-size="20" font-weight="700" fill="#4B3592" text-anchor="middle">site</text>
+<text x="1023" y="640.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.40.0.1/16</text>
+<text x="1023" y="659.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">:7201 (nc -l)</text>
+<polyline points="727,300 849,300 849,632.5 889,632.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="898,632.5 885,638.5 885,626.5" fill="#2F8A57"/>
+<polygon points="718,300 731,294 731,306" fill="#2F8A57"/>
+<text x="839" y="583.1" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
+<text x="839" y="602.55" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">:51930 (wg-s2s-…)</text>
+<rect x="70" y="632" width="200" height="83" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="170" y="661.3" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">area node</text>
+<text x="170" y="681.5" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.2</text>
+<text x="170" y="700.7" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">10.62.0.1 :7301</text>
+<polyline points="439,300 368,300 368,673.5 279,673.5" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="270,673.5 283,667.5 283,679.5" fill="#2F8A57"/>
+<polygon points="448,300 435,306 435,294" fill="#2F8A57"/>
+<text x="358" y="583.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
+<text x="358" y="602.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">plexd0 :51820</text>
+<rect x="70" y="805" width="200" height="102" rx="8" fill="#FDFCF9" stroke="#C9620F" stroke-width="2"/>
+<text x="170" y="834.2" font-size="20" font-weight="700" fill="#A44E07" text-anchor="middle">relay peer</text>
+<text x="170" y="854.4" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">wg0 10.99.0.2</text>
+<text x="170" y="873.6" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">udp :7311 (echo)</text>
+<text x="170" y="892.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="middle">udp :7312 (sink)</text>
+<polyline points="439,308 392,308 392,856 279,856" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
+<polygon points="270,856 283,850 283,862" fill="#2F8A57"/>
+<polygon points="448,308 435,314 435,302" fill="#2F8A57"/>
+<text x="382" y="756.35" font-size="17" fill="#55606E" text-anchor="end">WireGuard</text>
+<text x="382" y="775.8" font-size="16" font-family="'IBM Plex Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#55606E" text-anchor="end">plexd0 :51820</text>
 </svg>
