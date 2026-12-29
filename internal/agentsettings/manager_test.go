@@ -83,7 +83,9 @@ type recordingApplier struct {
 	proxies []*api.ProxyOverride
 	// proxyErr is what SetProxy returns.
 	proxyErr error
-	check    func(api.ProxyOverride) error
+	// ntpErr is what SetNTPServers returns for a list.
+	ntpErr error
+	check  func(api.ProxyOverride) error
 }
 
 func (a *recordingApplier) record(call string) {
@@ -133,6 +135,28 @@ func (a *recordingApplier) SetDiscovery(enabled bool) {
 
 func (a *recordingApplier) SetSTUNServers(servers []string) {
 	a.record("SetSTUNServers(" + strings.Join(servers, ",") + ")")
+}
+
+func (a *recordingApplier) SetNTPServers(servers []string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if servers == nil {
+		a.calls = append(a.calls, "SetNTPServers(nil)")
+		return nil
+	}
+	a.calls = append(a.calls, "SetNTPServers("+strings.Join(servers, ",")+")")
+	// The manager hands over a copy, so this reaches neither the report nor
+	// the file.
+	servers[0] = "changed by the applier"
+	return a.ntpErr
+}
+
+// setNTPErr sets what SetNTPServers returns for a list, which the goroutine
+// of Run may ask at the same time.
+func (a *recordingApplier) setNTPErr(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ntpErr = err
 }
 
 // take returns the calls recorded since the last take.
@@ -329,9 +353,9 @@ func proxyMember(url, passwordID string) string {
 	return `"proxy":{"url":"` + url + `","password_id":"` + passwordID + `"}`
 }
 
-// allSeven is a block member list delivering all seven keys, each with a
-// value other than the local one.
-var allSeven = strings.Join([]string{
+// allKeys is a block member list delivering every key of the catalog, each
+// with a value other than the local one.
+var allKeys = strings.Join([]string{
 	`"log_level":"debug"`,
 	`"heartbeat_interval_seconds":30`,
 	`"reconcile_interval_seconds":20`,
@@ -339,6 +363,7 @@ var allSeven = strings.Join([]string{
 	`"uplink_choice":["` + uplinkB + `","` + uplinkA + `"]`,
 	`"discovery_enabled":false`,
 	`"stun_servers":["stun.site.example:3478"]`,
+	`"ntp_servers":["ntp.site.example"]`,
 }, ",")
 
 // observe runs Observe with a pull whose agent_settings member is raw; ""
@@ -410,8 +435,8 @@ func (h *harness) wantFetches(want ...string) {
 
 // checkReportRules fails t when r breaks a rule the control plane checks a
 // report against (internal/identity/tenancy/agent_settings_report.go at
-// plexsphere f87b3355), or one this package keeps beyond them: seven
-// entries in catalog order and a non-nil Settings.
+// plexsphere b6d56881), or one this package keeps beyond them: one entry per
+// key in catalog order and a non-nil Settings.
 func checkReportRules(t *testing.T, r api.AgentSettingsStatusRequest) {
 	t.Helper()
 	if r.Revision != nil && !revisionPattern.MatchString(*r.Revision) {
@@ -506,6 +531,12 @@ func checkReportRules(t *testing.T, r api.AgentSettingsStatusRequest) {
 					fail("value %q is not host:port entries joined by commas", v)
 				}
 			}
+		case KeyNTPServers:
+			for part := range strings.SplitSeq(v, ",") {
+				if !canonicalNTPServer(part) {
+					fail("value %q is not names or addresses joined by commas", v)
+				}
+			}
 		}
 	}
 }
@@ -530,35 +561,37 @@ func TestNew_Defaults(t *testing.T) {
 		}
 	}
 	m.Restore()
-	m.Observe(context.Background(), &api.NodeStateSnapshot{AgentSettings: json.RawMessage(blk(revA, allSeven))})
+	m.Observe(context.Background(), &api.NodeStateSnapshot{AgentSettings: json.RawMessage(blk(revA, allKeys))})
 	if got := m.LogLevel(); got != "debug" {
 		t.Errorf("LogLevel() = %q, want debug through a manager without an Applier", got)
 	}
 }
 
-// TestObserve_AppliesAllSevenOnce covers a block with all seven members: each
-// applies through the Applier once, the path keys on trial, and the same
-// block again applies nothing and confirms the trial. The getters return
-// the delivered values.
-func TestObserve_AppliesAllSevenOnce(t *testing.T) {
+// TestObserve_AppliesAllKeysOnce covers a block with a member for every key:
+// each applies through the Applier once, the path keys on trial, and the same
+// block again applies nothing and confirms the trial. The NTP servers alone
+// go to the Applier with every block. The getters return the delivered
+// values.
+func TestObserve_AppliesAllKeysOnce(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allKeys))
 	h.wantCalls(
 		"SetLogLevel(debug)",
 		"SetHeartbeatInterval(30s)",
 		"SetReconcileInterval(20s)",
 		"SetSTUNServers(stun.site.example:3478)",
+		"SetNTPServers(ntp.site.example)",
 		"SetProxy("+proxyOne+" password="+passwordOf(pwFirst)+")",
 		"SetUplinkChoice("+uplinkB+","+uplinkA+")",
 		"SetDiscovery(false)",
 	)
 	h.wantFetches(pwFirst)
 
-	h.observe(blk(revA, allSeven))
-	h.wantCalls()
+	h.observe(blk(revA, allKeys))
+	h.wantCalls("SetNTPServers(ntp.site.example)")
 	h.wantFetches()
-	h.observe(blk(revA, allSeven))
-	h.wantCalls()
+	h.observe(blk(revA, allKeys))
+	h.wantCalls("SetNTPServers(ntp.site.example)")
 
 	h.wantEntry(KeyLogLevel, SourceControlPlane, StateApplied, "debug", "")
 	h.wantEntry(KeyHeartbeatInterval, SourceControlPlane, StateApplied, "30s", "")
@@ -567,13 +600,14 @@ func TestObserve_AppliesAllSevenOnce(t *testing.T) {
 	h.wantEntry(KeyUplinkChoice, SourceControlPlane, StateApplied, uplinkB+","+uplinkA, "")
 	h.wantEntry(KeyDiscoveryEnabled, SourceControlPlane, StateApplied, "false", "")
 	h.wantEntry(KeySTUNServers, SourceControlPlane, StateApplied, "stun.site.example:3478", "")
+	h.wantEntry(KeyNTPServers, SourceControlPlane, StateApplied, "ntp.site.example", "")
 	if h.m.LogLevel() != "debug" || h.m.HeartbeatInterval() != 30*time.Second ||
 		h.m.ReconcileInterval() != 20*time.Second || h.m.DiscoveryEnabled() {
 		t.Errorf("getters = %s, %s, %s, %v, want the delivered values",
 			h.m.LogLevel(), h.m.HeartbeatInterval(), h.m.ReconcileInterval(), h.m.DiscoveryEnabled())
 	}
-	if n := h.logs.count("delivered agent setting applied"); n != 7 {
-		t.Errorf("'delivered agent setting applied' logged %d times over three equal pulls, want 7:\n%s", n, h.logs)
+	if n := h.logs.count("delivered agent setting applied"); n != len(Catalog) {
+		t.Errorf("'delivered agent setting applied' logged %d times over three equal pulls, want %d:\n%s", n, len(Catalog), h.logs)
 	}
 	for _, line := range h.logs.lines("delivered agent setting applied") {
 		if strings.Contains(line, "key=proxy") && (strings.Contains(line, "value=") || strings.Contains(line, "proxy-one")) {
@@ -586,13 +620,13 @@ func TestObserve_AppliesAllSevenOnce(t *testing.T) {
 }
 
 // TestObserve_RevisionOnlyReturnsToLocal covers a block with only revision
-// after all seven applied: the keys applied at once return to the local
+// after every key applied: the keys applied at once return to the local
 // value, the path keys return on trial, and once the next pull confirms the
-// return, the report holds seven not_delivered entries with local sources.
+// return, the report holds not_delivered entries with local sources only.
 func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSeven))
-	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allKeys))
+	h.observe(blk(revA, allKeys))
 	h.applier.take()
 
 	h.observe(blk(revB, ""))
@@ -601,6 +635,7 @@ func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 		"SetHeartbeatInterval(1m0s)",
 		"SetReconcileInterval(1m0s)",
 		"SetSTUNServers("+builtinSTUNServers+")",
+		"SetNTPServers(nil)",
 		"SetProxy(nil)",
 		"SetUplinkChoice(nil)",
 		"SetDiscovery(true)",
@@ -634,8 +669,8 @@ func TestObserve_RevisionOnlyReturnsToLocal(t *testing.T) {
 // the same report.
 func TestObserve_NoBlockChangesNothing(t *testing.T) {
 	h := newHarness(t)
-	h.observe(blk(revA, allSeven))
-	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allKeys))
+	h.observe(blk(revA, allKeys))
 	h.applier.take()
 	want := h.report()
 
@@ -762,8 +797,8 @@ func TestObserve_InvalidValues(t *testing.T) {
 	}
 }
 
-// TestObserve_UnknownMemberIgnored covers a member outside the seven, such as
-// api_base_url: it is ignored and never reported, and the block's own keys
+// TestObserve_UnknownMemberIgnored covers a member outside the catalog, such
+// as api_base_url: it is ignored and never reported, and the block's own keys
 // apply.
 func TestObserve_UnknownMemberIgnored(t *testing.T) {
 	h := newHarness(t)
@@ -993,8 +1028,8 @@ func TestObserve_PinnedKeys(t *testing.T) {
 // refused, and the Info line names the refused keys once per change.
 func TestObserve_RefusesWithoutConsent(t *testing.T) {
 	h := newHarness(t, refusing)
-	h.observe(blk(revA, allSeven))
-	h.observe(blk(revA, allSeven))
+	h.observe(blk(revA, allKeys))
+	h.observe(blk(revA, allKeys))
 	h.wantCalls()
 	h.wantFetches()
 	if h.triggers.Load() != 0 {

@@ -21,6 +21,7 @@ import (
 	"github.com/plexsphere/plexd/internal/nat"
 	"github.com/plexsphere/plexd/internal/proxytest"
 	"github.com/plexsphere/plexd/internal/reconcile"
+	"github.com/plexsphere/plexd/internal/timeserver"
 	"github.com/plexsphere/plexd/internal/tlstest"
 )
 
@@ -96,7 +97,7 @@ func TestIntervalFanout(t *testing.T) {
 // loadLocalAgentSettings runs the configuration through loadMergedConfig,
 // as runUp does, with file as the config file ("" for none), env set and
 // --log-level set to flagLevel, and returns localAgentSettings of the
-// result. Every variable the merge reads for the seven keys is cleared
+// result. Every variable the merge reads for a setting key is cleared
 // first, so an ambient one changes nothing.
 func loadLocalAgentSettings(t *testing.T, file string, env map[string]string, flagLevel string) agentsettings.Local {
 	t.Helper()
@@ -326,6 +327,8 @@ func newTestApplier(t *testing.T) *agentSettingsApplier {
 	}
 	levelVar := new(slog.LevelVar)
 	levelVar.Set(slog.LevelInfo)
+	timeSrv := newTimeServer(timeserver.Options{})
+	t.Cleanup(timeSrv.Close)
 	return &agentSettingsApplier{
 		levelVar:    levelVar,
 		fanout:      &intervalFanout{},
@@ -333,6 +336,7 @@ func newTestApplier(t *testing.T) *agentSettingsApplier {
 		cfg:         cfg,
 		logger:      discardLogger(),
 		stunServers: nat.NewServerList(nat.DefaultSTUNServers),
+		timeServer:  timeSrv,
 	}
 }
 
@@ -406,8 +410,8 @@ func wantClientPath(t *testing.T, a *agentSettingsApplier, kind, uplinkID, when 
 
 // TestAgentSettingsApplier pins where each setter of the applier lands in
 // plexd up: the level variable of the process logger, the loops of the
-// fan-out, the reconciler once it is handed over, the discoverer seam, and
-// the control plane client.
+// fan-out, the reconciler once it is handed over, the discoverer seam, the
+// time server, and the control plane client.
 func TestAgentSettingsApplier(t *testing.T) {
 	t.Run("SetSTUNServers stores the list", func(t *testing.T) {
 		a := newTestApplier(t)
@@ -415,6 +419,27 @@ func TestAgentSettingsApplier(t *testing.T) {
 		a.SetSTUNServers(want)
 		if got := a.stunServers.Load(); !slices.Equal(got, want) {
 			t.Errorf("servers after SetSTUNServers = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("SetNTPServers reaches the time server and returns its error", func(t *testing.T) {
+		ts := useTimeServer(t)
+		a := newTestApplier(t)
+		if err := a.SetNTPServers([]string{stubNTPServer}); err != nil {
+			t.Fatalf("SetNTPServers with a free port = %v, want nil", err)
+		}
+		ts.waitForStubTime(t)
+		if err := a.SetNTPServers(nil); err != nil {
+			t.Fatalf("SetNTPServers(nil) = %v, want nil", err)
+		}
+		held, err := net.ListenPacket("udp4", ts.localAddr())
+		if err != nil {
+			t.Fatalf("the port after SetNTPServers(nil): %v, want it free", err)
+		}
+		defer held.Close()
+		err = a.SetNTPServers([]string{stubNTPServer})
+		if want := "could not open " + ts.localAddr() + ": "; err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("SetNTPServers with a held port = %v, want an error that starts with %q", err, want)
 		}
 	})
 

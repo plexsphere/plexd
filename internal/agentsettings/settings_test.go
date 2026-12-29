@@ -11,8 +11,8 @@ import (
 
 // TestDecodeBlock covers the block's frame: nil and null keep what is
 // held, a block that is not an object or carries no valid revision is
-// ignored, and a decoded block keeps the seven members that are not null and
-// drops every other member.
+// ignored, and a decoded block keeps the members of the catalog that are
+// not null and drops every other member.
 func TestDecodeBlock(t *testing.T) {
 	tests := []struct {
 		name    string

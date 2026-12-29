@@ -10,20 +10,20 @@ import (
 	"strings"
 )
 
-// The bounds of a delivered stun_servers list, as the contract states them.
+// The bounds of a delivered stun_servers or ntp_servers list and of a name
+// in it, as the contract states them.
 const (
-	maxSTUNServers      = 8
-	maxSTUNServerBytes  = 261
-	maxSTUNServersBytes = 1024
-	maxSTUNHostBytes    = 253
+	maxServers      = 8
+	maxServersBytes = 1024
+	maxDNSNameBytes = 253
 )
 
 // detailSTUNServers is the detail of a stun_servers member plexd cannot use.
 const detailSTUNServers = "not 1 to 8 distinct host:port servers"
 
-// stunLabelPattern is one label of a STUN server's host name: the control
-// plane's DNS label pattern.
-var stunLabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+// dnsLabelPattern is one label of the host name of a STUN or NTP server:
+// the control plane's DNS label pattern.
+var dnsLabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // canonicalSTUNServer reports whether s is a STUN server in the canonical
 // form the control plane sends, the form its ParseAgentStunServer returns
@@ -46,7 +46,7 @@ func canonicalSTUNServer(s string) bool {
 		if addr.String() != host {
 			return false
 		}
-	} else if !validSTUNName(host) {
+	} else if !validDNSName(host) {
 		return false
 	}
 	return net.JoinHostPort(host, port) == s
@@ -62,15 +62,15 @@ func validSTUNPort(port string) bool {
 	return err == nil && n <= 65535
 }
 
-// validSTUNName reports whether name is a lowercase DNS name of 1 to 253
+// validDNSName reports whether name is a lowercase DNS name of 1 to 253
 // bytes whose last label is not all digits.
-func validSTUNName(name string) bool {
-	if name == "" || len(name) > maxSTUNHostBytes {
+func validDNSName(name string) bool {
+	if name == "" || len(name) > maxDNSNameBytes {
 		return false
 	}
 	labels := strings.Split(name, ".")
 	for _, label := range labels {
-		if !stunLabelPattern.MatchString(label) {
+		if !dnsLabelPattern.MatchString(label) {
 			return false
 		}
 	}
@@ -78,32 +78,39 @@ func validSTUNName(name string) bool {
 }
 
 // decodeSTUNServers decodes a delivered stun_servers: a JSON array of 1 to
-// 8 distinct canonical servers of at most 261 bytes each, at most 1024
-// bytes joined by commas. plexd takes each entry as it is: the control
-// plane always sends the canonical form.
+// 8 distinct canonical servers, at most 1024 bytes joined by commas. The
+// contract's bound of 261 bytes per entry needs no check of its own: a
+// canonical server has at most 259.
 func decodeSTUNServers(raw json.RawMessage) ([]string, bool) {
+	return decodeServers(raw, canonicalSTUNServer)
+}
+
+// decodeServers decodes a delivered list of servers, which validServers
+// checks. plexd takes each entry as it is: the control plane always sends
+// the canonical form.
+func decodeServers(raw json.RawMessage, canonical func(string) bool) ([]string, bool) {
 	var servers []string
 	if err := json.Unmarshal(raw, &servers); err != nil {
 		return nil, false
 	}
-	if !validSTUNServers(servers) {
+	if !validServers(servers, canonical) {
 		return nil, false
 	}
 	return servers, true
 }
 
-// validSTUNServers reports whether servers holds 1 to 8 distinct canonical
-// servers of at most 261 bytes each, at most 1024 bytes joined by commas.
-func validSTUNServers(servers []string) bool {
-	if len(servers) < 1 || len(servers) > maxSTUNServers {
+// validServers reports whether servers holds 1 to 8 distinct entries
+// canonical accepts, at most 1024 bytes joined by commas.
+func validServers(servers []string, canonical func(string) bool) bool {
+	if len(servers) < 1 || len(servers) > maxServers {
 		return false
 	}
 	for i, s := range servers {
-		if len(s) > maxSTUNServerBytes || !canonicalSTUNServer(s) || slices.Contains(servers[:i], s) {
+		if !canonical(s) || slices.Contains(servers[:i], s) {
 			return false
 		}
 	}
-	return len(strings.Join(servers, ",")) <= maxSTUNServersBytes
+	return len(strings.Join(servers, ",")) <= maxServersBytes
 }
 
 // reportableSTUNServers reports whether the report can carry list as the
@@ -121,5 +128,5 @@ func reportableSTUNServers(list []string) bool {
 			return false
 		}
 	}
-	return len(strings.Join(list, ",")) <= maxSTUNServersBytes
+	return len(strings.Join(list, ",")) <= maxServersBytes
 }

@@ -794,7 +794,7 @@ func TestParseConfig_AgentSettings(t *testing.T) {
 		cfg, _, err := ParseConfig(writeTemp(t, base+`
 agent_settings:
   accept: false
-  pinned: [log_level, proxy]
+  pinned: [log_level, proxy, ntp_servers]
   trial_timeout: 45s
 `))
 		if err != nil {
@@ -803,7 +803,7 @@ agent_settings:
 		if cfg.AgentSettings.Accepts() {
 			t.Error("AgentSettings.Accepts() = true, want false as written")
 		}
-		if want := []string{"log_level", "proxy"}; !slices.Equal(cfg.AgentSettings.Pinned, want) {
+		if want := []string{"log_level", "proxy", "ntp_servers"}; !slices.Equal(cfg.AgentSettings.Pinned, want) {
 			t.Errorf("AgentSettings.Pinned = %q, want %q", cfg.AgentSettings.Pinned, want)
 		}
 		if cfg.AgentSettings.TrialTimeout != 45*time.Second {
@@ -886,7 +886,7 @@ func TestAgentConfig_Validate_AgentSettings(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "a pin outside the seven keys",
+			name:    "a pin outside the setting keys",
 			yaml:    "agent_settings:\n  pinned: [api_base_url]\n",
 			wantErr: `agentsettings: config: pinned[0]: "api_base_url" is not a setting key`,
 		},

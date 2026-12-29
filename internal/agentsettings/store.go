@@ -48,7 +48,8 @@ type storedFile struct {
 	// Rejected is the last rejected path change, nil while none is held.
 	Rejected *storedRejection `json:"rejected,omitempty"`
 	// Faults holds the state and detail of each key that is invalid,
-	// failed or rolled back.
+	// failed or rolled back. It leaves out a failed ntp_servers, which
+	// describes the port at one moment: a restart tries the port again.
 	Faults map[string]storedFault `json:"faults,omitempty"`
 	// ProxyPasswords holds the envelopes of the passwords the path, trial
 	// and rejected proxies name, sealed under the node secret key as the
@@ -57,12 +58,14 @@ type storedFile struct {
 }
 
 // storedApplied holds the delivered values in force of the keys applied at
-// once; a member left out means the local value.
+// once; a member left out means the local value. NTPServers is the list
+// held, in force or not, and left out it means that none is held.
 type storedApplied struct {
 	LogLevel                 *string  `json:"log_level,omitempty"`
 	HeartbeatIntervalSeconds *int64   `json:"heartbeat_interval_seconds,omitempty"`
 	ReconcileIntervalSeconds *int64   `json:"reconcile_interval_seconds,omitempty"`
 	STUNServers              []string `json:"stun_servers,omitempty"`
+	NTPServers               []string `json:"ntp_servers,omitempty"`
 }
 
 // storedPath is a path tuple; a member left out means the local value.
@@ -125,7 +128,7 @@ func (m *Manager) fileLocked() *storedFile {
 		Revision:  m.revision,
 		Delivered: append([]string{}, m.delivered...),
 		Path:      toStoredPath(m.confirmed),
-		Applied:   storedApplied{LogLevel: m.applied.logLevel, STUNServers: m.applied.stunServers},
+		Applied:   storedApplied{LogLevel: m.applied.logLevel, STUNServers: m.applied.stunServers, NTPServers: m.applied.ntpServers},
 	}
 	if v := m.applied.heartbeat; v != nil {
 		seconds := int64(*v / time.Second)
@@ -142,7 +145,13 @@ func (m *Manager) fileLocked() *storedFile {
 		f.Rejected = &storedRejection{Path: toStoredPath(r.tuple), Keys: r.keys, Final: r.final}
 	}
 	for _, key := range Catalog {
-		if st := m.states[key]; st.state.carriesDetail() {
+		st := m.states[key]
+		if key == KeyNTPServers && st.state == StateFailed {
+			// This fault describes the port at one moment, so the file
+			// leaves it out.
+			continue
+		}
+		if st.state.carriesDetail() {
 			if f.Faults == nil {
 				f.Faults = map[string]storedFault{}
 			}
@@ -200,14 +209,16 @@ func (m *Manager) storeLocked() {
 // those keys as refused.
 //
 // Otherwise every key that is not pinned gets its stored value: the log
-// level, the STUN servers, the proxy, the uplink choice and the discovery
-// switch through the Applier, the intervals through HeartbeatInterval and
-// ReconcileInterval, which the caller builds its loops from. A stored trial
-// is applied in place of the confirmed path and resumes when Run starts; a
-// rejection that is not final is dropped. A stored proxy whose envelope
-// does not open, or that CheckProxy or SetProxy now refuses, logs Warn
-// "stored delivered proxy dropped" with the detail, and the local proxy
-// applies until a pull delivers it again. Info "delivered agent settings
+// level, the STUN servers, the NTP servers, the proxy, the uplink choice and
+// the discovery switch through the Applier, the intervals through
+// HeartbeatInterval and ReconcileInterval, which the caller builds its loops
+// from. A stored trial is applied in place of the confirmed path and resumes
+// when Run starts; a rejection that is not final is dropped. A stored proxy
+// whose envelope does not open, or that CheckProxy or SetProxy now refuses,
+// logs Warn "stored delivered proxy dropped" with the detail, and the local
+// proxy applies until a pull delivers it again. NTP servers SetNTPServers
+// refuses log Warn "delivered agent setting not applied" with the key and
+// the detail, and Run tries them again. Info "delivered agent settings
 // restored" names the keys whose delivered value is in force.
 //
 // Restore notifies the reporter unless a trial resumed.
@@ -296,6 +307,9 @@ func (m *Manager) restoreFileLocked(f *storedFile) bool {
 	}
 	if v := f.Applied.STUNServers; v != nil && !pinned(KeySTUNServers) {
 		m.applied.stunServers = slices.Clone(v)
+	}
+	if v := f.Applied.NTPServers; v != nil && !pinned(KeyNTPServers) {
+		m.applied.ntpServers = slices.Clone(v)
 	}
 	faults := map[string]keyState{}
 	for key, fault := range f.Faults {
@@ -418,14 +432,22 @@ func (m *Manager) restoreProxyLocked(p *proxyValue, envelopes map[string][]byte)
 
 // applyRestoredLocked puts the restored values in force through the
 // Applier, each only when it differs from the local value: the log level,
-// the STUN servers, then the path tuple in force. A proxy SetProxy refuses
-// is dropped, and faults gets its state.
+// the STUN servers, a held list of NTP servers, then the path tuple in
+// force. A proxy SetProxy refuses is dropped, and faults gets its state.
+// NTP servers SetNTPServers refuses stay held, and faults gets their state
+// unless it holds invalid for the key.
 func (m *Manager) applyRestoredLocked(faults map[string]keyState) {
 	if level := m.logLevelLocked(); level != m.local.LogLevel {
 		m.applier.SetLogLevel(level)
 	}
 	if servers := m.stunServersLocked(); !slices.Equal(servers, m.local.STUNServers) {
 		m.applier.SetSTUNServers(slices.Clone(servers))
+	}
+	if m.applied.ntpServers != nil {
+		m.syncNTPServersLocked()
+		if m.ntpFailure != "" && faults[KeyNTPServers].state != StateInvalid {
+			faults[KeyNTPServers] = keyState{state: StateFailed, detail: m.ntpFailure}
+		}
 	}
 	path := m.inForceLocked()
 	if path.proxy != nil {
@@ -493,8 +515,11 @@ func (f *storedFile) validate() error {
 	if v := a.ReconcileIntervalSeconds; v != nil && (*v < minReconcileSeconds || *v > maxReconcileSeconds) {
 		return errors.New("applied: reconcile_interval_seconds " + detailReconcileInterval)
 	}
-	if a.STUNServers != nil && !validSTUNServers(a.STUNServers) {
+	if a.STUNServers != nil && !validServers(a.STUNServers, canonicalSTUNServer) {
 		return errors.New("applied: stun_servers " + detailSTUNServers)
+	}
+	if a.NTPServers != nil && !validServers(a.NTPServers, canonicalNTPServer) {
+		return errors.New("applied: ntp_servers " + detailNTPServers)
 	}
 	if err := f.Path.validate("path"); err != nil {
 		return err

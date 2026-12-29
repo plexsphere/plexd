@@ -50,6 +50,7 @@ import (
 	"github.com/plexsphere/plexd/internal/reconcile"
 	"github.com/plexsphere/plexd/internal/registration"
 	"github.com/plexsphere/plexd/internal/statestore"
+	"github.com/plexsphere/plexd/internal/timeserver"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/upgrade"
 	"github.com/plexsphere/plexd/internal/uplink"
@@ -97,6 +98,11 @@ var areaForwardingFlag = newAreaForwardingFlag
 // sessions are served with, so tests see what an attach would read without
 // opening a screen.
 var newDesktopSessionDeps = desktopSessionDeps
+
+// newTimeServer indirects timeserver.New so tests can hand it another port
+// and a stand-in for the NTP servers: the real one answers on UDP port 123 of
+// the host and asks the servers the control plane delivers.
+var newTimeServer = timeserver.New
 
 // hostFirewallGuard is the host firewall guard plexd up runs
 // (internal/hostfw): the set of paths the bridge managers and the area
@@ -393,10 +399,16 @@ func runAgent(ctx context.Context) error {
 	// the reporter's Run start beside the path probe (step 17j). The STUN
 	// servers in force live in stunServers, which the path MTU probe (step
 	// 5a) and the NAT discoverer (step 5b) read, so a restored list is in
-	// place before either asks a server.
+	// place before either asks a server. The NTP servers in force live in
+	// the time server, which answers the programs of the host from a
+	// restored list before the first pull: a host whose clock is wrong may
+	// complete none, because certificate checks fail.
 	localSettings := localAgentSettings(cfg)
 	heartbeatFanout := newIntervalFanout()
 	stunServers := nat.NewServerList(cfg.NAT.STUNServers)
+	timeSrv := newTimeServer(timeserver.Options{Logger: logger})
+	// The drain closes it too. This one is for a start that fails.
+	defer timeSrv.Close()
 	settingsApplier := &agentSettingsApplier{
 		levelVar:    levelVar,
 		fanout:      heartbeatFanout,
@@ -404,6 +416,7 @@ func runAgent(ctx context.Context) error {
 		cfg:         cfg,
 		logger:      logger,
 		stunServers: stunServers,
+		timeServer:  timeSrv,
 	}
 	var settingsReporter *agentsettings.Reporter
 	agentSettings := newAgentSettingsManager(agentsettings.Options{
@@ -2256,10 +2269,12 @@ func runAgent(ctx context.Context) error {
 
 	// 17j. Start the agent settings manager's timers and the reporter. The
 	// manager rolls back a path change no pull confirmed within
-	// agent_settings.trial_timeout, and asks for a pull while a trial or
-	// the window after a rollback runs. The reporter sends the agent
-	// settings report from a goroutine of its own, so a slow control plane
-	// never delays a pull, and retries a failed send. Both end with ctx.
+	// agent_settings.trial_timeout, asks for a pull while a trial or the
+	// window after a rollback runs, and hands a held list of NTP servers to
+	// the time server again, so a port that was freed or taken shows
+	// without a pull. The reporter sends the agent settings report from a
+	// goroutine of its own, so a slow control plane never delays a pull,
+	// and retries a failed send. Both end with ctx.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -2566,6 +2581,9 @@ func runAgent(ctx context.Context) error {
 	// guard's sweep is the last word on its port: a pull the reconciler
 	// still applies serves nothing after Stop.
 	uplinkSrv.Stop()
+	// The time server closes its sockets for good as well: a pull the
+	// reconciler still applies puts no list in force after Close.
+	timeSrv.Close()
 	// The host firewall guard closes after the managers handed their paths
 	// back and before the enforcer goes: Close stops Run and sweeps every
 	// plexd accept while plexd's own forward chain, which filters what

@@ -10,10 +10,10 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 )
 
-// TestReport_SevenKeysInCatalogOrder covers the frame of the report: seven
-// entries in catalog order, stun_servers last, the revision of the block,
-// and accepts true.
-func TestReport_SevenKeysInCatalogOrder(t *testing.T) {
+// TestReport_KeysInCatalogOrder covers the frame of the report: one entry
+// per key in catalog order, ntp_servers last, the revision of the block, and
+// accepts true.
+func TestReport_KeysInCatalogOrder(t *testing.T) {
 	h := newHarness(t)
 	h.observe(blk(revA, `"log_level":"warn"`))
 	r := h.report()
@@ -25,8 +25,8 @@ func TestReport_SevenKeysInCatalogOrder(t *testing.T) {
 			t.Errorf("settings[%d] = %s, want %s", i, e.Key, Catalog[i])
 		}
 	}
-	if len(r.Settings) != 7 || r.Settings[6].Key != KeySTUNServers {
-		t.Errorf("entries = %d, the last %q, want 7 with stun_servers last", len(r.Settings), r.Settings[len(r.Settings)-1].Key)
+	if last := r.Settings[len(r.Settings)-1].Key; len(r.Settings) != len(Catalog) || last != KeyNTPServers {
+		t.Errorf("entries = %d, the last %q, want %d with ntp_servers last", len(r.Settings), last, len(Catalog))
 	}
 }
 

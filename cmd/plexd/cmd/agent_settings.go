@@ -15,6 +15,7 @@ import (
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/nat"
 	"github.com/plexsphere/plexd/internal/reconcile"
+	"github.com/plexsphere/plexd/internal/timeserver"
 )
 
 // newAgentSettingsManager indirects agentsettings.New so a test can build
@@ -39,8 +40,9 @@ var newAgentSettingsManager = agentsettings.New
 //   - stun_servers is nat.stun_servers after defaulting, local when the file
 //     sets nat.stun_servers, an empty list included.
 //
-// uplink_choice has no local value. DiscoveryPossible tells the manager
-// whether a delivered discovery_enabled: true can take effect at all.
+// uplink_choice and ntp_servers have no local value. DiscoveryPossible tells
+// the manager whether a delivered discovery_enabled: true can take effect at
+// all.
 func localAgentSettings(cfg *agent.AgentConfig) agentsettings.Local {
 	source := func(set bool) agentsettings.Source {
 		if set {
@@ -129,8 +131,8 @@ type reconcileControl interface {
 // in force in plexd up: the level of the process logger, the interval of
 // the heartbeat and the loops on its cadence, the interval of the
 // reconciler, the proxy, the uplink choice and the discovery switch of the
-// control plane client, and the STUN servers endpoint discovery and the
-// path MTU probe ask.
+// control plane client, the STUN servers endpoint discovery and the path MTU
+// probe ask, and the NTP servers the time server asks.
 //
 // The manager calls it with the manager's lock held, so no method calls
 // back into the manager. The reconciler is built long after the manager,
@@ -148,6 +150,8 @@ type agentSettingsApplier struct {
 	// stunServers is the list the NAT discoverer and the path MTU probe
 	// read the STUN servers from.
 	stunServers *nat.ServerList
+	// timeServer offers the host the time of the NTP servers.
+	timeServer *timeserver.Server
 
 	mu         sync.Mutex
 	reconciler reconcileControl
@@ -226,6 +230,13 @@ func (a *agentSettingsApplier) SetDiscovery(enabled bool) {
 // servers it started with.
 func (a *agentSettingsApplier) SetSTUNServers(servers []string) {
 	a.stunServers.Store(servers)
+}
+
+// SetNTPServers makes servers the NTP servers the time server takes the time
+// from, nil withdrawing them. The error says why UDP port 123 on 127.0.0.1
+// did not open.
+func (a *agentSettingsApplier) SetNTPServers(servers []string) error {
+	return a.timeServer.SetServers(servers)
 }
 
 // observeContained runs fn, a cycle observer, and logs a panic in it as
