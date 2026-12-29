@@ -132,6 +132,16 @@
 #     for a block with only a revision, reports a pinned log_level, and with
 #     agent_settings.accept: false refuses every delivered key and removes
 #     the stored settings
+#   - Time server: while another program holds 127.0.0.1:123 a delivered
+#     ntp_servers reads failed and the marked Node bind_failed, and applied
+#     and serving once the port is free; chronyd reads the hour a server is
+#     ahead at 127.0.0.1 and at eth0 without a query relayed, also once the
+#     server is silent, the two hours of the next list's server without a
+#     restart, over the mesh only under a policy that allows UDP port 123,
+#     and after a restart with the mock paused; a restart without an
+#     answering server reports unsynchronised and gives no time, a removed
+#     mark and time_server.enabled: false leave 127.0.0.1 alone answering,
+#     and a block without the key frees the port and reports no_ntp_servers
 #   - Custom CA for the control plane: plexd join against the mock's TLS
 #     listener, refused without api.tls_ca_file, stopped before any request
 #     by a missing CA file and by the file beside the skip-verify option,
@@ -173,6 +183,12 @@ UA_DEVICE_CONTAINER="plexd-e2e-device"
 S2S_SITE_CONTAINER="plexd-e2e-site"
 # The Area forwarding phase's node of another Area, of the same image.
 AREA_CONTAINER="plexd-e2e-area"
+# The time server phase's two NTP servers, of the mock's image, and the
+# container that holds port 123 of 127.0.0.1 in plexd's network namespace, of
+# the ingress target's image.
+NTP_A_CONTAINER="plexd-e2e-ntp-a"
+NTP_B_CONTAINER="plexd-e2e-ntp-b"
+NTP_HOLDER_CONTAINER="plexd-e2e-ntp-holder"
 TIMEOUT="${TIMEOUT:-60}"
 TEST_FAILED=1
 # Set while the mesh DNS phase holds the mock API container paused, so a
@@ -251,6 +267,9 @@ print_diagnostics() {
     # stderr, which docker logs prints on its own stderr.
     echo "==> Pebble container logs:"
     docker logs "${PEBBLE_CONTAINER}" 2>&1 || true
+    echo "==> NTP server container logs:"
+    docker logs "${NTP_A_CONTAINER}" 2>&1 || true
+    docker logs "${NTP_B_CONTAINER}" 2>&1 || true
     echo "==> Systemd container systemctl status:"
     docker exec "${SYSTEMD_CONTAINER}" systemctl status plexd --no-pager 2>/dev/null || true
     echo "==> Systemd container journalctl plexd:"
@@ -313,6 +332,9 @@ cleanup() {
     docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${NTP_A_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${NTP_B_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${NTP_HOLDER_CONTAINER}" 2>/dev/null || true
     docker network rm "${NETWORK_NAME}" 2>/dev/null || true
     rm -f "${REPO_ROOT}/plexd-linux-amd64"
 }
@@ -338,6 +360,9 @@ docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
+docker rm -f "${NTP_A_CONTAINER}" 2>/dev/null || true
+docker rm -f "${NTP_B_CONTAINER}" 2>/dev/null || true
+docker rm -f "${NTP_HOLDER_CONTAINER}" 2>/dev/null || true
 docker network rm "${NETWORK_NAME}" 2>/dev/null || true
 
 # --- Build images ---
@@ -7762,7 +7787,7 @@ echo "=== Serving as an uplink Node PASSED ==="
 #      reset-failed clears its start counter for the next phase
 #
 # The px_* helpers below serve this phase, the discovery phase, the proxy
-# phase and the agent settings phase after it.
+# phase, the agent settings phase and the time server phase after it.
 echo "=== Testing reaching the control plane through uplink Nodes ==="
 
 # px_stats <tag> leaves the body of GET /test/proxy in PX_STATS. It refuses a
@@ -8549,11 +8574,11 @@ echo "=== Discovering uplink Nodes PASSED ==="
 # plexd join through docker exec, as the custom CA phase does, and its cases
 # 8 and 9 join through the mock's uplink stand-in join. Part one comes first:
 # a join that registers replaces the public key the mock compares key
-# rotations against. The agent settings phase after this one runs the unit
-# after these joins, which is harmless: no heartbeat response asks for a key
-# rotation once the heartbeat-triggered reconcile check set rotate_keys back
-# to false. The px_* helpers are defined at the start of the phase that
-# reaches the control plane through uplink Nodes.
+# rotations against. The agent settings phase and the time server phase after
+# this one run the unit after these joins, which is harmless: no heartbeat
+# response asks for a key rotation once the heartbeat-triggered reconcile
+# check set rotate_keys back to false. The px_* helpers are defined at the
+# start of the phase that reaches the control plane through uplink Nodes.
 #
 # CA_PIN, the pin of the mock's CA, serves part one's unit and the pin cases
 # of the custom CA phase. It is the base64 of the SHA-256 of the CA's
@@ -9019,7 +9044,7 @@ AS_REFUSED='msg="delivered agent settings refused: agent_settings.accept is fals
 AS_DEBUG=" level=DEBUG "
 AS_DETAIL="no state pull succeeded within 30s"
 AS_AUTH_B64=$(printf '%s' "e2e:${PX_SECRET}" | base64 | tr -d '\n')
-AS_CATALOG='["log_level","heartbeat_interval","reconcile_interval","proxy","uplink_choice","discovery_enabled","stun_servers"]'
+AS_CATALOG='["log_level","heartbeat_interval","reconcile_interval","proxy","uplink_choice","discovery_enabled","stun_servers","ntp_servers"]'
 AS_SECTION="agent_settings:
   trial_timeout: 30s"
 AS_REV_LEVEL=$(printf '%064x' 1)
@@ -9490,7 +9515,7 @@ echo "  PASS: [refuse] plexd[${PX_PID}] logged agent_settings_accepted=false"
 as_wait_report refuse 90 "${AS_BASE}" "accepts nothing and refuses log_level, reconcile_interval, the proxy and the STUN servers" \
     '.revision == $rev and .accepts == false
      and [.settings[] | select(.state == "refused") | .key] == ["log_level", "reconcile_interval", "proxy", "stun_servers"]
-     and [.settings[] | select(.state == "not_delivered") | .key] == ["heartbeat_interval", "uplink_choice", "discovery_enabled"]
+     and [.settings[] | select(.state == "not_delivered") | .key] == ["heartbeat_interval", "uplink_choice", "discovery_enabled", "ntp_servers"]
      and all(.settings[]; .source != "control_plane")
      and entry("proxy") == {key: "proxy", source: "local", state: "refused"}' \
     --arg rev "${AS_REV_PIN}"
@@ -9539,6 +9564,491 @@ echo "  PASS: [back] systemctl is-active plexd prints active"
 docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
 echo "=== Agent settings from the control plane PASSED ==="
 
+# --- Time server ---
+# plexd asks the NTP servers of the delivered ntp_servers for the time and
+# answers NTP queries on UDP port 123 of 127.0.0.1, and on every other
+# address of the host while the pull's time_server member marks the Node. It
+# says whether it serves in PUT /v1/nodes/{id}/time-server-status, whose body
+# the mock captures as time-server-status.
+#
+# The two servers are containers of the mock's image that run its NTP stub on
+# port 123: plexd-e2e-ntp-a is one hour ahead of the clock all containers
+# share and plexd-e2e-ntp-b two hours, so an offset names the server plexd
+# follows. They are no part of the control plane, which the phase pauses. The
+# client is chronyd -Q of the meshpeer image: it prints by how much the clock
+# is wrong and never sets it, and no container gets SYS_TIME. It asks from
+# three places, the views of ts_ask:
+#
+#   local  127.0.0.1, from the network namespace of plexd's container
+#   eth0   plexd's address on the suite's network, from the ingress target
+#   mesh   plexd's mesh address, from the mesh node of the user access phase
+#
+# plexd-e2e-ntp-holder is the program that holds 127.0.0.1:123, a socat in
+# plexd's network namespace. The ingress phase set the port floor of that
+# namespace to 1024, so plexd opens the port through the unit's
+# CAP_NET_BIND_SERVICE.
+#
+#   1. a list with server a, by name, and the mark arrive while the holder
+#      has the port: ntp_servers reads failed with the port in its detail, and
+#      the time server report bind_failed
+#   2. the holder goes: applied and serving within 75 s, in the same process
+#   3. local and eth0 give 3600 s, and five more queries reach server a as at
+#      most one
+#   4. server a falls silent: once plexd has missed an answer, local still
+#      gives 3600 s. A list with server b, by address: every view gives
+#      7200 s, in the same process
+#   5. a Policy without UDP port 123: mesh gets no time while local does. A
+#      Policy with it: mesh gives 7200 s. The Policy from before the phase
+#      then goes back
+#   6. a restart with the control plane paused: local and eth0 give 7200 s
+#      before a pull succeeded, from the stored list and the stored mark
+#   7. server b falls silent, and a restart: plexd reports unsynchronised, and
+#      local and eth0 get no time
+#   8. server b answers again, and the mark goes: eth0 gets no time while
+#      local gives 7200 s, and no time server report arrives for longer than a
+#      heartbeat interval
+#   9. time_server.enabled: false, the mark and a restart: plexd reports
+#      opted_out, and eth0 gets no time while local gives 7200 s
+#  10. a block without the key: the holder opens 127.0.0.1:123 at its first
+#      try. With the configuration from before the phase and a restart plexd
+#      reports no_ntp_servers
+#  11. the mark, the block and the stored settings go, and the restarted unit
+#      runs as before the phase; reset-failed clears its start counter
+#
+# plexd asks a server that does not answer again after 2, 4, 8 and up to
+# 64 s, so after step 7 it could take a minute to notice that server b is
+# back. Step 8 delivers server b by its name instead of its address: that is
+# a new entry of the list, which plexd asks at once.
+#
+# The phase starts the unit five times and clears the start counter before
+# each. It runs the unit after the joins of the proxy phase, which is
+# harmless for the reason the agent settings phase gives. It reuses the as_*
+# helpers of that phase, the px_*, ud_* and rs_* helpers before it and
+# area_splice.
+echo "=== Testing the time server ==="
+TS_CONFIG_COPY=/etc/plexd/config.yaml.before-time-server
+TS_REV_A=$(printf '%064x' 17)
+TS_REV_B=$(printf '%064x' 18)
+TS_REV_B_NAME=$(printf '%064x' 19)
+TS_REV_NONE=$(printf '%064x' 20)
+TS_POLICY_REV_DENY="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0cb"
+TS_POLICY_REV_ALLOW="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0cc"
+TS_DENY_RULES='[{"protocol":"tcp","source_cidr":"10.99.0.0/24","destination_cidr":"0.0.0.0/0","ports":{"from":443,"to":443}}]'
+TS_ALLOW_RULES='[{"protocol":"udp","source_cidr":"10.99.0.0/24","destination_cidr":"10.99.0.0/24","ports":{"from":123,"to":123}}]'
+TS_POLICY_APPLIED='msg="policy ruleset applied"'
+TS_TMP=$(mktemp -d)
+
+# ts_stub <tag> <server> <answer-json> sets how the NTP stub of the server's
+# container answers; a member left out takes its default. The servers publish
+# no port on the host, so curl runs in the systemd container.
+ts_stub() {
+    local response status
+    response=$(docker exec "${SYSTEMD_CONTAINER}" curl -s --max-time 10 -w '\n%{http_code}' \
+        -X POST -H "Content-Type: application/json" -d "$3" "http://$2:8080/test/configure-ntp" 2>/dev/null || true)
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [ "${status}" != "204" ]; then
+        fail "[$1] POST /test/configure-ntp of $2 with '$3' answered ${status} '${response}', want 204"
+    fi
+}
+
+# ts_queries <tag> <server> leaves how many queries the NTP stub of the
+# server's container got in TS_QUERIES.
+ts_queries() {
+    TS_QUERIES=$(docker exec "${SYSTEMD_CONTAINER}" curl -s --max-time 10 "http://$2:8080/test/ntp" 2>/dev/null \
+        | jq -er '.queries' 2>/dev/null) || fail "[$1] could not read GET /test/ntp of $2"
+}
+
+# ts_hold <tag> starts the program that holds 127.0.0.1:123 of plexd's
+# network namespace. socat tries once and exits when the port is taken.
+ts_hold() {
+    local tag=$1 start=${SECONDS} held
+    docker run -d --name "${NTP_HOLDER_CONTAINER}" --network "container:${SYSTEMD_CONTAINER}" \
+        "${INGRESS_TARGET_IMAGE}" socat -u UDP4-RECV:123,bind=127.0.0.1 OPEN:/dev/null >/dev/null
+    until held=$(docker exec "${NTP_HOLDER_CONTAINER}" ss -lun 2>&1) \
+        && case "${held}" in *"127.0.0.1:123 "*) ;; *) false ;; esac; do
+        if [ $((SECONDS - start)) -ge 10 ]; then
+            fail "[${tag}] ${NTP_HOLDER_CONTAINER} did not hold 127.0.0.1:123 within 10s: ${held}; its log: $(docker logs "${NTP_HOLDER_CONTAINER}" 2>&1)"
+        fi
+        sleep 1
+    done
+    echo "  PASS: [${tag}] another program holds 127.0.0.1:123"
+}
+
+# ts_deliver <tag> <revision> <members-json> <true|false> serves the
+# agent_settings block of the members under the revision together with the
+# mark, and nudges plexd into a pull.
+ts_deliver() {
+    area_splice "$1" '.agent_settings = $v.settings | .time_server = $v.mark' \
+        "$(jq -cn --argjson s "$(as_block "$2" "$3")" --argjson serve "$4" '{settings: $s, mark: {serve: $serve}}')"
+}
+
+# ts_count <tag> leaves the mock's time_server_status_count in TS_COUNT.
+ts_count() {
+    TS_COUNT=$(curl -sf "${ASSERT_URL}" 2>/dev/null | jq -er '.time_server_status_count' 2>/dev/null) \
+        || fail "[$1] could not read time_server_status_count from ${ASSERT_URL}"
+}
+
+# ts_wait_state <tag> <timeout-s> <baseline> <state> waits until the mock
+# accepted more than baseline time server reports and the last one it
+# captured names the state and nothing else.
+ts_wait_state() {
+    local tag=$1 timeout=$2 base=$3 want="{\"state\":\"$4\"}" start=${SECONDS} report
+    while :; do
+        ts_count "${tag}"
+        report=$(curl -sf "http://localhost:18080/test/last-request/time-server-status" 2>/dev/null | jq -c . 2>/dev/null || true)
+        if [ "${TS_COUNT}" -gt "${base}" ] && [ "${report}" = "${want}" ]; then
+            echo "  PASS: [${tag}] the last time server report reads ${want} $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] ${timeout}s on, the mock accepted ${TS_COUNT} time server report(s), want more than ${base}, and the last is '${report}', want ${want}"
+        fi
+        sleep 2
+    done
+}
+
+# ts_restart <tag> is as_restart for both reports: it leaves the count of
+# accepted time server reports in TS_BASE too.
+ts_restart() {
+    docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[$1] systemctl stop plexd failed"
+    sleep 2
+    ts_count "$1"
+    TS_BASE=${TS_COUNT}
+    as_count "$1"
+    AS_BASE=${AS_COUNT}
+    ud_restart "$1"
+}
+
+# ts_policy <tag> <policy-json> serves the policy block and waits until the
+# running process applied its revision.
+ts_policy() {
+    local revision
+    revision=$(jq -er '.revision_id' <<< "$2" 2>&1) || fail "[$1] the policy '$2' carries no revision_id: ${revision}"
+    as_lines "$1" "${TS_POLICY_APPLIED}" "revision_id=${revision}"
+    area_splice "$1" '.policy = $v' "$2"
+    as_wait_journal "$1" 60 "${AS_LINES}" "${TS_POLICY_APPLIED}" "revision_id=${revision}"
+}
+
+# ts_policy_block <revision> <rules-json> leaves the policy block of the rules
+# in TS_POLICY.
+ts_policy_block() {
+    local fingerprint
+    fingerprint=$(docker exec "${INGRESS_TARGET_CONTAINER}" sh -c 'set -o pipefail; printf "%s" "$1" | openssl dgst -sha256 -binary | base64' _ "$1|$2" 2>&1) \
+        || fail "could not compute a fingerprint in ${INGRESS_TARGET_CONTAINER}: ${fingerprint}"
+    if [ "${#fingerprint}" -ne 44 ]; then
+        fail "${INGRESS_TARGET_CONTAINER} computed the fingerprint '${fingerprint}', want 44 characters of base64"
+    fi
+    TS_POLICY=$(jq -cn --arg r "$1" --arg f "${fingerprint}" --arg p "${TS_POLICY_ID}" --argjson rules "$2" \
+        '{revision_id: $r, fingerprint: $f, rules: $rules, revisions: [{policy_id: $p, revision_id: $r}]}')
+}
+
+# ts_client <view> asks for the time once and leaves what chronyd printed in
+# ${TS_TMP}/<view>.out and its status in ${TS_TMP}/<view>.rc. It gives up
+# after 8 s.
+ts_client() {
+    local address rc=0
+    local -a where
+    case "$1" in
+        local) where=(bridge_netns) address=127.0.0.1 ;;
+        eth0) where=(docker exec "${INGRESS_TARGET_CONTAINER}") address=${BRIDGE_IP} ;;
+        mesh) where=(docker exec "${UA_MESHNODE_CONTAINER}") address=${UL_MESH_IP} ;;
+    esac
+    "${where[@]}" chronyd -Q -t 8 -f /dev/null "server ${address} iburst maxsamples 1" > "${TS_TMP}/$1.out" 2>&1 || rc=$?
+    echo "${rc}" > "${TS_TMP}/$1.rc"
+}
+
+# ts_ask <view>... runs ts_client for each view, side by side.
+ts_ask() {
+    local view pid
+    local -a pids=()
+    for view in "$@"; do
+        ts_client "${view}" &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        wait "${pid}"
+    done
+}
+
+# ts_readings <seconds> prints how many lines of chronyd's output on its
+# standard input give that offset, give or take 2 s.
+ts_readings() {
+    awk -v want="$1" '/System clock wrong by / {
+        sub(/.*System clock wrong by /, "")
+        if ($1 >= want - 2 && $1 <= want + 2) n++
+    } END { print n + 0 }'
+}
+
+# ts_wait_offset <tag> <timeout-s> <seconds> <view>... asks at the views until
+# each of them gives the offset. A timeout of 0 asks once.
+ts_wait_offset() {
+    local tag=$1 timeout=$2 want=$3 start=${SECONDS} view wrong
+    shift 3
+    while :; do
+        ts_ask "$@"
+        wrong=""
+        for view in "$@"; do
+            if [ "$(ts_readings "${want}" < "${TS_TMP}/${view}.out")" -ne 1 ]; then
+                wrong=${view}
+            fi
+        done
+        if [ -z "${wrong}" ]; then
+            echo "  PASS: [${tag}] an offset of ${want}s, give or take 2s, at $* $((SECONDS - start))s on"
+            return 0
+        fi
+        if [ $((SECONDS - start)) -ge "${timeout}" ]; then
+            fail "[${tag}] $((SECONDS - start))s on, the client at ${wrong} exited $(cat "${TS_TMP}/${wrong}.rc") and printed '$(cat "${TS_TMP}/${wrong}.out")', want an offset of ${want}s, give or take 2s"
+        fi
+        sleep 1
+    done
+}
+
+# ts_no_time <tag> <view>... fails unless the last client at each view ran
+# and ended without a time: chronyd names its version when it starts, exits
+# non-zero and prints no offset.
+ts_no_time() {
+    local tag=$1 view out
+    shift
+    for view in "$@"; do
+        out=$(cat "${TS_TMP}/${view}.out")
+        if [ "$(cat "${TS_TMP}/${view}.rc")" -eq 0 ] || [[ "${out}" != *"chronyd version"* ]] || [[ "${out}" == *"System clock wrong by"* ]]; then
+            fail "[${tag}] the client at ${view} exited $(cat "${TS_TMP}/${view}.rc") and printed '${out}', want a client that gets no time"
+        fi
+        echo "  PASS: [${tag}] no time at ${view}"
+    done
+}
+
+# ts_silent <tag> <seconds> <view> asks at the view and at 127.0.0.1 side by
+# side, and fails unless the view gets no time while 127.0.0.1 gives the
+# offset, so that a plexd without the time does not pass for one that keeps
+# silent there.
+ts_silent() {
+    ts_ask "$3" local
+    ts_no_time "$1" "$3"
+    if [ "$(ts_readings "$2" < "${TS_TMP}/local.out")" -ne 1 ]; then
+        fail "[$1] while $3 got no time, the client at local printed '$(cat "${TS_TMP}/local.out")', want an offset of $2s, give or take 2s"
+    fi
+    echo "  PASS: [$1] meanwhile an offset of $2s, give or take 2s, at local"
+}
+
+# Prepare: the pull without a list and without the mark, which step 11 serves
+# again, the Policy step 5 serves again, and the two servers, which answer
+# with their offsets before a list names them.
+TS_BEFORE=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/${NODE_ID}/state" 2>/dev/null \
+    | jq -c '{agent_settings, time_server, policy}' 2>/dev/null || true)
+if ! jq -e '.agent_settings == null and .time_server == {serve: false}' >/dev/null 2>&1 <<< "${TS_BEFORE}"; then
+    fail "[prepare] the live node state snapshot reads '${TS_BEFORE}', want agent_settings null and time_server {\"serve\":false}"
+fi
+TS_POLICY_BEFORE=$(jq -c '.policy' <<< "${TS_BEFORE}")
+TS_POLICY_ID=$(jq -r '.revisions[0].policy_id // empty' <<< "${TS_POLICY_BEFORE}")
+if [ -z "${TS_POLICY_ID}" ]; then
+    fail "[prepare] the live snapshot's policy block '${TS_POLICY_BEFORE}' carries no revisions[0].policy_id"
+fi
+for TS_SERVER in "${NTP_A_CONTAINER}" "${NTP_B_CONTAINER}"; do
+    docker run -d --name "${TS_SERVER}" --network "${NETWORK_NAME}" "${MOCKAPI_IMAGE}" -addr :8080 -ntp-addr :123 >/dev/null
+done
+TS_START=${SECONDS}
+for TS_SERVER in "${NTP_A_CONTAINER}" "${NTP_B_CONTAINER}"; do
+    until docker exec "${SYSTEMD_CONTAINER}" curl -sf -o /dev/null --max-time 5 "http://${TS_SERVER}:8080/v1/health"; do
+        if [ $((SECONDS - TS_START)) -ge 30 ]; then
+            fail "[prepare] ${TS_SERVER} did not answer GET /v1/health within 30s"
+        fi
+        sleep 1
+    done
+done
+ts_stub prepare "${NTP_A_CONTAINER}" '{"offset_seconds":3600}'
+ts_stub prepare "${NTP_B_CONTAINER}" '{"offset_seconds":7200}'
+TS_B_IP=$(container_ip "${NTP_B_CONTAINER}")
+TS_MEMBERS_A=$(jq -cn --arg s "${NTP_A_CONTAINER}" '{ntp_servers: [$s]}')
+TS_MEMBERS_B=$(jq -cn --arg s "${TS_B_IP}" '{ntp_servers: [$s]}')
+TS_MEMBERS_B_NAME=$(jq -cn --arg s "${NTP_B_CONTAINER}" '{ntp_servers: [$s]}')
+TS_IN_FORCE='entry("ntp_servers") == {key: "ntp_servers", source: "control_plane", state: "applied", value: $server}'
+echo "  ${NTP_A_CONTAINER} is one hour ahead, ${NTP_B_CONTAINER} (${TS_B_IP}) two hours"
+
+# 1. The list and the mark while another program holds the port.
+ts_hold held
+as_count held
+AS_BASE=${AS_COUNT}
+ts_count held
+TS_BASE=${TS_COUNT}
+ts_deliver held "${TS_REV_A}" "${TS_MEMBERS_A}" true
+as_wait_report held 90 "${AS_BASE}" "reads ntp_servers failed, with the port in its detail" \
+    'entry("ntp_servers") | .source == "default" and .state == "failed" and (has("value") | not)
+     and (.detail | startswith("could not open 127.0.0.1:123"))'
+ts_wait_state held 60 "${TS_BASE}" bind_failed
+
+# 2. The port is free. plexd takes it after two checks at least 15 s apart,
+# and checks every 30 s and with every pull. The 75 s count for both reports.
+as_count freed
+AS_BASE=${AS_COUNT}
+ts_count freed
+TS_BASE=${TS_COUNT}
+docker rm -f "${NTP_HOLDER_CONTAINER}" >/dev/null 2>&1 || fail "[freed] could not remove ${NTP_HOLDER_CONTAINER}"
+TS_START=${SECONDS}
+as_wait_report freed 75 "${AS_BASE}" "reads ntp_servers applied" "${TS_IN_FORCE}" --arg server "${NTP_A_CONTAINER}"
+ts_wait_state freed $((75 - (SECONDS - TS_START))) "${TS_BASE}" serving
+px_journal freed
+echo "  PASS: [freed] plexd[${PX_PID}] is still the unit's MainPID"
+
+# 3. The time of server a, and the count of its queries over five more
+# queries of clients. plexd asks a server that answers every 64 s, and five
+# clients that ask at once and give up after 8 s are done long before that.
+ts_wait_offset server-a 30 3600 local eth0
+ts_queries server-a "${NTP_A_CONTAINER}"
+TS_QUERIES_BEFORE=${TS_QUERIES}
+TS_START=${SECONDS}
+TS_FIVE=$(docker exec "${INGRESS_TARGET_CONTAINER}" sh -c \
+    'for i in 1 2 3 4 5; do chronyd -Q -t 8 -f /dev/null "server $1 iburst maxsamples 1" & done; wait' sh "${BRIDGE_IP}" 2>&1) \
+    || fail "[server-a] the five clients in ${INGRESS_TARGET_CONTAINER} did not run: ${TS_FIVE}"
+TS_TOOK=$((SECONDS - TS_START))
+ts_queries server-a "${NTP_A_CONTAINER}"
+if [ "$(ts_readings 3600 <<< "${TS_FIVE}")" -ne 5 ]; then
+    fail "[server-a] five clients at eth0 printed '${TS_FIVE}', want five offsets of 3600s, give or take 2s"
+fi
+if [ $((TS_QUERIES - TS_QUERIES_BEFORE)) -gt 1 ]; then
+    fail "[server-a] while plexd answered five clients within ${TS_TOOK}s, ${NTP_A_CONTAINER} counted $((TS_QUERIES - TS_QUERIES_BEFORE)) queries, want at most 1: plexd relays none"
+fi
+echo "  PASS: [server-a] plexd answered five more clients within ${TS_TOOK}s, and ${NTP_A_CONTAINER} counted $((TS_QUERIES - TS_QUERIES_BEFORE)) queries"
+
+# 4. Server a falls silent, and then the list changes to server b. plexd asks
+# server a every 64 s, and the stub counts a query it drops. 3 s after one,
+# the 2 s plexd waits for an answer are over.
+ts_stub silent-a "${NTP_A_CONTAINER}" '{"offset_seconds":3600,"drop":true}'
+ts_queries silent-a "${NTP_A_CONTAINER}"
+TS_QUERIES_BEFORE=${TS_QUERIES}
+TS_START=${SECONDS}
+until [ "${TS_QUERIES}" -gt "${TS_QUERIES_BEFORE}" ]; do
+    if [ $((SECONDS - TS_START)) -ge 75 ]; then
+        fail "[silent-a] plexd sent ${NTP_A_CONTAINER} no query within 75s"
+    fi
+    sleep 2
+    ts_queries silent-a "${NTP_A_CONTAINER}"
+done
+sleep 3
+ts_wait_offset silent-a 0 3600 local
+as_count server-b
+AS_BASE=${AS_COUNT}
+ts_deliver server-b "${TS_REV_B}" "${TS_MEMBERS_B}" true
+as_wait_report server-b 90 "${AS_BASE}" "reads ntp_servers applied with the new list" "${TS_IN_FORCE}" --arg server "${TS_B_IP}"
+ts_wait_offset server-b 60 7200 local eth0 mesh
+px_journal server-b
+echo "  PASS: [server-b] plexd[${PX_PID}] is still the unit's MainPID"
+
+# 5. The mesh node under a Policy without UDP port 123 and under one with it.
+# It had an answer in step 4, so the first Policy alone takes it away.
+ts_policy_block "${TS_POLICY_REV_DENY}" "${TS_DENY_RULES}"
+ts_policy deny "${TS_POLICY}"
+ts_silent deny 7200 mesh
+ts_policy_block "${TS_POLICY_REV_ALLOW}" "${TS_ALLOW_RULES}"
+ts_policy allow "${TS_POLICY}"
+ts_wait_offset allow 30 7200 mesh
+ts_policy restore "${TS_POLICY_BEFORE}"
+
+# 6. A restart without the control plane. Both files hold what the phase
+# delivered before the mock is paused. px_restart reads the mock, so the unit
+# is started here, and nothing asks the mock until it answers again.
+as_store paused 30 '.applied.ntp_servers == [$server]' --arg server "${TS_B_IP}"
+rs_store_has paused 30 yes '"time_server":{"serve":true}'
+docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[paused] systemctl stop plexd failed"
+docker pause "${MOCKAPI_CONTAINER}" >/dev/null || fail "docker pause ${MOCKAPI_CONTAINER} failed"
+MOCK_PAUSED=1
+echo "  mock API container paused"
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[paused] systemctl reset-failed plexd failed"
+PX_SINCE=$(docker exec "${SYSTEMD_CONTAINER}" date '+%Y-%m-%d %H:%M:%S') || fail "[paused] date failed in ${SYSTEMD_CONTAINER}"
+docker exec "${SYSTEMD_CONTAINER}" systemctl start plexd || fail "[paused] systemctl start plexd failed"
+rs_main_pid
+PX_PID=${RS_PID}
+ts_wait_offset paused 60 7200 local eth0
+as_lines paused 'msg="reconciliation cycle completed"'
+if [ "${AS_LINES}" -ne 0 ]; then
+    fail "[paused] plexd[${PX_PID}] logged ${AS_LINES} completed reconciliation cycle(s) with the control plane paused, want none"
+fi
+echo "  PASS: [paused] plexd[${PX_PID}] had completed no reconciliation cycle"
+unpause_mock
+echo "  mock API container unpaused"
+
+# 7. A restart while server b is silent. The report proves that the port is
+# open, so the clients miss the time and not the listener.
+ts_stub silent-b "${NTP_B_CONTAINER}" '{"offset_seconds":7200,"drop":true}'
+ts_restart silent-b
+ts_wait_state silent-b 60 "${TS_BASE}" unsynchronised
+ts_ask local eth0
+ts_no_time silent-b local eth0
+
+# 8. The mark goes with a pull that lists server b by its name. plexd applies
+# the mark before the list, so once the settings report names the new list,
+# the mark is gone. The reporter sends once per heartbeat interval, 30 s, so a
+# count that stands still for 35 s with a heartbeat in between says that it
+# stopped.
+ts_stub unmarked "${NTP_B_CONTAINER}" '{"offset_seconds":7200}'
+as_count unmarked
+AS_BASE=${AS_COUNT}
+ts_deliver unmarked "${TS_REV_B_NAME}" "${TS_MEMBERS_B_NAME}" false
+as_wait_report unmarked 90 "${AS_BASE}" "reads ntp_servers applied with the new list" "${TS_IN_FORCE}" --arg server "${NTP_B_CONTAINER}"
+ts_wait_offset unmarked 60 7200 local
+ts_count unmarked
+TS_BASE=${TS_COUNT}
+px_counters unmarked
+PX_HEARTBEATS_BEFORE=${PX_HEARTBEATS}
+TS_START=${SECONDS}
+ts_silent unmarked 7200 eth0
+uc_wait_counters unmarked 90 '[ "${PX_HEARTBEATS}" -gt "${PX_HEARTBEATS_BEFORE}" ] && [ $((SECONDS - TS_START)) -ge 35 ]'
+ts_count unmarked
+if [ "${TS_COUNT}" -ne "${TS_BASE}" ]; then
+    fail "[unmarked] time_server_status_count went from ${TS_BASE} to ${TS_COUNT} after the mark was gone, want no further report"
+fi
+# The mock counts accepted reports only, so a refused one shows in the journal.
+as_lines unmarked 'msg="time server status: send failed"'
+if [ "${AS_LINES}" -ne 0 ]; then
+    fail "[unmarked] plexd[${PX_PID}] logged 'time server status: send failed', so it sent a report the mock refused"
+fi
+echo "  PASS: [unmarked] no time server report arrived for $((SECONDS - TS_START))s"
+
+# 9. The local switch. The mark is served before the restart, so the new
+# process has it from the stored state or from its first pull.
+docker exec "${SYSTEMD_CONTAINER}" cp -p "${UC_CONFIG_FILE}" "${TS_CONFIG_COPY}" || fail "[opted-out] could not copy ${UC_CONFIG_FILE}"
+docker exec -i "${SYSTEMD_CONTAINER}" sh -c 'cat >> "$1"' sh "${UC_CONFIG_FILE}" <<< $'time_server:\n  enabled: false' \
+    || fail "[opted-out] could not append time_server.enabled: false to ${UC_CONFIG_FILE}"
+ts_deliver opted-out "${TS_REV_B_NAME}" "${TS_MEMBERS_B_NAME}" true
+ts_restart opted-out
+ts_wait_state opted-out 60 "${TS_BASE}" opted_out
+ts_silent opted-out 7200 eth0
+
+# 10. A block without the key withdraws the list, and the port with it. The
+# mark stays, so the process that starts with the switch at its default
+# reports what keeps it from serving.
+as_count withdrawn
+AS_BASE=${AS_COUNT}
+ts_deliver withdrawn "${TS_REV_NONE}" '{}' true
+as_wait_report withdrawn 90 "${AS_BASE}" "reads ntp_servers not_delivered" \
+    'entry("ntp_servers") == {key: "ntp_servers", source: "default", state: "not_delivered"}'
+ts_hold withdrawn
+docker rm -f "${NTP_HOLDER_CONTAINER}" >/dev/null 2>&1 || fail "[withdrawn] could not remove ${NTP_HOLDER_CONTAINER}"
+docker exec "${SYSTEMD_CONTAINER}" mv "${TS_CONFIG_COPY}" "${UC_CONFIG_FILE}" || fail "[withdrawn] could not restore ${UC_CONFIG_FILE}"
+ts_restart withdrawn
+ts_wait_state withdrawn 60 "${TS_BASE}" no_ntp_servers
+
+# 11. Back to the start. The mark goes with {"serve":false}, because plexd
+# keeps the one it holds for a null member. The block without the key left a
+# file with its revision, which goes while the unit is stopped.
+area_splice back '.agent_settings = null | .time_server = $v' '{"serve":false}'
+rs_store_has back 60 yes '"time_server":{"serve":false}'
+docker exec "${SYSTEMD_CONTAINER}" systemctl stop plexd || fail "[back] systemctl stop plexd failed"
+docker exec "${SYSTEMD_CONTAINER}" rm "${AS_STORE}" || fail "[back] could not remove ${AS_STORE}"
+ts_restart back
+as_wait_report back 90 "${AS_BASE}" "names no revision and reads every key not_delivered" \
+    '.revision == null and [.settings[].key] == $catalog and all(.settings[]; .state == "not_delivered")' \
+    --argjson catalog "${AS_CATALOG}"
+as_store_absent back
+px_journal back
+echo "  PASS: [back] plexd[${PX_PID}] is still the unit's MainPID"
+docker exec "${SYSTEMD_CONTAINER}" systemctl reset-failed plexd || fail "[back] systemctl reset-failed plexd failed"
+docker rm -f "${NTP_A_CONTAINER}" "${NTP_B_CONTAINER}" >/dev/null 2>&1 \
+    || fail "[back] could not remove ${NTP_A_CONTAINER} and ${NTP_B_CONTAINER}"
+rm -rf "${TS_TMP}"
+echo "=== Time server PASSED ==="
+
 # --- Custom CA for the control plane ---
 # plexd join runs ten times as root through docker exec, nine of them
 # against the mock's TLS listener on 8444, whose leaf the CA in
@@ -9556,9 +10066,10 @@ echo "=== Agent settings from the control plane PASSED ==="
 # request. Like the joins of the proxy phase, which defines
 # ca_join, a successful registration replaces the public key the mock compares
 # key rotations against, so both phases' joins come after every phase that
-# runs the unit but the agent settings phase between them. That phase is
-# unaffected: no heartbeat response asks for a key rotation once the
-# heartbeat-triggered reconcile check set rotate_keys back to false.
+# runs the unit but the agent settings and the time server phase between them
+# and the upgrade phase after this one. Those are unaffected: no heartbeat
+# response asks for a key rotation once the heartbeat-triggered reconcile
+# check set rotate_keys back to false.
 echo "=== Testing a custom CA for the control plane ==="
 # 1. Without tls_ca_file the system roots alone decide, and they do not hold
 # the mock's CA.
