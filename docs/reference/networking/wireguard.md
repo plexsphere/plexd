@@ -960,7 +960,7 @@ The cap keeps a node on a jumbo-frame uplink at the 1420 every node had before d
 
 #### At startup
 
-`plexd up` calls `SetPathMTUProbe` before `Setup` with a function that runs [`nat.ProbePathMTU`](./nat-traversal.md#path-mtu-probe) with `nat.MTUProbeTimeout` (2 s) over the servers the shared [server list](./nat-traversal.md#server-list) holds when the round starts: `nat.stun_servers`, or the `stun_servers` the [agent settings](../core/agent-settings.md#the-seven-settings) deliver. `Setup` chooses the MTU first, before it calls `CreateInterface`:
+`plexd up` calls `SetPathMTUProbe` before `Setup` with a function that runs [`nat.ProbePathMTU`](./nat-traversal.md#path-mtu-probe) with `nat.MTUProbeTimeout` (2 s) over the servers the shared [server list](./nat-traversal.md#server-list) holds when the round starts: `nat.stun_servers`, or the `stun_servers` the [agent settings](../core/agent-settings.md#the-settings) deliver. `Setup` chooses the MTU first, before it calls `CreateInterface`:
 
 | Case | MTU | `mtu_source` |
 |---|---|---|
@@ -1964,7 +1964,7 @@ The reconcile goroutine is the only caller, so the handler keeps its state witho
 
 `newVPNReaddresser(vpn bridge.VPNController, s2s *bridge.SiteToSiteManager) func(context.Context, netip.Addr) error` lives in `cmd/plexd/cmd/up_darwin.go`. `up_linux.go`, `up_windows.go` and `up_other.go` return nil from it, and `runAgent` adds the `site-to-site` follower only for a function that is not nil.
 
-Some holders of the address follow without a follower. The source rewrite of user access and site-to-site tunnels takes the address the mesh interface carries: on Linux it is `masquerade` on the mesh interface (see [Mesh Source Rewrite](../bridge/netlink-route-controller.md#mesh-source-rewrite)), and on macOS pf's `-> (<mesh>)` form (see [Mesh source rewrite](./pf-wfp-firewall.md#mesh-source-rewrite)). The node's policy follows through the pull: the control plane compiles the node's address into the rules and compiles them again when it moves the node, and `policy.DispatchHandler` applies the block of every pull. Listen addresses an operator set to the mesh address by hand, such as `tunnel.ssh_listen_addr`, are configuration and do not follow.
+Some holders of the address follow without a follower. The source rewrite of user access and site-to-site tunnels takes the address the mesh interface carries: on Linux it is `masquerade` on the mesh interface (see [Mesh Source Rewrite](../bridge/netlink-route-controller.md#mesh-source-rewrite)), and on macOS pf's `-> (<mesh>)` form (see [Mesh source rewrite](./pf-wfp-firewall.md#mesh-source-rewrite)). The node's policy follows through the pull: the control plane compiles the node's address into the rules and compiles them again when it moves the node, and `policy.DispatchHandler` applies the block of every pull. On a marked Node the [time server](./time-server.md#the-port) closes its socket on the old address and opens one on the new address with its next scan, within 15 s. Listen addresses an operator set to the mesh address by hand, such as `tunnel.ssh_listen_addr`, are configuration and do not follow.
 
 ### Readdress
 
