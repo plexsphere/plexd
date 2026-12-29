@@ -311,6 +311,11 @@ the upload URLs the control plane hands out. These connections do not use them:
   reporters** follow `HTTPS_PROXY` and `NO_PROXY` from plexd's environment.
 - **STUN and WireGuard** use UDP, which an HTTP proxy does not carry. See
   [Network Requirements](../guide/security.md#network-requirements).
+- **The queries to the NTP servers** the control plane delivers go over UDP port
+  123 straight to each server, past the proxy and past the uplink Nodes. At a
+  site that lets no UDP out, name servers inside the site, or a node the control
+  plane marks as a time server, which the others reach over the mesh. See
+  [Time Server](../reference/networking/time-server.md).
 - **The stream of a desktop session** runs over UDP between the node and the
   viewer. Only its negotiation goes to the control plane, through the proxy, on a
   connection plexd closes 5 s after the stream is up. See

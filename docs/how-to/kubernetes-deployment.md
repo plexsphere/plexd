@@ -12,7 +12,7 @@ Step-by-step guide for deploying plexd as a DaemonSet on Kubernetes clusters.
 - **Cluster admin** permissions (for CRD and ClusterRole creation)
 - **Network connectivity** from cluster nodes to the Plexsphere control plane API
 - **Bootstrap token** from the control plane for node enrollment
-- **`NET_ADMIN` and `NET_RAW` capabilities** for the plexd container — the shipped DaemonSet adds them; a cluster policy that strips them makes plexd exit at startup (see [Missing NET_ADMIN](#missing-net-admin))
+- **`NET_ADMIN`, `NET_RAW` and `NET_BIND_SERVICE` capabilities** for the plexd container — the shipped DaemonSet adds them; a cluster policy that strips `NET_ADMIN` makes plexd exit at startup (see [Missing NET_ADMIN](#missing-net-admin)), and without `NET_BIND_SERVICE` plexd runs but gives out no time (see [`ntp_servers` reads `failed`](#ntp-servers-reads-failed))
 
 ## Quick start
 
@@ -119,7 +119,9 @@ kubectl apply -f deploy/kubernetes/daemonset.yaml
 
 The DaemonSet runs one plexd pod on every node, including control plane nodes.
 
-Its `securityContext` drops all capabilities and adds back `NET_ADMIN` and `NET_RAW`. Both are required: `NET_ADMIN` for the WireGuard interface and for the nftables chain that carries the deny-by-default policy baseline, `NET_RAW` for the ICMP probes behind `diagnostics.ping_peer`. A PodSecurityPolicy, admission webhook, or Pod Security Standard that removes `NET_ADMIN` makes plexd exit at startup rather than join the mesh unfiltered — see [Missing NET_ADMIN](#missing-net-admin).
+Its `securityContext` drops all capabilities and adds back `NET_ADMIN`, `NET_RAW` and `NET_BIND_SERVICE`. The first two are required: `NET_ADMIN` for the WireGuard interface and for the nftables chain that carries the deny-by-default policy baseline, `NET_RAW` for the ICMP probes behind `diagnostics.ping_peer`. A PodSecurityPolicy, admission webhook, or Pod Security Standard that removes `NET_ADMIN` makes plexd exit at startup rather than join the mesh unfiltered — see [Missing NET_ADMIN](#missing-net-admin).
+
+`NET_BIND_SERVICE` lets plexd open UDP port 123 of the host for its [time server](../reference/networking/time-server.md) while the control plane delivers `ntp_servers`. The pod uses the host's network, so the time client of the host finds plexd at `127.0.0.1`. A DaemonSet of an earlier release lacks the capability. Its pod still runs, and only `ntp_servers` reads `failed`, with a detail that ends in `permission denied`. Apply the current manifest to add it.
 
 The DaemonSet does not add `BPF`. A pod that runs a relaying bridge on Linux 6.6 or newer forwards the relayed pairs' transport datagrams in the kernel only with `BPF` added to its capabilities; without it, it logs `relay: kernel forwarding unavailable, forwarding in the process` and relays in the process. The manifest runs one pod on every node, and a relaying bridge is the exception: a manifest that runs one adds `BPF` to the `capabilities` of its `securityContext` itself (see [Kernel Forwarding](../reference/bridge/nat-relay.md#kernel-forwarding)).
 
@@ -257,6 +259,8 @@ kubectl set image daemonset/plexd -n plexd-system plexd=ghcr.io/plexsphere/plexd
 
 The update strategy is `RollingUpdate` with `maxUnavailable: 1`, so one node updates at a time.
 
+`kubectl set image` changes the image and keeps the rest of the DaemonSet. When the manifest of the new release differs from the one you run, for example in the capabilities, apply that manifest with your image tag in it instead.
+
 Monitor the rollout:
 
 ```sh
@@ -361,6 +365,19 @@ Where there is no ConfigMap to edit, the same opt-out is `PLEXD_POLICY_ENABLED=f
 
 That is a deliberate downgrade: the node joins the mesh with no plexd firewall chain. plexd will not make that choice on its own — a node told to enforce that cannot enforce fails closed.
 
+### `ntp_servers` reads `failed`
+
+The pod runs and its probes answer, but plexd asks none of the delivered NTP servers and answers no time query. The log line `delivered agent setting not applied` names the cause:
+
+```sh
+kubectl logs -n plexd-system <pod-name> | grep ntp_servers
+```
+
+- **`could not open 127.0.0.1:123: bind: permission denied`**: The container lacks `NET_BIND_SERVICE`, because the DaemonSet comes from an earlier release or something removed the capability. Look at the container's capabilities with the `jsonpath` command [above](#missing-net-admin), and apply the current `deploy/kubernetes/daemonset.yaml` with your image tag in it
+- **`could not open 127.0.0.1:123: bind: address already in use`**: The pod uses the host's network, and an NTP daemon of the host holds the port. Stop and disable the daemon on that host, or leave the port to it and pin the key with `PLEXD_AGENT_SETTINGS_PINNED=ntp_servers` in the DaemonSet's `env`. The pin holds on every node the DaemonSet runs on
+
+See [plexd gives out no time](../guide/troubleshooting.md#plexd-gives-out-no-time) for the other causes.
+
 ### CRD not updating
 
 Verify the service account has permissions:
@@ -382,6 +399,8 @@ Since plexd uses `hostNetwork: true`, port conflicts can occur — a bind failur
 ```sh
 kubectl exec -n plexd-system <pod-name> -- ss -tlnp | grep -E '9100|9101'
 ```
+
+A program that holds UDP port 123 on the host does not stop the pod. It keeps plexd from giving out time (see [`ntp_servers` reads `failed`](#ntp-servers-reads-failed)).
 
 ## See also
 
