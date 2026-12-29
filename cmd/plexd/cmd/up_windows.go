@@ -72,6 +72,10 @@ const meshDNSLeftoversOutliveTheRun = true
 // to.
 const meshDNSListensOnLoopback = true
 
+// timeServerNeedsReturnPath is false on Windows: WFP lets an answer in on the
+// flow the node's query opened.
+const timeServerNeedsReturnPath = false
+
 // meshDNSBindHint is logged when the resolver cannot bind its port. On Windows
 // the port is 53, because the DNS Client sends a rule's queries nowhere else,
 // so the way out is freeing it or turning the resolver off.

@@ -45,6 +45,9 @@ const meshDNSLeftoversOutliveTheRun = false
 // meshDNSListensOnLoopback is false on platforms that run no resolver.
 const meshDNSListensOnLoopback = false
 
+// timeServerNeedsReturnPath is false on platforms without a firewall backend.
+const timeServerNeedsReturnPath = false
+
 // meshDNSBindHint exists because up.go references it on every platform.
 const meshDNSBindHint = "set dns.listen_port to a free port"
 

@@ -61,6 +61,10 @@ const meshDNSLeftoversOutliveTheRun = false
 // node's own mesh IP is reached, which the kernel delivers locally.
 const meshDNSListensOnLoopback = false
 
+// timeServerNeedsReturnPath is false on Linux: the nftables chain accepts the
+// answers to what the node sends by connection tracking.
+const timeServerNeedsReturnPath = false
+
 // meshDNSBindHint is logged when the resolver cannot bind its port, which
 // systemd-resolved reaches on any port.
 const meshDNSBindHint = "set dns.listen_port to a free port"

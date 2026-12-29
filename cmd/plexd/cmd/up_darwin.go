@@ -72,6 +72,11 @@ const meshDNSLeftoversOutliveTheRun = true
 // the dynamic-store entries name that address.
 const meshDNSListensOnLoopback = true
 
+// timeServerNeedsReturnPath is true on macOS: the policy's pf anchor keeps no
+// state for UDP, so the answer of an NTP server on the mesh meets the default
+// deny unless a rule of its own lets it in.
+const timeServerNeedsReturnPath = true
+
 // meshDNSBindHint is logged when the resolver cannot bind its port, which the
 // dynamic-store entries name beside the address, so any port works.
 const meshDNSBindHint = "set dns.listen_port to a free port"
