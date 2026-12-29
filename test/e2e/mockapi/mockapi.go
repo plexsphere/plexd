@@ -7284,7 +7284,7 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // serves it to every relaying bridge. The uplink block is served as
 // {"serve":null,"uplinks":[]} when the fixture holds none, and its uplinks
 // as [] when the configured block holds none, as the control plane sends the
-// block to every node. The twenty envelope members carry no omitempty, so
+// block to every node. The twenty-one envelope members carry no omitempty, so
 // all keys are emitted (null for unpopulated blocks). The hooks
 // block is left as configured: a fixture without one serves null, which keeps
 // every hook a rollout installed. The dns block is left as configured too: a

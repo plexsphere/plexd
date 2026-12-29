@@ -337,6 +337,24 @@ func (c *ControlPlane) ReportDesktopRelayStatus(ctx context.Context, nodeID stri
 	return &resp, nil
 }
 
+// ReportTimeServerStatus reports whether a node marked as a time server
+// answers time queries, or the first thing that keeps it from answering, and
+// returns the control plane's receipt.
+//
+// It validates nothing and sends the request as passed: the control plane
+// refuses a state it does not know with 400 malformed_time_server_status.
+// IsTimeServerStatusNotServed tells a control plane that predates the
+// operation.
+// PUT /v1/nodes/{node_id}/time-server-status
+func (c *ControlPlane) ReportTimeServerStatus(ctx context.Context, nodeID string, req TimeServerStatusRequest) (*TimeServerStatusResponse, error) {
+	var resp TimeServerStatusResponse
+	path := fmt.Sprintf("/v1/nodes/%s/time-server-status", url.PathEscape(nodeID))
+	if err := c.doRequest(ctx, http.MethodPut, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // FetchDesktopRelays fetches the relay offer of a desktop session: the
 // bridges whose relay may carry the session's stream to this node, each with
 // its TURN URLs, the username and its credential. The request carries no body.

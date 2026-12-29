@@ -256,7 +256,7 @@ type HeartbeatResponse struct {
 // GET /v1/nodes/{node_id}/state. Every block key is always present on the wire:
 // a null value means "block not populated", never "field absent". The differ
 // therefore distinguishes a nil pointer from a populated block, so none of the
-// twenty fields carry omitempty.
+// twenty-one fields carry omitempty.
 type NodeStateSnapshot struct {
 	// MeshIP is the mesh address the node must use, read from the Node row on
 	// every pull. A control plane that predates the member leaves the key out,
@@ -343,7 +343,7 @@ type NodeStateSnapshot struct {
 	// a value of another JSON type fails the pull's decode.
 	Uplink *NodeStateUplink `json:"uplink"`
 	// AgentSettings is the pull's agent_settings block, the values of the
-	// seven agent setting keys the control plane delivers to the node. It is
+	// eight agent setting keys the control plane delivers to the node. It is
 	// carried raw, as StateFreshness is, so the agent settings manager
 	// decodes each member on its own: a member plexd cannot decode makes
 	// that one key invalid and never fails the pull that carries the peers
@@ -361,6 +361,13 @@ type NodeStateSnapshot struct {
 	// contract keeps nothing from an earlier pull. The block is neither
 	// diffed nor stored.
 	PlexdRelease json.RawMessage `json:"plexd_release"`
+	// TimeServer is the pull's time_server member, a NodeStateTimeServer:
+	// whether the node is to answer the time queries of other machines. It is
+	// carried raw, as PlexdRelease is, so a mark plexd cannot decode never
+	// fails the pull that carries the peers and the policy. A nil value, the
+	// wire's null or a key a control plane predating the mark never wrote,
+	// means no change, and the node keeps the mark it holds.
+	TimeServer json.RawMessage `json:"time_server"`
 }
 
 // NodeStatePlexdRelease is the plexd_release block of the state pull, as the
@@ -381,6 +388,17 @@ type NodeStatePlexdRelease struct {
 type PlexdPlatformChecksum struct {
 	Platform string `json:"platform"`
 	SHA256   string `json:"sha256"`
+}
+
+// NodeStateTimeServer is the time_server member of the state pull, as the
+// "Time servers" section of plexsphere's agent contract
+// (docs/reference/api/plexd-agent-contract.md) describes it. Serve is true
+// while the node is marked as a time server and false otherwise. It is a
+// pointer, so a member without serve does not read as false. A JSON null
+// decodes to a nil Serve as {} does, so whoever tells the two apart checks
+// the raw member for null first.
+type NodeStateTimeServer struct {
+	Serve *bool `json:"serve"`
 }
 
 // NodeStateUplink is the uplink block of the state pull, as the "Uplink
@@ -1778,7 +1796,7 @@ type AgentSettingsStatusRequest struct {
 	Revision *string `json:"revision,omitempty"`
 	// Accepts is false when the host refuses every delivered setting.
 	Accepts bool `json:"accepts"`
-	// Settings holds 0 to 6 entries, each key at most once.
+	// Settings holds 0 to 8 entries, each key at most once.
 	// ReportAgentSettingsStatus sends a nil Settings as an empty array.
 	Settings []AgentSettingReportEntry `json:"settings"`
 }
@@ -2434,6 +2452,53 @@ type DesktopRelayStatusTLS struct {
 // DesktopRelayStatusResponse is the 200 body of
 // PUT /v1/nodes/{node_id}/desktop-relay-status.
 type DesktopRelayStatusResponse struct {
+	// AcceptedAt is the server receive time of the report.
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// ---------------------------------------------------------------------------
+// Time Server Status  PUT /v1/nodes/{node_id}/time-server-status
+// ---------------------------------------------------------------------------
+
+// States of a TimeServerStatusRequest, in the contract's order: a report names
+// the first one that holds.
+const (
+	// TimeServerOptedOut marks a node whose local configuration turns serving
+	// other machines off.
+	TimeServerOptedOut = "opted_out"
+	// TimeServerNoNTPServers marks a node that has no list of NTP servers to
+	// use: none is delivered, the host pins the key or refuses every delivered
+	// setting, or plexd cannot use the delivered value.
+	TimeServerNoNTPServers = "no_ntp_servers"
+	// TimeServerBindFailed marks a node that has a list and could not open UDP
+	// port 123 on at least one address of the host.
+	TimeServerBindFailed = "bind_failed"
+	// TimeServerUnsynchronised marks a node whose port is open and that has no
+	// time to give out.
+	TimeServerUnsynchronised = "unsynchronised"
+	// TimeServerServing marks a node that answers time queries.
+	TimeServerServing = "serving"
+)
+
+// TimeServerStatusRequest is the body of
+// PUT /v1/nodes/{node_id}/time-server-status, the control plane's
+// TimeServerStatusReport: whether a node marked as a time server serves, or
+// the first thing that keeps it from serving. The node sends it on every
+// change of State and once per heartbeat interval while its latest mark reads
+// true, and sends none without the mark. The control plane keeps the latest
+// report, which ages after three heartbeat intervals.
+//
+// An empty body, an unknown member, data after the report and a missing, null
+// or unknown state answer 400 malformed_time_server_status. A body over 4 KiB
+// answers 413 time_server_status_body_too_large.
+type TimeServerStatusRequest struct {
+	// State is one of the TimeServer* constants.
+	State string `json:"state"`
+}
+
+// TimeServerStatusResponse is the 200 body of
+// PUT /v1/nodes/{node_id}/time-server-status.
+type TimeServerStatusResponse struct {
 	// AcceptedAt is the server receive time of the report.
 	AcceptedAt time.Time `json:"accepted_at"`
 }

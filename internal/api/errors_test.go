@@ -1055,6 +1055,41 @@ func TestIsDesktopRelayStatusNotServed(t *testing.T) {
 	}
 }
 
+func TestIsTimeServerStatusNotServed(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		// An older control plane has no route, so its router's 404 carries
+		// whatever code its not-found handler writes, or none.
+		{"404 without a code", &APIError{StatusCode: 404}, true},
+		{"404 with a router code", &APIError{StatusCode: 404, Code: "not_found"}, true},
+		{"404 with the desktop relay status's node-gone code", &APIError{StatusCode: 404, Code: "desktop_relay_status_node_gone"}, true},
+		{"wrapped 404", fmt.Errorf("report time server status: %w", &APIError{StatusCode: 404}), true},
+		{"404 time_server_status_node_gone is a verdict on the node", &APIError{StatusCode: 404, Code: "time_server_status_node_gone"}, false},
+		{"501 time_server_status_not_provisioned keeps the cadence", &APIError{StatusCode: 501, Code: "time_server_status_not_provisioned"}, false},
+		{"501 without a code", &APIError{StatusCode: 501}, false},
+		{"500 internal", &APIError{StatusCode: 500, Code: "internal"}, false},
+		{"503 datastore_unavailable", &APIError{StatusCode: 503, Code: "datastore_unavailable"}, false},
+		{"400 malformed_time_server_status", &APIError{StatusCode: 400, Code: "malformed_time_server_status"}, false},
+		{"401 nsk_revoked", &APIError{StatusCode: 401, Code: "nsk_revoked"}, false},
+		{"403 node_id_mismatch", &APIError{StatusCode: 403, Code: "node_id_mismatch"}, false},
+		{"413 time_server_status_body_too_large", &APIError{StatusCode: 413, Code: "time_server_status_body_too_large"}, false},
+		{"the refused-credential gate", ErrCredentialRefused, false},
+		{"non-API error", errors.New("boom"), false},
+		{"io.EOF", io.EOF, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsTimeServerStatusNotServed(tt.err); got != tt.want {
+				t.Errorf("IsTimeServerStatusNotServed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsUserAccessStatusNotServed(t *testing.T) {
 	tests := []struct {
 		name string
