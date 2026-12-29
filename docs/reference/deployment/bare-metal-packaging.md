@@ -56,6 +56,7 @@ Produces a complete systemd unit file. Calls `cfg.ApplyDefaults()` before genera
 |             | `Wants`                  | `network-online.target`                  | Declare network dependency                   |
 |             | `Wants`                  | `plexd-session-helper.socket`            | Start the session helper socket with plexd   |
 |             | `After`                  | `plexd-session-helper.socket`            | Listen on the helper socket before plexd dials it |
+|             | `After`                  | `ntpd.service ntp.service ntpsec.service` | Start after an `ntpd` of the host, which exits when plexd holds UDP port 123 |
 |             | `StartLimitBurst`        | `5`                                      | Max restart attempts in interval             |
 |             | `StartLimitIntervalSec`  | `60`                                     | Crash loop protection window (seconds)       |
 | `[Service]` | `Type`                   | `simple`                                 | Process type                                 |
@@ -64,7 +65,7 @@ Produces a complete systemd unit file. Calls `cfg.ApplyDefaults()` before genera
 |             | `RestartSec`             | `5s`                                     | Delay between restarts                       |
 |             | `LimitNOFILE`            | `65536`                                  | File descriptor limit for WireGuard tunnels  |
 |             | `EnvironmentFile`        | `-{ConfigDir}/environment`               | Optional environment file (dash = optional)  |
-|             | `AmbientCapabilities`    | `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF` | Network capabilities for WireGuard, ICMP and public ingress ports below 1024, and `CAP_BPF` for the maps of the relay's kernel forwarding |
+|             | `AmbientCapabilities`    | `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF` | Network capabilities for WireGuard, ICMP and ports below 1024, those of public ingress and UDP port 123 of the time server, and `CAP_BPF` for the maps of the relay's kernel forwarding |
 |             | `CapabilityBoundingSet`  | `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF` | Limit capabilities to required set   |
 |             | `ProtectSystem`          | `full`                                   | Make /usr, /boot, /efi and /etc read-only    |
 |             | `ProtectHome`            | `true`                                   | Make /home, /root, /run/user inaccessible    |
@@ -77,7 +78,10 @@ with plexd. The sandbox directives stay: the session helper is what runs outside
 them.
 
 `CAP_NET_BIND_SERVICE` lets a bridge bind a [public ingress](../bridge/public-ingress.md)
-rule's listen port below 1024, such as 443 or 80. A unit an earlier release
+rule's listen port below 1024, such as 443 or 80. Every node needs it to open UDP
+port 123 for its [time server](../networking/time-server.md) while the control
+plane delivers `ntp_servers`: without it that key reads `failed` with the detail
+`could not open 127.0.0.1:123: bind: permission denied`. A unit an earlier release
 wrote keeps `CAP_NET_ADMIN CAP_NET_RAW` until `plexd install` writes it again;
 until then, a drop-in adds the capability, because systemd merges repeated
 capability lines:
@@ -110,6 +114,32 @@ CapabilityBoundingSet=CAP_BPF
 ```
 
 Run `systemctl daemon-reload` and `systemctl restart plexd` after adding it.
+
+`After=ntpd.service ntp.service ntpsec.service` starts plexd after an `ntpd` of
+the host. An `ntpd` that finds UDP port 123 taken exits, so it has to start
+first, and plexd then reports `ntp_servers` as `failed` and leaves the port to
+it. The line orders the starts only: systemd does not wait until `ntpd` holds the
+port. systemd ignores the names a host does not have. chrony and OpenNTPD are not
+in the line, because either can be a client of plexd: when a client's unit is
+ordered after `plexd.service`, the line would close a cycle, and systemd breaks a
+cycle by dropping a start job, which can be plexd's own. `time-sync.target` is
+not in it either, because it can wait for a client that asks plexd.
+
+A self-upgrade keeps the unit an earlier release wrote, so on such a host plexd
+can open the port at the next boot before `ntpd` starts, which then exits. Until
+`plexd install` writes the unit again, a drop-in adds the order, because systemd
+adds up repeated `After` lines:
+
+```ini
+# /etc/systemd/system/plexd.service.d/after-ntpd.conf
+[Unit]
+After=ntpd.service ntp.service ntpsec.service
+```
+
+Run `systemctl daemon-reload` after adding it. The order counts from the next
+boot on. A host that keeps its own `ntpd` can pin `ntp_servers` instead, and
+plexd then never opens the port (see
+[`ntp_servers` reads `failed`](../../guide/troubleshooting.md#ntp-servers-reads-failed)).
 
 `/etc` stays read-only for plexd on purpose. The session helper trusts
 `config.yaml` and the signing key it pins at `{ConfigDir}/session-signing-key`

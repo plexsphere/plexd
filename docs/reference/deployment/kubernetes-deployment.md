@@ -474,7 +474,9 @@ Consumer RBAC roles:
 | `priorityClassName`   | `system-node-critical`         | Ensures scheduling on resource pressure |
 | `tolerations`         | `operator: Exists`             | Run on all nodes including control plane |
 | `readOnlyRootFilesystem` | `true`                      | Security hardening                    |
-| Capabilities          | `NET_ADMIN`, `NET_RAW`         | WireGuard interface management and the nftables policy chain. Without `NET_ADMIN`, `plexd up` fails its firewall pre-flight and exits before registering. The shipped DaemonSet does not add `BPF`: a relaying bridge pod forwards in the kernel only with `BPF` added to its capabilities, and without it the relay forwards in the process (see [Kernel Forwarding](../bridge/nat-relay.md#kernel-forwarding)) |
+| Capabilities          | `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE` | WireGuard interface management and the nftables policy chain. Without `NET_ADMIN`, `plexd up` fails its firewall pre-flight and exits before registering. `NET_BIND_SERVICE` opens UDP port 123 for the [time server](../networking/time-server.md) while the control plane delivers `ntp_servers`. Without it the pod runs, and `ntp_servers` alone reads `failed`. The shipped DaemonSet does not add `BPF`: a relaying bridge pod forwards in the kernel only with `BPF` added to its capabilities, and without it the relay forwards in the process (see [Kernel Forwarding](../bridge/nat-relay.md#kernel-forwarding)) |
+
+The DaemonSet of an earlier release adds `NET_ADMIN` and `NET_RAW` alone. A new image in that DaemonSet reports `ntp_servers` as `failed` with the detail `could not open 127.0.0.1:123: bind: permission denied`, until the cluster applies the current `deploy/kubernetes/daemonset.yaml`.
 
 ### Environment variables
 

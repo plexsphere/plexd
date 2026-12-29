@@ -119,6 +119,15 @@ New-NetFirewallRule -DisplayName 'plexd round-trip probe' -Direction Inbound `
 
 A node without the rule still measures its peers, because the answer to its own probe comes back on the flow the probe opened, but it answers no peer's probe, so its peers report no round-trip time for it.
 
+A node the control plane marks as a [time server](../reference/networking/time-server.md) needs a rule for UDP port 123. The mark itself opens nothing:
+
+```powershell
+New-NetFirewallRule -DisplayName 'plexd time server' -Direction Inbound `
+  -Protocol UDP -LocalPort 123 -Action Allow
+```
+
+On Windows plexd gives out time only while the Windows Time service is disabled (see [`ntp_servers` reads `failed`, naming W32Time](#ntp-servers-reads-failed-naming-w32time)).
+
 ## Automated installation
 
 Pre-provision the token before installing, then leave `--token` off:
@@ -227,6 +236,46 @@ Resolve-DnsName -Server 127.0.0.1 <name>
 `Get-DnsClientNrptPolicy` should list the mesh domains, each with a leading dot and the name server `127.0.0.1`, and with a catch-all also `.local` and `.`. It lists none of them when plexd registered nothing. `Resolve-DnsName <name>` resolves through the DNS Client as other programs do, and with `-Server 127.0.0.1` asks plexd directly. `nslookup` asks the adapter's DNS server itself and bypasses the table, so a name it does not resolve says nothing about plexd.
 
 The log line `mesh dns registered with Dnscache` shows a registration. `mesh dns listener cannot bind, mesh names are not answered` means another program holds port 53 on `127.0.0.1`, `mesh dns not registered, Dnscache is not usable` means `dns.listen_port` is not 53, and `mesh dns registration failed` carries the error of the registry or of the search list. plexd removes its rules and the search list when it stops. After a crash or a kill the rules stay until the next start of plexd removes them or a reboot clears them. See [Registration on Windows](../reference/networking/mesh-dns.md#registration-on-windows) and [A mesh name does not resolve](../guide/troubleshooting.md#a-mesh-name-does-not-resolve).
+
+### `ntp_servers` reads `failed`, naming W32Time
+
+```
+could not open 127.0.0.1:123: the Windows Time service (W32Time) is not disabled,
+and it cannot share UDP port 123 with plexd
+```
+
+The control plane delivers NTP servers, and plexd neither asks them nor answers a time query. The Windows Time service needs UDP port 123 for its own queries, so plexd opens the port only while the service is disabled or absent, and it never stops the service or changes its settings. Choose which of the two the host takes its time from.
+
+To take it from plexd, disable the service and run another NTP client against `127.0.0.1`. The client must not open UDP port 123 itself, so an `ntpd` cannot be that client:
+
+```powershell
+Set-Service W32Time -StartupType Disabled
+Stop-Service W32Time
+```
+
+plexd looks at the start type every 30 seconds and opens the port without a restart. Then ask it for the time:
+
+```powershell
+w32tm /stripchart /computer:127.0.0.1 /samples:1
+```
+
+`w32tm` prints the offset between the host's clock and plexd's time. Nothing sets the clock until the other client runs. When the start type changes back, plexd closes the port at its next look, and `ntp_servers` reads `failed` again.
+
+To keep the service, point it at a Node on another machine that the control plane marks as a time server:
+
+```powershell
+w32tm /config /manualpeerlist:"10.100.0.7,0x8" /syncfromflags:manual /update
+w32tm /resync
+```
+
+`10.100.0.7` stands for the address of the marked Node. A Policy has to let this node reach it on UDP port 123 when it is a mesh address. The flag `0x8` makes the service send client queries, the only ones plexd answers. `ntp_servers` still reads `failed` on this node. To have it read `pinned` instead, pin the key in `config.yaml` and restart plexd:
+
+```yaml
+agent_settings:
+  pinned: [ntp_servers]
+```
+
+A node that keeps the service cannot serve as a time server itself. See [plexd gives out no time](../guide/troubleshooting.md#plexd-gives-out-no-time).
 
 ## See also
 
