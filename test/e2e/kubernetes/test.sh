@@ -15,6 +15,9 @@
 #     a pod restart, a cancel), and plexd's Job grants end at its namespace
 #   - Heartbeat-triggered reconcile via RotateKeys flag
 #   - Deeper body validation (metrics, capabilities fields)
+#   - Time server port: with a port floor of 1024 in the node, the shipped
+#     DaemonSet's NET_BIND_SERVICE opens UDP port 123 for a delivered
+#     ntp_servers, which plexd reports applied
 #   - Shipped liveness/readiness probes stay active; a final phase asserts no
 #     probe-induced restarts and no liveness-probe failures
 #   - Optional ConfigMap: delete plexd-config, run file-less from env only
@@ -376,6 +379,20 @@ kubectl apply -f "${MOCKAPI_MANIFEST}"
 echo "=== Pre-creating host directories with correct ownership ==="
 docker exec "${CLUSTER_NAME}-control-plane" sh -c \
     'mkdir -p /var/lib/plexd /var/run/plexd && chown 0:0 /var/lib/plexd /var/run/plexd'
+
+# plexd runs in the network namespace of the kind node, a container whose
+# net.ipv4.ip_unprivileged_port_start Docker sets to 0, so any process could
+# open port 123 there. At 1024, the kernel's default, the time server port
+# phase needs the capability the shipped DaemonSet adds.
+echo "=== Setting the port floor of the kind node to 1024 ==="
+docker exec "${KIND_NODE}" sh -c 'echo 1024 > /proc/sys/net/ipv4/ip_unprivileged_port_start'
+PORT_FLOOR=$(docker exec "${KIND_NODE}" cat /proc/sys/net/ipv4/ip_unprivileged_port_start)
+if [ "${PORT_FLOOR}" = "1024" ]; then
+    echo "  PASS: net.ipv4.ip_unprivileged_port_start reads 1024 in ${KIND_NODE}"
+else
+    echo "FAIL: net.ipv4.ip_unprivileged_port_start reads '${PORT_FLOOR}' in ${KIND_NODE}, want 1024"
+    exit 1
+fi
 
 echo "=== Deploying plexd DaemonSet ==="
 sed "s/namespace: plexd-system/namespace: ${NAMESPACE}/" "${DAEMONSET_DIR}/daemonset.yaml" \
@@ -1018,13 +1035,13 @@ hook_entries() {
         } + (if $cancel == "" then {} else {cancel_requested_at: $cancel} end)]'
 }
 
-# configure_hook_executions replaces the snapshot's executions block and nudges
-# the agent into an immediate pull. Args: <tag> <executions-json-array>. As in
-# Phase 5, configure-state replaces the whole snapshot fixture, so the block is
-# spliced into the live snapshot and every other block travels back verbatim.
-# The tag keeps the nudge envelope's id unique per call.
-configure_hook_executions() {
-    local tag=$1 entries=$2
+# configure_block replaces one block of the snapshot and nudges the agent into
+# an immediate pull. Args: <tag> <block> <block-json>. As in Phase 5,
+# configure-state replaces the whole snapshot fixture, so the block is spliced
+# into the live snapshot and every other block travels back verbatim. The tag
+# keeps the nudge envelope's id unique per call.
+configure_block() {
+    local tag=$1 block=$2 value=$3
     local snapshot spliced status payload
     snapshot=$(curl -sf "${MOCK_AUTH[@]}" "http://localhost:18080/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3/state" 2>/dev/null || true)
     if [ -z "${snapshot}" ]; then
@@ -1032,8 +1049,8 @@ configure_hook_executions() {
     fi
     # printf, not echo: the fixture carries backslash escapes (an embedded
     # newline in the certs/ca data entry) that must travel back byte for byte.
-    spliced=$(printf '%s' "${snapshot}" | jq --argjson e "${entries}" '.executions = $e') \
-        || hook_dispatch_fail "[${tag}] could not splice the executions block ${entries} into the live snapshot"
+    spliced=$(printf '%s' "${snapshot}" | jq --arg b "${block}" --argjson v "${value}" '.[$b] = $v') \
+        || hook_dispatch_fail "[${tag}] could not splice the ${block} block ${value} into the live snapshot"
     status=$(curl -sf -o /dev/null -w "%{http_code}" \
         -X POST -H "Content-Type: application/json" \
         -d "${spliced}" \
@@ -1049,9 +1066,15 @@ configure_hook_executions() {
         -d "${payload}" \
         "http://localhost:18080/test/inject-event" 2>/dev/null || true)
     if [ "${status}" != "204" ]; then
-        hook_dispatch_fail "[${tag}] executions nudge injection returned status ${status}, want 204"
+        hook_dispatch_fail "[${tag}] ${block} nudge injection returned status ${status}, want 204"
     fi
-    echo "  ${tag}: executions block configured and the agent nudged"
+    echo "  ${tag}: ${block} block configured and the agent nudged"
+}
+
+# configure_hook_executions replaces the snapshot's executions block. Args:
+# <tag> <executions-json-array>.
+configure_hook_executions() {
+    configure_block "$1" executions "$2"
 }
 
 # read_callback_count sets CB_COUNT to the mock's execution_callback_count. A
@@ -1632,6 +1655,54 @@ if [ "${LOCAL_ELAPSED}" -ge "${LOCAL_TIMEOUT}" ]; then
 fi
 
 echo "=== Phase 9 PASSED: local endpoint delivery ==="
+
+# ===================================================================
+# Time server port
+# ===================================================================
+# A delivered ntp_servers makes plexd open UDP port 123 of 127.0.0.1, and it
+# reports the key applied only once the port is open. The node's port floor
+# reads 1024, so the container opens it through the NET_BIND_SERVICE of the
+# shipped DaemonSet. Nothing answers at the server's address, which is of
+# TEST-NET-1: the phase is about the port, not about the time.
+echo "=== Testing the time server port ==="
+
+# wait_for_ntp_servers polls every 2 seconds, for up to 60, until the mock has
+# accepted an agent settings report past the baseline and the last one's entry
+# of ntp_servers is the given one. Args: <tag> <baseline> <entry-json>.
+wait_for_ntp_servers() {
+    local tag=$1 baseline=$2 want=$3
+    local elapsed=0 count report
+    while :; do
+        report=$(curl -sf "http://localhost:18080/test/last-request/agent-settings-status" 2>/dev/null || true)
+        count=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "agent_settings_status_count")
+        if [ "${count:-0}" -gt "${baseline}" ] \
+            && printf '%s' "${report}" | jq -e --argjson want "${want}" 'any(.settings[]; . == $want)' >/dev/null 2>&1; then
+            echo "  PASS: [${tag}] the agent settings report holds ${want}, after ${elapsed}s"
+            return 0
+        fi
+        if [ "${elapsed}" -ge 60 ]; then
+            hook_dispatch_fail "[${tag}] the agent settings report does not hold ${want} within 60s (agent_settings_status_count ${count:-0}, want > ${baseline}; body: ${report})"
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+}
+
+NTP_REPORTS=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "agent_settings_status_count")
+configure_block ntp-servers agent_settings \
+    "$(jq -cn --arg rev "$(printf '%064x' 1)" '{revision: $rev, ntp_servers: ["192.0.2.1"]}')"
+wait_for_ntp_servers ntp-servers "${NTP_REPORTS:-0}" \
+    '{"key":"ntp_servers","source":"control_plane","state":"applied","value":"192.0.2.1"}'
+
+# A block with only a revision withdraws the list, so the pod of the next
+# phases asks no server.
+NTP_REPORTS=$(get_counter "$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)" "agent_settings_status_count")
+configure_block ntp-servers-withdrawn agent_settings \
+    "$(jq -cn --arg rev "$(printf '%064x' 2)" '{revision: $rev}')"
+wait_for_ntp_servers ntp-servers-withdrawn "${NTP_REPORTS:-0}" \
+    '{"key":"ntp_servers","source":"default","state":"not_delivered"}'
+
+echo "=== Time server port PASSED ==="
 
 # ===================================================================
 # Phase 10: Probe health
