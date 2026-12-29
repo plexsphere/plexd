@@ -33,7 +33,7 @@ Before the first phase, the script arms the mock's token rate limit and checks t
 |---------|-------|------|---------|
 | `mock-api` | Built from `test/e2e/mockapi/Dockerfile` | 8080 (host: 18080), 8443 (host: 18443), 53 (UDP and TCP, not published) | Returns fixture responses, tracks call counters, TLS local endpoint, DNS stub for phase `12d` |
 | `plexd` | Built from `test/e2e/docker/Dockerfile.plexd` | 9100 (node API, host: 19100), 9101 (health listener, `PLEXD_HEALTH_LISTEN=0.0.0.0:9101`, host: 19101) | Agent under test, connects to mock-api |
-| `meshpeer` | Built from `test/e2e/meshpeer/Dockerfile`: `alpine:3.22` with `wireguard-tools`, `iproute2`, `netcat-openbsd`, `openssl` and `socat` | — | Stands in for fixture peer `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b2`, mesh IP `10.99.0.3`, over a real WireGuard tunnel to plexd in phases `12e`, `12g`, `12h` and `12i`. Runs `sleep infinity` with `cap_add: NET_ADMIN` |
+| `meshpeer` | Built from `test/e2e/meshpeer/Dockerfile`: `alpine:3.22` with `wireguard-tools`, `iproute2`, `netcat-openbsd`, `openssl`, `socat`, `curl`, `nftables` and `chrony` | — | Stands in for fixture peer `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b2`, mesh IP `10.99.0.3`, over a real WireGuard tunnel to plexd in phases `12e`, `12g`, `12h` and `12i`. Runs `sleep infinity` with `cap_add: NET_ADMIN` |
 
 ### Startup Ordering
 
@@ -559,6 +559,6 @@ docker compose -f test/e2e/docker-compose.yml -p plexd-e2e down -v
 | `test/e2e/docker/Dockerfile.plexd` | E2E plexd image: the production runtime plus a static busybox shell and the hook fixture |
 | `test/e2e/docker/hooks/` | Hook fixture copied into the image (`e2e-bigout`) |
 | `test/e2e/mockapi/Dockerfile` | Mock API image (includes wget for healthcheck) |
-| `test/e2e/meshpeer/Dockerfile` | WireGuard peer image for phases `12e`, `12g`, `12h` and `12i`: `alpine:3.22` with `wireguard-tools`, `iproute2`, `netcat-openbsd`, `openssl` and `socat` |
+| `test/e2e/meshpeer/Dockerfile` | WireGuard peer image for phases `12e`, `12g`, `12h` and `12i`: `alpine:3.22` with `wireguard-tools`, `iproute2`, `netcat-openbsd`, `openssl`, `socat`, `curl`, `nftables` and `chrony`; the last three serve the systemd suite, which builds the same file |
 | `deploy/docker/Dockerfile` | plexd production image |
 | `Makefile` | `test-e2e-docker` target |
