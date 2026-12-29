@@ -20,8 +20,10 @@ import (
 // dispatch handler hands it to the secret index on every pull. Nor are the
 // mesh DNS names of the dns block: the mesh resolver's dispatch handler takes
 // them on every pull. Nor is the failure-detection time: the WireGuard
-// manager's dispatch handler takes it on every pull. Nor are the executions,
-// sessions and hooks blocks: their dispatch handlers take them on every pull.
+// manager's dispatch handler takes it on every pull. Nor is the time server
+// mark: the time server's dispatch handler takes it on every pull. Nor are the
+// executions, sessions and hooks blocks: their dispatch handlers take them on
+// every pull.
 type stateSnapshot struct {
 	mu            sync.RWMutex
 	peers         []api.SnapshotPeer
