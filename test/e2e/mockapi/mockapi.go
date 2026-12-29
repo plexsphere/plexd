@@ -115,6 +115,8 @@ type AssertionCounters struct {
 	// route answered, its refusals and armed answers included, so a suite
 	// counts the requests a node made.
 	DesktopRelaysFetchCount int64 `json:"desktop_relays_fetch_count"`
+	// TimeServerStatusCount counts the accepted time server status reports.
+	TimeServerStatusCount int64 `json:"time_server_status_count"`
 	// UnauthorizedCount counts requests refused by the bearer-envelope gate. A
 	// node that presents the wrong credential drives this above zero, which is
 	// exactly the defect the suite failed to catch before the gate existed.
@@ -196,6 +198,7 @@ type Server struct {
 	desktopStatusCount             atomic.Int64
 	desktopRelayStatusCount        atomic.Int64
 	desktopRelaysFetchCount        atomic.Int64
+	timeServerStatusCount          atomic.Int64
 	proxyPasswordCount             atomic.Int64
 	hookFetchCount                 atomic.Int64
 	plexdDownloadCount             atomic.Int64
@@ -399,6 +402,12 @@ type Server struct {
 	dnsStubMu sync.RWMutex
 	dnsStub   *DNSStub
 
+	// ntpStub is the NTP stub that POST /test/configure-ntp sets the answer
+	// of and GET /test/ntp reads the query count of, nil while the mock runs
+	// none. Guarded by ntpStubMu, as dnsStub is by dnsStubMu.
+	ntpStubMu sync.RWMutex
+	ntpStub   *NTPStub
+
 	mux *http.ServeMux
 }
 
@@ -495,6 +504,7 @@ func (s *Server) Assertions() AssertionCounters {
 		DesktopStatusCount:             s.desktopStatusCount.Load(),
 		DesktopRelayStatusCount:        s.desktopRelayStatusCount.Load(),
 		DesktopRelaysFetchCount:        s.desktopRelaysFetchCount.Load(),
+		TimeServerStatusCount:          s.timeServerStatusCount.Load(),
 		ProxyPasswordCount:             s.proxyPasswordCount.Load(),
 		HookFetchCount:                 s.hookFetchCount.Load(),
 		InjectEventCount:               s.injectEventCount.Load(),
@@ -916,6 +926,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/desktop-status", s.handleDesktopStatus)
 	s.mux.HandleFunc("PUT /v1/nodes/{id}/desktop-relay-status", s.handleDesktopRelayStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/sessions/{sid}/desktop-relays", s.handleDesktopRelays)
+	s.mux.HandleFunc("PUT /v1/nodes/{id}/time-server-status", s.handleTimeServerStatus)
 	s.mux.HandleFunc("GET /v1/nodes/{id}/hooks/{name}/versions/{version}", s.handleHookVersion)
 
 	// Release channel fixture (outside /v1: this plays the GitHub release host,
@@ -949,6 +960,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /test/dnssd/{domain}", s.handleDeleteDNSSD)
 	s.mux.HandleFunc("GET /test/dnssd", s.handleDNSSDQueries)
 	s.mux.HandleFunc("GET /test/mdns-browse", handleMDNSBrowse)
+	s.mux.HandleFunc("POST /test/configure-ntp", s.handleConfigureNTP)
+	s.mux.HandleFunc("GET /test/ntp", s.handleNTPQueries)
 	s.mux.HandleFunc("POST /test/session-token", s.handleSessionToken)
 	s.mux.HandleFunc("POST /test/session-connect", s.handleSessionConnect)
 	s.mux.HandleFunc("GET /test/session-rows/{sid}", s.handleSessionRows)
@@ -990,6 +1003,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/nodes/{id}/desktop-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/desktop-relay-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/sessions/{sid}/desktop-relays", methodNotAllowed)
+	s.mux.HandleFunc("/v1/nodes/{id}/time-server-status", methodNotAllowed)
 	s.mux.HandleFunc("/v1/nodes/{id}/hooks/{name}/versions/{version}", methodNotAllowed)
 	s.mux.HandleFunc("/releases/{tag}/{asset}", methodNotAllowed)
 	s.mux.HandleFunc("/downloads/plexd/{asset}", methodNotAllowed)
@@ -1015,6 +1029,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/test/dnssd/{domain}", methodNotAllowed)
 	s.mux.HandleFunc("/test/dnssd", methodNotAllowed)
 	s.mux.HandleFunc("/test/mdns-browse", methodNotAllowed)
+	s.mux.HandleFunc("/test/configure-ntp", methodNotAllowed)
+	s.mux.HandleFunc("/test/ntp", methodNotAllowed)
 	s.mux.HandleFunc("/test/rotate-signing-key", methodNotAllowed)
 	s.mux.HandleFunc("/test/configure-pull-signature", methodNotAllowed)
 	s.mux.HandleFunc("/test/readdress", methodNotAllowed)
@@ -3425,6 +3441,81 @@ func checkProxyPasswordConfig(p proxyPasswordConfig) error {
 		return fmt.Errorf("password is %d bytes, want 1 to 256", n)
 	}
 	return nil
+}
+
+// maxTimeServerStatusBody is the contract's 4 KiB cap on a time server
+// status report, the mock's own copy of the number.
+const maxTimeServerStatusBody = 4096
+
+// timeServerStates are the states a time server status report may name, the
+// mock's own copy of the contract's list.
+var timeServerStates = []string{"opted_out", "no_ntp_servers", "bind_failed", "unsynchronised", "serving"}
+
+// timeServerStatusDecodeDetail is the detail of a body that does not decode
+// as one report, the control plane's sentence.
+const timeServerStatusDecodeDetail = "request body is not a valid time server status report; " +
+	"it is one JSON object carrying only state"
+
+// handleTimeServerStatus handles PUT /v1/nodes/{id}/time-server-status, a
+// marked node's report of whether it serves time. It enforces the control
+// plane's gates in its order: the path id (403 node_id_mismatch), the 4 KiB
+// body cap (413 time_server_status_body_too_large), the strict decode of
+// decodeTimeServerStatus and then the state, both of which refuse with 400
+// malformed_time_server_status. The 200 answer carries accepted_at, and
+// every answer Cache-Control: no-store. The body is captured under
+// time-server-status before it is judged, and the counter increments only on
+// the 200. Like the control plane, the mock accepts the report of a node its
+// pull does not mark.
+func (s *Server) handleTimeServerStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.PathValue("id") != mockNodeID {
+		writeProblem(w, r, http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxTimeServerStatusBody)
+	data, err := s.captureBody("time-server-status", r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeProblem(w, r, http.StatusRequestEntityTooLarge, "time_server_status_body_too_large",
+				fmt.Sprintf("request body exceeds the %d-byte time server status cap", maxTimeServerStatusBody))
+			return
+		}
+		writeProblem(w, r, http.StatusBadRequest, "malformed_time_server_status", timeServerStatusDecodeDetail)
+		return
+	}
+	state, err := decodeTimeServerStatus(data)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_time_server_status", timeServerStatusDecodeDetail)
+		return
+	}
+	if !slices.Contains(timeServerStates, state) {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_time_server_status",
+			"state is missing or not one of opted_out, no_ntp_servers, bind_failed, unsynchronised and serving")
+		return
+	}
+	s.timeServerStatusCount.Add(1)
+	writeJSON(w, http.StatusOK, api.TimeServerStatusResponse{AcceptedAt: time.Now().UTC()})
+}
+
+// decodeTimeServerStatus decodes exactly one time server status report from
+// data and returns its state. It refuses an unknown member, a value of the
+// wrong JSON type, an empty body and any data after the report. A report
+// whose state is missing or null, and a null body, give the empty state, as
+// in the control plane's decode.
+func decodeTimeServerStatus(data []byte) (string, error) {
+	var req struct {
+		State string `json:"state"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return "", err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return "", errors.New("data after the report")
+	}
+	return req.State, nil
 }
 
 // hookVersionKey names one published hook version: a hook name and a version
@@ -7305,8 +7396,12 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // serves it to every relaying bridge. The uplink block is served as
 // {"serve":null,"uplinks":[]} when the fixture holds none, and its uplinks
 // as [] when the configured block holds none, as the control plane sends the
-// block to every node. The twenty-one envelope members carry no omitempty, so
-// all keys are emitted (null for unpopulated blocks). The hooks
+// block to every node. The time_server member is served as {"serve":false}
+// when the fixture holds none, as the control plane serves it to a node
+// without the mark. One configured as null is served as null, which a node
+// reads as no change, as it reads the pull of a control plane that predates
+// the mark. The twenty-one envelope members carry no omitempty, so all keys
+// are emitted (null for unpopulated blocks). The hooks
 // block is left as configured: a fixture without one serves null, which keeps
 // every hook a rollout installed. The dns block is left as configured too: a
 // fixture without one serves null, which keeps the names the node holds. So
@@ -7322,10 +7417,10 @@ func (s *Server) SetState(state api.NodeStateSnapshot) {
 // The result is a SHALLOW copy: the policy, state, reports, dns, and area
 // pointers and the peers, executions, sessions, secrets, and shared_subnets
 // backing arrays alias the live fixture, and so do the failure_detection,
-// state_freshness, agent_settings and plexd_release bytes. The bridge pointer aliases it
-// too unless relay_peers had to be filled in, which is done on a copy of
-// the bridge and relay blocks; the other children of the bridge block alias
-// the fixture either way.
+// state_freshness, agent_settings, plexd_release and configured time_server
+// bytes. The bridge pointer aliases it too unless relay_peers had to be
+// filled in, which is done on a copy of the bridge and relay blocks; the
+// other children of the bridge block alias the fixture either way.
 // Reading is safe — SetState replaces the whole struct under the mutex, so no
 // caller observes a half-written fixture — but callers must NOT mutate through
 // the returned pointers or slices, which would race the state handler serving a
@@ -7367,6 +7462,9 @@ func (s *Server) GetState() api.NodeStateSnapshot {
 		uplink := *state.Uplink
 		uplink.Uplinks = []api.NodeStateUplinkEntry{}
 		state.Uplink = &uplink
+	}
+	if len(state.TimeServer) == 0 {
+		state.TimeServer = json.RawMessage(`{"serve":false}`)
 	}
 	return state
 }
@@ -8938,6 +9036,92 @@ func (s *Server) handleDNSSDQueries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]map[string]int{"queries": stub.DNSSDQueries()})
+}
+
+// maxNTPOffsetSeconds bounds the offset of POST /test/configure-ntp in both
+// directions. It is 34 years, which keeps the stub's time within 1968 to
+// 2104, the years an NTP timestamp can name.
+const maxNTPOffsetSeconds = 1 << 30
+
+// ntpRequestShape is the detail of 400 malformed_ntp_request.
+const ntpRequestShape = `body must be {"offset_seconds": <whole seconds, at most 1073741824 in either direction>, ` +
+	`"drop": <boolean>, "leap": 0-3, "stratum": 0-16}, each member optional`
+
+// SetNTPStub sets the NTP stub that POST /test/configure-ntp sets the answer
+// of and GET /test/ntp reads the query count of. While none is set, both
+// answer 503 ntp_stub_unavailable.
+func (s *Server) SetNTPStub(stub *NTPStub) {
+	s.ntpStubMu.Lock()
+	s.ntpStub = stub
+	s.ntpStubMu.Unlock()
+}
+
+// ntpStubOrUnavailable returns the NTP stub SetNTPStub set or, when none is,
+// answers 503 ntp_stub_unavailable and returns nil.
+func (s *Server) ntpStubOrUnavailable(w http.ResponseWriter, r *http.Request) *NTPStub {
+	s.ntpStubMu.RLock()
+	stub := s.ntpStub
+	s.ntpStubMu.RUnlock()
+	if stub == nil {
+		writeProblem(w, r, http.StatusServiceUnavailable, "ntp_stub_unavailable", "the mock runs without -ntp-addr")
+	}
+	return stub
+}
+
+// handleConfigureNTP handles POST /test/configure-ntp. It replaces the whole
+// answer of the NTP stub with {"offset_seconds": n, "drop": b, "leap": n,
+// "stratum": n} and answers 204. A member left out takes its default: offset
+// 0, no drop, leap 0 and stratum 1, so {} gives the true time again. A mock
+// without an NTP stub answers every POST with 503 ntp_stub_unavailable,
+// before it reads the body. A body that decodeNTPRequest refuses is 400
+// malformed_ntp_request, and leaves the answer as it was.
+func (s *Server) handleConfigureNTP(w http.ResponseWriter, r *http.Request) {
+	stub := s.ntpStubOrUnavailable(w, r)
+	if stub == nil {
+		return
+	}
+	data, err := s.captureBody("configure_ntp", r)
+	answer, ok := decodeNTPRequest(data)
+	if err != nil || !ok {
+		writeProblem(w, r, http.StatusBadRequest, "malformed_ntp_request", ntpRequestShape)
+		return
+	}
+	stub.SetAnswer(answer)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeNTPRequest decodes the body of POST /test/configure-ntp into the
+// answer it sets. It reports false for a body that is not exactly one object
+// of the ntpRequestShape: an unknown member, a value of the wrong JSON type,
+// a number with a fraction or outside its bounds, and data after the object
+// are refused.
+func decodeNTPRequest(data []byte) (NTPAnswer, bool) {
+	answer := defaultNTPAnswer
+	body := &answer // a pointer, so a null body reads as nil
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return NTPAnswer{}, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return NTPAnswer{}, false
+	}
+	if body == nil || body.OffsetSeconds < -maxNTPOffsetSeconds || body.OffsetSeconds > maxNTPOffsetSeconds ||
+		body.Leap > 3 || body.Stratum > 16 {
+		return NTPAnswer{}, false
+	}
+	return *body, true
+}
+
+// handleNTPQueries handles GET /test/ntp. It answers 200 with how many
+// queries NTPStub.Queries counted, as {"queries": n}. A mock without an NTP
+// stub answers 503 ntp_stub_unavailable.
+func (s *Server) handleNTPQueries(w http.ResponseWriter, r *http.Request) {
+	stub := s.ntpStubOrUnavailable(w, r)
+	if stub == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"queries": stub.Queries()})
 }
 
 // mdnsBrowseTimeout bounds the mDNS browse of GET /test/mdns-browse.

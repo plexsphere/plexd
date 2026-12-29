@@ -26,6 +26,7 @@ func main() {
 	apiTLSAddr := flag.String("api-tls-addr", "", "TLS listen address for the control plane API (host:port); empty runs no such listener")
 	check := flag.String("check", "", "healthcheck URL (GET and exit 0/1)")
 	dnsAddr := flag.String("dns-addr", "", "DNS stub listen address for UDP and TCP (host:port); empty runs no stub")
+	ntpAddr := flag.String("ntp-addr", "", "NTP stub listen address for UDP (host:port); empty runs no stub")
 	var proxies proxyFlags
 	flag.StringVar(&proxies.addr, "proxy-addr", "", "listen address of a CONNECT proxy in front of -api-tls-addr (host:port); empty runs no such proxy")
 	flag.StringVar(&proxies.tlsAddr, "proxy-tls-addr", "", "TLS listen address of a CONNECT proxy in front of -api-tls-addr (host:port); empty runs no such proxy")
@@ -103,6 +104,15 @@ func main() {
 	// stub. Without -dns-addr they answer 503.
 	srv.SetDNSStub(dnsStub)
 
+	ntpStub, err := startNTPStub(*ntpAddr, logger)
+	if err != nil {
+		logger.Error("NTP stub listen failed", "addr", *ntpAddr, "error", err)
+		os.Exit(1)
+	}
+	// POST /test/configure-ntp sets the stub's answer and GET /test/ntp reads
+	// its query count. Without -ntp-addr both answer 503.
+	srv.SetNTPStub(ntpStub)
+
 	plainProxy, tlsProxy, err := startProxies(proxies, apiTLSBound, tlsCfg, logger)
 	if err != nil {
 		logger.Error("proxy start failed", "error", err)
@@ -133,6 +143,14 @@ func main() {
 		go func() {
 			if err := dnsStub.Serve(ctx); err != nil {
 				logger.Error("DNS stub serve failed", "error", err)
+			}
+		}()
+	}
+
+	if ntpStub != nil {
+		go func() {
+			if err := ntpStub.Serve(ctx); err != nil {
+				logger.Error("NTP stub serve failed", "error", err)
 			}
 		}()
 	}
@@ -181,6 +199,22 @@ func startDNSStub(addr string, logger *slog.Logger) (*mockapi.DNSStub, error) {
 		return nil, err
 	}
 	logger.Info("DNS stub started", "addr", stub.Addr().String())
+	return stub, nil
+}
+
+// startNTPStub binds the NTP stub on addr and logs the address it got, as
+// startDNSStub does for the DNS stub. An empty addr runs no stub: it binds
+// nothing and returns nil and no error. A failed bind returns the error and
+// logs nothing.
+func startNTPStub(addr string, logger *slog.Logger) (*mockapi.NTPStub, error) {
+	if addr == "" {
+		return nil, nil
+	}
+	stub, err := mockapi.ListenNTP(addr)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("NTP stub started", "addr", stub.Addr().String())
 	return stub, nil
 }
 

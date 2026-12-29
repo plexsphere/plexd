@@ -71,6 +71,64 @@ func TestStartDNSStub_FailsOnATakenAddress(t *testing.T) {
 	}
 }
 
+// TestStartNTPStub_EmptyAddrRunsNoStub pins that mockapi without -ntp-addr
+// runs no stub: startNTPStub binds nothing, returns nil and logs nothing.
+func TestStartNTPStub_EmptyAddrRunsNoStub(t *testing.T) {
+	var logs bytes.Buffer
+	stub, err := startNTPStub("", slog.New(slog.NewTextHandler(&logs, nil)))
+	if stub != nil || err != nil {
+		t.Fatalf("startNTPStub(\"\") = %v, %v; want nil, nil", stub, err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("startNTPStub(\"\") logged %q, want nothing", logs.String())
+	}
+}
+
+// TestStartNTPStub_BindsAndLogsTheAddress pins that startNTPStub with an
+// address returns a stub bound to it, with the port the kernel chose for
+// port 0, and logs "NTP stub started" with that address.
+func TestStartNTPStub_BindsAndLogsTheAddress(t *testing.T) {
+	var logs bytes.Buffer
+	stub, err := startNTPStub("127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatalf("startNTPStub: %v", err)
+	}
+	t.Cleanup(func() {
+		// Serve with an ended context closes the socket and returns.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := stub.Serve(ctx); err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	addr := stub.Addr()
+	if addr.Addr() != netip.MustParseAddr("127.0.0.1") || addr.Port() == 0 {
+		t.Fatalf("Addr() = %s, want 127.0.0.1 with the port the kernel chose", addr)
+	}
+	if want := `msg="NTP stub started" addr=` + addr.String(); !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %q, want a line with %q", logs.String(), want)
+	}
+}
+
+// TestStartNTPStub_FailsOnATakenAddress pins that startNTPStub returns the
+// bind's error, and no stub, when the address is taken, which main turns
+// into exit status 1.
+func TestStartNTPStub_FailsOnATakenAddress(t *testing.T) {
+	taken, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	var logs bytes.Buffer
+	stub, err := startNTPStub(taken.LocalAddr().String(), slog.New(slog.NewTextHandler(&logs, nil)))
+	if err == nil || stub != nil {
+		t.Fatalf("startNTPStub on a taken address = %v, %v; want nil and an error", stub, err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("logs = %q, want nothing after a failed bind", logs.String())
+	}
+}
+
 // TestStartProxies_EmptyAddrsRunNoProxy pins that mockapi without -proxy-addr
 // and -proxy-tls-addr binds no proxy and logs nothing, with and without an API
 // TLS listener.
