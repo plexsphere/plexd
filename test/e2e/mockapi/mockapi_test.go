@@ -2933,6 +2933,8 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	resp.Body.Close()
 	resp = doRequest(t, http.MethodPut, ts.URL+desktopRelayStatusPath, desktopRelayStatusContractExample)
 	resp.Body.Close()
+	resp = doRequest(t, http.MethodPut, ts.URL+timeServerStatusPath, timeServerStatusContractExample)
+	resp.Body.Close()
 	// The hook version fetch serves only a version the hooks block lists.
 	publishHookVersions(t, ts.URL, hookVersionEntry("backup-db", 1, testHookScript, nil))
 	resp = doRequest(t, http.MethodGet, hookVersionURL(ts.URL, testMockNodeID, "backup-db", 1), "")
@@ -3023,6 +3025,9 @@ func TestAssertions_ReturnsCorrectCountsAfterMixedCalls(t *testing.T) {
 	if a.DesktopRelaysFetchCount != 1 {
 		t.Errorf("desktop_relays_fetch_count = %d, want 1", a.DesktopRelaysFetchCount)
 	}
+	if a.TimeServerStatusCount != 1 {
+		t.Errorf("time_server_status_count = %d, want 1", a.TimeServerStatusCount)
+	}
 	if a.HookFetchCount != 1 {
 		t.Errorf("hook_fetch_count = %d, want 1", a.HookFetchCount)
 	}
@@ -3094,6 +3099,7 @@ func TestConcurrentCounters(t *testing.T) {
 		{http.MethodPut, desktopStatusPath, desktopStatusContractExample},
 		{http.MethodPut, desktopRelayStatusPath, desktopRelayStatusContractExample},
 		{http.MethodGet, "/v1/nodes/" + testMockNodeID + "/sessions/sess-conc-desktop/desktop-relays", ""},
+		{http.MethodPut, timeServerStatusPath, timeServerStatusContractExample},
 		{http.MethodGet, proxyPasswordPath(testMockNodeID, testProxyPasswordID), ""},
 		{http.MethodGet, "/downloads/plexd/linux-amd64", ""},
 		{http.MethodPost, "/test/inject-event", `{"id":"e1","type":"conc","payload":{},"signature":"s"}`},
@@ -18174,4 +18180,203 @@ func TestDesktopRelayCredential_Route(t *testing.T) {
 			t.Errorf("status of %s = %d, want %d", body, resp.StatusCode, http.StatusBadRequest)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Time server
+// ---------------------------------------------------------------------------
+
+const (
+	timeServerStatusPath = "/v1/nodes/" + testMockNodeID + "/time-server-status"
+	// timeServerStatusContractExample is the report the agent contract shows.
+	timeServerStatusContractExample = `{"state":"serving"}`
+)
+
+// TestStateTimeServer pins how the pull carries the time_server member: a
+// fixture without one serves a node without the mark, a configured one is
+// served back byte for byte, null and a mark plexd cannot decode included,
+// and a signed pull hands it to plexd's client raw.
+func TestStateTimeServer(t *testing.T) {
+	srv, ts := newTestServer(t)
+	cp, _ := signedPullClient(t, srv, ts.URL)
+	served := func(t *testing.T) string {
+		t.Helper()
+		raw, ok := stateEnvelope(t, ts.URL)["time_server"]
+		if !ok {
+			t.Fatal("envelope missing key \"time_server\"")
+		}
+		return string(raw)
+	}
+
+	t.Run("the default state", func(t *testing.T) {
+		if got := served(t); got != `{"serve":false}` {
+			t.Errorf("time_server = %s, want {\"serve\":false}", got)
+		}
+	})
+	for _, mark := range []string{`{"serve":true}`, `{"serve":false}`, `null`, `{}`, `"yes"`, `[]`} {
+		t.Run("configured as "+mark, func(t *testing.T) {
+			configured := stateEnvelope(t, ts.URL)
+			configured["time_server"] = json.RawMessage(mark)
+			configureStateEnvelope(t, ts.URL, configured)
+			if got := served(t); got != mark {
+				t.Errorf("time_server = %s, want %s", got, mark)
+			}
+			snap, err := cp.FetchState(t.Context(), testMockNodeID)
+			if err != nil {
+				t.Fatalf("FetchState: %v", err)
+			}
+			if string(snap.TimeServer) != mark {
+				t.Errorf("signed pull time_server = %s, want %s", snap.TimeServer, mark)
+			}
+		})
+	}
+	t.Run("configured without the member", func(t *testing.T) {
+		configured := stateEnvelope(t, ts.URL)
+		delete(configured, "time_server")
+		configureStateEnvelope(t, ts.URL, configured)
+		if got := served(t); got != `{"serve":false}` {
+			t.Errorf("time_server = %s, want {\"serve\":false}", got)
+		}
+	})
+}
+
+// TestTimeServerStatus pins the route of the time server status report to
+// the control plane's: what it accepts, each refusal with its detail, and
+// what it counts and captures.
+func TestTimeServerStatus(t *testing.T) {
+	const (
+		otherNodePath = "/v1/nodes/0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff/time-server-status"
+		malformed     = "malformed_time_server_status"
+		decodeFailure = "request body is not a valid time server status report; it is one JSON object carrying only state"
+		stateFailure  = "state is missing or not one of opted_out, no_ntp_servers, bind_failed, unsynchronised and serving"
+	)
+	// padded returns the contract's report grown to size bytes with spaces.
+	padded := func(size int) string {
+		return timeServerStatusContractExample + strings.Repeat(" ", size-len(timeServerStatusContractExample))
+	}
+
+	// The mock's default state marks no node, and the route takes the report
+	// anyway: a report and the removal of the mark can cross.
+	t.Run("accepts each state plexd's client reports", func(t *testing.T) {
+		srv := mockapi.New()
+		gated := httptest.NewServer(srv.Handler())
+		t.Cleanup(gated.Close)
+		cp := mockAgentClient(t, srv, gated.URL)
+		states := []string{api.TimeServerOptedOut, api.TimeServerNoNTPServers, api.TimeServerBindFailed,
+			api.TimeServerUnsynchronised, api.TimeServerServing}
+		for _, state := range states {
+			receipt, err := cp.ReportTimeServerStatus(t.Context(), testMockNodeID, api.TimeServerStatusRequest{State: state})
+			if err != nil {
+				t.Fatalf("ReportTimeServerStatus(%s): %v", state, err)
+			}
+			if age := time.Since(receipt.AcceptedAt); receipt.AcceptedAt.IsZero() || age < 0 || age > time.Minute {
+				t.Errorf("accepted_at of %s = %v, want now", state, receipt.AcceptedAt)
+			}
+			if got, want := string(bytes.TrimSpace(getCapturedBody(t, gated.URL, "time-server-status"))), `{"state":"`+state+`"}`; got != want {
+				t.Errorf("captured body = %s, want %s", got, want)
+			}
+		}
+		if a := srv.Assertions(); a.TimeServerStatusCount != int64(len(states)) || a.UnauthorizedCount != 0 {
+			t.Errorf("time_server_status_count = %d, unauthorized_count = %d, want %d and 0",
+				a.TimeServerStatusCount, a.UnauthorizedCount, len(states))
+		}
+	})
+
+	for _, tt := range []struct {
+		name, path, body string
+		wantStatus       int
+		wantCode         string
+		wantDetail       string
+	}{
+		{"another node's path", otherNodePath, timeServerStatusContractExample,
+			http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id"},
+		{"another node's path with a body over the cap", otherNodePath, padded(4097),
+			http.StatusForbidden, "node_id_mismatch", "resolved NSK Node id does not match URL path id"},
+		{"a body of 4097 bytes", timeServerStatusPath, padded(4097), http.StatusRequestEntityTooLarge,
+			"time_server_status_body_too_large", "request body exceeds the 4096-byte time server status cap"},
+
+		{"an empty body", timeServerStatusPath, ``, http.StatusBadRequest, malformed, decodeFailure},
+		{"a body that is no JSON", timeServerStatusPath, `serving`, http.StatusBadRequest, malformed, decodeFailure},
+		{"an array", timeServerStatusPath, `["serving"]`, http.StatusBadRequest, malformed, decodeFailure},
+		{"an unknown member", timeServerStatusPath, `{"state":"serving","stratum":2}`, http.StatusBadRequest, malformed, decodeFailure},
+		{"a state of another JSON type", timeServerStatusPath, `{"state":true}`, http.StatusBadRequest, malformed, decodeFailure},
+		{"a second report", timeServerStatusPath, `{"state":"serving"}{"state":"serving"}`, http.StatusBadRequest, malformed, decodeFailure},
+		{"a brace after the report", timeServerStatusPath, `{"state":"serving"}}`, http.StatusBadRequest, malformed, decodeFailure},
+
+		{"a null body", timeServerStatusPath, `null`, http.StatusBadRequest, malformed, stateFailure},
+		{"no state", timeServerStatusPath, `{}`, http.StatusBadRequest, malformed, stateFailure},
+		{"a null state", timeServerStatusPath, `{"state":null}`, http.StatusBadRequest, malformed, stateFailure},
+		{"an empty state", timeServerStatusPath, `{"state":""}`, http.StatusBadRequest, malformed, stateFailure},
+		{"an unknown state", timeServerStatusPath, `{"state":"stopped"}`, http.StatusBadRequest, malformed, stateFailure},
+		{"a state in another case", timeServerStatusPath, `{"state":"Serving"}`, http.StatusBadRequest, malformed, stateFailure},
+	} {
+		t.Run("refuses "+tt.name, func(t *testing.T) {
+			srv, ts := newTestServer(t)
+			resp := doRequest(t, http.MethodPut, ts.URL+tt.path, tt.body)
+			defer resp.Body.Close()
+			var problem struct {
+				Code   string `json:"code"`
+				Detail string `json:"detail"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+				t.Fatalf("decode problem: %v", err)
+			}
+			if resp.StatusCode != tt.wantStatus || problem.Code != tt.wantCode || problem.Detail != tt.wantDetail {
+				t.Errorf("answer = %d %s %q, want %d %s %q", resp.StatusCode, problem.Code, problem.Detail,
+					tt.wantStatus, tt.wantCode, tt.wantDetail)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if a := srv.Assertions(); a.TimeServerStatusCount != 0 {
+				t.Errorf("time_server_status_count = %d after a refusal, want 0", a.TimeServerStatusCount)
+			}
+			// A report the mock read whole is captured before it is judged.
+			// One it refused before or while reading is not.
+			body, captured := srv.LastRequestBody("time-server-status")
+			if want := tt.wantStatus == http.StatusBadRequest; captured != want || want && string(body) != tt.body {
+				t.Errorf("captured %t with the body %s, want %t with the body sent", captured, body, want)
+			}
+		})
+	}
+
+	t.Run("a body of 4096 bytes is accepted without caching", func(t *testing.T) {
+		srv, ts := newTestServer(t)
+		resp := doRequest(t, http.MethodPut, ts.URL+timeServerStatusPath, padded(4096))
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		if a := srv.Assertions(); a.TimeServerStatusCount != 1 {
+			t.Errorf("time_server_status_count = %d, want 1", a.TimeServerStatusCount)
+		}
+	})
+
+	t.Run("requires the bearer envelope", func(t *testing.T) {
+		srv := mockapi.New()
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		resp := doRequest(t, http.MethodPut, ts.URL+timeServerStatusPath, timeServerStatusContractExample)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+		if a := srv.Assertions(); a.TimeServerStatusCount != 0 {
+			t.Errorf("time_server_status_count = %d without the bearer envelope, want 0", a.TimeServerStatusCount)
+		}
+	})
+
+	t.Run("answers other methods with 405", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			resp := doRequest(t, method, ts.URL+timeServerStatusPath, "")
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("%s status = %d, want %d", method, resp.StatusCode, http.StatusMethodNotAllowed)
+			}
+		}
+	})
 }

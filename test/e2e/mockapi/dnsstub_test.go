@@ -331,23 +331,29 @@ func TestDNSStub_ListenFailsWhenEitherPortIsTaken(t *testing.T) {
 }
 
 // startStub binds a stub on 127.0.0.1 with a port the kernel picks and
-// serves it until stop is called, which waits for Serve and returns its
-// result.
+// serves it until stop is called, as serveUntilStop does.
 func startStub(t *testing.T) (stub *mockapi.DNSStub, stop func() error) {
 	t.Helper()
 	stub, err := mockapi.ListenDNS("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("ListenDNS: %v", err)
 	}
+	return stub, serveUntilStop(t, stub.Serve)
+}
+
+// serveUntilStop runs serve, a stub's Serve, until stop is called, which
+// waits for it and returns its result.
+func serveUntilStop(t *testing.T, serve func(context.Context) error) (stop func() error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- stub.Serve(ctx) }()
-	return stub, func() error {
+	go func() { done <- serve(ctx) }()
+	return func() error {
 		cancel()
-		// The ceiling is half the stub's 10-second idle deadline, so Serve
-		// returning within it is Serve closing an open connection, not the
-		// connection's deadline passing.
+		// The ceiling is half the DNS stub's 10-second idle deadline, so its
+		// Serve returning within it is Serve closing an open connection, not
+		// the connection's deadline passing.
 		select {
 		case err := <-done:
 			return err
