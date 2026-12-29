@@ -16050,6 +16050,11 @@ func TestAgentSettingsStatus_AcceptsWhatPlexdBuilds(t *testing.T) {
 	m.Observe(ctx, settingsPull(testSettingsRevision, `"log_level":"debug","proxy":{"url":"`+tlsProxy+`","password_id":"`+unservedID+`"}`))
 	add(t, "a proxy whose password is not found", m, agentsettings.StateFailed, agentsettings.StateApplied)
 
+	m = newSettingsManagerWith(t, t.TempDir(), accepting, errors.New("could not open 127.0.0.1:123: bind: address already in use"))
+	m.Restore()
+	m.Observe(ctx, settingsPull(testSettingsRevision, `"ntp_servers":["ntp1.site.example"]`))
+	add(t, "NTP servers beside a held port", m, agentsettings.StateFailed)
+
 	synctest.Test(t, func(t *testing.T) {
 		// run starts m.Run in the bubble and returns the function that
 		// ends it.
@@ -16187,6 +16192,13 @@ var testSettingsNSK = bytes.Repeat([]byte{7}, 32)
 // nothing in force, and its passwords come from settingsPasswords.
 func newSettingsManager(t *testing.T, dir string, cfg agentsettings.Config) *agentsettings.Manager {
 	t.Helper()
+	return newSettingsManagerWith(t, dir, cfg, nil)
+}
+
+// newSettingsManagerWith is newSettingsManager with an Applier whose
+// SetNTPServers returns ntpErr.
+func newSettingsManagerWith(t *testing.T, dir string, cfg agentsettings.Config, ntpErr error) *agentsettings.Manager {
+	t.Helper()
 	client, err := api.NewControlPlane(api.Config{BaseURL: "https://cp.example"}, "test", slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("NewControlPlane: %v", err)
@@ -16210,7 +16222,7 @@ func newSettingsManager(t *testing.T, dir string, cfg agentsettings.Config) *age
 			STUNServers:             []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"},
 			STUNServersSource:       agentsettings.SourceDefault,
 		},
-		Applier:   settingsApplier{check: client.CheckProxy},
+		Applier:   settingsApplier{check: client.CheckProxy, ntpErr: ntpErr},
 		Passwords: settingsPasswords{},
 		Logger:    slog.New(slog.DiscardHandler),
 	})
@@ -16229,9 +16241,10 @@ func settingsPull(rev, members string) *api.NodeStateSnapshot {
 
 // settingsApplier is an agentsettings.Applier that puts nothing in force.
 // Its CheckProxy is a real client's, so a refused proxy reports the
-// client's own detail.
+// client's own detail, and its SetNTPServers returns ntpErr.
 type settingsApplier struct {
-	check func(api.ProxyOverride) error
+	check  func(api.ProxyOverride) error
+	ntpErr error
 }
 
 func (settingsApplier) SetLogLevel(string)                     {}
@@ -16242,6 +16255,7 @@ func (settingsApplier) SetProxy(*api.ProxyOverride) error      { return nil }
 func (settingsApplier) SetUplinkChoice([]string)               {}
 func (settingsApplier) SetDiscovery(bool)                      {}
 func (settingsApplier) SetSTUNServers([]string)                {}
+func (a settingsApplier) SetNTPServers([]string) error         { return a.ntpErr }
 
 // settingsPasswords is an agentsettings.PasswordFetcher that serves the
 // password of testProxyPasswordID sealed under testSettingsNSK for the

@@ -54,11 +54,11 @@ func (s State) carriesDetail() bool {
 
 // Local holds the host's own value of each setting key and where it comes
 // from: the value that applies while the control plane delivers none, and
-// the value a pinned key keeps. uplink_choice has no local value, so its
-// source is SourceDefault. DiscoveryPossible tells whether the client can
-// discover uplink Nodes at all: it needs an https base URL and certificate
-// verification. STUNServers is nat.stun_servers after defaulting: the
-// host's list, or the built-in one.
+// the value a pinned key keeps. uplink_choice and ntp_servers have no local
+// value, so their source is SourceDefault. DiscoveryPossible tells whether
+// the client can discover uplink Nodes at all: it needs an https base URL
+// and certificate verification. STUNServers is nat.stun_servers after
+// defaulting: the host's list, or the built-in one.
 type Local struct {
 	LogLevel                string
 	LogLevelSource          Source
@@ -230,7 +230,7 @@ const (
 
 // block is a decoded agent_settings block: its revision and the raw member
 // of each setting key it carries. A member that is JSON null is left out,
-// and so is every member outside the seven.
+// and so is every member that delivers no key of Catalog.
 type block struct {
 	revision string
 	members  map[string]json.RawMessage

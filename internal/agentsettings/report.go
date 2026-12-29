@@ -85,6 +85,8 @@ func (m *Manager) deliveredInForceLocked(key string, path pathTuple) bool {
 		return path.discovery != nil
 	case KeySTUNServers:
 		return m.applied.stunServers != nil
+	case KeyNTPServers:
+		return m.ntpInForceLocked() != nil
 	}
 	return false
 }
@@ -92,8 +94,9 @@ func (m *Manager) deliveredInForceLocked(key string, path pathTuple) bool {
 // valueLocked returns the report's value of key in force: the level's name,
 // an interval of whole positive seconds as a Go duration, the discovery
 // switch as true or false, the chosen node ids joined by commas, the STUN
-// servers joined by commas; nil for proxy, for no choice, and for a value
-// the report cannot carry.
+// servers and the NTP servers joined by commas; nil for proxy, for no
+// choice, for no list of NTP servers in force, and for a value the report
+// cannot carry.
 func (m *Manager) valueLocked(key string, path pathTuple) *string {
 	var v string
 	switch key {
@@ -115,6 +118,12 @@ func (m *Manager) valueLocked(key string, path pathTuple) *string {
 	case KeySTUNServers:
 		servers := m.stunServersLocked()
 		if !reportableSTUNServers(servers) {
+			return nil
+		}
+		v = strings.Join(servers, ",")
+	case KeyNTPServers:
+		servers := m.ntpInForceLocked()
+		if servers == nil {
 			return nil
 		}
 		v = strings.Join(servers, ",")

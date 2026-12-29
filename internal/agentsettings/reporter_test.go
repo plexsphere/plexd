@@ -42,6 +42,8 @@ func reporterTestReport() api.AgentSettingsStatusRequest {
 			{Key: KeyProxy, Source: "local", State: "rolled_back", Detail: reporterTestDetail},
 			{Key: KeyUplinkChoice, Source: "control_plane", State: "applied", Value: reporterStr(reporterTestChoice)},
 			{Key: KeyDiscoveryEnabled, Source: "local", State: "not_delivered", Value: reporterStr("false")},
+			{Key: KeySTUNServers, Source: "default", State: "not_delivered", Value: reporterStr(builtinSTUNServers)},
+			{Key: KeyNTPServers, Source: "default", State: "not_delivered"},
 		},
 	}
 }

@@ -14,8 +14,8 @@ import (
 )
 
 // Applier puts a value in force. The manager calls it with its lock held, so
-// an Applier must not call back into the manager. Each setter is called only
-// when the value in force changes.
+// an Applier must not call back into the manager. Each setter but
+// SetNTPServers is called only when the value in force changes.
 type Applier interface {
 	// SetLogLevel sets the level of the process logger.
 	SetLogLevel(level string)
@@ -39,6 +39,19 @@ type Applier interface {
 	// SetSTUNServers makes servers the STUN servers endpoint discovery and
 	// the path MTU probe ask, in order. The manager hands it a copy.
 	SetSTUNServers(servers []string)
+	// SetNTPServers makes servers the NTP servers plexd takes the time it
+	// offers from, first choice first, and nil withdraws the list. An error
+	// means that the list is not in force, and its text, which must not be
+	// empty, is the detail plexd reports. The manager hands it a copy and
+	// calls it from Restore, Observe and Run, so it must not wait for the
+	// network.
+	//
+	// DECISION: the manager calls it with an unchanged list for every block
+	// and every ntpRecheckInterval. The port plexd offers the time on can
+	// be freed or taken while the list stays the same, and a host whose
+	// clock is wrong may complete no pull at all, because certificate
+	// checks fail.
+	SetNTPServers(servers []string) error
 }
 
 // Options configures a Manager.
@@ -82,6 +95,10 @@ type appliedValues struct {
 	heartbeat   *time.Duration
 	reconcile   *time.Duration
 	stunServers []string
+	// ntpServers is the last valid list delivered, nil for none: the key
+	// has no local value. It is held while Manager.ntpFailure keeps it out
+	// of force, so that the next try has a list to hand over.
+	ntpServers []string
 }
 
 // Manager applies the agent_settings block of each state pull over the
@@ -91,9 +108,10 @@ type appliedValues struct {
 // the report of what it did with each key.
 //
 // One mutex guards the state: Observe runs on the reconcile goroutine, the
-// trial and window timers in Run. The lock is held while the Applier puts a
-// value in force and while the file is written, so a rollback and an
-// Observe never interleave. It is not held across the password fetch.
+// trial and window timers and the recheck of the NTP servers in Run. The
+// lock is held while the Applier puts a value in force and while the file
+// is written, so a rollback and an Observe never interleave. It is not held
+// across the password fetch.
 // Every lock is released by a defer: the reconciler's cycle observer
 // recovers a panic of Observe, and a panic in the Applier, the store or the
 // logger must not leave the lock held for every later pull, Run and Report.
@@ -121,6 +139,9 @@ type Manager struct {
 	delivered []string
 	states    map[string]keyState
 	applied   appliedValues
+	// ntpFailure is the text of the last error of SetNTPServers, "" when
+	// it put the held list in force and while no list is held.
+	ntpFailure string
 	// confirmed is the path tuple that last worked.
 	confirmed pathTuple
 	trial     *trial
@@ -327,10 +348,11 @@ type delivery struct {
 // object, or whose revision is not 64 lowercase hex characters, is ignored
 // whole, and Warn "agent settings block ignored" is logged once until a
 // block decodes. With agent_settings.accept false, each key the block
-// carries is refused and nothing applies. Otherwise each of the seven members
-// is decoded on its own, a value that breaks its key's rule is invalid, a
-// proxy whose password cannot be had is failed, and every other value is
-// applied, a change of a path key on trial.
+// carries is refused and nothing applies. Otherwise each member is decoded on
+// its own, a value that breaks its key's rule is invalid, a proxy whose
+// password cannot be had and an NTP server list the Applier cannot put in
+// force are failed, and every other value is applied, a change of a path key
+// on trial.
 func (m *Manager) Observe(ctx context.Context, desired *api.NodeStateSnapshot) {
 	b, ds, fetchID, settled := m.decidePull(desired)
 	if settled {
@@ -493,6 +515,10 @@ func (m *Manager) decideLocked(b *block) map[string]*delivery {
 			if d.servers, ok = decodeSTUNServers(raw); !ok {
 				invalid(detailSTUNServers)
 			}
+		case KeyNTPServers:
+			if d.servers, ok = decodeNTPServers(raw); !ok {
+				invalid(detailNTPServers)
+			}
 		}
 	}
 	return out
@@ -536,6 +562,8 @@ func (m *Manager) valueKeyLocked(key string, path pathTuple) string {
 		return strconv.FormatBool(m.effDiscovery(path.discovery))
 	case KeySTUNServers:
 		return strings.Join(m.stunServersLocked(), ",")
+	case KeyNTPServers:
+		return strings.Join(m.ntpInForceLocked(), ",")
 	}
 	return ""
 }
@@ -557,6 +585,7 @@ func (m *Manager) applyLocked(b *block, ds map[string]*delivery) bool {
 	applyAtOnce(&m.applied.heartbeat, ds[KeyHeartbeatInterval], ds[KeyHeartbeatInterval].interval, m.local.HeartbeatInterval, m.applier.SetHeartbeatInterval)
 	applyAtOnce(&m.applied.reconcile, ds[KeyReconcileInterval], ds[KeyReconcileInterval].interval, m.local.ReconcileInterval, m.applier.SetReconcileInterval)
 	m.applySTUNServersLocked(ds[KeySTUNServers])
+	m.applyNTPServersLocked(ds[KeyNTPServers])
 	started := m.applyPathLocked(ds)
 
 	m.pruneLocked()
@@ -808,3 +837,4 @@ func (nopApplier) SetProxy(*api.ProxyOverride) error  { return nil }
 func (nopApplier) SetUplinkChoice([]string)           {}
 func (nopApplier) SetDiscovery(bool)                  {}
 func (nopApplier) SetSTUNServers([]string)            {}
+func (nopApplier) SetNTPServers([]string) error       { return nil }

@@ -65,9 +65,14 @@ func (m *Manager) countPullLocked() {
 // within trial_timeout is rolled back; a window no state pull ends within
 // one more trial_timeout drops the rejection. A trial Restore resumed gets
 // its full trial_timeout from the moment Run starts.
+//
+// Run also hands a held list of NTP servers to the Applier again every
+// ntpRecheckInterval, whether or not a trial runs.
 func (m *Manager) Run(ctx context.Context) error {
 	m.startResumedTrial()
 
+	recheck := time.NewTicker(ntpRecheckInterval)
+	defer recheck.Stop()
 	seen := ^uint64(0)
 	var nextProbe time.Time
 	for {
@@ -77,6 +82,8 @@ func (m *Manager) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			case <-m.wake:
+			case <-recheck.C:
+				m.recheckNTPServers()
 			}
 			continue
 		}
@@ -95,6 +102,9 @@ func (m *Manager) Run(ctx context.Context) error {
 			return nil
 		case <-m.wake:
 			timer.Stop()
+		case <-recheck.C:
+			timer.Stop()
+			m.recheckNTPServers()
 		case <-timer.C:
 			if probe {
 				nextProbe = nextProbe.Add(trialProbeInterval)

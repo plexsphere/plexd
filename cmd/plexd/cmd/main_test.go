@@ -1,8 +1,12 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -10,6 +14,7 @@ import (
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/meshdns"
+	"github.com/plexsphere/plexd/internal/timeserver"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/uplink"
 )
@@ -45,11 +50,23 @@ import (
 // that is a live Node would end that node's kept desktops. A test that
 // exercises the sweep points desktopKeeperDir at a directory of its own and
 // restores it when it ends.
+//
+// It gives plexd up a time server that answers on testTimePort and opens no
+// socket to a server, so no test takes the host's UDP port 123, which a time
+// client of the host may use, or asks an NTP server. A test that exercises
+// the wiring replaces it with useTimeServer.
 func TestMain(m *testing.M) {
 	meshDNSRegistrar = func(*slog.Logger) meshdns.Registrar { return nil }
 	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return nil }
 	newUplinkDiscoverer = func(*agent.AgentConfig, bool, *slog.Logger) api.Discoverer { return nil }
 	newUplinkAnnouncer = func(*agent.AgentConfig, string, *slog.Logger) uplink.Announcer { return nil }
+	newTimeServer = func(o timeserver.Options) *timeserver.Server {
+		o.Port = testTimePort
+		o.Dial = func(context.Context, netip.AddrPort) (net.Conn, error) {
+			return nil, errors.New("a test without useTimeServer asks no NTP server")
+		}
+		return timeserver.New(o)
+	}
 	keeperDir, err := os.MkdirTemp("", "plexd-cmd-desktops")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain:", err)
@@ -60,6 +77,9 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(keeperDir)
 	os.Exit(code)
 }
+
+// testTimePort is the UDP port of the time server TestMain installs.
+const testTimePort = 10123
 
 // TestMain_KeepsTestsOffTheSystemBus pins the guard TestMain installs: a test
 // that does not call useMeshDNSRegistrar gets no registrar at all, so runUp
@@ -93,6 +113,23 @@ func TestMain_KeepsTestsOffTheLocalLink(t *testing.T) {
 	}
 	if a := newUplinkAnnouncer(cfg, "plexd0", slog.Default()); a != nil {
 		t.Errorf("newUplinkAnnouncer() = %T, want nil: a test without a recording announcer must not answer on the host's links", a)
+	}
+}
+
+// TestMain_KeepsTestsOffTheNTPPort pins the time server TestMain installs: a
+// test that does not call useTimeServer gets one on testTimePort. The port is
+// held, by this test or by another program, so the time server cannot open
+// it and names it.
+func TestMain_KeepsTestsOffTheNTPPort(t *testing.T) {
+	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), testTimePort)
+	if held, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr)); err == nil {
+		defer held.Close()
+	}
+	srv := newTimeServer(timeserver.Options{})
+	defer srv.Close()
+	err := srv.SetServers([]string{stubNTPServer})
+	if want := "could not open " + addr.String() + ": "; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("SetServers() = %v, want an error that starts with %q: a test without useTimeServer must not reach UDP port 123", err, want)
 	}
 }
 

@@ -334,11 +334,12 @@ func (l *lockedLog) String() string {
 }
 
 // TestRunUp_ReportsAgentSettingsAtStart pins the report a start sends
-// before any block arrived: no revision, the host's consent, and the seven
-// keys in catalog order, each not_delivered with the host's own value and
-// its source. The file sets log_level and reconcile.interval, so those two
-// read local, and the rest default; the file sets no nat.stun_servers, so
-// stun_servers reads the built-in list.
+// before any block arrived: no revision, the host's consent, and every key
+// in catalog order, each not_delivered with the host's own value and its
+// source. The file sets log_level and reconcile.interval, so those two read
+// local, and the rest default; the file sets no nat.stun_servers, so
+// stun_servers reads the built-in list. ntp_servers has no value of the
+// host.
 func TestRunUp_ReportsAgentSettingsAtStart(t *testing.T) {
 	rig := newAgentSettingsRig(t, "{}")
 	shutdown := startRunUp(t)
@@ -361,6 +362,7 @@ func TestRunUp_ReportsAgentSettingsAtStart(t *testing.T) {
 		{Key: agentsettings.KeyUplinkChoice, Source: "default", State: "not_delivered"},
 		{Key: agentsettings.KeyDiscoveryEnabled, Source: "default", State: "not_delivered", Value: value("true")},
 		{Key: agentsettings.KeySTUNServers, Source: "default", State: "not_delivered", Value: value("stun.l.google.com:19302,stun.cloudflare.com:3478")},
+		{Key: agentsettings.KeyNTPServers, Source: "default", State: "not_delivered"},
 	}
 	if len(first.Settings) != len(want) {
 		t.Fatalf("entries = %+v, want %d", first.Settings, len(want))
