@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -27,6 +28,9 @@ const stubNTPServer = "192.0.2.1"
 type testTimeServer struct {
 	// port is the UDP port it answers on.
 	port int
+	// local is what its sockets to the stub name as their own address, nil
+	// for the one they have. A test sets it before plexd starts.
+	local net.Addr
 
 	mu sync.Mutex
 	// last is the time server built last.
@@ -66,7 +70,11 @@ func useTimeServer(t *testing.T) *testTimeServer {
 			if want := stubNTPServer + ":123"; server.String() != want {
 				t.Errorf("the time server asks %v, want %s", server, want)
 			}
-			return (&net.Dialer{}).DialContext(ctx, "udp4", stub)
+			conn, err := (&net.Dialer{}).DialContext(ctx, "udp4", stub)
+			if err == nil && ts.local != nil {
+				conn = localConn{Conn: conn, local: ts.local}
+			}
+			return conn, err
 		}
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
@@ -75,6 +83,14 @@ func useTimeServer(t *testing.T) *testTimeServer {
 	}
 	return ts
 }
+
+// localConn is a socket that names local as its own address.
+type localConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.local }
 
 // localAddr returns the address the programs of the host find the time server
 // at.
@@ -304,5 +320,41 @@ func TestRunUp_RestoredTimeServer(t *testing.T) {
 	}
 	if attrs := logs.attrsOf(slog.LevelWarn, notRead); attrs["component"] != "statestore" || !strings.HasPrefix(attrs["error"], "statestore: load:") {
 		t.Errorf("Warn attributes = %v, want component=statestore and the error", attrs)
+	}
+}
+
+// TestRunUp_TimeServerReturnPath pins the pinhole plexd up opens for a query
+// it sends over the mesh where the firewall backend needs one: the Enforcer
+// applies its allows while the time server asks a server the Policy admits,
+// and a ruleset without them when plexd stops, before the ruleset itself goes.
+func TestRunUp_TimeServerReturnPath(t *testing.T) {
+	needs := timeServerReturnPath
+	t.Cleanup(func() { timeServerReturnPath = needs })
+	timeServerReturnPath = true
+	local := netip.AddrPortFrom(wiredNodeMeshAddr, 40000)
+	ts := useTimeServer(t)
+	ts.local = net.UDPAddrFromAddrPort(local)
+	rig := newAgentSettingsRig(t, "{}")
+	t.Setenv("PLEXD_POLICY_ENABLED", "true")
+	fw := &recordingFirewallController{}
+	useFirewallController(t, fw)
+	shutdown := startRunUpDaemon(t)
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(shutdown) }
+	defer stop()
+
+	pinhole := func() bool {
+		sets := fw.rulesets()
+		return len(sets) > 0 && carriesPinhole(sets[len(sets)-1], local, netip.MustParseAddr(stubNTPServer))
+	}
+	admitted, err := json.Marshal(policyWithNTP())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rig.deliverNTPServers(t, `,"policy":`+string(admitted))
+	waitUntil(t, "the pinhole to the NTP server", pinhole)
+	stop()
+	if pinhole() {
+		t.Error("the last ruleset carries the pinhole, want the time server closed before the Enforcer")
 	}
 }

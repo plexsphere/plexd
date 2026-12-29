@@ -458,6 +458,21 @@ func TestRunUp_WiresDesktopRelayPath(t *testing.T) {
 	checkWiredPinhole(t, "desktop session deps", deps.OpenPinhole, fw)
 }
 
+// carriesPinhole reports whether rules hold both allows of the pinhole between
+// local and remote, for the interface the default deny names.
+func carriesPinhole(rules []policy.FirewallRule, local netip.AddrPort, remote netip.Addr) bool {
+	iface := rules[len(rules)-1].Interface
+	in := slices.ContainsFunc(rules, func(r policy.FirewallRule) bool {
+		return r.Interface == iface && r.Action == "allow" && r.Protocol == "udp" &&
+			r.SrcIP == remote.String() && r.DstIP == local.Addr().String() && r.Port == int(local.Port())
+	})
+	out := slices.ContainsFunc(rules, func(r policy.FirewallRule) bool {
+		return r.Interface == iface && r.Action == "allow" && r.Protocol == "udp" &&
+			r.SrcIP == local.Addr().String() && r.DstIP == remote.String() && r.SrcPort == int(local.Port())
+	})
+	return in && out
+}
+
 // checkWiredPinhole opens a pinhole from the node's mesh socket to the bridge
 // through open, and checks that the Enforcer applied the pinhole's two allows
 // for the interface its default deny names, and applied a ruleset without
@@ -465,18 +480,7 @@ func TestRunUp_WiresDesktopRelayPath(t *testing.T) {
 func checkWiredPinhole(t *testing.T, name string, open func(netip.AddrPort, netip.Addr) (func(), error), fw *recordingFirewallController) {
 	t.Helper()
 	local := netip.AddrPortFrom(wiredNodeMeshAddr, 40000)
-	carries := func(rules []policy.FirewallRule) bool {
-		iface := rules[len(rules)-1].Interface
-		in := slices.ContainsFunc(rules, func(r policy.FirewallRule) bool {
-			return r.Interface == iface && r.Action == "allow" && r.Protocol == "udp" &&
-				r.SrcIP == wiredBridgeMeshAddr.String() && r.DstIP == local.Addr().String() && r.Port == int(local.Port())
-		})
-		out := slices.ContainsFunc(rules, func(r policy.FirewallRule) bool {
-			return r.Interface == iface && r.Action == "allow" && r.Protocol == "udp" &&
-				r.SrcIP == local.Addr().String() && r.DstIP == wiredBridgeMeshAddr.String() && r.SrcPort == int(local.Port())
-		})
-		return in && out
-	}
+	carries := func(rules []policy.FirewallRule) bool { return carriesPinhole(rules, local, wiredBridgeMeshAddr) }
 	last := func() []policy.FirewallRule {
 		sets := fw.rulesets()
 		if len(sets) == 0 {

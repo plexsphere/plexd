@@ -79,7 +79,7 @@ var (
 
 // ReturnPath opens the way back for the answers of a server where the
 // firewall of the mesh would drop them. Either function runs on the
-// goroutine of the entry that asks the server.
+// goroutine of the entry that asks the server, and gets unmapped addresses.
 type ReturnPath struct {
 	// Needed reports whether the answers of server to the socket at local
 	// need a path of their own.

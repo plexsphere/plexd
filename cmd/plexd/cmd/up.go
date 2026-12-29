@@ -104,6 +104,12 @@ var newDesktopSessionDeps = desktopSessionDeps
 // the host and asks the servers the control plane delivers.
 var newTimeServer = timeserver.New
 
+// timeServerReturnPath makes plexd up open the mesh firewall for the answers
+// of the NTP servers it asks over the mesh, where the platform's backend drops
+// them (timeServerNeedsReturnPath). It is a variable so tests pin it on every
+// platform.
+var timeServerReturnPath = timeServerNeedsReturnPath
+
 // hostFirewallGuard is the host firewall guard plexd up runs
 // (internal/hostfw): the set of paths the bridge managers and the area
 // transit hand it, the input port the uplink listener hands it, Run, which
@@ -641,13 +647,19 @@ func runAgent(ctx context.Context) error {
 	policyIface := wgMgr.OSInterfaceName()
 
 	// openPinhole opens the mesh firewall between one of plexd's own UDP
-	// sockets and one peer, for as long as a desktop stream's relayed path
-	// needs it, through the Enforcer under the same interface name, so that
-	// every apply carries it. A target Node opens one from its mesh socket to
-	// each bridge a relay offer names. The desktop relay of a bridge (step 5e)
-	// opens its pinholes through the Enforcer itself, under the same name.
+	// sockets and one peer, for as long as a desktop stream's relayed path or
+	// the time server's socket to an NTP server needs it, through the Enforcer
+	// under the same interface name, so that every apply carries it. A target
+	// Node opens one from its mesh socket to each bridge a relay offer names.
+	// The desktop relay of a bridge (step 5e) opens its pinholes through the
+	// Enforcer itself, under the same name.
 	openPinhole := func(local netip.AddrPort, remote netip.Addr) (func(), error) {
 		return enforcer.OpenPinhole(policy.Pinhole{Interface: policyIface, Local: local, Remote: remote})
+	}
+	// The time server may ask already, from a list step 4c restored. The path
+	// counts from its next query on.
+	if timeServerReturnPath {
+		timeSrv.SetReturnPath(newTimeServerReturnPath(enforcer, ownIP, openPinhole))
 	}
 
 	// 5c. Install the deny-by-default baseline immediately, independent of the
@@ -2610,9 +2622,10 @@ func runAgent(ctx context.Context) error {
 	// guard's sweep is the last word on its port: a pull the reconciler
 	// still applies serves nothing after Stop.
 	uplinkSrv.Stop()
-	// The time server closes its sockets for good as well: a pull the
-	// reconciler still applies puts no list in force after Close, and its
-	// mark is still taken and stored.
+	// The time server closes its sockets for good as well, and the pinholes
+	// of their return paths while the enforcer can still apply the ruleset
+	// without them. A pull the reconciler still applies puts no list in
+	// force after Close, and its mark is still taken and stored.
 	timeSrv.Close()
 	// The host firewall guard closes after the managers handed their paths
 	// back and before the enforcer goes: Close stops Run and sweeps every
