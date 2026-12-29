@@ -41,6 +41,7 @@ plexd requires the following API endpoints on the control plane. All endpoints u
 | 29 | `PUT` | `/v1/nodes/{node_id}/desktop-status` | Desktop status report: whether the node serves `desktop` sessions, and in which modes |
 | 30 | `PUT` | `/v1/nodes/{node_id}/desktop-relay-status` | Desktop relay status report: whether the bridge serves the desktop relay over UDP and, while its pull names a relay host, over TLS (bridges) |
 | 31 | `GET` | `/v1/nodes/{node_id}/sessions/{session_id}/desktop-relays` | Relay offer of a desktop session: the bridges whose relay may carry the stream, each with its TURN URLs and credential |
+| 32 | `PUT` | `/v1/nodes/{node_id}/time-server-status` | Time server status report: whether the node answers the time queries of other machines (nodes the pull marks as time servers) |
 
 ## Registration & Identity
 
@@ -152,7 +153,7 @@ Long-lived SSE connection. Supports `Last-Event-ID` header for replay after reco
 
 ### POST /v1/nodes/{node_id}/heartbeat
 
-Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_seconds` the [agent settings](agent-settings.md#the-seven-settings) deliver in its place.
+Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_seconds` the [agent settings](agent-settings.md#the-settings) deliver in its place.
 
 **Request body:**
 
@@ -1852,7 +1853,7 @@ The three ids are lowercase. A plaintext that is not 32 to 256 bytes of 0x21 to 
 
 ### PUT /v1/nodes/{node_id}/agent-settings-status {#put-agent-settings-status}
 
-Reports what the node did with the `agent_settings` block of its pull, key by key, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. See [The report](agent-settings.md#the-report) for when plexd sends it.
+Reports what the node did with the `agent_settings` block of its pull, key by key, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/b6d5688149a6f30e55ad1a9b346ac5263cf0a47c/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. See [The report](agent-settings.md#the-report) for when plexd sends it.
 
 **Request body** (`AgentSettingsStatusRequest`, at most 16 KiB):
 
@@ -1867,18 +1868,19 @@ Reports what the node did with the `agent_settings` block of its pull, key by ke
     {"key": "proxy", "source": "local", "state": "rolled_back", "detail": "no state pull succeeded within 2m0s"},
     {"key": "uplink_choice", "source": "default", "state": "not_delivered"},
     {"key": "discovery_enabled", "source": "default", "state": "invalid", "value": "true", "detail": "not a boolean"},
-    {"key": "stun_servers", "source": "control_plane", "state": "applied", "value": "stun.site.example:3478,[2001:db8::1]:3478"}
+    {"key": "stun_servers", "source": "control_plane", "state": "applied", "value": "stun.site.example:3478,[2001:db8::1]:3478"},
+    {"key": "ntp_servers", "source": "default", "state": "failed", "detail": "could not open 127.0.0.1:123: bind: address already in use"}
   ]
 }
 ```
 
 - `revision`: the `revision` of the last block plexd processed, 64 lowercase hex characters. Absent while plexd processed no block.
 - `accepts`: `false` when the host refuses every delivered setting with `agent_settings.accept: false`.
-- `settings`: 0 to 7 entries, each key at most once. plexd always sends seven, one per key in the order `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers`. Each entry names its `key`, the `source` of the value in force (`default`, `local` or `control_plane`), its `state` and, except for `proxy`, the `value` in force, at most 1024 bytes: a log level by name, an interval as a Go duration of whole seconds such as `30s`, `true` or `false`, node ids joined by commas, or STUN servers joined by commas, each in the canonical `host:port` form. An entry in state `invalid`, `failed` or `rolled_back` carries a `detail`, at most 256 bytes without a control character.
+- `settings`: 0 to 8 entries, each key at most once. plexd always sends eight, one per key in the order `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers`, `ntp_servers`. Each entry names its `key`, the `source` of the value in force (`default`, `local` or `control_plane`), its `state` and, except for `proxy`, the `value` in force, at most 1024 bytes: a log level by name, an interval as a Go duration of whole seconds such as `30s`, `true` or `false`, node ids joined by commas, STUN servers joined by commas, each in the canonical `host:port` form, or NTP servers joined by commas, such as `ntp1.site.example,2001:db8::1`. `ntp_servers` carries no `value` while no list is in force. An entry in state `invalid`, `failed` or `rolled_back` carries a `detail`, at most 256 bytes without a control character.
 
 The states are `not_delivered`, `applied`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. The contract also defines `pending_restart`, and plexd never reports it: every key applies while plexd runs. The control plane holds a report to these rules: `applied` needs the source `control_plane` and `accepts: true`, `pinned` needs the source `local`, `refused` needs `accepts: false`, a `detail` belongs only to the three states above, `proxy` carries no value, and every other value parses for its key.
 
-The control plane refuses a request without an NSK-authenticated node with `401`, a path id other than the caller with `403 node_id_mismatch`, a body over 16 KiB with `413 agent_settings_status_body_too_large`, a body that does not decode into the report, an empty body, an unknown member, a key, source or state outside its values, more than 6 entries or data after the report with `400 malformed_agent_settings_status`, and a report that breaks a rule above with `400 invalid_agent_settings_status`, whose `detail` names the member, such as `settings[0].source`, and never the value. A node removed while the report ran answers `404 agent_settings_status_node_gone`. `ReportAgentSettingsStatus` validates nothing, because the agent settings manager builds only reports within these rules.
+The control plane refuses a request without an NSK-authenticated node with `401`, a path id other than the caller with `403 node_id_mismatch`, a body over 16 KiB with `413 agent_settings_status_body_too_large`, a body that does not decode into the report, an empty body, an unknown member, a key, source or state outside its values, more than 8 entries or data after the report with `400 malformed_agent_settings_status`, and a report that breaks a rule above with `400 invalid_agent_settings_status`, whose `detail` names the member, such as `settings[0].source`, and never the value. A node removed while the report ran answers `404 agent_settings_status_node_gone`. `ReportAgentSettingsStatus` validates nothing, because the agent settings manager builds only reports within these rules. A control plane that predates `ntp_servers` does not know the key and answers every report of plexd with `400 malformed_agent_settings_status`, so upgrade the control plane before the nodes. plexd sends a refused report again only when the report changes or plexd starts (see [The report](agent-settings.md#the-report)).
 
 **Response** (`200 OK`, `AgentSettingsStatusResponse`):
 
@@ -1912,12 +1914,65 @@ Both ids are lowercase. The additional data keeps the envelope apart from an upl
 
 The control plane leaves an `agent_settings.proxy_password.fetch` audit row for every fetch. `IsProxyPasswordNotServed` is true for a `404` whose code is not `proxy_password_not_found`, and for `501 proxy_password_not_provisioned`; plexd then reports `proxy` as `failed` with `control plane does not serve proxy passwords`. See [Applying a delivered setting](agent-settings.md#applying).
 
+## Time Server Status
+
+### PUT /v1/nodes/{node_id}/time-server-status {#put-time-server-status}
+
+Reports whether a node the pull marks as a time server answers the time queries of other machines, as the "Time servers" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/b6d5688149a6f30e55ad1a9b346ac5263cf0a47c/docs/reference/api/plexd-agent-contract.md#time-servers) describes it. See [The Status Report](../networking/time-server.md#the-status-report) for how plexd derives the state.
+
+**Request body** (`TimeServerStatusRequest`, at most 4 KiB):
+
+```json
+{ "state": "serving" }
+```
+
+`state` is required and the only member. plexd sends the first of these states that holds:
+
+| `state` | It holds when |
+|---|---|
+| `opted_out` | [`time_server.enabled`](configuration.md#time-server) is `false` |
+| `no_ntp_servers` | plexd has no list of NTP servers to use: none is delivered, the host pins `ntp_servers` or refuses every delivered setting, or plexd cannot use the delivered value and holds no earlier list |
+| `bind_failed` | plexd has a list and could not open UDP port 123 on at least one address of the host. A list whose `127.0.0.1` did not open reads `bind_failed` too, on Windows also while the Windows Time service is not disabled |
+| `unsynchronised` | The port is open, and plexd has no time it trusts |
+| `serving` | plexd answers time queries |
+
+`ReportTimeServerStatus` validates nothing and sends the request as passed: the reporter sends only these states.
+
+**Response** (`200 OK`, `TimeServerStatusResponse`):
+
+```json
+{ "accepted_at": "2026-12-29T10:15:30.123Z" }
+```
+
+`accepted_at` is the server receive time of the report.
+
+**Cadence.** plexd reports from a loop of its own, on every node. It sends the report at once when the loop starts, at once on every change of the state, and once per `heartbeat.interval` (default 30s), or per `heartbeat_interval_seconds` when the [agent settings](agent-settings.md#the-settings) deliver one. While the pull does not mark the node, plexd sends nothing. A failed report is not retried within its tick; the next change or tick sends the state as it then is. plexd sends nothing at shutdown, because the contract has no stopped state. The mark applies before the agent settings of the same pull, so a pull that carries the first mark and the first list can draw one `no_ntp_servers` report before the state that lasts.
+
+**Aging.** The control plane keeps the latest report per node. A report not repeated within three heartbeat intervals of the node's Domain, 90 s under the default policy, ages, and the node then reads `report_stale`.
+
+**Errors** are RFC 9457 `application/problem+json` bodies with a machine-readable `code`. The `plexd behavior` column names log lines with `component=timeserver`. No answer changes the cadence, and none touches the time server:
+
+| Status | Problem `code` | Meaning | plexd behavior |
+|---|---|---|---|
+| `200 OK` | — | Report stored; body is a `TimeServerStatusResponse` | Logged at Debug as `time server status: accepted`; once at Info as `time server status: control plane accepts time server status reports` after a not-served run |
+| `400 Bad Request` | `malformed_time_server_status` | The body is empty, is not one JSON object, carries a member other than `state`, misses `state` or names an unknown one, or carries data after the report | Logged at Warn as `time server status: send failed` once per run of failures, then at Debug; the next change or tick sends the report again |
+| `401 Unauthorized` | `unauthorized`, `nsk_invalid`, `nsk_revoked` | NSK bearer credential missing, invalid, or revoked | Logged at Debug as `send failed`; the heartbeat names a refused node |
+| `403 Forbidden` | `node_id_mismatch` | The NSK belongs to a different node than the path | Logged at Debug as `send failed` |
+| `404 Not Found` | `time_server_status_node_gone` | The node was removed while the report was in flight | Logged at Warn as `time server status: rejected, this node was removed` on every send |
+| `404 Not Found` | any other, or none | A control plane that predates the mark, or a replica of one during a rolling update | Logged once per run at Info as `time server status: control plane does not accept time server status reports, retrying every interval`; plexd keeps reporting every interval and keeps serving |
+| `413 Payload Too Large` | `time_server_status_body_too_large` | Body exceeds 4 KiB | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `500 Internal Server Error` | `internal` | The report is not stored | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `501 Not Implemented` | `time_server_status_not_provisioned` | The deployment has not wired the time server status | Logged at Warn as `send failed` once per run of failures, then at Debug |
+| `503 Service Unavailable` | `datastore_unavailable` | The control plane cannot check the credential now | Logged at Warn as `send failed` once per run of failures, then at Debug |
+
+A transport error is logged as a `5xx` is. `api.IsTimeServerStatusNotServed` classifies the `404` of a control plane without the route: any code but `time_server_status_node_gone`. It is false for a `501`.
+
 ## Reconciliation & State
 
 ### GET /v1/nodes/{node_id}/state
 
 Called at `reconcile.interval` (default 60s), or at the `reconcile_interval_seconds` the
-[agent settings](agent-settings.md#the-seven-settings) deliver in its place, and on SSE reconnection. Returns the
+[agent settings](agent-settings.md#the-settings) deliver in its place, and on SSE reconnection. Returns the
 `NodeStateSnapshot` envelope. Every block key is always present; a `null` value
 means "block not populated" — the differ compares by presence, not by field
 absence. plexd sends a nonce with every pull and checks the signature header of
@@ -2103,7 +2158,8 @@ the answer before it applies anything (see [Signed pull](#signed-pull)).
       "url": "https://ops@proxy.example.com:3128",
       "password_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b7"
     },
-    "stun_servers": ["stun.site.example:3478"]
+    "stun_servers": ["stun.site.example:3478"],
+    "ntp_servers": ["ntp1.site.example", "2001:db8::1"]
   },
   "plexd_release": {
     "version": "v0.46.0",
@@ -2111,6 +2167,9 @@ the answer before it applies anything (see [Signed pull](#signed-pull)).
     "checksums": [
       {"platform": "linux-amd64", "sha256": "9f2c0e6a3b1d4f5e6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f"}
     ]
+  },
+  "time_server": {
+    "serve": true
   }
 }
 ```
@@ -2883,13 +2942,17 @@ and `applied`, and a limit that changes what plexd applies at Info as
 
 `uplink` carries the node's uplink role and its Area's serving uplink Nodes, as the "Uplink Nodes" section of plexsphere's agent contract (`docs/reference/api/plexd-agent-contract.md` in plexsphere/plexsphere) describes it. `serve` is the role the node is assigned, `null` for none: the TCP `listen_port` of its listener, the `allowed_sources` that may connect (1 to 32 prefixes), the `access_keys` a client presents (at most 8, by `id` and `name`; the secret is fetched with [`GET .../access-keys/{key_id}`](#get-uplink-access-key)), and the `destinations` the listener connects to beside the control plane's own address. `uplinks` lists the Area's serving uplink Nodes, each with its `node_id`, `addresses`, `port`, `priority`, `fingerprint` and `access_key`. plexd ranks them after its direct connection or proxy and reaches the control plane through them when that fails, fetches each access key with [`GET .../access-keys/{key_id}`](#get-uplink-access-key) under the uplink Node's id, and stores the list with the keys' sealed envelopes in the [stored state](reconciliation.md#stored-state), so a restart without a direct route still finds a way out. A list it refuses, such as one with more than 16 entries, changes nothing and logs Warn `uplink: uplink Nodes not applied`. A control plane that predates the role never sends the key, and an absent key or `null` changes nothing: the node keeps the role it holds. A value of another JSON type fails the pull's decode. plexd serves the role only with `uplink.enabled: true`, applies the block on every successful pull with a dispatch handler, compares no drift, and does not store `serve` with the stored state. See [Uplink Node](../networking/uplink-node.md).
 
-`agent_settings` carries the values of the seven agent settings the control plane delivers to the node, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. `revision` is required, 64 lowercase hex characters, and a member stands beside it for each key some level of the Domain sets: `log_level` (`debug`, `info`, `warn` or `error`), `heartbeat_interval_seconds` (10 to 3600), `reconcile_interval_seconds` (10 to 1200), `proxy` (`url`, `ca_bundle` and `password_id`; the password is fetched with [`GET .../proxy-passwords/{password_id}`](#get-proxy-password)), `uplink_choice` (1 to 16 node ids, which narrow and order the entries of `uplink.uplinks`), `discovery_enabled` and `stun_servers` (1 to 8 distinct `host:port` STUN servers, which replace `nat.stun_servers`). A block of `revision` alone drops every value delivered before, and `null` keeps what the node holds. plexd applies each member over its local configuration unless the host pins the key or refuses every delivered setting, and reports what it did with [`PUT .../agent-settings-status`](#put-agent-settings-status).
+`agent_settings` carries the values of the eight agent settings the control plane delivers to the node, as the "Agent settings" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/b6d5688149a6f30e55ad1a9b346ac5263cf0a47c/docs/reference/api/plexd-agent-contract.md#agent-settings) describes it. `revision` is required, 64 lowercase hex characters, and a member stands beside it for each key some level of the Domain sets: `log_level` (`debug`, `info`, `warn` or `error`), `heartbeat_interval_seconds` (10 to 3600), `reconcile_interval_seconds` (10 to 1200), `proxy` (`url`, `ca_bundle` and `password_id`; the password is fetched with [`GET .../proxy-passwords/{password_id}`](#get-proxy-password)), `uplink_choice` (1 to 16 node ids, which narrow and order the entries of `uplink.uplinks`), `discovery_enabled`, `stun_servers` (1 to 8 distinct `host:port` STUN servers, which replace `nat.stun_servers`) and `ntp_servers` (1 to 8 distinct NTP servers by DNS name or IP address, without a port, which the [time server](../networking/time-server.md) asks). A block of `revision` alone drops every value delivered before, and `null` keeps what the node holds. plexd applies each member over its local configuration unless the host pins the key or refuses every delivered setting, and reports what it did with [`PUT .../agent-settings-status`](#put-agent-settings-status).
 
-plexd carries the block raw in `NodeStateSnapshot.AgentSettings`, as it carries `state_freshness`, and the agent settings manager decodes it at the end of every cycle whose fetch succeeded, in the cycle observer after the state store. A member plexd cannot use makes that one key `invalid` and never fails the pull that carries the peers and the policy. A block that is not a JSON object, or whose `revision` is not 64 lowercase hex characters, is ignored whole: plexd keeps what it holds and logs Warn `agent settings block ignored` once until a block decodes. A member outside the seven keys is ignored, and a `null` member counts as absent. plexd decodes every block it receives, also one under the revision it processed last. A change of `proxy`, `uplink_choice` or `discovery_enabled` is applied on trial and rolled back when no state pull succeeds within `agent_settings.trial_timeout`. A control plane that predates the block never sends the key, which plexd reads as `null`. See [Agent Settings](agent-settings.md).
+plexd carries the block raw in `NodeStateSnapshot.AgentSettings`, as it carries `state_freshness`, and the agent settings manager decodes it at the end of every cycle whose fetch succeeded, in the cycle observer after the state store. A member plexd cannot use makes that one key `invalid` and never fails the pull that carries the peers and the policy. A block that is not a JSON object, or whose `revision` is not 64 lowercase hex characters, is ignored whole: plexd keeps what it holds and logs Warn `agent settings block ignored` once until a block decodes. A member outside the eight keys is ignored, and a `null` member counts as absent. plexd decodes every block it receives, also one under the revision it processed last. A change of `proxy`, `uplink_choice` or `discovery_enabled` is applied on trial and rolled back when no state pull succeeds within `agent_settings.trial_timeout`. A control plane that predates the block never sends the key, which plexd reads as `null`. See [Agent Settings](agent-settings.md).
 
 `plexd_release` names the plexd release the control plane pins for the node and the mirror that serves it, as the "plexd release" section of plexsphere's [agent contract at `f87b3355`](https://github.com/plexsphere/plexsphere/blob/f87b3355e8e577c112a7c14ebf06140a605191ab/docs/reference/api/plexd-agent-contract.md#plexd-release) describes it: `version`, the `download_url` of the mirror without a trailing `/`, and per `platform` the `sha256` of its binary. A platform's binary is at `<download_url>/<platform>` and its Sigstore bundle at that URL plus `.sigstore.json`; the mirror needs no bearer token. The block stands for this pull alone: `null`, or a pull from a control plane that predates the block, pins no release, and plexd stores nothing of it.
 
 plexd carries the block raw in `NodeStateSnapshot.PlexdRelease`, and the release holder's dispatch handler decodes it on every successful pull, right before the Execution dispatcher, so a `service.upgrade` Execution reads the block of the pull that carried it. A block that is not a JSON object or breaks a rule pins no release and logs Warn `plexd release block ignored` with `reason`, once until a block decodes, and never fails the pull. A version the block pins for the node's platform upgrades from the mirror without a dispatched `checksum`, over the node's path to the control plane (see [From the control plane's mirror](../actions/remote-actions-hooks.md#upgrade-from-the-mirror)).
+
+`time_server` says whether an operator marked the node as a time server, as the "Time servers" section of plexsphere's [agent contract](https://github.com/plexsphere/plexsphere/blob/b6d5688149a6f30e55ad1a9b346ac5263cf0a47c/docs/reference/api/plexd-agent-contract.md#time-servers) describes it. The control plane sends it on every pull, never as `null`. While `serve` is `true` and a list of NTP servers is in force, plexd answers time queries at UDP port 123 on every address of the host, unless the host sets [`time_server.enabled: false`](configuration.md#time-server). On `false` it closes the port on every address but `127.0.0.1`. The mark opens no Policy and no host firewall. No event carries a change: it reaches the node with its next pull.
+
+plexd carries the member raw in `NodeStateSnapshot.TimeServer`, and the time server's dispatch handler decodes it on every successful pull. A pull without the member, as a control plane that predates the mark sends it, and a `null` change nothing: the node keeps the mark it holds. A member that does not decode or has no `serve` keeps the mark too and logs Warn `time server: invalid time_server block, keeping the mark held`, once until one decodes, and never fails the pull. plexd compares no drift. It keeps the mark with its [stored state](reconciliation.md#the-time-server-mark-at-start), so a restarted node serves before its first pull, and the maximum age of `state_freshness` does not withdraw it. A marked node reports whether it serves with [`PUT .../time-server-status`](#put-time-server-status). See [Time Server](../networking/time-server.md).
 
 #### Signed pull
 
