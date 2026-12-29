@@ -167,8 +167,9 @@ func (s *Server) readClockLocked() (now time.Duration, suspended bool) {
 	return now, true
 }
 
-// settleLocked chooses the entry to follow and takes its best sample as the
-// estimate. It runs after every change of what the choice depends on.
+// settleLocked chooses the entry to follow, takes its best sample as the
+// estimate, and brings the state up to date. It runs after every change of
+// what either depends on.
 //
 // DECISION: the time server follows one server and averages none, the first
 // entry in the largest group of servers that agree. The order of the list
@@ -205,6 +206,14 @@ func (s *Server) settleLocked() {
 		s.followLocked(members[0])
 	}
 	s.logDisagreementLocked(candidates, members)
+
+	if state := s.stateLocked(); state != s.state {
+		s.state = state
+		select {
+		case s.changed <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // followLocked takes the sample of c as the estimate.

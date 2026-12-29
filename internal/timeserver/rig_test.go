@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,7 +30,7 @@ const (
 
 // rig is a time server that reaches nothing of the host: its clock follows
 // the clock of the synctest bubble, its servers are stubs behind net.Pipe,
-// and its interfaces and names are the test's.
+// and its interfaces, names and sockets are the test's.
 type rig struct {
 	*Server
 	t     *testing.T
@@ -46,6 +49,7 @@ type rig struct {
 	dials     []*stubConn
 	// dialErr fails the next dials.
 	dialErr error
+	host    *fakeHost
 }
 
 type lookupResult struct {
@@ -73,6 +77,7 @@ func newRig(t *testing.T) *rig {
 		start: time.Now(),
 		stubs: map[string]*stub{},
 		names: map[string]lookupResult{},
+		host:  &fakeHost{fail: map[string]error{}, open: map[string]*fakeSocket{}},
 	}
 	r.ifaces = []nat.Interface{testInterface("lo", 1, "127.0.0.1/8", "::1/128"), testInterface("eth0", 2, "198.51.100.7/24")}
 	r.Server = New(Options{Logger: logger, Dial: r.dialStub})
@@ -81,6 +86,8 @@ func newRig(t *testing.T) *rig {
 	}
 	r.lookup = r.lookupStub
 	r.interfaces = r.listStub
+	r.listen = r.host.listen
+	r.guard = func() error { return nil }
 	t.Cleanup(func() {
 		r.Close()
 		// The stubs may still be busy with a query.
@@ -215,6 +222,22 @@ func (r *rig) counts(entry string) (misses, samples int) {
 	r.Server.mu.Lock()
 	defer r.Server.mu.Unlock()
 	return src.misses, len(src.samples)
+}
+
+// ask sends the time server a query of a client on the host and returns the
+// reply.
+func (r *rig) ask() header {
+	r.t.Helper()
+	query := header{version: 4, mode: modeClient, transmit: 0x1122334455667788}.marshal()
+	b, ok := r.respond(query[:], netip.MustParseAddrPort("127.0.0.1:40123"), localAddr)
+	if !ok {
+		r.t.Fatal("no reply to a query from 127.0.0.1")
+	}
+	h, ok := parseHeader(b)
+	if !ok {
+		r.t.Fatalf("a reply of %d bytes", len(b))
+	}
+	return h
 }
 
 // wantOffset checks that the time server gives a time ahead of the bubble's
@@ -453,6 +476,181 @@ func (r *rig) openConns() int {
 		}
 	}
 	return n
+}
+
+// errAddrInUse is what the net package returns for a port another program
+// holds.
+var errAddrInUse = &net.OpError{Op: "listen", Net: "udp4", Err: errors.New("bind: address already in use")}
+
+// fakeHost hands out the sockets of a host without a network.
+type fakeHost struct {
+	mu sync.Mutex
+	// fail holds the error of opening an address.
+	fail  map[string]error
+	open  map[string]*fakeSocket
+	opens []string
+}
+
+func (h *fakeHost) listen(addr netip.AddrPort) (socket, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := addr.Addr().String()
+	h.opens = append(h.opens, addr.String())
+	if err := h.fail[key]; err != nil {
+		return nil, err
+	}
+	if h.open[key] != nil {
+		return nil, errAddrInUse
+	}
+	sock := &fakeSocket{host: h, addr: key, reads: make(chan fakeRead, 64), closed: make(chan struct{})}
+	h.open[key] = sock
+	return sock, nil
+}
+
+// setFail makes opening addr fail with err, or succeed again for nil.
+func (h *fakeHost) setFail(addr string, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.fail[addr] = err
+}
+
+// opened returns the addresses of the open sockets, sorted.
+func (h *fakeHost) opened() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.open))
+	for addr := range h.open {
+		out = append(out, addr)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// attempts returns how often a socket at addr was asked for.
+func (h *fakeHost) attempts(addr string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, a := range h.opens {
+		if a == addr {
+			n++
+		}
+	}
+	return n
+}
+
+// socket returns the open socket at addr.
+func (h *fakeHost) socket(t *testing.T, addr string) *fakeSocket {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sock := h.open[addr]
+	if sock == nil {
+		t.Fatalf("no open socket at %s", addr)
+	}
+	return sock
+}
+
+// fakeSocket is a socket in memory. Its reads return what the test queued, in
+// order. Close fails every read and frees the address, as a real one does.
+type fakeSocket struct {
+	host   *fakeHost
+	addr   string
+	reads  chan fakeRead
+	closed chan struct{}
+
+	mu     sync.Mutex
+	writes []fakeWrite
+	// full makes a write wait for its deadline, as a full send buffer does.
+	full     bool
+	deadline time.Time
+}
+
+type fakeRead struct {
+	b    []byte
+	from netip.AddrPort
+	err  error
+}
+
+type fakeWrite struct {
+	b  []byte
+	to netip.AddrPort
+}
+
+func (c *fakeSocket) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	select {
+	case r := <-c.reads:
+		return copy(b, r.b), r.from, r.err
+	case <-c.closed:
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+}
+
+func (c *fakeSocket) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deadline = t
+	return nil
+}
+
+// setFull fills the send buffer of the socket, or empties it.
+func (c *fakeSocket) setFull(full bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.full = full
+}
+
+func (c *fakeSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	c.mu.Lock()
+	full, deadline := c.full, c.deadline
+	c.mu.Unlock()
+	if full {
+		var expired <-chan time.Time
+		if !deadline.IsZero() {
+			expired = time.After(time.Until(deadline))
+		}
+		select {
+		case <-expired:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writes = append(c.writes, fakeWrite{b: bytes.Clone(b), to: addr})
+	return len(b), nil
+}
+
+func (c *fakeSocket) Close() error {
+	c.host.mu.Lock()
+	defer c.host.mu.Unlock()
+	if c.host.open[c.addr] != c {
+		return net.ErrClosed
+	}
+	delete(c.host.open, c.addr)
+	close(c.closed)
+	return nil
+}
+
+// failReads queues n failed reads.
+func (c *fakeSocket) failReads(n int) {
+	for range n {
+		c.reads <- fakeRead{err: syscall.EIO}
+	}
+}
+
+// deliver queues a query from from and returns the datagrams the socket sent
+// so far once it is handled.
+func (c *fakeSocket) deliver(from string) []fakeWrite {
+	query := header{version: 4, mode: modeClient, transmit: 0x1122334455667788}.marshal()
+	c.reads <- fakeRead{b: query[:], from: netip.MustParseAddrPort(from)}
+	synctest.Wait()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.writes)
 }
 
 // logBuffer collects JSON log lines.
