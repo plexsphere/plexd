@@ -177,7 +177,7 @@ With `policy.enabled: false` the host firewall decides what the node forwards, a
 
 ## The Input Port
 
-The [uplink listener](./uplink-node.md) is a listener plexd serves to hosts outside the mesh, and a host firewall's input chain can drop its connections as a forward chain drops a path. The guard holds one input port and opens it the way it opens a path. It opens nothing for the desktop relay: the relay's UDP port and TLS port are left to the host firewall's operator (see [Ports and the Host Firewall](../bridge/desktop-relay.md#ports-and-the-host-firewall)). The input port is set through `InputPorts`:
+The [uplink listener](./uplink-node.md) is a listener plexd serves to hosts outside the mesh, and a host firewall's input chain can drop its connections as a forward chain drops a path. The guard holds one input port and opens it the way it opens a path. It opens nothing for the desktop relay: the relay's UDP port and TLS port are left to the host firewall's operator (see [Ports and the Host Firewall](../bridge/desktop-relay.md#ports-and-the-host-firewall)). It opens nothing for the [time server](./time-server.md#reaching-a-marked-node) either: on a Node marked as a time server, allow inbound UDP port 123 yourself. The input port is set through `InputPorts`:
 
 ```go
 type InputPort struct {

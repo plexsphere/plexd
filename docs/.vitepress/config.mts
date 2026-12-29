@@ -111,6 +111,7 @@ export default defineConfig({
               { text: 'pf & WFP Firewall Controllers', link: '/reference/networking/pf-wfp-firewall' },
               { text: 'Secure Access Tunneling', link: '/reference/networking/secure-access-tunneling' },
               { text: 'Mesh DNS', link: '/reference/networking/mesh-dns' },
+              { text: 'Time Server', link: '/reference/networking/time-server' },
             ],
           },
           {
