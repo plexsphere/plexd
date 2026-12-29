@@ -113,12 +113,12 @@ const (
 
 // agentSettingsControlPlane is a control plane whose state pull answers the
 // state a test sets. It counts the pulls of each listener it serves, keeps
-// the body of every agent settings report, desktop status report and desktop
-// relay status report and the time of every heartbeat, and holds the event
-// stream open as a real control plane does: an empty object would end each
-// stream at once, and the reconnect engine dials again without a wait after a
-// clean close. Every other route, the heartbeat's included, answers an empty
-// object.
+// the body of every agent settings report, desktop status report, desktop
+// relay status report and time server status report and the time of every
+// heartbeat, and holds the event stream open as a real control plane does: an
+// empty object would end each stream at once, and the reconnect engine dials
+// again without a wait after a clean close. Every other route, the
+// heartbeat's included, answers an empty object.
 type agentSettingsControlPlane struct {
 	state atomic.Pointer[string]
 
@@ -127,6 +127,7 @@ type agentSettingsControlPlane struct {
 	reports            [][]byte
 	desktopStatus      []string
 	desktopRelayStatus []string
+	timeServerStatus   []string
 	heartbeats         []time.Time
 }
 
@@ -177,6 +178,13 @@ func (cp *agentSettingsControlPlane) handler(via string) http.Handler {
 			cp.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-21T00:00:00Z"}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/time-server-status"):
+			body, _ := io.ReadAll(r.Body)
+			cp.mu.Lock()
+			cp.timeServerStatus = append(cp.timeServerStatus, strings.TrimSpace(string(body)))
+			cp.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accepted_at":"2026-12-29T00:00:00Z"}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			cp.mu.Lock()
 			cp.heartbeats = append(cp.heartbeats, time.Now())
@@ -204,6 +212,14 @@ func (cp *agentSettingsControlPlane) desktopRelayStatusReports() []string {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	return slices.Clone(cp.desktopRelayStatus)
+}
+
+// timeServerStatusReports returns the body of every time server status report
+// received so far.
+func (cp *agentSettingsControlPlane) timeServerStatusReports() []string {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return slices.Clone(cp.timeServerStatus)
 }
 
 // heartbeatTimes returns when each heartbeat received so far arrived.
@@ -694,7 +710,8 @@ func TestRunUp_RestoresDeliveredHeartbeatInterval(t *testing.T) {
 // them under, in their order. The rig's node has a WireGuard device and a
 // host firewall guard, so the guard, the handshake reporter and the
 // round-trip probe register beside the heartbeat, the status reports, the
-// policy status reporter and the uplink status reporter.
+// policy status reporter, the uplink status reporter and the time server
+// status reporter.
 //
 // The relay, ingress, user access, site-to-site and desktop relay status
 // reporters register only in bridge mode. No runUp test reaches bridge
@@ -713,9 +730,8 @@ func TestRunUp_RegistersTheHeartbeatLoops(t *testing.T) {
 	shutdown := startRunUp(t)
 	defer shutdown()
 
-	// The agent settings reporter sends the first report once its Run
-	// starts, and runAgent starts it after the last loop registered.
-	rig.waitForFirstReport(t)
+	// runAgent starts the reconciler after the last loop registered.
+	waitUntil(t, "a state pull", func() bool { return rig.cp.pullsVia(viaDirect) > 0 })
 	f := fanout.Load()
 	if f == nil {
 		t.Fatal("runAgent built no fan-out through newIntervalFanout")
@@ -728,6 +744,7 @@ func TestRunUp_RegistersTheHeartbeatLoops(t *testing.T) {
 		"policy status reporter",
 		"round-trip probe",
 		"uplink status reporter",
+		"time server status reporter",
 	}
 	if got := f.registered(); !slices.Equal(got, want) {
 		t.Errorf("loops registered with the fan-out = %q, want %q", got, want)

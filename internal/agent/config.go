@@ -26,6 +26,7 @@ import (
 	"github.com/plexsphere/plexd/internal/policy"
 	"github.com/plexsphere/plexd/internal/reconcile"
 	"github.com/plexsphere/plexd/internal/registration"
+	"github.com/plexsphere/plexd/internal/timeserver"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/upgrade"
 	"github.com/plexsphere/plexd/internal/uplink"
@@ -79,6 +80,7 @@ type AgentConfig struct {
 	PeerExchange peerexchange.Config `yaml:"peer_exchange"`
 	Bridge       bridge.Config       `yaml:"bridge"`
 	Uplink       uplink.Config       `yaml:"uplink"`
+	TimeServer   timeserver.Config   `yaml:"time_server"`
 	Heartbeat    HeartbeatConfig     `yaml:"heartbeat"`
 
 	// AgentSettings is the host's say over the settings the control plane

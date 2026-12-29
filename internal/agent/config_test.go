@@ -760,6 +760,43 @@ uplink:
 	}
 }
 
+// TestParseConfig_TimeServer pins the switch of the time server through the
+// whole load. A host serves other machines while the control plane marks it,
+// unless its owner writes enabled: false.
+func TestParseConfig_TimeServer(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{name: "no section", yaml: "mode: node\n", want: true},
+		{name: "an empty section", yaml: "time_server: {}\n", want: true},
+		{name: "enabled true", yaml: "time_server:\n  enabled: true\n", want: true},
+		{name: "enabled false", yaml: "time_server:\n  enabled: false\n", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _, err := ParseConfig(writeTemp(t, tt.yaml))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if got := cfg.TimeServer.IsEnabled(); got != tt.want {
+				t.Errorf("TimeServer.IsEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("an absent file", func(t *testing.T) {
+		cfg, _, err := ParseConfig(filepath.Join(t.TempDir(), "config.yaml"))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if !cfg.TimeServer.IsEnabled() {
+			t.Error("TimeServer.IsEnabled() = false, want true without a file")
+		}
+	})
+}
+
 // TestParseConfig_AgentSettings covers the agent_settings section through the
 // whole load: a file without it accepts delivered settings, pins nothing and
 // trials a path change for 2m, the section parses as written, and Explicit
