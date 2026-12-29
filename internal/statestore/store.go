@@ -9,9 +9,10 @@
 // versions, never a value), and the shared_subnets, failure_detection and
 // area blocks peers are programmed from. Beside them it keeps the uplink
 // Nodes the node reaches the control plane through, with their access key
-// envelopes, still sealed, which ReadUplinks reads apart from the rest. The
-// dns block, the delivery queues (executions, sessions, hooks) and the state
-// and reports blocks, which the node API cache persists on its own, are not
+// envelopes, still sealed, which ReadUplinks reads apart from the rest, and
+// the time server mark, which ReadTimeServer reads the same way. The dns
+// block, the delivery queues (executions, sessions, hooks) and the state and
+// reports blocks, which the node API cache persists on its own, are not
 // stored.
 package statestore
 
@@ -47,14 +48,16 @@ const (
 )
 
 var (
-	// ErrNoState is returned by Load when no state is stored.
+	// ErrNoState is returned by Load, ReadUplinks and ReadTimeServer when no
+	// state is stored.
 	ErrNoState = errors.New("statestore: no stored state")
 	// ErrInterrupted is returned by Load when the previous restore did not
 	// complete: the process died while it applied the stored state, which
 	// may well be the cause, so Load removes the file and the marker.
 	ErrInterrupted = errors.New("statestore: the previous restore did not complete")
-	// ErrForeign is returned by Load when the stored state names another
-	// node: it was written under an identity the node no longer holds.
+	// ErrForeign is returned by Load, ReadUplinks and ReadTimeServer when the
+	// stored state names another node: it was written under an identity the
+	// node no longer holds.
 	ErrForeign = errors.New("statestore: stored state belongs to another node")
 )
 
@@ -96,6 +99,11 @@ type File struct {
 	// drops them at its next write.
 	Uplinks          *[]api.NodeStateUplinkEntry `json:"uplinks,omitempty"`
 	UplinkAccessKeys []uplink.SealedAccessKey    `json:"uplink_access_keys,omitempty"`
+	// TimeServer is the time server mark the node holds, which is the mark of
+	// the last pull that carried one. Left out while none ever did.
+	// ReadTimeServer reads it whatever the marker and the age; an earlier
+	// release ignores it and drops it at its next write.
+	TimeServer *api.NodeStateTimeServer `json:"time_server,omitempty"`
 }
 
 // Store reads and writes the stored state of one node. Load, BeginRestore and
@@ -151,7 +159,24 @@ func (s *Store) Load() (*File, error) {
 		return nil, fmt.Errorf("statestore: load: %w", err)
 	}
 
-	data, err := os.ReadFile(filepath.Join(s.dataDir, FileName))
+	f, err := loadFile(s.dataDir, s.nodeID)
+	if err != nil {
+		return nil, err
+	}
+	key, err := contentKey(f)
+	if err != nil {
+		return nil, fmt.Errorf("statestore: load: %w", err)
+	}
+	s.record, s.failureDetection, s.secrets = key, f.FailureDetection, f.Secrets
+	return f, nil
+}
+
+// loadFile reads the stored state of the node nodeID under dataDir. It returns
+// ErrNoState when there is no file and ErrForeign when the file names another
+// node; any read, decode or version error is returned wrapped as
+// "statestore: load: ...".
+func loadFile(dataDir, nodeID string) (*File, error) {
+	data, err := os.ReadFile(filepath.Join(dataDir, FileName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNoState
 	}
@@ -165,14 +190,9 @@ func (s *Store) Load() (*File, error) {
 	if f.Version != Version {
 		return nil, fmt.Errorf("statestore: load: %w", fmt.Errorf("version %d, this plexd restores version %d", f.Version, Version))
 	}
-	if f.NodeID != s.nodeID {
+	if f.NodeID != nodeID {
 		return nil, ErrForeign
 	}
-	key, err := contentKey(&f)
-	if err != nil {
-		return nil, fmt.Errorf("statestore: load: %w", err)
-	}
-	s.record, s.failureDetection, s.secrets = key, f.FailureDetection, f.Secrets
 	return &f, nil
 }
 
@@ -185,24 +205,24 @@ func (s *Store) Load() (*File, error) {
 // or version error is returned wrapped as "statestore: load: ...". A file
 // without the members, as an earlier release wrote, returns neither.
 func ReadUplinks(dataDir, nodeID string) (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey, error) {
-	data, err := os.ReadFile(filepath.Join(dataDir, FileName))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, ErrNoState
-	}
+	f, err := loadFile(dataDir, nodeID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("statestore: load: %w", err)
-	}
-	var f File
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, nil, fmt.Errorf("statestore: load: %w", err)
-	}
-	if f.Version != Version {
-		return nil, nil, fmt.Errorf("statestore: load: %w", fmt.Errorf("version %d, this plexd restores version %d", f.Version, Version))
-	}
-	if f.NodeID != nodeID {
-		return nil, nil, ErrForeign
+		return nil, nil, err
 	}
 	return f.Uplinks, f.UplinkAccessKeys, nil
+}
+
+// ReadTimeServer reads the time server mark from the stored state of the node
+// nodeID under dataDir. Like ReadUplinks it ignores the restore marker and the
+// maximum age, and removes nothing: the state age limit does not withdraw the
+// mark, and a marked node serves again before its first pull. It returns the
+// errors ReadUplinks returns, and nil for a file without the mark.
+func ReadTimeServer(dataDir, nodeID string) (*bool, error) {
+	f, err := loadFile(dataDir, nodeID)
+	if err != nil || f.TimeServer == nil {
+		return nil, err
+	}
+	return f.TimeServer.Serve, nil
 }
 
 // BeginRestore writes the restore marker, an empty file, before the stored
@@ -227,11 +247,14 @@ func (s *Store) EndRestore() error {
 // reconcile.Reconciler.SetCycleObserver), which stores each successful pull.
 // It builds a File from the pull, the edge-PSK envelopes sealed returns (a
 // nil sealed stores none), the uplink Nodes and their envelopes uplinks
-// returns (a nil uplinks, or one that returns nil, stores neither) and the
-// maximum age maxAgeSeconds returns. A pull
-// whose failure_detection is absent or null carries the stored block over,
-// as the WireGuard manager keeps the value it holds, and so does a pull whose
-// secrets block is null, as the bridge managers keep the inventory they hold.
+// returns (a nil uplinks, or one that returns nil, stores neither), the time
+// server mark timeServer returns (a nil timeServer, or one that returns nil,
+// stores none) and the maximum age maxAgeSeconds returns. The mark is the one
+// the time server holds and not the pull's own member, so a pull without the
+// member keeps the stored mark. A pull whose failure_detection is absent or
+// null carries the stored block over, as the WireGuard manager keeps the value
+// it holds, and so does a pull whose secrets block is null, as the bridge
+// managers keep the inventory they hold.
 // The area block is stored as the pull carries it: its null is a state, so a
 // pull without it stores none, whatever the file held before.
 //
@@ -244,6 +267,7 @@ func (s *Store) EndRestore() error {
 func (s *Store) Observer(
 	sealed func() []wireguard.SealedEdgePSK,
 	uplinks func() (*[]api.NodeStateUplinkEntry, []uplink.SealedAccessKey),
+	timeServer func() *bool,
 	maxAgeSeconds func() int64,
 ) reconcile.DispatchHandler {
 	return func(_ context.Context, desired *api.NodeStateSnapshot) {
@@ -272,6 +296,11 @@ func (s *Store) Observer(
 		}
 		if uplinks != nil {
 			f.Uplinks, f.UplinkAccessKeys = uplinks()
+		}
+		if timeServer != nil {
+			if serve := timeServer(); serve != nil {
+				f.TimeServer = &api.NodeStateTimeServer{Serve: serve}
+			}
 		}
 		if maxAgeSeconds != nil {
 			f.MaxAgeSeconds = max(maxAgeSeconds(), 0)

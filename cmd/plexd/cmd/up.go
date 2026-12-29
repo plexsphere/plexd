@@ -1853,7 +1853,7 @@ func runAgent(ctx context.Context) error {
 	// pull's agent_settings block applies from there. The store's observer
 	// runs inside a recover of its own, so a panic in it cannot keep the
 	// manager from counting the pull and roll back a path that works.
-	storeObserver := stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, reconciler.MaxAgeSeconds)
+	storeObserver := stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, nil, reconciler.MaxAgeSeconds)
 	reconciler.SetCycleObserver(func(ctx context.Context, desired *api.NodeStateSnapshot) {
 		observeContained(ctx, logger, storeObserver, desired)
 		agentSettings.Observe(ctx, desired)
