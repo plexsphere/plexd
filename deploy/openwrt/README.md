@@ -45,6 +45,20 @@ chmod +x /etc/init.d/plexd
 
 Logs go to the system log: `logread -e plexd`.
 
+## Updating the init script
+
+The init script starts plexd at 99, after OpenWRT's own `sysntpd` at 98: where
+that one serves time (`enable_server`), it exits when plexd already holds UDP
+port 123. The script of an earlier release started plexd at 95. On a router
+that already runs plexd, copy the new script and enable it again. `enable`
+alone keeps the old start link `/etc/rc.d/S95plexd`, so run `disable` first:
+
+```sh
+cp plexd.init /etc/init.d/plexd
+/etc/init.d/plexd disable
+/etc/init.d/plexd enable
+```
+
 ## Notes
 
 - plexd manages its own nftables tables via netlink and does not modify

@@ -30,6 +30,15 @@ const sessionHelperSocketPath = "/run/plexd-session-helper.sock"
 // enabling plexd enables the socket too (Also=), so `systemctl enable --now
 // plexd` brings both up.
 //
+// The unit is also ordered after ntpd, by the three names its unit can have: an
+// ntpd that starts while plexd holds 127.0.0.1:123 exits, so a host's own has
+// to start first. systemd ignores the names the host does not have.
+//
+// DECISION: chrony, OpenNTPD and time-sync.target are left out of that line.
+// The first two can be clients of plexd's time server, and time-sync.target can
+// wait for such a client. When a client is itself ordered after plexd.service,
+// systemd breaks the cycle by dropping a start job, which can be plexd's.
+//
 // ProtectSystem=full keeps /etc read-only, and the session helper relies on
 // that: plexd must not write config.yaml or the signing key the helper pins
 // beside it. The bootstrap token file is therefore the only writable path
@@ -54,6 +63,7 @@ After=network-online.target
 Wants=network-online.target
 Wants=plexd-session-helper.socket
 After=plexd-session-helper.socket
+After=ntpd.service ntp.service ntpsec.service
 StartLimitBurst=5
 StartLimitIntervalSec=60
 

@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 Wants=plexd-session-helper.socket
 After=plexd-session-helper.socket
+After=ntpd.service ntp.service ntpsec.service
 StartLimitBurst=5
 StartLimitIntervalSec=60
 
