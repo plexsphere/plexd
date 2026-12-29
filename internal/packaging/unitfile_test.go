@@ -4,8 +4,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/plexsphere/plexd/internal/tunnel"
 )
@@ -193,6 +196,23 @@ func TestGenerateUnitFile_SessionHelperSocketDependency(t *testing.T) {
 	}
 }
 
+// TestGenerateUnitFile_StartsAfterNTPD pins the units plexd starts after, and
+// that no possible client of plexd's time server is among them.
+func TestGenerateUnitFile_StartsAfterNTPD(t *testing.T) {
+	output := GenerateUnitFile(InstallConfig{})
+
+	const want = "After=ntpd.service ntp.service ntpsec.service"
+	unit, _, _ := strings.Cut(output, "[Service]")
+	if !strings.Contains(unit, "\n"+want+"\n") {
+		t.Errorf("[Unit] is missing %q, got:\n%s", want, output)
+	}
+	for _, client := range []string{"chrony", "openntpd", "time-sync.target"} {
+		if strings.Contains(strings.ToLower(output), client) {
+			t.Errorf("unit file names %s, got:\n%s", client, output)
+		}
+	}
+}
+
 func TestGenerateSessionHelperSocketUnit(t *testing.T) {
 	want := `[Unit]
 Description=plexd session helper socket
@@ -304,4 +324,54 @@ func TestDeployUnitsMatchGenerators(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDeployFiles_TimeServer pins what the time server needs from the shipped
+// files no generator writes: a start after OpenWRT's own ntpd, which starts at
+// 98, and the capability to open UDP port 123 in the DaemonSet's container.
+func TestDeployFiles_TimeServer(t *testing.T) {
+	read := func(t *testing.T, elem ...string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(append([]string{"..", "..", "deploy"}, elem...)...))
+		if err != nil {
+			t.Fatalf("read the shipped file: %v", err)
+		}
+		return data
+	}
+
+	t.Run("plexd.init", func(t *testing.T) {
+		script := string(read(t, "openwrt", "plexd.init"))
+		if !strings.Contains(script, "\nSTART=99\n") {
+			t.Errorf("deploy/openwrt/plexd.init does not set START=99:\n%s", script)
+		}
+	})
+
+	t.Run("daemonset.yaml", func(t *testing.T) {
+		var daemonSet struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							SecurityContext struct {
+								Capabilities struct {
+									Add []string `yaml:"add"`
+								} `yaml:"capabilities"`
+							} `yaml:"securityContext"`
+						} `yaml:"containers"`
+					} `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		if err := yaml.Unmarshal(read(t, "kubernetes", "daemonset.yaml"), &daemonSet); err != nil {
+			t.Fatalf("parse deploy/kubernetes/daemonset.yaml: %v", err)
+		}
+		containers := daemonSet.Spec.Template.Spec.Containers
+		if len(containers) != 1 {
+			t.Fatalf("deploy/kubernetes/daemonset.yaml has %d containers, want 1", len(containers))
+		}
+		want := []string{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE"}
+		if got := containers[0].SecurityContext.Capabilities.Add; !slices.Equal(got, want) {
+			t.Errorf("added capabilities = %v, want %v", got, want)
+		}
+	})
 }
