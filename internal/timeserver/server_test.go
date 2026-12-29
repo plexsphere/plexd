@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -272,9 +273,10 @@ func freePort(t *testing.T) *net.UDPAddr {
 	return probe.LocalAddr().(*net.UDPAddr)
 }
 
-// TestServer_RealSockets asks a real NTP stub, answers a real client, and
-// frees the port before SetServers returns.
-func TestServer_RealSockets(t *testing.T) {
+// dialHourAhead starts an NTP stub on a real socket of 127.0.0.1, whose clock
+// is an hour ahead, and returns the dial that reaches it as entry1.
+func dialHourAhead(t *testing.T) func(ctx context.Context, server netip.AddrPort) (net.Conn, error) {
+	t.Helper()
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -293,27 +295,34 @@ func TestServer_RealSockets(t *testing.T) {
 			}
 		}
 	})
-	defer stubs.Wait()
-	defer upstream.Close()
-
-	addr := freePort(t)
-	s := newHostServer(t, addr.AddrPort().Port(), func(ctx context.Context, server netip.AddrPort) (net.Conn, error) {
+	t.Cleanup(func() {
+		upstream.Close()
+		stubs.Wait()
+	})
+	return func(ctx context.Context, server netip.AddrPort) (net.Conn, error) {
 		if server.String() != "192.0.2.1:123" {
 			t.Errorf("dialed %v, want 192.0.2.1:123", server)
 		}
 		return (&net.Dialer{}).DialContext(ctx, "udp", upstream.LocalAddr().String())
-	})
-	if err := s.SetServers([]string{entry1}); err != nil {
-		t.Fatal(err)
 	}
-	client, err := net.DialUDP("udp4", nil, addr)
+}
+
+// wantHourAhead asks the time server at addr over a real socket until it
+// gives a time, which must be an hour ahead.
+func wantHourAhead(t *testing.T, addr netip.AddrPort) {
+	t.Helper()
+	client, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	deadline := time.Now().Add(10 * time.Second)
+	giveUp := time.Now().Add(10 * time.Second)
 	for {
-		if err := client.SetDeadline(deadline); err != nil {
+		timeout := time.Now().Add(time.Second)
+		if timeout.After(giveUp) {
+			timeout = giveUp
+		}
+		if err := client.SetDeadline(timeout); err != nil {
 			t.Fatal(err)
 		}
 		query := header{version: 3, mode: modeClient, transmit: timestampOf(time.Now())}.marshal()
@@ -322,12 +331,16 @@ func TestServer_RealSockets(t *testing.T) {
 		}
 		reply := make([]byte, 1024)
 		n, err := client.Read(reply)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// A busy host can miss replyTimeout and drop the reply.
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		h, ok := parseHeader(reply[:n])
 		if !ok || n != headerLen || h.mode != modeServer || h.version != 3 {
-			t.Fatalf("reply % x", reply[:n])
+			t.Fatalf("%v: reply % x", addr, reply[:n])
 		}
 		if h.stratum == 0 {
 			// The first answer of the stub is still on its way.
@@ -335,10 +348,22 @@ func TestServer_RealSockets(t *testing.T) {
 			continue
 		}
 		if ahead := time.Until(h.transmit.time()); (ahead - time.Hour).Abs() > time.Second {
-			t.Errorf("a time %v ahead, want 1h", ahead)
+			t.Errorf("%v: a time %v ahead, want 1h", addr, ahead)
 		}
-		break
+		return
 	}
+}
+
+// TestServer_RealSockets asks a real NTP stub, answers a real client, and
+// frees the port before SetServers returns.
+func TestServer_RealSockets(t *testing.T) {
+	dial := dialHourAhead(t)
+	addr := freePort(t)
+	s := newHostServer(t, addr.AddrPort().Port(), dial)
+	if err := s.SetServers([]string{entry1}); err != nil {
+		t.Fatal(err)
+	}
+	wantHourAhead(t, addr.AddrPort())
 
 	for range 20 {
 		if err := s.SetServers(nil); err != nil {
