@@ -458,7 +458,7 @@ On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`
 
 ## Loops on the Heartbeat Interval
 
-`heartbeat.interval` paces twelve loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-seven-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
+`heartbeat.interval` paces thirteen loops. The `heartbeat_interval` the [agent settings](agent-settings.md#the-settings) deliver re-paces all of them while plexd runs, without a restart, so the delivered value means what the local key means:
 
 | Loop | Package | Setter | Started by `plexd up` |
 |------|---------|--------|-----------------------|
@@ -473,6 +473,7 @@ On the same condition step `17f` starts `wgMgr.RunRTTProbe(ctx, hbCfg.Interval)`
 | `Manager.RunRTTProbe` | `internal/wireguard` | `SetRTTProbeInterval` | Step 17f, when the WireGuard interface came up ([Round-trip probe](../networking/wireguard.md#round-trip-probe)) |
 | `Guard` | `internal/hostfw` | `SetInterval` | Step 17g, on Linux ([Host Firewall Guard](../networking/host-firewall.md)) |
 | `StatusReporter` | `internal/uplink` | `SetInterval` | Step 17h, on every node ([The Status Report](../networking/uplink-node.md#the-status-report)) |
+| `StatusReporter` | `internal/timeserver` | `SetInterval` | Step 17l, on every node ([The Status Report](../networking/time-server.md#the-status-report)) |
 | `statusReportPublisher` | `cmd/plexd/cmd` | `SetInterval` | Step 19a, the per-key status reports of the node API |
 
 Each loop holds a `pace.Setter` (`internal/pace`, a package that imports nothing of plexd):

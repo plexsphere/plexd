@@ -19,7 +19,7 @@ Because validation runs on the merged result, a required value may come from any
 
 **Precedence order** (highest to lowest):
 
-1. Agent settings the control plane delivers in the state pull's `agent_settings` block, for the seven keys `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` and `stun_servers`, unless [`agent_settings.pinned`](#agent-settings) names the key or `agent_settings.accept` is `false` (see [Agent Settings](agent-settings.md#precedence))
+1. Agent settings the control plane delivers in the state pull's `agent_settings` block, for the eight keys `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers` and `ntp_servers`, unless [`agent_settings.pinned`](#agent-settings) names the key or `agent_settings.accept` is `false` (see [Agent Settings](agent-settings.md#precedence))
 2. CLI flags (`--api`, `--api-proxy`, `--mode`, `--log-level`)
 3. `applyEnvOverrides()` — `PLEXD_*` environment variables (see [Environment Variables](environment-variables.md))
 4. Global env vars via `envOrDefault()` (`PLEXD_CONFIG`, `PLEXD_API`, `PLEXD_MODE`), and `PLEXD_LOG_LEVEL`, which `loadMergedConfig()` reads for `plexd up` after `--log-level` and before the file's `log_level`
@@ -352,7 +352,7 @@ Periodic heartbeat reporting to the control plane.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. On a node the pull assigns the uplink role, it is also the interval of the [uplink status report](../networking/uplink-node.md#the-status-report) (`PUT /v1/nodes/{node_id}/uplink-status`), which plexd sends on every tick and when the state changes. On a bridge it is also the interval of the [user access](../bridge/user-access-integration.md), [site-to-site](../bridge/site-to-site-vpn.md) and [desktop relay](../bridge/desktop-relay.md#desktop-relay-status-report) status reports. It is also the interval at which the status report publisher sends the `status.*` state reports when their payload changed, and at which the [round-trip probe](../networking/wireguard.md#round-trip-probe) probes each peer. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. A delivered `heartbeat_interval` replaces it while `plexd up` runs and re-paces the heartbeat and all eleven loops without a restart (see [Agent Settings](agent-settings.md#how-each-value-applies)). |
+| `interval` | duration | `30s` | Heartbeat send interval. It also paces the [handshake report](heartbeat-service.md#handshake-reporter) (`POST /v1/nodes/{node_id}/handshakes`) and, on a bridge, the [relay status report](../bridge/nat-relay.md#relay-status-report) (`PUT /v1/nodes/{node_id}/relay-status`), which the control plane counts as absent when it is not repeated within three of the Domain's heartbeat intervals. It is also the tick of the [policy status report](../networking/network-policy.md#policy-status-report) (`PUT /v1/nodes/{node_id}/policy-status`), which sends on a tick only when the drop counters moved or the last send failed. On a bridge it is also the interval of the [ingress status report](../bridge/public-ingress.md#ingress-status-report) (`PUT /v1/nodes/{node_id}/ingress-status`), which plexd sends once at start, on every tick, and when a rule's entry changes, at most once per 5 s. On Linux it is also the interval at which the [host firewall guard](../networking/host-firewall.md#triggers) checks the host firewall. On a node the pull assigns the uplink role, it is also the interval of the [uplink status report](../networking/uplink-node.md#the-status-report) (`PUT /v1/nodes/{node_id}/uplink-status`), which plexd sends on every tick and when the state changes. On a node the pull marks as a time server, it is also the interval of the [time server status report](../networking/time-server.md#the-status-report) (`PUT /v1/nodes/{node_id}/time-server-status`), which plexd sends on every tick and when the state changes. On a bridge it is also the interval of the [user access](../bridge/user-access-integration.md), [site-to-site](../bridge/site-to-site-vpn.md) and [desktop relay](../bridge/desktop-relay.md#desktop-relay-status-report) status reports. It is also the interval at which the status report publisher sends the `status.*` state reports when their payload changed, and at which the [round-trip probe](../networking/wireguard.md#round-trip-probe) probes each peer. Keep it at or below the Domain's reachability heartbeat interval: the control plane floors its edge thresholds at 180s plus the Domain's interval, so a longer local interval makes mesh edges read `stale` between reports. A delivered `heartbeat_interval` replaces it while `plexd up` runs and re-paces the heartbeat and all twelve loops without a restart (see [Agent Settings](agent-settings.md#how-each-value-applies)). |
 
 > `node_id` is set at runtime from the registration identity. It does not appear in the YAML.
 
@@ -594,7 +594,7 @@ STUN-based NAT traversal. See [NAT Traversal via STUN](../networking/nat-travers
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable NAT traversal. `false` also turns mesh MTU detection off, so the WireGuard interface comes up at `1420` unless `wireguard.mtu` pins another value (see [MTU detection](../networking/wireguard.md#turning-detection-off)). Defaults to `true` via zero-value heuristic: a `nat` block that sets none of `stun_servers`, `refresh_interval`, `timeout` and `min_report_interval` is read as enabled, so `enabled: false` alone keeps detection on. Set one of those fields beside it (see [Config](../networking/nat-traversal.md#config)). |
-| `stun_servers` | []string | (built-in list) | List of STUN server addresses (host:port), asked in order. In `plexd up` a `stun_servers` the control plane delivers replaces the list for endpoint discovery and the path MTU probe, unless `agent_settings.pinned` names the key (see [Agent Settings](agent-settings.md#the-seven-settings)). |
+| `stun_servers` | []string | (built-in list) | List of STUN server addresses (host:port), asked in order. In `plexd up` a `stun_servers` the control plane delivers replaces the list for endpoint discovery and the path MTU probe, unless `agent_settings.pinned` names the key (see [Agent Settings](agent-settings.md#the-settings)). |
 | `refresh_interval` | duration | `60s` | Interval between STUN binding refreshes. Minimum: `10s`. |
 | `timeout` | duration | `5s` | Per-server STUN request timeout |
 | `min_report_interval` | duration | `10s` | Floor on the endpoint report cadence derived from the control plane's `stale_after`. A short server-side deadline can otherwise drive STUN queries and endpoint reports above `refresh_interval`; raise this to bound how far the control plane may accelerate the loop. Must be positive. |
@@ -893,9 +893,30 @@ Source: `internal/uplink/config.go`
 
 ---
 
+## time_server
+
+Consent to serve time to other machines while the state pull marks the node as a time server. See [Time Server](../networking/time-server.md).
+
+```yaml
+time_server:
+  enabled: false
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `true` | `true` lets a marked node answer time queries at UDP port 123 on every address of the host while a delivered `ntp_servers` list is in force. `false` keeps the port closed on every address but `127.0.0.1`, and plexd reports `opted_out` while the pull marks the node. An omitted key reads as `true`, also without a config file. `PLEXD_TIME_SERVER_ENABLED` overrides it. |
+
+With the default, a marked node answers other machines without a change on the host. Set `enabled: false` on a host that must not. The switch opens and closes nothing in a firewall: a mesh peer needs a Policy that allows UDP port 123 to the node, and any other machine a host firewall that lets it in. The [host firewall guard](../networking/host-firewall.md) does not open the port.
+
+The switch leaves `127.0.0.1` alone: while a delivered `ntp_servers` list is in force, programs on the host find plexd there on UDP port 123 with either value. To keep plexd off the port altogether, name `ntp_servers` in [`agent_settings.pinned`](#agent-settings). The section takes no servers and no port: the control plane delivers the servers, and the port is always 123. A change takes effect at the next start.
+
+Source: `internal/timeserver/config.go`
+
+---
+
 ## agent_settings
 
-The host's say over the settings the control plane delivers in the state pull's `agent_settings` block: the log level, the heartbeat and reconcile intervals, the proxy, the uplink choice and the discovery switch. A delivered value overrides the flag, the variable, the file and the default of its key while `plexd up` runs, unless this section pins the key or refuses delivered settings. See [Agent Settings](agent-settings.md).
+The host's say over the settings the control plane delivers in the state pull's `agent_settings` block: the log level, the heartbeat and reconcile intervals, the proxy, the uplink choice, the discovery switch, the STUN servers and the NTP servers. A delivered value overrides the flag, the variable, the file and the default of its key while `plexd up` runs, unless this section pins the key or refuses delivered settings. See [Agent Settings](agent-settings.md).
 
 ```yaml
 agent_settings:
@@ -907,10 +928,10 @@ agent_settings:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `accept` | bool | `true` | Consent to delivered settings. `false` refuses every delivered setting: plexd applies none, reports `accepts: false` and each delivered key as `refused`, and removes its stored agent settings at start. An omitted key reads as `true`, also without a config file. `PLEXD_AGENT_SETTINGS_ACCEPT` overrides it. |
-| `pinned` | list | `[]` | The keys the host keeps its own value for: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` or `stun_servers`, each at most once. plexd reports a pinned key the block delivers as `pinned`. `PLEXD_AGENT_SETTINGS_PINNED` replaces the list. |
+| `pinned` | list | `[]` | The keys the host keeps its own value for: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers` or `ntp_servers`, each at most once. plexd has no NTP servers of its own, so a host that pins `ntp_servers` uses none and leaves UDP port 123 to other programs. plexd reports a pinned key the block delivers as `pinned`. `PLEXD_AGENT_SETTINGS_PINNED` replaces the list. |
 | `trial_timeout` | duration | `2m` | How long a delivered change of `proxy`, `uplink_choice` or `discovery_enabled` has to prove itself with a successful state pull before plexd rolls it back, from `30s` to `1h`. It has no flag and no variable. |
 
-A change of the section takes effect at the next start. Validation refuses a `pinned` entry outside the seven keys with `agentsettings: config: pinned[<i>]: "<key>" is not a setting key`, an entry listed twice with `agentsettings: config: pinned[<i>]: "<key>" is listed twice`, and a `trial_timeout` outside its bounds with `agentsettings: config: trial_timeout: <duration> is outside 30s to 1h`. `plexd up` logs the effective `accept` and `pinned` as `agent_settings_accepted` and `agent_settings_pinned` in its startup line `starting plexd`.
+A change of the section takes effect at the next start. Validation refuses a `pinned` entry outside the eight keys with `agentsettings: config: pinned[<i>]: "<key>" is not a setting key`, an entry listed twice with `agentsettings: config: pinned[<i>]: "<key>" is listed twice`, and a `trial_timeout` outside its bounds with `agentsettings: config: trial_timeout: <duration> is outside 30s to 1h`. `plexd up` logs the effective `accept` and `pinned` as `agent_settings_accepted` and `agent_settings_pinned` in its startup line `starting plexd`.
 
 Source: `internal/agentsettings/config.go`
 
@@ -1092,6 +1113,9 @@ dns:
 #     - name: site-local
 #       secret_file: /etc/plexd/uplink-site-local.key
 #   announce: true            # answer mDNS queries for the listener (default: true)
+
+# time_server:               # consent to serve time to other machines while the pull marks the node
+#   enabled: true             # false answers at 127.0.0.1 alone (default: true)
 
 # agent_settings:            # the host's say over settings the control plane delivers
 #   accept: true              # false refuses every delivered setting (default: true)

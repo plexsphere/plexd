@@ -217,8 +217,8 @@ control plane on. It never carries an address. `ControlPlane.Path()` returns it
 
 The desired-state envelope. Every block key is **always present on the wire**: a
 `null` value means "block not populated", never "field absent", so the differ
-distinguishes a nil pointer from a populated block. None of the twenty fields
-carry `omitempty`.
+distinguishes a nil pointer from a populated block. None of the twenty-one
+fields carry `omitempty`.
 
 | Field          | Type                   | JSON Tag         | Description                                              |
 |----------------|------------------------|------------------|---------------------------------------------------------|
@@ -240,10 +240,11 @@ carry `omitempty`.
 | `Area` | `*NodeStateArea` | `"area"` | The node's Area and its routes to the other Areas, sent only to a node whose latest heartbeat declared `area_routes`. A `nil` value (the wire's `null`, or a pull from a control plane that predates Areas and omits it) means the Areas do not shape the node: it holds no Area route and forwards nothing between peers. Unlike `Hooks` and `SigningKey`, `null` is a state here, not "keep what you hold". Typed, as `Peers` is, so a value of another JSON type fails the pull's decode and the node keeps what it holds (see `NodeStateArea` below) |
 | `StateFreshness` | `json.RawMessage` | `"state_freshness"` | How long the node may act on this desired state without a successful pull, a `NodeStateFreshness`, carried raw like `FailureDetection` and decoded leniently by the reconciler, so a malformed block never fails the pull that carries the peers and the policy. A `nil` value (the wire's `null`, or a pull from a control plane that predates the member and omits it) keeps the limit the node holds |
 | `Uplink` | `*NodeStateUplink` | `"uplink"` | The node's uplink role and its Area's serving uplink Nodes. A `nil` value (the wire's `null`, or a pull from a control plane that predates the role and omits it) keeps the role the node holds. Typed, as `Area` is, so a value of another JSON type fails the pull's decode (see `NodeStateUplink` below) |
-| `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the seven agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
+| `AgentSettings` | `json.RawMessage` | `"agent_settings"` | The values of the eight agent settings the control plane delivers to the node, a `NodeStateAgentSettings`, carried raw like `StateFreshness` and decoded member by member by the agent settings manager, so a member plexd cannot decode makes that one key `invalid` and never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) keeps the settings the node holds (see `NodeStateAgentSettings` below) |
 | `PlexdRelease` | `json.RawMessage` | `"plexd_release"` | The plexd release the control plane pins for the node and the mirror that serves it, a `NodeStatePlexdRelease`, carried raw like `AgentSettings` and decoded by the release holder (`internal/upgrade`), so a malformed block never fails the pull. A `nil` value (the wire's `null`, or a pull from a control plane that predates the block and omits it) pins no release: the contract keeps nothing from an earlier pull. Neither diffed nor stored (see `NodeStatePlexdRelease` below) |
+| `TimeServer` | `json.RawMessage` | `"time_server"` | Whether the control plane marks the node as a time server, a `NodeStateTimeServer`, carried raw like `PlexdRelease` and decoded by the time server's dispatch handler, so a member plexd cannot decode never fails the pull. The control plane sends it on every pull, never as `null`. A `nil` value (a pull from a control plane that predates the mark and omits it) and a `null` keep the mark the node holds (see `NodeStateTimeServer` below) |
 
-Eleven members are consumed on the dispatch seam rather than by the differ.
+Twelve members are consumed on the dispatch seam rather than by the differ.
 `mesh_ip` is not desired state the differ converges on: the mesh address
 dispatch handler applies it to the mesh interface and its holders on every
 successful pull, and persists it into `identity.json` (see
@@ -270,6 +271,8 @@ on every successful pull (see `NodeStateUplink` below).
 `plexd_release` is never diffed either: the release holder's dispatch handler
 holds the block of every successful pull for the `service.upgrade` Executions
 that pull carries (see `NodeStatePlexdRelease` below).
+`time_server` is never diffed either: the time server's `DispatchHandler` hands
+the mark over on every successful pull (see `NodeStateTimeServer` below).
 `peers` goes to both: the differ drives the WireGuard reconcile handler
 from it, and the edge PSK store reads it on the dispatch seam.
 `policy` goes to both as well: the differ reports a new fingerprint as policy
@@ -915,7 +918,7 @@ agent settings manager (`internal/agentsettings`) decodes each member on its
 own at the end of every cycle whose fetch succeeded. A block that is not a JSON
 object, or whose `revision` does not match `^[0-9a-f]{64}$`, is ignored whole
 and logs `agent settings block ignored` at Warn, once until a block decodes. A
-member outside the seven keys is ignored, and a member that is `null` counts as
+member outside the eight keys is ignored, and a member that is `null` counts as
 absent. A member that breaks its rule makes its key `invalid` with the detail
 below and changes nothing; a value of another JSON type gives the same detail.
 See [Agent Settings](agent-settings.md#applying).
@@ -930,6 +933,7 @@ See [Agent Settings](agent-settings.md#applying).
 | `uplink_choice` | `uplink_choice` | 1 to 16 distinct lowercase UUIDs | `not 1 to 16 distinct node ids` |
 | `discovery_enabled` | `discovery_enabled` | `true` or `false`; `true` only on a client whose `DiscoveryPossible()` holds | `not a boolean`; `discovery needs an https base_url and certificate verification` |
 | `stun_servers` | `stun_servers` | 1 to 8 distinct STUN servers in the canonical `host:port` form the control plane's `ParseAgentStunServer` returns unchanged, each at most 261 bytes, at most 1024 bytes joined by commas (see [The rule of each member](agent-settings.md#member-rules)) | `not 1 to 8 distinct host:port servers` |
+| `ntp_servers` | `ntp_servers` | 1 to 8 distinct NTP servers in the form the control plane's `ParseAgentNtpServer` returns unchanged, a lowercase DNS name or an IP address in its canonical text, without a port, brackets or a zone, each at most 253 bytes, at most 1024 bytes joined by commas (see [The rule of each member](agent-settings.md#member-rules)) | `not 1 to 8 distinct NTP server names or addresses` |
 
 **NodeStatePlexdRelease**
 
@@ -953,6 +957,25 @@ checks the block before plexd uses it (see
 |------------|----------|--------------|-------------|
 | `Platform` | `string` | `"platform"` | A platform such as `linux-amd64`; not empty |
 | `SHA256`   | `string` | `"sha256"`   | The SHA-256 of the platform's binary, 64 lowercase hex digits |
+
+**NodeStateTimeServer**
+
+The interior of the `time_server` member, as the "Time servers" section of
+plexsphere's [agent contract at `b6d56881`](https://github.com/plexsphere/plexsphere/blob/b6d5688149a6f30e55ad1a9b346ac5263cf0a47c/docs/reference/api/plexd-agent-contract.md#time-servers)
+describes it: whether an operator marked the node as a time server, whose plexd
+answers the time queries of other machines. `timeserver.DispatchHandler` decodes
+it on every successful pull. A `null` member keeps the mark the node holds and
+logs nothing. A member that does not decode, such as a string, or that has no
+`serve` keeps it too and is logged at Warn as
+`time server: invalid time_server block, keeping the mark held`, once until one
+decodes. The state store writes the mark to disk as this type too, so it
+outlives a restart (see
+[The time server mark at start](reconciliation.md#the-time-server-mark-at-start)).
+See [Time Server](../networking/time-server.md).
+
+| Field   | Type    | JSON Tag  | Description |
+|---------|---------|-----------|-------------|
+| `Serve` | `*bool` | `"serve"` | `true` while the node is marked, `false` otherwise. A pointer, so that a member without it, which keeps the mark held, stays distinguishable from `false` |
 
 **NodeStateSharedSubnet**
 
@@ -1875,16 +1898,16 @@ carries the contract's members and nothing else.
 |------------|-----------------------------|--------------------------|------------------------------------------------|
 | `Revision` | `*string`                   | `"revision,omitempty"`   | The revision of the block the report answers, 64 lowercase hex characters; `nil` while the node processed no block |
 | `Accepts`  | `bool`                      | `"accepts"`              | `false` when the host refuses every delivered setting (`agent_settings.accept: false`) |
-| `Settings` | `[]AgentSettingReportEntry` | `"settings"`             | 0 to 7 entries, each key at most once. `ReportAgentSettingsStatus` sends a `nil` `Settings` as `[]`, on a copy |
+| `Settings` | `[]AgentSettingReportEntry` | `"settings"`             | 0 to 8 entries, each key at most once. `ReportAgentSettingsStatus` sends a `nil` `Settings` as `[]`, on a copy |
 
 **AgentSettingReportEntry**
 
 | Field    | Type      | JSON Tag              | Description                                    |
 |----------|-----------|-----------------------|------------------------------------------------|
-| `Key`    | `string`  | `"key"`               | The setting key: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` or `stun_servers` |
+| `Key`    | `string`  | `"key"`               | The setting key: `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers` or `ntp_servers` |
 | `Source` | `string`  | `"source"`            | Where the value in force comes from: `default`, `local` or `control_plane` |
 | `State`  | `string`  | `"state"`             | What the node did with the key's delivered value: `not_delivered`, `applied`, `pinned`, `refused`, `invalid`, `failed` or `rolled_back`. The contract's `pending_restart` is never sent, because every key applies while plexd runs |
-| `Value`  | `*string` | `"value,omitempty"`   | The value in force, at most 1024 bytes: a level's name, an interval as a Go duration of whole seconds, `true` or `false`, node ids joined by commas, or STUN servers joined by commas. `nil` leaves it out; `proxy` never carries one |
+| `Value`  | `*string` | `"value,omitempty"`   | The value in force, at most 1024 bytes: a level's name, an interval as a Go duration of whole seconds, `true` or `false`, node ids joined by commas, or STUN or NTP servers joined by commas. `nil` leaves it out; `proxy` never carries one, and `ntp_servers` none while no list is in force |
 | `Detail` | `string`  | `"detail,omitempty"`  | Why, for `invalid`, `failed` and `rolled_back` only: at most 256 bytes without a control character |
 
 The api types carry the source and the state as plain strings.
@@ -2548,6 +2571,53 @@ response or an entry, never its `Relays` slice or a struct that holds one.
 | Function | Description |
 |---|---|
 | `(*ControlPlane).FetchDesktopRelays(ctx, nodeID, sessionID string) (*DesktopRelayOfferResponse, error)` | Sends `GET /v1/nodes/{node_id}/sessions/{session_id}/desktop-relays` without a body, both IDs path-escaped, and returns the offer with a nil `Relays` made empty. Every answer but `200` is returned as the error. `errors.Is(err, ErrServer)` holds for a `501` too, so a caller that retries a `5xx` leaves `501` out. Neither the call nor the client logs the response body |
+
+## Time Server Status
+
+### `PUT /v1/nodes/{node_id}/time-server-status`
+
+Whether a node the pull marks as a time server answers the time queries of
+other machines. See
+[Control Plane API Endpoints](api-endpoints.md#put-time-server-status) for the
+wire example, the cadence and the error taxonomy, and
+[The Status Report](../networking/time-server.md#the-status-report) for the
+reporter.
+
+**TimeServerStatusRequest**
+
+| Field   | Type     | JSON Tag  | Description |
+|---------|----------|-----------|-------------|
+| `State` | `string` | `"state"` | One of the constants below. It is the only member the control plane accepts |
+
+An empty body, an unknown member, a missing or unknown state and data after the
+report answer `400 malformed_time_server_status`, and a body over 4 KiB answers
+`413 time_server_status_body_too_large`. `ReportTimeServerStatus` checks none of
+this and sends the request as passed.
+
+**TimeServerStatusResponse** (`200 OK`)
+
+| Field        | Type        | JSON Tag        | Description                    |
+|--------------|-------------|-----------------|--------------------------------|
+| `AcceptedAt` | `time.Time` | `"accepted_at"` | Server receive time of the report |
+
+**Constants**
+
+The report names the first of these states that holds.
+
+| Constant | Value | Description |
+|---|---|---|
+| `TimeServerOptedOut` | `"opted_out"` | The host's configuration, `time_server.enabled: false`, turns serving other machines off |
+| `TimeServerNoNTPServers` | `"no_ntp_servers"` | plexd has no list of NTP servers to use |
+| `TimeServerBindFailed` | `"bind_failed"` | plexd has a list and could not open UDP port 123 on at least one address of the host |
+| `TimeServerUnsynchronised` | `"unsynchronised"` | The port is open, and plexd has no time it trusts |
+| `TimeServerServing` | `"serving"` | plexd answers time queries |
+
+**Client and classifier**
+
+| Function | Description |
+|---|---|
+| `(*ControlPlane).ReportTimeServerStatus(ctx, nodeID string, req TimeServerStatusRequest) (*TimeServerStatusResponse, error)` | Sends `PUT /v1/nodes/{node_id}/time-server-status` with the request as JSON and returns the receipt. It path-escapes the node ID and validates nothing |
+| `IsTimeServerStatusNotServed(err error) bool` | True for an `*APIError` with status `404` and any code but `time_server_status_node_gone`: the control plane has no route for the report. False for everything else, a `404 time_server_status_node_gone` and a `501 time_server_status_not_provisioned` included: the reporter keeps its cadence after a `501` as after any other failure |
 
 ## Key Rotation
 
