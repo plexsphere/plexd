@@ -76,7 +76,7 @@ func developmentKubernetesTopology() *Figure {
 	return f
 }
 
-// developmentSystemdTopology draws the nine containers of the systemd
+// developmentSystemdTopology draws eleven containers of the systemd
 // end-to-end test on their network, for
 // docs/reference/development/systemd-e2e-test.md (Container Topology).
 func developmentSystemdTopology() *Figure {
@@ -96,7 +96,7 @@ func developmentSystemdTopology() *Figure {
 		codeName("plexd.service"), body("managed by systemd"),
 	}})
 	host.h = plexd.y + plexd.h + 24 - host.y
-	target := f.box(roleSubstrate, spec{x: host.x + host.w + 150, y: mock.y, w: 250, lines: []Line{
+	target := f.box(roleSubstrate, spec{x: host.x + host.w + 174, y: mock.y, w: 250, lines: []Line{
 		name("ingress target"), code(":9441-9443 (TLS)"), code(":9022 (banner)"), body("openssl, nc"),
 	}})
 	top := plexd.cy() - 20
@@ -145,12 +145,14 @@ func developmentSystemdTopology() *Figure {
 	// tunnel of the bridge. Its tunnel leaves plexd.service below the
 	// mesh node's and turns down a lane inside the mesh node's, so the
 	// two never cross.
-	site := f.box(roleExternal, spec{x: target.x, y: meshNode.y + meshNode.h + 50, w: target.w, lines: []Line{
+	// Its label sits in the gap between the mesh node and the site,
+	// right of the lane.
+	site := f.box(roleExternal, spec{x: target.x, y: meshNode.y + meshNode.h + 90, w: target.w, lines: []Line{
 		name("site"), code("wg0 10.40.0.1/16"), code(":7201 (nc -l)"),
 	}})
 	s2s, inner := wg+8, right-24
 	f.arrow(both, plexd.rightAt(s2s), pt{inner, s2s}, pt{inner, site.cy()}, site.left())
-	f.labelLeft(pt{inner, (meshNode.y + meshNode.h + site.cy()) / 2}, body("WireGuard"), code(":51930 (wg-s2s-…)"))
+	f.labelRight(pt{inner, (meshNode.y + meshNode.h + site.y) / 2}, body("WireGuard"), code(":51930 (wg-s2s-…)"))
 
 	// The Area phase: the area node is the fixture's peer ...a0b1 on
 	// plexd0, behind the bridge as a border Node, and holds the address
@@ -178,7 +180,21 @@ func developmentSystemdTopology() *Figure {
 	f.arrow(both, plexd.leftAt(relayWG), pt{relayLane, relayWG}, pt{relayLane, relay.cy()}, relay.right())
 	f.labelLeft(pt{relayLane, (area.y + area.h + relay.y) / 2}, body("WireGuard"), code("plexd0 :51820"))
 
+	// The time server phase: plexd asks one NTP server and then the other.
+	// The queries leave plexd.service below the site's tunnel, turn down a
+	// lane inside it and part between the two servers.
+	ntpA := f.box(roleExternal, spec{x: pebble.x, y: relay.y, w: pebble.w, lines: []Line{
+		name("NTP server a"), code("udp :123"), body("one hour ahead"),
+	}})
+	ntpB := f.box(roleExternal, spec{x: target.x, y: relay.y, w: target.w, lines: []Line{
+		name("NTP server b"), code("udp :123"), body("two hours ahead"),
+	}})
+	ntp, ntpLane := s2s+8, inner-24
+	f.arrow(call, plexd.rightAt(ntp), pt{ntpLane, ntp}, pt{ntpLane, ntpA.cy()}, ntpA.right())
+	f.arrow(call, pt{ntpLane, ntpB.cy()}, ntpB.left())
+	f.labelLeft(pt{ntpLane, (pebble.y + pebble.h + ntpA.y) / 2}, body("NTP"))
+
 	net.w = target.x + target.w + 30
-	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h, area.y+area.h, relay.y+relay.h) + 30
+	net.h = max(pebble.y+pebble.h, device.y+device.h, site.y+site.h, area.y+area.h, relay.y+relay.h, ntpA.y+ntpA.h) + 30
 	return f
 }

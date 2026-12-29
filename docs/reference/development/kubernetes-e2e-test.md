@@ -6,7 +6,7 @@ feature: PXD-0039
 
 # Kubernetes E2E Test
 
-Validates that plexd deployed as a Kubernetes DaemonSet successfully registers, sends heartbeats, retrieves state, reports capabilities, converges to desired state, and forwards metrics, logs, and audit events to the Central API. The test uses [kind](https://kind.sigs.k8s.io/) to create a local single-node cluster, applies all production manifests from `deploy/kubernetes/`, deploys a mock-api as a ClusterIP Service, and polls the assertion endpoint to verify plexd's lifecycle calls.
+Validates that plexd deployed as a Kubernetes DaemonSet successfully registers, sends heartbeats, retrieves state, reports capabilities, converges to desired state, forwards metrics, logs, and audit events to the Central API, and opens UDP port 123 for the NTP servers a pull delivers. The test uses [kind](https://kind.sigs.k8s.io/) to create a local single-node cluster, applies all production manifests from `deploy/kubernetes/`, deploys a mock-api as a ClusterIP Service, and polls the assertion endpoint to verify plexd's lifecycle calls.
 
 ## Cluster Topology
 
@@ -27,6 +27,8 @@ Verifies that `kind`, `kubectl`, `docker`, `curl`, and `jq` are available on `$P
 ### 2. Cluster creation
 
 Deletes any pre-existing cluster with the same name, then creates a new kind cluster with `--wait 60s` for node readiness.
+
+Before it deploys the DaemonSet, the script writes `1024`, the kernel's default, to `/proc/sys/net/ipv4/ip_unprivileged_port_start` in the kind node, reads it back and fails unless it holds. The node is a container, and Docker sets that floor to `0` there. plexd runs in the node's network namespace, so at `0` it could open port 123 without `NET_BIND_SERVICE`, and the [time server port](#_12-time-server-port) phase would prove nothing about the shipped DaemonSet.
 
 ### 3. Image build and load
 
@@ -110,7 +112,16 @@ Every failure prints a `FAIL` line and the diagnostics and ends the run.
 
 Polls `GET /test/assertions` until `local_metrics_count`, `local_logs_count`, and `local_audit_count` are all >= 1 (timeout: 60s). Validates that the local endpoint credential chain works in Kubernetes: NSK from registration → secret fetch → AES-256-GCM decryption → Bearer token → HTTPS POST to `mock-api.plexd-e2e:8443`.
 
-### 12. Cleanup
+### 12. Time server port
+
+Checks that plexd opens UDP port 123 of `127.0.0.1` with the capabilities of the shipped DaemonSet (see [The Port](../networking/time-server.md#the-port)). plexd reports `ntp_servers` as `applied` only once the port is open, so the phase needs no NTP server: the delivered one is `192.0.2.1`, an address of TEST-NET-1 where nothing answers.
+
+The script sets one block of the live snapshot at a time, posts the snapshot to `/test/configure-state` and injects a `node_state_updated` event, as the PlexdHook dispatch phase does. Each check waits up to 60 seconds until the mock has accepted another agent settings report and `GET /test/last-request/agent-settings-status` holds the wanted entry:
+
+1. An `agent_settings` block delivers `ntp_servers: ["192.0.2.1"]`. The entry must be `{"key":"ntp_servers","source":"control_plane","state":"applied","value":"192.0.2.1"}`.
+2. A block with only a revision withdraws the list. The entry must be `{"key":"ntp_servers","source":"default","state":"not_delivered"}`, so the pod of the later phases asks no server. The mock goes on serving this block, which changes no setting.
+
+### 13. Cleanup
 
 The `cleanup` function runs on `EXIT` trap (both success and failure). It kills the port-forward process, prints diagnostics on failure, removes the temporary file that holds the port-forward's output, and deletes the kind cluster.
 
@@ -221,7 +232,7 @@ kubectl -n plexd-e2e describe daemonset/plexd
 kubectl -n plexd-e2e logs -l app.kubernetes.io/name=plexd --tail=50
 ```
 
-The DaemonSet uses `hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`. DNS resolution to the mock-api ClusterIP Service requires this policy. The plexd container also has `readOnlyRootFilesystem: true` and drops all capabilities except `NET_ADMIN` and `NET_RAW`. Since kind nodes lack the WireGuard kernel module, the test validates manifest correctness and API communication — not tunnel creation.
+The DaemonSet uses `hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`. DNS resolution to the mock-api ClusterIP Service requires this policy. The plexd container also has `readOnlyRootFilesystem: true` and drops all capabilities except `NET_ADMIN`, `NET_RAW` and `NET_BIND_SERVICE`. Since kind nodes lack the WireGuard kernel module, the test validates manifest correctness and API communication — not tunnel creation.
 
 **Assertions not met (counters stay at 0):**
 
@@ -244,6 +255,16 @@ kubectl -n plexd-e2e logs job/<name> -c hook
 ```
 
 A hook pod waiting in `ErrImagePull` or `ImagePullBackOff` means the kubelet tried to pull the hook image: the digest alias described under [Image build and load](#_3-image-build-and-load) is missing on the node.
+
+**`ntp_servers` does not read `applied`:**
+
+```bash
+curl -sS http://localhost:18080/test/last-request/agent-settings-status
+docker exec plexd-e2e-control-plane cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+kubectl -n plexd-e2e logs -l app.kubernetes.io/name=plexd --tail=100 | grep ntp_servers
+```
+
+A `failed` entry carries the error in its `detail`. `bind: permission denied` means that the container lacks `NET_BIND_SERVICE`, and `bind: address already in use` that another program in the node's network namespace holds the port.
 
 **Port-forward not reachable:**
 

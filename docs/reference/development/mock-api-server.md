@@ -16,6 +16,7 @@ A fixture-based mock of the Central API for end-to-end testing. Returns static r
 | TLS listen address | `-tls-addr` | — | `:8443` | TLS address (`host:port`) for local endpoint handlers |
 | Control plane TLS listen address | `-api-tls-addr` | none | empty | TLS address (`host:port`) that serves the control plane API, the same handler as `-addr`, with the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such listener |
 | DNS stub listen address | `-dns-addr` | none | empty | UDP and TCP address (`host:port`) of the [DNS stub](#dns-stub), which also serves the DNS-SD domains of [`PUT /test/dnssd/{domain}`](#put-test-dnssd-domain). Empty runs no stub and binds no DNS socket, and the `/test/dnssd` routes answer `503` |
+| NTP stub listen address | `-ntp-addr` | none | empty | UDP address (`host:port`) of the [NTP stub](#ntp-stub). Empty runs no stub and binds no NTP socket, and [`POST /test/configure-ntp`](#post-test-configure-ntp) and [`GET /test/ntp`](#get-test-ntp) answer `503` |
 | Proxy listen address | `-proxy-addr` | none | empty | TCP address (`host:port`) of a plain [CONNECT proxy](#get-test-proxy) in front of the `-api-tls-addr` listener. Empty runs no such proxy |
 | TLS proxy listen address | `-proxy-tls-addr` | none | empty | TLS address (`host:port`) of a second CONNECT proxy, which presents the [CA-signed certificate](#tls-listener-local-endpoints). Empty runs no such proxy |
 | Proxy target | `-proxy-target` | none | empty | The only `host:port` both proxies and the [uplink stand-ins](#put-test-uplink-standins-name) admit in a CONNECT. Empty admits any at the proxies, and leaves the stand-ins unavailable |
@@ -44,8 +45,8 @@ more than the contract hides exactly the defects the suite exists to catch. The
 first three gates were added after a release shipped past them; the handshake
 report, the edge PSK route, the endpoint candidates route, the hook version
 route, the policy status report, the ingress status report, the user access
-status report, the desktop status report, the desktop relay status report and
-the relay offer were gated from the start:
+status report, the desktop status report, the desktop relay status report, the
+relay offer and the time server status report were gated from the start:
 
 - **`PUT /v1/nodes/{id}/capabilities`** caps the body at 1 MiB
   (`413 capabilities_body_too_large`), strict-decodes a `CapabilityManifestRequest`
@@ -216,6 +217,12 @@ the relay offer were gated from the start:
   id that resolves to no `desktop` session, and `409 session_already_revoked`
   for a desktop session that drained out of the sessions block or expired. See
   [the route](#get-v1-nodes-id-sessions-sid-desktop-relays).
+- **`PUT /v1/nodes/{id}/time-server-status`** answers `403 node_id_mismatch`
+  for an `id` other than the registered node, caps the body at 4 KiB
+  (`413 time_server_status_body_too_large`) and strict-decodes it. It answers
+  `400 malformed_time_server_status` for a body that is not one JSON object
+  carrying only `state`, and for a `state` that is missing or outside its five
+  values. See [the route](#put-v1-nodes-id-time-server-status).
 - **`GET /v1/nodes/{id}/hooks/{name}/versions/{version}`** answers
   `403 node_id_mismatch` for an `id` other than the registered node, then
   `404 hook_not_assigned` for a pair the state fixture's `hooks` block does not
@@ -385,6 +392,43 @@ Browses the mock's links for uplink Nodes with mDNS, as a node does, so a suite 
 `fingerprint` is in padded standard base64, the form a node pins, and `control_plane` is empty for a record without `cp`.
 
 A method other than the ones above on `/test/dnssd/{domain}`, `/test/dnssd` and `/test/mdns-browse` answers `405`.
+
+### `POST /test/configure-ntp`
+
+Sets how the [NTP stub](#ntp-stub) answers every query from now on, so a suite can tell the time a node took from the stub from the time of the host they share, and can make the stub fall silent. Like every `/test/` route it needs no credential.
+
+**Request body** (strict: an unknown member, a value of the wrong JSON type, a number with a fraction and data after the object are refused):
+
+```json
+{ "offset_seconds": 3600, "drop": false, "leap": 0, "stratum": 1 }
+```
+
+| Member | Default | Rule |
+|--------|---------|------|
+| `offset_seconds` | `0` | How far the time the stub gives is ahead of the clock of the mock's host, in whole seconds, at most 1073741824 (34 years) in either direction |
+| `drop` | `false` | `true` leaves every query without a reply |
+| `leap` | `0` | The leap indicator, 0 to 3. A server without the time sends 3 |
+| `stratum` | `1` | The stratum, 0 to 16. A reply of stratum 0 is a kiss code and no time |
+
+Every member is optional, and one `POST` sets the whole answer: a member left out takes its default. `{}` gives the true time again, so a suite sends the offset with every `POST`, also with the one that ends a drop.
+
+**Response:** `204 No Content`.
+
+**Errors:** `503 ntp_stub_unavailable` when the mock runs without `-ntp-addr`, answered before the body is read; `400 malformed_ntp_request` for a body that breaks these rules, `null` included, which leaves the answer as it was. Both are `application/problem+json`. Any other method answers `405`.
+
+The request body is captured and retrievable via `GET /test/last-request/configure_ntp`.
+
+### `GET /test/ntp`
+
+Returns how many queries the NTP stub got since the mock started, those it dropped included, so a suite can prove that a node answers its clients itself and asks its servers on its own schedule.
+
+**Response:** `200 OK`:
+
+```json
+{ "queries": 3 }
+```
+
+**Error:** `503 ntp_stub_unavailable` without `-ntp-addr`. Any other method answers `405`.
 
 ## Endpoints
 
@@ -1146,15 +1190,15 @@ plexsphere/tenancy/uplink-access-key/v1|0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3|<up
 
 ### `PUT /v1/nodes/{id}/agent-settings-status`
 
-Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `tenancy.NewAgentSettingsReport` of the control plane, read at plexsphere `f87b3355`) in the control plane's order. `handleAgentSettingsStatus` captures the body under `agent-settings-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/agent-settings-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct with the members of `api.AgentSettingsStatusRequest` whose `accepts` and `settings` are pointers, as the control plane's decode target has them, so a required member that is missing or sent as `null` reads as missing. A `revision`, `value` or `detail` sent as `null` reads as left out, and so does an empty `detail`. plexd sends a report at every start, so every node of every suite reaches this route.
+Enforces the agent settings report contract (`PutNodeAgentSettingsStatus` and `tenancy.NewAgentSettingsReport` of the control plane, read at plexsphere `b6d56881`) in the control plane's order. `handleAgentSettingsStatus` captures the body under `agent-settings-status` as it reads it, before the decode and the rules judge it, so `GET /test/last-request/agent-settings-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured. It decodes into a mock-local struct with the members of `api.AgentSettingsStatusRequest` whose `accepts` and `settings` are pointers, as the control plane's decode target has them, so a required member that is missing or sent as `null` reads as missing. A `revision`, `value` or `detail` sent as `null` reads as left out, and so does an empty `detail`. plexd sends a report at every start, so every node of every suite reaches this route.
 
 **Validation order.** The handler returns at the first failure:
 
 1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
 2. **Body size** → `413` `agent_settings_status_body_too_large` if the body exceeds 16 KiB (16,384 bytes), read through `http.MaxBytesReader`.
 3. **Body decode** → `400` `malformed_agent_settings_status` for an empty body, a body that is not one JSON object, an unknown member, in an entry too, data after the report, or a member of the wrong JSON type. The `detail` is one fixed sentence that names the members a report may carry.
-4. **Members on their own** → `400` `malformed_agent_settings_status` for a missing or `null` `accepts` (`detail` `accepts is missing`) or `settings` (`settings is missing`), more than 7 entries (`settings holds more than 7 entries`), and an entry whose `key`, `source` or `state` is missing or outside its values (`settings[<i>].key is not one of ...`, and the same for `source` and `state`). The keys are `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled` and `stun_servers`; the sources `default`, `local` and `control_plane`; the states `not_delivered`, `applied`, `pending_restart`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. An eighth entry is refused here, before a repeated key could be judged in step 5.
-5. **Rules of the report** → `400` `invalid_agent_settings_status`, checked in this order: a `revision` that is not 64 lowercase hex characters; then, entry by entry, a key listed twice, `applied` from a source other than `control_plane`, `pinned` from a source other than `local`, `refused` while `accepts` is `true`, `applied` while `accepts` is `false`, a `detail` on a state other than `invalid`, `failed` and `rolled_back`, a `detail` longer than 256 bytes or holding a character below U+0020 or U+007F, any `value` on `proxy`, a `value` longer than 1024 bytes, and a `value` that does not parse for its key. A log level parses by name (`debug`, `info`, `warn` or `error`), an interval as a Go duration of whole, positive seconds such as `30s` or `1m0s`, `discovery_enabled` as `true` or `false`, `uplink_choice` as canonical UUIDs of either letter case joined by commas, and `stun_servers` as STUN servers joined by commas, each one the control plane's `ParseAgentStunServer` returns unchanged (`must be host:port entries joined by commas`). The mock writes that rule itself, a lowercase name or a canonical IP address with a port from 1 to 65535 and no leading zero, rather than importing plexd's, so it checks plexd rather than itself. The `detail` is the member and the rule, such as `settings[0].source must be control_plane for applied`, and never the value.
+4. **Members on their own** → `400` `malformed_agent_settings_status` for a missing or `null` `accepts` (`detail` `accepts is missing`) or `settings` (`settings is missing`), more than 8 entries (`settings holds more than 8 entries`), and an entry whose `key`, `source` or `state` is missing or outside its values (`settings[<i>].key is not one of ...`, and the same for `source` and `state`). The keys are `log_level`, `heartbeat_interval`, `reconcile_interval`, `proxy`, `uplink_choice`, `discovery_enabled`, `stun_servers` and `ntp_servers`; the sources `default`, `local` and `control_plane`; the states `not_delivered`, `applied`, `pending_restart`, `pinned`, `refused`, `invalid`, `failed` and `rolled_back`. A ninth entry is refused here, before a repeated key could be judged in step 5.
+5. **Rules of the report** → `400` `invalid_agent_settings_status`, checked in this order: a `revision` that is not 64 lowercase hex characters; then, entry by entry, a key listed twice, `applied` from a source other than `control_plane`, `pinned` from a source other than `local`, `refused` while `accepts` is `true`, `applied` while `accepts` is `false`, a `detail` on a state other than `invalid`, `failed` and `rolled_back`, a `detail` longer than 256 bytes or holding a character below U+0020 or U+007F, any `value` on `proxy`, a `value` longer than 1024 bytes, and a `value` that does not parse for its key. A log level parses by name (`debug`, `info`, `warn` or `error`), an interval as a Go duration of whole, positive seconds such as `30s` or `1m0s`, `discovery_enabled` as `true` or `false`, `uplink_choice` as canonical UUIDs of either letter case joined by commas, `stun_servers` as STUN servers joined by commas, each one the control plane's `ParseAgentStunServer` returns unchanged (`must be host:port entries joined by commas`), and `ntp_servers` as NTP servers joined by commas, each one its `ParseAgentNtpServer` returns unchanged (`must be host names or IP addresses joined by commas`). The mock writes both rules itself rather than importing plexd's, so it checks plexd rather than itself. A STUN server is a lowercase name or a canonical IP address with a port from 1 to 65535 and no leading zero. An NTP server is a name or an address of the same form without a port and without brackets, or an IPv4 link-local address such as `169.254.169.123`. The number of NTP servers is not judged, as in the control plane. The `detail` is the member and the rule, such as `settings[0].source must be control_plane for applied`, and never the value.
 
 **Request body:**
 
@@ -1268,6 +1312,31 @@ A session id that is no UUID is served like any other, because the desktop suite
 **Counter:** Increments `desktop_relays_fetch_count` on every fetch the handler answers, its refusals and armed answers included, so a suite counts the requests a node made.
 
 **Error:** Refusals use `application/problem+json` with the codes above. A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication) and counts on no relay counter. Returns `405` if the HTTP method is not `GET`. Beside the unreachable `500` above, the mock answers the contract's `500 internal`, `501 desktop_relays_not_provisioned` and a `404` with another code only when a test armed one.
+
+### `PUT /v1/nodes/{id}/time-server-status`
+
+Enforces the time server status report contract (section "Time servers" of the control plane's `plexd-agent-contract.md`, read at plexsphere `b6d56881`) in the control plane's order. A node the pull marks as a time server sends the report, as [The Status Report](../networking/time-server.md#the-status-report) describes. `handleTimeServerStatus` captures the body under `time-server-status` as it reads it, before the decode and the state judge it, so `GET /test/last-request/time-server-status` returns the bytes of the last report, a refused one included; a body over the cap is not captured, and neither is the body of a request for another node. A suite that waits for a state reads the counter as well, which a refused report does not move.
+
+**Validation order.** The handler returns at the first failure:
+
+1. **Node** → `403` `node_id_mismatch` if `id` is not the registered node (`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0a3`).
+2. **Body size** → `413` `time_server_status_body_too_large` if the body exceeds 4 KiB (4,096 bytes), read through `http.MaxBytesReader`.
+3. **Body decode** → `400` `malformed_time_server_status` for an empty body, a body that is not one JSON object, a member other than `state`, a `state` of the wrong JSON type, or data after the report. The `detail` is one fixed sentence that names the member a report may carry.
+4. **State** → `400` `malformed_time_server_status` for a `state` other than `opted_out`, `no_ntp_servers`, `bind_failed`, `unsynchronised` and `serving`. A missing or `null` `state` and a `null` body are refused here too. The contract has one code for this step and the one before, so the `detail` tells them apart: here it names the five states.
+
+**Request body:**
+
+```json
+{ "state": "serving" }
+```
+
+**Response:** `200 OK` with `{"accepted_at": "<the mock's clock in UTC>"}`. The mock keeps no report, and like the control plane it accepts the report of a node its pull does not mark: a report and the end of the mark can cross.
+
+**Content-Type:** `application/json` (errors use `application/problem+json`). Every answer of the handler carries `Cache-Control: no-store`.
+
+**Counter:** Increments `time_server_status_count` only when every check passes.
+
+**Error:** A request without the bearer envelope is refused with `401` by the [authentication gate](#authentication). Returns `405` if the HTTP method is not `PUT`. The mock never answers the contract's `404 time_server_status_node_gone`, `500` and `501 time_server_status_not_provisioned`.
 
 ### `GET /v1/nodes/{id}/proxy-passwords/{password_id}`
 
@@ -1404,8 +1473,9 @@ address.
 | `area` | `null`, what the control plane serves a node in a Domain without Areas, or one that does not declare `area_routes`: the Areas do not shape the node. A block `POST /test/configure-state` stores is served as configured, and a block with a member `api.NodeStateArea` does not know is refused with `400`. The Docker suite's phase `12i` and the systemd suite's Area section splice blocks of their own. See [Area routes](../networking/wireguard.md#area-routes) |
 | `state_freshness` | `null`, what a control plane that does not say sends: the node keeps the limit it holds, and a node that never pulled a limit applies none. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured, and answers `204`. A test removes a limit it set with `{}`, not with `null`, which keeps it. See [State freshness](../core/reconciliation.md#state-freshness) |
 | `uplink` | `{"serve": null, "uplinks": []}`, what the control plane serves a node without the uplink role in an Area without uplink Nodes. `GET /v1/nodes/{id}/state` serves a fixture without the block so, and a configured block without `uplinks` with `"uplinks": []`. The systemd suite's phase 22 splices a `serve` member. See [Uplink Node](../networking/uplink-node.md) |
-| `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phase 26 configures blocks of its own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
+| `agent_settings` | `null`, what the control plane sends when it could not read the settings for the pull, and how a node reads a pull of a control plane that predates the block: the node keeps the settings it holds, so no suite changes behavior. `POST /test/configure-state` with the member stores the block raw, and the next pull serves it as configured. The systemd suite's phases 26 and 27 and the Kubernetes suite's [time server port](kubernetes-e2e-test.md#_12-time-server-port) phase configure blocks of their own. See [`PUT /v1/nodes/{id}/agent-settings-status`](#put-v1-nodes-id-agent-settings-status) |
 | `plexd_release` | `null`, what a control plane that pins no release, or predates the block, sends: no version is pinned, and `service.upgrade` needs a `checksum` and downloads from `/releases`. `POST /test/configure-state` with the member stores the block, which the next pull serves as configured; the Docker suite's phase 19 pins `v9.9.7` at [`/downloads/plexd`](#get-downloads-plexd-asset) for its fourth and fifth dispatch and then sets `null` again |
+| `time_server` | `{"serve": false}`, what the control plane serves a node it does not mark as a time server. The fixture holds no member, and `GET /v1/nodes/{id}/state` serves one that is missing so, because the control plane never leaves it out. `POST /test/configure-state` with the member stores it raw, and the next pull serves it as configured, `null` and a value plexd cannot decode included. The systemd suite's phase 27 marks the node and ends the mark with `{"serve": false}`, not with `null`, which keeps it. See [`PUT /v1/nodes/{id}/time-server-status`](#put-v1-nodes-id-time-server-status) |
 
 The `dns` block names the node at its current mesh address, the one
 `POST /v1/register` assigns it and `mesh_ip` carries, and each peer at the mesh
@@ -1675,7 +1745,8 @@ answers `applied`.
   "state_freshness": null,
   "uplink": {"serve": null, "uplinks": []},
   "agent_settings": null,
-  "plexd_release": null
+  "plexd_release": null,
+  "time_server": {"serve": false}
 }
 ```
 
@@ -2204,6 +2275,7 @@ Test-only endpoint returning a snapshot of all call counters. Not part of the `/
   "local_audit_count": 0,
   "desktop_relay_status_count": 0,
   "desktop_relays_fetch_count": 0,
+  "time_server_status_count": 0,
   "unauthorized_count": 0,
   "signed_pull_count": 0,
   "nonced_pull_count": 0,
@@ -2360,6 +2432,14 @@ route it holds. The decode is strict, so an `area` block with a member
 `splice_state`. `TestState_CarriesTheAreaBlock` checks the `null` default, a
 configured block served unchanged and the refused member, and
 `TestState_ReturnsRelayChild` the relay block with `"relay_peers": []`.
+
+The `time_server` member is served as configured. A body without the key serves
+`{"serve":false}`, a node without the mark, while `"time_server": null` is
+served as `null`: the node reads it as no change and keeps the mark it holds,
+as it does with the pull of a control plane that predates the mark. The mock
+always serves the key, so the pull that leaves it out is covered by plexd's
+unit tests alone. `TestStateTimeServer` checks the default, configured values
+byte for byte, and a signed pull that hands them to plexd's client.
 
 **Response:** `204 No Content`
 
@@ -2987,6 +3067,8 @@ The desktop relay routes capture under `desktop-relay-status`, the last report o
 
 The agent settings routes capture under `agent-settings-status`, the last report of `PUT /v1/nodes/{id}/agent-settings-status`, and `configure_proxy_passwords`, the last body of `POST /test/configure-proxy-passwords`.
 
+The time server routes capture under `time-server-status`, the last report of `PUT /v1/nodes/{id}/time-server-status`, and `configure_ntp`, the last body of `POST /test/configure-ntp`.
+
 **Response:** `200 OK` with `Content-Type: application/octet-stream` and the raw body bytes.
 
 **Error:** Returns `404` if no request has been captured for the given endpoint.
@@ -3153,6 +3235,73 @@ systemd e2e suites start the mock with `-dns-addr :53`. The image's default CMD
 and the Kubernetes manifest (`test/e2e/kubernetes/mock-api-manifests.yaml`) run
 no stub, because a kind Pod does not get that sysctl.
 
+## NTP Stub
+
+With `-ntp-addr`, the server also runs an NTP server on that address, over UDP,
+that stands in for the servers `ntp_servers` names. It gives the clock of the
+mock's host plus an offset, so a suite can tell the time a node took from it
+from the time they share, and one mock per server lets the offset name the
+server a node follows. It answers queries from any source. A query is a
+datagram of at least 48 bytes of mode 3 and version 1 to 4, and gets one
+48-byte header:
+
+| Field | Value |
+|-------|-------|
+| Leap indicator, stratum | Those of [`POST /test/configure-ntp`](#post-test-configure-ntp), 0 and 1 by default |
+| Version, poll | Those of the query |
+| Mode, precision | 4, and -20, about a microsecond |
+| Root delay, root dispersion | 0 |
+| Reference id | `LOCL` for stratum 1, `INIT` for stratum 0, and `198.51.100.123` for any other stratum, an address of TEST-NET-2, so no node takes it for its own |
+| Origin timestamp | The query's transmit timestamp |
+| Reference, receive and transmit timestamp | The host's clock plus `offset_seconds`: the first two when the query arrived, the last when the reply was built |
+
+A datagram of another mode or version, or of less than 48 bytes, gets no reply
+and does not count. While `drop` is set a query gets none either, but it
+counts: [`GET /test/ntp`](#get-test-ntp) returns every query since the stub
+started. A query counts before its reply is sent, so a client that holds the
+reply finds it counted. The stub has no kiss code but `INIT`, so `RATE`, `DENY`
+and `RSTR` are left to plexd's unit tests. It logs nothing itself.
+
+```go
+type NTPAnswer struct {
+    OffsetSeconds int64 // the members carry their JSON names of POST /test/configure-ntp
+    Drop          bool
+    Leap          uint8
+    Stratum       uint8
+}
+
+func ListenNTP(addr string) (*NTPStub, error)
+func (s *NTPStub) Addr() netip.AddrPort
+func (s *NTPStub) SetAnswer(a NTPAnswer)
+func (s *NTPStub) Queries() int64
+func (s *NTPStub) Serve(ctx context.Context) error
+
+func (s *Server) SetNTPStub(stub *NTPStub)
+```
+
+`ListenNTP` binds the address and returns `mockapi: listen ntp <addr>: <cause>`
+when that fails. `Addr` returns the bound address, unmapped, with the port the
+kernel chose for port 0. `SetAnswer` and `Queries` are safe to call while the
+stub serves. `Serve` answers until its context ends, then closes the socket and
+returns `nil`; a read that fails before that is returned. A stub serves once.
+`SetNTPStub` hands the stub to `POST /test/configure-ntp` and `GET /test/ntp`,
+which the binary does with `-ntp-addr`.
+
+The stub writes the header itself rather than importing the packet code of
+`internal/timeserver`, so it checks plexd rather than itself. `TestNTPStub`
+pins the answers, the count, the refusals of the route and the freed port.
+
+The binary binds the stub after the DNS stub and logs `NTP stub started` with
+`addr`, the bound address. A failed bind logs `NTP stub listen failed` with
+`addr` and `error` and exits 1. A `Serve` that fails later logs
+`NTP stub serve failed` with `error`, and the HTTP servers keep running.
+
+The image runs as uid 65534, which binds port 123 in a Docker container for the
+reason it binds port 53 there. The [systemd suite](systemd-e2e-test.md#_27-time-server)
+runs the image twice more with `-ntp-addr :123`, as the two NTP servers of its
+time server phase. They stay up while the suite pauses the mock that plays the
+control plane. No other suite runs the stub.
+
 ## Call Counters
 
 The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint increments its counter atomically before writing the response, ensuring accurate counts under concurrent access.
@@ -3195,6 +3344,7 @@ The server tracks API calls using `sync/atomic.Int64` counters. Each endpoint in
 | `desktop_status_count` | `PUT /v1/nodes/{id}/desktop-status` (accepted reports only, `200`) |
 | `desktop_relay_status_count` | `PUT /v1/nodes/{id}/desktop-relay-status` (accepted reports only, `200`) |
 | `desktop_relays_fetch_count` | `GET /v1/nodes/{id}/sessions/{sid}/desktop-relays` (every fetch the handler answers, its refusals and armed answers included; a request the bearer-envelope gate refuses does not count) |
+| `time_server_status_count` | `PUT /v1/nodes/{id}/time-server-status` (accepted reports only, `200`) |
 | `proxy_password_count` | `GET /v1/nodes/{id}/proxy-passwords/{password_id}` (served `200` envelopes only) |
 | `hook_fetch_count` | `GET /v1/nodes/{id}/hooks/{name}/versions/{version}` (served `200` versions only) |
 | `inject_event_count` | `POST /test/inject-event` |
@@ -3235,6 +3385,7 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `DesktopRelayConfig` matches `internal/api.DesktopRelayConfig`, the `desktop_relay` member of `BridgeSnapshot`.
 - `DesktopRelayStatusResponse` matches `internal/api.DesktopRelayStatusResponse`, and the relay offer `internal/api.DesktopRelayOfferResponse` with its `internal/api.DesktopRelayOffer` entries. The desktop relay status report decodes into mock-local structs with the members of `internal/api.DesktopRelayStatusRequest` and `internal/api.DesktopRelayStatusTLS`.
 - `AgentSettingsStatusResponse` matches `internal/api.AgentSettingsStatusResponse`. The agent settings report itself decodes into a mock-local struct with the members of `internal/api.AgentSettingsStatusRequest` and `internal/api.AgentSettingReportEntry`.
+- `TimeServerStatusResponse` matches `internal/api.TimeServerStatusResponse`. The time server status report decodes into a mock-local struct with the one member of `internal/api.TimeServerStatusRequest`, and the five states are the mock's own list.
 
 ## Dockerfile
 
@@ -3281,6 +3432,12 @@ Run the [DNS stub](#dns-stub) as well:
 
 ```bash
 docker run mockapi:latest -addr :8080 -dns-addr :53
+```
+
+Run the [NTP stub](#ntp-stub) as well:
+
+```bash
+docker run mockapi:latest -addr :8080 -ntp-addr :123
 ```
 
 ### Build Optimizations
@@ -3355,7 +3512,8 @@ defer ts.Close()
 - Server: `test/e2e/mockapi/mockapi.go`
 - CLI entry point: `test/e2e/mockapi/cmd/mockapi/main.go`
 - DNS stub: `test/e2e/mockapi/dnsstub.go`
+- NTP stub: `test/e2e/mockapi/ntpstub.go`
 - CONNECT proxies: `internal/proxytest/proxytest.go`
 - TURN probe: `test/e2e/turnprobe/main.go`
-- Tests: `test/e2e/mockapi/mockapi_test.go`, `test/e2e/mockapi/dnsstub_test.go`, `test/e2e/mockapi/cmd/mockapi/main_test.go`, `test/e2e/turnprobe/main_test.go`
+- Tests: `test/e2e/mockapi/mockapi_test.go`, `test/e2e/mockapi/dnsstub_test.go`, `test/e2e/mockapi/ntpstub_test.go`, `test/e2e/mockapi/cmd/mockapi/main_test.go`, `test/e2e/turnprobe/main_test.go`
 - Dockerfile: `test/e2e/mockapi/Dockerfile`
