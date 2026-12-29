@@ -1670,6 +1670,72 @@ func TestApplyEnvOverrides_DNSEnabled(t *testing.T) {
 	}
 }
 
+// TestApplyEnvOverrides_TimeServerEnabled covers the switch of the time server
+// from the environment, applied over what the config file says. A spelling
+// ParseBool accepts wins over the file either way. An empty value and one
+// ParseBool does not accept leave the file's setting alone, the latter with a
+// warning.
+//
+// The test swaps the process-global default logger, which applyEnvOverrides
+// logs through; t.Setenv already forbids t.Parallel.
+func TestApplyEnvOverrides_TimeServerEnabled(t *testing.T) {
+	const (
+		fileEnables  = "time_server:\n  enabled: true\n"
+		fileDisables = "time_server:\n  enabled: false\n"
+		warning      = "invalid PLEXD_TIME_SERVER_ENABLED, leaving time_server.enabled unchanged"
+	)
+	tests := []struct {
+		name  string
+		file  string
+		value string
+		want  bool
+		// warns is whether the value is reported as unparseable.
+		warns bool
+	}{
+		{name: "False over a file that enables", file: fileEnables, value: "False", want: false},
+		{name: "true over a file that disables", file: fileDisables, value: "true", want: true},
+		{name: "False over a file without the section", file: "mode: node\n", value: "False", want: false},
+		{name: "maybe keeps a file that enables", file: fileEnables, value: "maybe", want: true, warns: true},
+		{name: "maybe keeps a file that disables", file: fileDisables, value: "maybe", want: false, warns: true},
+		{name: "maybe keeps the default", file: "mode: node\n", value: "maybe", want: true, warns: true},
+		{name: "empty value is inert", file: fileDisables, value: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PLEXD_TIME_SERVER_ENABLED", tt.value)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.file), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			logs := newRecordingHandler()
+			prev := slog.Default()
+			slog.SetDefault(slog.New(logs))
+			defer slog.SetDefault(prev)
+
+			cfg, _, err := loadMergedConfig(path)
+			if err != nil {
+				t.Fatalf("loadMergedConfig: %v", err)
+			}
+			if got := cfg.TimeServer.IsEnabled(); got != tt.want {
+				t.Errorf("TimeServer.IsEnabled() for %q = %v, want %v", tt.value, got, tt.want)
+			}
+			wantWarnings := 0
+			if tt.warns {
+				wantWarnings = 1
+			}
+			if n := logs.count(slog.LevelWarn, warning); n != wantWarnings {
+				t.Fatalf("warnings %q = %d, want %d", warning, n, wantWarnings)
+			}
+			if tt.warns {
+				if got := logs.attrsOf(slog.LevelWarn, warning)["value"]; got != tt.value {
+					t.Errorf("warning value = %q, want %q", got, tt.value)
+				}
+			}
+		})
+	}
+}
+
 // TestLoadMergedConfig_TLSCAFileFromEnv covers the control plane CA bundle
 // from the environment, merged over the path the config file names. The
 // variable outranks the file like every other PLEXD_* override, and an empty
@@ -1927,12 +1993,13 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 
 	// The blocks this helper pins in the file are also reachable from the
 	// environment, so an ambient PLEXD_POLICY_ENABLED, PLEXD_HEALTH_*,
-	// PLEXD_API_TLS_CA_FILE, PLEXD_API_PROXY*, PLEXD_AGENT_SETTINGS_* or
-	// PLEXD_LOG_LEVEL would override what the config says and quietly change
-	// what the test exercises; the API ones would stop every runUp test at
-	// validation or client creation, before the step it is about. A caller
-	// that wants one of them sets it after this call: t.Setenv cleanup is
-	// LIFO, so the later value wins and both are still restored.
+	// PLEXD_API_TLS_CA_FILE, PLEXD_API_PROXY*, PLEXD_AGENT_SETTINGS_*,
+	// PLEXD_TIME_SERVER_ENABLED or PLEXD_LOG_LEVEL would override what the
+	// config says and quietly change what the test exercises; the API ones
+	// would stop every runUp test at validation or client creation, before
+	// the step it is about. A caller that wants one of them sets it after
+	// this call: t.Setenv cleanup is LIFO, so the later value wins and both
+	// are still restored.
 	t.Setenv("PLEXD_LOG_LEVEL", "")
 	t.Setenv("PLEXD_POLICY_ENABLED", "")
 	t.Setenv("PLEXD_HEALTH_ENABLED", "")
@@ -1943,6 +2010,7 @@ func writeUpConfigWithAPI(t *testing.T, apiBase, apiYAML, extraYAML string) stri
 	t.Setenv("PLEXD_API_PROXY_PASSWORD_FILE", "")
 	t.Setenv("PLEXD_AGENT_SETTINGS_ACCEPT", "")
 	t.Setenv("PLEXD_AGENT_SETTINGS_PINNED", "")
+	t.Setenv("PLEXD_TIME_SERVER_ENABLED", "")
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

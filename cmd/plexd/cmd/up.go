@@ -402,13 +402,24 @@ func runAgent(ctx context.Context) error {
 	// place before either asks a server. The NTP servers in force live in
 	// the time server, which answers the programs of the host from a
 	// restored list before the first pull: a host whose clock is wrong may
-	// complete none, because certificate checks fail.
+	// complete none, because certificate checks fail. It gets the stored
+	// time server mark first, so a marked Node opens every address with the
+	// restored list. The mark is read as the uplink Nodes are, whatever the
+	// restore marker and the maximum age say (see
+	// statestore.ReadTimeServer), and a pull's mark replaces it through the
+	// time server's dispatch handler, registered in step 12.
 	localSettings := localAgentSettings(cfg)
 	heartbeatFanout := newIntervalFanout()
 	stunServers := nat.NewServerList(cfg.NAT.STUNServers)
-	timeSrv := newTimeServer(timeserver.Options{Logger: logger})
+	timeSrv := newTimeServer(timeserver.Options{Config: cfg.TimeServer, Logger: logger})
 	// The drain closes it too. This one is for a start that fails.
 	defer timeSrv.Close()
+	switch mark, err := statestore.ReadTimeServer(cfg.DataDir, identity.NodeID); {
+	case err == nil && mark != nil:
+		timeSrv.SetServe(*mark)
+	case err != nil && !errors.Is(err, statestore.ErrNoState):
+		logger.Warn("stored time server mark not read", "component", "statestore", "error", err)
+	}
 	settingsApplier := &agentSettingsApplier{
 		levelVar:    levelVar,
 		fanout:      heartbeatFanout,
@@ -1853,7 +1864,7 @@ func runAgent(ctx context.Context) error {
 	// pull's agent_settings block applies from there. The store's observer
 	// runs inside a recover of its own, so a panic in it cannot keep the
 	// manager from counting the pull and roll back a path that works.
-	storeObserver := stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, nil, reconciler.MaxAgeSeconds)
+	storeObserver := stateStore.Observer(sealedEdgePSKs, uplinkRoutes.Stored, timeSrv.Mark, reconciler.MaxAgeSeconds)
 	reconciler.SetCycleObserver(func(ctx context.Context, desired *api.NodeStateSnapshot) {
 		observeContained(ctx, logger, storeObserver, desired)
 		agentSettings.Observe(ctx, desired)
@@ -1932,6 +1943,12 @@ func runAgent(ctx context.Context) error {
 	// fetches their access keys, kept in memory and, sealed, in the stored
 	// state.
 	reconciler.RegisterDispatchHandler(uplink.RoutesDispatchHandler(uplinkRoutes))
+
+	// Any node can be marked as a time server. The mark goes to the time
+	// server on every successful pull, and the state store's observer reads
+	// it back from there. The NTP servers follow in the same cycle, from the
+	// agent settings manager's observer.
+	reconciler.RegisterDispatchHandler(timeserver.DispatchHandler(timeSrv, logger))
 
 	// 13. Create metrics collectors and manager. The tunnel collector reads the
 	// mesh device, so it exists only when the interface came up. The typed
@@ -2303,6 +2320,18 @@ func runAgent(ctx context.Context) error {
 		sweepKeptDesktops(ctx, &wg, logger)
 	}
 
+	// 17l. Start the time server status reporter. It sends the time server's
+	// state on every change and once per heartbeat interval while the
+	// control plane marks the node as a time server, and nothing otherwise.
+	// It sends nothing at shutdown.
+	timeServerStatusReporter := timeserver.NewStatusReporter(statusInterval, identity.NodeID, client, timeSrv, logger)
+	heartbeatFanout.add("time server status reporter", timeServerStatusReporter.SetInterval)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = timeServerStatusReporter.Run(ctx)
+	}()
+
 	// 18. Start reconciler. The state stored by the last successful pull is
 	// applied first, before the first pull, so a node that restarts while
 	// the control plane is unreachable comes back with the peers and the
@@ -2582,7 +2611,8 @@ func runAgent(ctx context.Context) error {
 	// still applies serves nothing after Stop.
 	uplinkSrv.Stop()
 	// The time server closes its sockets for good as well: a pull the
-	// reconciler still applies puts no list in force after Close.
+	// reconciler still applies puts no list in force after Close, and its
+	// mark is still taken and stored.
 	timeSrv.Close()
 	// The host firewall guard closes after the managers handed their paths
 	// back and before the enforcer goes: Close stops Run and sweeps every
@@ -3927,6 +3957,18 @@ func applyEnvOverrides(cfg *agent.AgentConfig) {
 			slog.Warn("invalid PLEXD_DNS_ENABLED, leaving dns.enabled unchanged", "value", v)
 		} else {
 			cfg.DNS.Enabled = &enabled
+		}
+	}
+	if v := os.Getenv("PLEXD_TIME_SERVER_ENABLED"); v != "" {
+		// Parsed like PLEXD_DNS_ENABLED: a "False" rendered from a values
+		// file is a host owner who serves no other machine and must not read
+		// as consent. An unparseable value leaves the file's setting alone
+		// and says so.
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			slog.Warn("invalid PLEXD_TIME_SERVER_ENABLED, leaving time_server.enabled unchanged", "value", v)
+		} else {
+			cfg.TimeServer.Enabled = &enabled
 		}
 	}
 	if v := os.Getenv("PLEXD_AGENT_SETTINGS_ACCEPT"); v != "" {

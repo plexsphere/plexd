@@ -5,13 +5,17 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/plexsphere/plexd/internal/agentsettings"
+	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/timeserver"
 )
 
@@ -23,6 +27,17 @@ const stubNTPServer = "192.0.2.1"
 type testTimeServer struct {
 	// port is the UDP port it answers on.
 	port int
+
+	mu sync.Mutex
+	// last is the time server built last.
+	last *timeserver.Server
+}
+
+// server returns the time server plexd up built last.
+func (ts *testTimeServer) server() *timeserver.Server {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.last
 }
 
 // useTimeServer lets plexd up build, for one test, a time server that answers
@@ -53,7 +68,10 @@ func useTimeServer(t *testing.T) *testTimeServer {
 			}
 			return (&net.Dialer{}).DialContext(ctx, "udp4", stub)
 		}
-		return timeserver.New(o)
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		ts.last = timeserver.New(o)
+		return ts.last
 	}
 	return ts
 }
@@ -205,4 +223,86 @@ func TestRunUp_DeliveredNTPServers(t *testing.T) {
 
 	rig.deliverNTPServers(t, "")
 	ts.waitForStubTime(t)
+}
+
+// TestRunUp_TimeServerMark pins the way of the time server mark through plexd
+// up: the pull's mark reaches the time server, and the control plane gets the
+// state of it. A Node whose time_server.enabled is false says so, and the
+// programs of the host still find the time at 127.0.0.1.
+//
+// The time server of the marked Node answers on every address of the machine
+// that runs the test, on an unprivileged port and until the test ends.
+func TestRunUp_TimeServerMark(t *testing.T) {
+	for _, tt := range []struct{ name, config, state string }{
+		{"serving", "", api.TimeServerServing},
+		{"opted out", "time_server:\n  enabled: false\n", api.TimeServerOptedOut},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := useTimeServer(t)
+			rig := newAgentSettingsRigWith(t, "{}", tt.config)
+			shutdown := startRunUp(t)
+			defer shutdown()
+
+			rig.deliverNTPServers(t, `,"time_server":{"serve":true}`)
+			// The mark comes into force before the list does, so other states
+			// can be reported first.
+			want := fmt.Sprintf(`{"state":%q}`, tt.state)
+			waitUntil(t, "the time server status report "+want, func() bool {
+				reports := rig.cp.timeServerStatusReports()
+				return len(reports) > 0 && reports[len(reports)-1] == want
+			})
+			ts.waitForStubTime(t)
+		})
+	}
+}
+
+// TestRunUp_RestoredTimeServer pins the start of a marked Node that cannot
+// reach the control plane: plexd up gives the time at 127.0.0.1 from the
+// stored list and serves other machines from the stored mark, which the time
+// server gets before the list. A stored state that does not decode costs the
+// mark, with a Warn, and not the list, which agent-settings.json holds.
+func TestRunUp_RestoredTimeServer(t *testing.T) {
+	const notRead = "stored time server mark not read"
+	ts := useTimeServer(t)
+	rig := newAgentSettingsRig(t, "{}")
+	logs := useRecordingDaemonLog(t)
+	// The first run is stopped before the restarts, and by the defer when the
+	// test fails before that.
+	var stopOnce sync.Once
+	first := startRunUp(t)
+	stopFirst := func() { stopOnce.Do(first) }
+	defer stopFirst()
+	// The report follows the cycle that stored the mark and the list.
+	rig.deliverNTPServers(t, `,"time_server":{"serve":true}`)
+	stopFirst()
+	if n := logs.count(slog.LevelWarn, notRead); n != 0 {
+		t.Errorf("%q logged %d times by a start without a stored state, want never", notRead, n)
+	}
+	rig.direct.Close()
+
+	logs = useRecordingDaemonLog(t)
+	shutdown := startRunUp(t)
+	// The answer comes from the time server of this start: the one before
+	// closed the port.
+	ts.waitForStubTime(t)
+	waitUntil(t, "the state of the restored mark", func() bool { return ts.server().State() == api.TimeServerServing })
+	shutdown()
+	if mark, list := logIndex(logs, "time server: mark changed"), logIndex(logs, "time server: NTP servers in force"); mark < 0 || mark > list {
+		t.Errorf("the mark came into force at record %d and the list at %d, want the mark first", mark, list)
+	}
+
+	seedStoredStateRaw(t, rig.dataDir, []byte("{"))
+	logs = useRecordingDaemonLog(t)
+	shutdown = startRunUp(t)
+	defer shutdown()
+	ts.waitForStubTime(t)
+	if mark := ts.server().Mark(); mark != nil {
+		t.Errorf("mark after a start with a stored state that does not decode = %v, want none", *mark)
+	}
+	if n := logs.count(slog.LevelWarn, notRead); n != 1 {
+		t.Fatalf("%q logged %d times, want once", notRead, n)
+	}
+	if attrs := logs.attrsOf(slog.LevelWarn, notRead); attrs["component"] != "statestore" || !strings.HasPrefix(attrs["error"], "statestore: load:") {
+		t.Errorf("Warn attributes = %v, want component=statestore and the error", attrs)
+	}
 }
