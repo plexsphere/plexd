@@ -1492,9 +1492,9 @@ plexd serves desktop sessions on Linux on amd64 and arm64. On every other target
 it sends no report, so the control plane answers `409 desktop_not_served` there.
 A node without a screen reports `enabled` with both modes too, because the
 contract has no third state. It declines its `current_screen` attaches with
-`screen_unavailable`, and a node that cannot start a new desktop declines its
-`new_desktop` attaches with `new_desktop_unavailable` and a detail that names
-what it lacks (see [Decline details](../desktop/desktop-sessions.md#decline-details)).
+`screen_unavailable`, and a node that cannot start a new desktop, or must not
+start one for a user with user id 0, declines its `new_desktop` attaches with
+`new_desktop_unavailable` and a detail that names the reason (see [Decline details](../desktop/desktop-sessions.md#decline-details)).
 
 `ReportDesktopStatus` validates nothing and sends the request as passed.
 
@@ -2586,7 +2586,7 @@ A `desktop` entry names the mode the node serves the session's attaches in:
   "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "kind": "desktop",
-  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true } },
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "direct_path_disabled": true, "superuser_denied": true } },
   "expires_at": "2026-12-14T14:00:00Z",
   "idle_timeout_seconds": 900
 }
@@ -2613,6 +2613,17 @@ so the stream runs through a bridge's relay or the attach is declined with
 `desktop_direct_path_disabled` setting, signs it into the session token, and
 issues such a session only on a node that declared `desktop_relay`. plexd reads
 it from the token it verified, as it reads the mode.
+`superuser_denied` is present only when it is `true`, on a `new_desktop` target
+and on the `target.ssh` of an `ssh` entry: the session may not run as an account
+with user id 0, whatever its name. The control plane sets it at issuance, unless
+the allowed login users that apply to the session name `root`, and a later
+change of that list leaves an issued session as it was. This copy decides
+nothing: plexd and its session helper read the member from the verified session
+token, because the token's signature does not cover the entry, and a control
+plane replica of an earlier release leaves the member out of it. A login or a
+new desktop the token denies is refused (see
+[Authentication](../networking/secure-access-tunneling.md#authentication) and
+[Decline details](../desktop/desktop-sessions.md#decline-details)).
 
 `signing_key` is the key the node's Domain signs event envelopes, session
 tokens and state pulls with, as the "Domain signing key" section of plexsphere's agent contract

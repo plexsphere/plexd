@@ -637,6 +637,37 @@ On macOS the catch-all is plexd's default-resolver entry, and macOS keeps the pr
 
 On Windows the catch-all is plexd's rule for `.`, and it is exclusive: it takes every name that no more specific rule of the Name Resolution Policy Table matches, the host's DHCP suffixes and the names of its Active Directory domain included. A host in an Active Directory domain therefore resolves its domain's names only when the catch-all resolvers answer them, or a forward zone covers the domain. `.local` stays with multicast DNS, because plexd writes an exemption rule for it. Steps 1 and 3 hold there: a removed catch-all makes plexd delete its keys `plexd-meshdns-default` and `plexd-meshdns-exempt-local`, and a start with `dns.enabled: false` deletes every plexd key. Step 2 does not hold for long: a key deleted by hand comes back at the next machine policy change, when plexd's Group Policy watcher writes the rules again. After a crash or a kill, the adapter goes with the process, but the rules stay in the registry until the next start of plexd removes them or a reboot clears them, because the keys are volatile, and every name fails meanwhile. To remove them by hand without starting plexd, run `reg delete "HKLM\<store path>\<key>" /f` from an elevated shell for each plexd key the `reg query` commands above list, then `ipconfig /flushdns`. See [The Catch-All on Windows](../reference/networking/mesh-dns.md#the-catch-all-on-windows).
 
+## An SSH login is refused
+
+```bash
+plexd logs | grep 'ssh login refused' # plexd: each refused login, with its user and the reason in error
+```
+
+The SSH client only sees `Permission denied`, whatever the reason is. plexd logs it as `ssh login refused` at Warn, with the `connection_id`, the `user` and the `error`. On macOS `plexd logs` shows the last 100 lines of the log file; `grep 'ssh login refused' /Library/Logs/plexd/plexd.log` finds an older one.
+
+**The session may not run as the superuser.** The `error` reads:
+
+```text
+error="tunnel: ssh: the session may not run as the superuser: user \"toor\" has user id 0"
+```
+
+The session token denies the superuser, and the login user has user id 0 on this node. That is `root`, or a second name of the same account, such as `toor`. `id -u <name>` on the node prints the user id. The control plane denies the superuser in every SSH session it issues, unless the allowed login users that apply to the session name `root`. Either of these helps:
+
+- Ask for a session with another login user.
+- Have an admin add `root` to the allowed login users. The Project's own list applies when it has one, and the Domain's otherwise, so an entry in the Domain's list changes nothing for a Project with a list of its own. A list is complete: it must name every other login user in use as well, and a second name of user id 0 beside `root` when the login uses that name.
+
+Then open a new session. An issued token keeps its statement, whatever the list says later.
+
+plexd up to v0.54.0 did not read the statement. After an upgrade from such a release, a live session as a second name of user id 0 no longer accepts a login when its token denies the superuser.
+
+**The account cannot be read.** An `error` such as `tunnel: ssh: read /etc/passwd: ...` or `user \"<name>\" has a malformed entry in /etc/passwd` means that the token denies the superuser and plexd could not find out the user id of the login user. On macOS the error names the local directory instead. Repair the account's entry, or the access to it.
+
+**The token does not verify.** An `error` that starts with `tunnel: session token: ` names the failed check, such as `expired`. The session token is the password, so open a new session for a new one. `tunnel: ssh: login user does not match the session` means that the client logs in as another user than the session names.
+
+A login as a user the node does not list is accepted, and the shell or command then fails with `user "<name>" does not exist on this node`.
+
+See [Authentication](../reference/networking/secure-access-tunneling.md#authentication).
+
 ## A desktop session is declined or shows nothing
 
 ```bash
@@ -665,10 +696,11 @@ plexd serves desktop sessions on Linux on amd64 and arm64 (see [Desktop Sessions
 - `token_refused` with `the session helper does not trust the key that signed the token`: the helper's pinned key is older than the Domain's signing key. See [Trust anchor](../reference/networking/secure-access-tunneling.md#trust-anchor).
 - `the session helper could not open the screen`: every other cause. The helper's journal has the line that names it, such as `screen agent did not start`, `screen ended before it was open`, `screen agent declined for a reason that is not its own`, `no X server found for the active session` or `logind gave an answer that cannot be used`. A new desktop that did not open within 75 s is declined the same way.
 
-**A new desktop is declined.** A `new_desktop` attach is declined with `user_unknown` or `new_desktop_unavailable`, and the detail names what the Node lacks:
+**A new desktop is declined.** A `new_desktop` attach is declined with `user_unknown` or `new_desktop_unavailable`, and the detail names what the Node lacks or why it must not start the desktop:
 
 - `the session token names no user`: the control plane issued the `new_desktop` session without a user. Issue it for one.
 - `user "<name>" does not exist on this node`: the control plane issued the session for a user that `/etc/passwd` does not list. LDAP and SSSD users are not looked up. Create the local account, or issue the session for one.
+- `the session may not run as the superuser: user "<name>" has user id 0`: the token denies the superuser, and the user is `root` or another name of user id 0. Issue the session for another user, or have an admin allow `root`, as for [an SSH login](#an-ssh-login-is-refused), and issue a new one.
 - `the session helper is not installed; run plexd install and restart plexd`: a new desktop needs `plexd-session-helper.socket` on every host, whatever plexd's privileges. Run `plexd install && systemctl restart plexd`. A container or a Pod has no such socket and starts no new desktop.
 - `systemd does not answer on this Node`: the keeper reaches no systemd on the system bus. A new desktop runs in a systemd unit.
 - `PAM's login service refused a session for user "<name>"`: PAM's service `login` refused the account, for example because it is locked or expired. `journalctl -u 'plexd-desktop-*'` has systemd's line about the unit.

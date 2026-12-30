@@ -2781,6 +2781,7 @@ signed with the Domain key.
 | `mode` | required for `desktop`, `current_screen` or `new_desktop`, and refused for `ssh` |
 | `approval_required` | optional, `desktop` only |
 | `direct_path_disabled` | optional, `desktop` only: the token turns the direct path off, so the stream has the relayed path alone |
+| `superuser_denied` | optional, `ssh` and the mode `new_desktop` only: the token denies the superuser, so the session may not run as an account with user id 0 |
 | `ttl_seconds` | required, 1 to 3600 |
 
 **Response:** `200 OK` with `{"token": "<header>.<claims>.<signature>"}`. The
@@ -2794,10 +2795,13 @@ and `exp` in Unix seconds, with `iat` and `nbf` now and `exp` now plus
 `{"kind":"ssh","user":…,"allowed_commands":…}`. The one of a `desktop` token is
 `{"kind":"desktop","mode":…}`, with `user` only for `new_desktop`, and
 `approval_required` and `direct_path_disabled` each only when it is `true`,
-flat beside `kind` as the control plane signs them. An `ssh` body with a
-`mode`, or with `approval_required` or `direct_path_disabled` set to `true`, is
-refused with the `error` `mode, approval_required and direct_path_disabled
-belong to a desktop token`.
+flat beside `kind` as the control plane signs them. The target of an `ssh` or a
+`new_desktop` token carries `superuser_denied` as well, only when it is `true`.
+An `ssh` body with a `mode`, or with `approval_required` or
+`direct_path_disabled` set to `true`, is refused with the `error`
+`mode, approval_required and direct_path_disabled belong to a desktop token`, and
+a `current_screen` body with `superuser_denied` set to `true` with
+`superuser_denied belongs to an ssh or a new_desktop token`.
 
 The route does not look at the sessions block, so a test mints a token for a
 session, a mode or an approval the block does not carry and proves that plexd

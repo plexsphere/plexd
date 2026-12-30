@@ -2690,6 +2690,11 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 |-------------------|------------|--------------------------------|--------------------------------------------------------|
 | `User`            | `string`   | `"user"`                       | Local account the session logs in as                   |
 | `AllowedCommands` | `[]string` | `"allowed_commands,omitempty"` | Closed set of command lines the session may run        |
+| `SuperuserDenied` | `bool`     | `"superuser_denied,omitempty"` | The session may not run as an account with user id 0, whatever its name. The control plane sends the member only when it is `true` |
+
+The session token carries the same target, signed. plexd reads the allowed
+commands and whether the superuser is denied from the token it verified, never
+from this copy.
 
 **SessionTargetK8s**
 
@@ -2713,10 +2718,11 @@ pull, so a consumer must tolerate re-observing the same `SessionID`.
 | `User`             | `string` | `"user,omitempty"`              | The operating system user the new desktop is started for; always present for `new_desktop`, never for `current_screen` |
 | `ApprovalRequired` | `bool`   | `"approval_required,omitempty"` | The person at the node approves a `current_screen` session before the node streams its screen; a new desktop asks nobody. The control plane sends the member only when it is `true` |
 | `DirectPathDisabled` | `bool` | `"direct_path_disabled,omitempty"` | Keeps the stream off the direct path: the node offers a host candidate on its mesh interface alone and accepts desktop traffic from the mesh alone, so the stream runs through a bridge's relay or not at all. The control plane sends it only when it is `true`, and only to a node that declared `FeatureDesktopRelay` |
+| `SuperuserDenied` | `bool` | `"superuser_denied,omitempty"` | The new desktop may not run as an account with user id 0, whatever its name. The control plane sends it only when it is `true`, and never for `current_screen` |
 
 The session token carries the same target, signed, and plexd reads the mode, the
-user, the need for approval and whether the direct path is disabled from the
-token it verified.
+user, the need for approval, whether the direct path is disabled and whether the
+superuser is denied from the token it verified.
 
 **SessionKind constants**
 
@@ -2860,7 +2866,7 @@ sends the viewer during the negotiation.
 | `DesktopDeclineInputControlNotGranted`  | `input_control_not_granted`  | the operating system does not let the agent inject input |
 | `DesktopDeclineScreenUnavailable`       | `screen_unavailable`         | it has no screen to share |
 | `DesktopDeclineUserUnknown`             | `user_unknown`               | the token of a `new_desktop` session names no `user`, or `/etc/passwd` does not list it |
-| `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`, with a detail that names what it lacks, or the token names a mode it does not serve |
+| `DesktopDeclineNewDesktopUnavailable`   | `new_desktop_unavailable`    | it cannot start a new desktop for the target's `user`, with a detail that names what it lacks, or must not, because the token's target carries `superuser_denied` and the user has user id 0, or the token names a mode it does not serve |
 | `DesktopDeclineNoPath`                  | `no_path`                    | neither a direct path nor a bridge of the Domain carried the stream; the detail is one of the `DesktopNoPath*` values |
 
 `MaxDesktopDeclineDetailChars` (`256`) is the contract's limit on the detail of a
