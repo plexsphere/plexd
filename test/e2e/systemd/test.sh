@@ -15,7 +15,8 @@
 #   - SSE event injection triggers reconciliation
 #   - Heartbeat-triggered reconcile via RotateKeys flag
 #   - Deeper body validation (metrics, capabilities fields)
-#   - Mediated ssh session through the socket-activated session helper
+#   - Mediated ssh session through the socket-activated session helper, and the
+#     refusal of user id 0 when the session token denies the superuser
 #   - Mesh DNS through systemd-resolved: the registration, names, a bare host
 #     name, a PTR and the A, AAAA, CNAME, SRV, MX and TXT records answered on
 #     plexd0, a renamed host, a new zone and changed records without a
@@ -1198,11 +1199,11 @@ configure_sessions() {
 }
 
 # Mint a session token from the mock, signed with the key registration handed
-# out.
+# out. A third argument of true has the token deny the superuser.
 mint_session_token() {
-    local session_id=$1 user=$2 token
+    local session_id=$1 user=$2 superuser_denied=${3:-false} token
     token=$(curl -sf -X POST -H "Content-Type: application/json" \
-        -d "{\"session_id\": \"${session_id}\", \"user\": \"${user}\", \"ttl_seconds\": 600}" \
+        -d "{\"session_id\": \"${session_id}\", \"user\": \"${user}\", \"superuser_denied\": ${superuser_denied}, \"ttl_seconds\": 600}" \
         "http://localhost:18080/test/session-token" | jq -r '.token // empty')
     if [ -z "${token}" ]; then
         fail "could not mint a session token for ${session_id}"
@@ -1245,10 +1246,18 @@ last_session_activity() {
     curl -sf "http://localhost:18080/test/last-request/session_activity" 2>/dev/null || true
 }
 
+# Print how many ssh rows of a phase the mock accepted for a session.
+ssh_rows() {
+    local session_id=$1 phase=$2
+    curl -sf "http://localhost:18080/test/session-rows/${session_id}" 2>/dev/null \
+        | jq --arg phase "${phase}" '[.[] | select(.status == 204 and .body.ssh.phase == $phase)] | length' || true
+}
+
 # ExpiresAt 10 minutes ahead in RFC 3339 UTC (GNU date -d, BSD date -v fallback).
 SSH_EXPIRES_AT=$(date -u -d "+10 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+10M +%Y-%m-%dT%H:%M:%SZ)
 ROOT_ENTRY=$(ssh_session_entry "sess-e2e-ssh-root" "root" "${SSH_EXPIRES_AT}")
 USER_ENTRY=$(ssh_session_entry "sess-e2e-ssh-user" "e2e" "${SSH_EXPIRES_AT}")
+TOOR_ENTRY=$(ssh_session_entry "sess-e2e-ssh-toor" "toor" "${SSH_EXPIRES_AT}")
 
 # Step 1: an entry for root readies its session, which binds no port, so its
 # session_started row carries no listener_endpoint.
@@ -1356,11 +1365,78 @@ else
     fail "a token for another session exited ${SSH_RC}, want 255 with 'Permission denied'"
 fi
 
-# Step 6: draining the block closes both sessions. Each session_ended row
+# Step 6: a token that denies the superuser opens no session as user id 0,
+# under the name toor as under root. toor logs in with a token without the
+# statement first, so the refusal is the token's and not the account's. id -un
+# would print root for toor, so the step reads the user id.
+configure_sessions "ssh-toor" "[${ROOT_ENTRY}, ${USER_ENTRY}, ${TOOR_ENTRY}]"
+SSH_ELAPSED=0
+while [ "${SSH_ELAPSED}" -lt 60 ] && [ "$(ssh_rows "sess-e2e-ssh-toor" session_started)" != "1" ]; do
+    sleep 2
+    SSH_ELAPSED=$((SSH_ELAPSED + 2))
+done
+if [ "$(ssh_rows "sess-e2e-ssh-toor" session_started)" != "1" ]; then
+    fail "no ssh session_started row for sess-e2e-ssh-toor within 60s of configuring the toor entry"
+fi
+TOOR_TOKEN=$(mint_session_token "sess-e2e-ssh-toor" "toor")
+SSH_RC=0
+SSH_OUT=$(ssh_in_node "${TOOR_TOKEN}" "sess-e2e-ssh-toor" toor 'id -u') || SSH_RC=$?
+if [ "${SSH_RC}" -ne 0 ] || [ "${SSH_OUT}" != "0" ]; then
+    cat "${SSH_ERR}"
+    fail "ssh 'id -u' as toor exited ${SSH_RC} and printed '${SSH_OUT}', want 0 and '0'"
+fi
+echo "  PASS: ssh 'id -u' as toor printed 0 with a token that does not deny the superuser"
+# plexd posts a command's exit row before the client ends, so no late row of
+# the login above moves the counter.
+RESPONSE=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
+SSH_ACT_BEFORE=$(get_counter "${RESPONSE}" "session_activity_count")
+JOURNAL_SINCE=$(docker exec "${SYSTEMD_CONTAINER}" date '+%Y-%m-%d %H:%M:%S')
+for SSH_LOGIN in toor root; do
+    DENIED_TOKEN=$(mint_session_token "sess-e2e-ssh-${SSH_LOGIN}" "${SSH_LOGIN}" true)
+    SSH_RC=0
+    ssh_in_node "${DENIED_TOKEN}" "sess-e2e-ssh-${SSH_LOGIN}" "${SSH_LOGIN}" 'id -u' >/dev/null || SSH_RC=$?
+    if [ "${SSH_RC}" -eq 255 ] && grep -q "Permission denied" "${SSH_ERR}"; then
+        echo "  PASS: a login as ${SSH_LOGIN} with a token that denies the superuser was refused (exit 255, Permission denied)"
+    else
+        cat "${SSH_ERR}"
+        fail "a login as ${SSH_LOGIN} with a token that denies the superuser exited ${SSH_RC}, want 255 with 'Permission denied'"
+    fi
+done
+RESPONSE=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
+SSH_ACT_AFTER=$(get_counter "${RESPONSE}" "session_activity_count")
+# An empty count is a failed read, which would pass for one that did not move.
+if [ -z "${SSH_ACT_BEFORE}" ] || [ "${SSH_ACT_AFTER}" != "${SSH_ACT_BEFORE}" ]; then
+    fail "session_activity_count went from '${SSH_ACT_BEFORE}' to '${SSH_ACT_AFTER}' over the refused logins, want it unchanged"
+fi
+echo "  PASS: the refused logins posted no session activity (session_activity_count stayed ${SSH_ACT_BEFORE})"
+# journald takes a line in after plexd wrote it, so the step polls. The text
+# handler escapes the quotes around the user's name in the error.
+SSH_ELAPSED=0
+STEP6_JOURNAL=""
+until grep -Eq 'msg="ssh login refused".* user=toor .*the session may not run as the superuser: user \\"toor\\" has user id 0' <<<"${STEP6_JOURNAL}"; do
+    if [ "${SSH_ELAPSED}" -ge 10 ]; then
+        echo "${STEP6_JOURNAL}"
+        fail "journalctl -u plexd since ${JOURNAL_SINCE} has no 'ssh login refused' line for toor that names the superuser"
+    fi
+    sleep 1
+    SSH_ELAPSED=$((SSH_ELAPSED + 1))
+    STEP6_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager --since "${JOURNAL_SINCE}" 2>/dev/null || true)
+done
+echo "  PASS: plexd logged that toor has user id 0"
+DENIED_TOKEN=$(mint_session_token "sess-e2e-ssh-user" "e2e" true)
+SSH_RC=0
+SSH_OUT=$(ssh_in_node "${DENIED_TOKEN}" "sess-e2e-ssh-user" e2e 'id -un') || SSH_RC=$?
+if [ "${SSH_RC}" -ne 0 ] || [ "${SSH_OUT}" != "e2e" ]; then
+    cat "${SSH_ERR}"
+    fail "ssh 'id -un' as e2e with a token that denies the superuser exited ${SSH_RC} and printed '${SSH_OUT}', want 0 and 'e2e'"
+fi
+echo "  PASS: ssh 'id -un' printed e2e with a token that denies the superuser"
+
+# Step 7: draining the block closes the three sessions. Each session_ended row
 # posts for a session the mock already holds as revoked, which records the
 # ending row of such a session once, as the control plane does since
-# plexsphere/plexsphere#931: both are accepted and none is refused, as the tcp
-# drain is in the docker suite.
+# plexsphere/plexsphere#931: all three are accepted and none is refused, as the
+# tcp drain is in the docker suite.
 RESPONSE=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
 SSH_ACT_BEFORE=$(get_counter "${RESPONSE}" "session_activity_count")
 SSH_REJ_BEFORE=$(get_counter "${RESPONSE}" "session_activity_rejected_count")
@@ -1372,15 +1448,20 @@ while [ "${SSH_ELAPSED}" -lt 60 ]; do
     RESPONSE=$(curl -sf "${ASSERT_URL}" 2>/dev/null || true)
     SSH_ACT_AFTER=$(get_counter "${RESPONSE}" "session_activity_count")
     SSH_REJ_AFTER=$(get_counter "${RESPONSE}" "session_activity_rejected_count")
-    if [ "${SSH_ACT_AFTER}" -ge $((SSH_ACT_BEFORE + 2)) ]; then
+    if [ "${SSH_ACT_AFTER}" -ge $((SSH_ACT_BEFORE + 3)) ]; then
         break
     fi
     sleep 2
     SSH_ELAPSED=$((SSH_ELAPSED + 2))
 done
-if [ "${SSH_ACT_AFTER}" -lt $((SSH_ACT_BEFORE + 2)) ]; then
-    fail "session_activity_count went from ${SSH_ACT_BEFORE} to ${SSH_ACT_AFTER} after the drain, want +2"
+if [ "${SSH_ACT_AFTER}" -ne $((SSH_ACT_BEFORE + 3)) ]; then
+    fail "session_activity_count went from ${SSH_ACT_BEFORE} to ${SSH_ACT_AFTER} after the drain, want +3"
 fi
+for SSH_LOGIN in root user toor; do
+    if [ "$(ssh_rows "sess-e2e-ssh-${SSH_LOGIN}" session_ended)" != "1" ]; then
+        fail "sess-e2e-ssh-${SSH_LOGIN} has $(ssh_rows "sess-e2e-ssh-${SSH_LOGIN}" session_ended) accepted session_ended rows, want 1"
+    fi
+done
 if [ "${SSH_REJ_AFTER}" -ne "${SSH_REJ_BEFORE}" ]; then
     fail "session_activity_rejected_count went from ${SSH_REJ_BEFORE} to ${SSH_REJ_AFTER} after the drain, want it unchanged"
 fi
@@ -1391,7 +1472,7 @@ else
     fail "last session activity = ${BODY}, want an ssh session_ended row with terminated_by plexd_close"
 fi
 
-# Step 7: a session_connect for the drained root session opens nothing. plexd
+# Step 8: a session_connect for the drained root session opens nothing. plexd
 # finds no live session and logs why, so the relay waits out its 10 s for a
 # connection that never comes and closes the client, and ssh, which never saw
 # a server banner, exits 255.
@@ -1430,11 +1511,11 @@ fi
 echo "  PASS: the relay timed out (session_connection_timeout_count +1) and session_connection_count stayed ${CONN_BEFORE}"
 # A here-string, not a pipe: under pipefail, grep -q leaving early could fail
 # the writer of a long journal and read as no match.
-STEP7_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager --since "${JOURNAL_SINCE}" 2>/dev/null || true)
-if grep -qF "session_connect names no live session; not connecting" <<<"${STEP7_JOURNAL}"; then
+STEP8_JOURNAL=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager --since "${JOURNAL_SINCE}" 2>/dev/null || true)
+if grep -qF "session_connect names no live session; not connecting" <<<"${STEP8_JOURNAL}"; then
     echo "  PASS: plexd logged that the session_connect names no live session"
 else
-    echo "${STEP7_JOURNAL}"
+    echo "${STEP8_JOURNAL}"
     fail "journalctl -u plexd since ${JOURNAL_SINCE} lacks 'session_connect names no live session; not connecting'"
 fi
 rm -f "${SSH_ERR}"
