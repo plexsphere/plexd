@@ -1163,10 +1163,15 @@ type SessionTarget struct {
 
 // SessionTargetSSH is the target of an ssh session. User is the local account
 // the session logs in as; AllowedCommands, when set, is the closed set of
-// command lines the session may run.
+// command lines the session may run. SuperuserDenied means the session may not
+// run as an account with user id 0. The control plane sends it only when it is
+// true. plexd never reads this copy: it takes the statement from the verified
+// session token, because the token's signature does not cover the pull's entry,
+// and a control plane replica of an earlier release leaves the member out of it.
 type SessionTargetSSH struct {
 	User            string   `json:"user"`
 	AllowedCommands []string `json:"allowed_commands,omitempty"`
+	SuperuserDenied bool     `json:"superuser_denied,omitempty"`
 }
 
 // SessionTargetK8s is the target of a k8s session. User is the impersonated
@@ -1192,12 +1197,16 @@ type SessionTargetTCP struct {
 // host candidate on its mesh interface alone and accepts desktop traffic from
 // the mesh alone, so the stream runs through a bridge's relay or not at all.
 // The control plane sends it only when it is true, and only to a node that
-// declared FeatureDesktopRelay.
+// declared FeatureDesktopRelay. SuperuserDenied means the new desktop may not
+// run as an account with user id 0. The control plane sends it only when it is
+// true, and only for DesktopModeNewDesktop. As for an ssh target, plexd takes it
+// from the verified session token and never reads this copy.
 type SessionTargetDesktop struct {
 	Mode               string `json:"mode"`
 	User               string `json:"user,omitempty"`
 	ApprovalRequired   bool   `json:"approval_required,omitempty"`
 	DirectPathDisabled bool   `json:"direct_path_disabled,omitempty"`
+	SuperuserDenied    bool   `json:"superuser_denied,omitempty"`
 }
 
 // The four legal values of a NodeStateSession.Kind.
@@ -2768,7 +2777,8 @@ const (
 	// user of the node.
 	DesktopDeclineUserUnknown = "user_unknown"
 	// DesktopDeclineNewDesktopUnavailable means the node cannot start a new
-	// desktop for the target's user.
+	// desktop for the target's user, or must not, because the token denies the
+	// superuser and the user has user id 0.
 	DesktopDeclineNewDesktopUnavailable = "new_desktop_unavailable"
 	// DesktopDeclineNoPath means neither a direct path nor a bridge of the
 	// Domain carried the stream. Its detail is one of the DesktopNoPath*
