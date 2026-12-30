@@ -14229,6 +14229,8 @@ func TestSessionToken_Refusals(t *testing.T) {
 		{"ssh with direct_path_disabled", `{"session_id":"sess","user":"root","direct_path_disabled":true,"ttl_seconds":60}`},
 		{"explicit ssh with direct_path_disabled", `{"session_id":"sess","kind":"ssh","user":"root","direct_path_disabled":true,"ttl_seconds":60}`},
 		{"direct_path_disabled of another type", `{"session_id":"sess","kind":"desktop","mode":"current_screen","direct_path_disabled":"yes","ttl_seconds":60}`},
+		{"ssh with superuser_denied of another type", `{"session_id":"sess","user":"root","superuser_denied":"yes","ttl_seconds":60}`},
+		{"new_desktop with superuser_denied of another type", `{"session_id":"sess","kind":"desktop","mode":"new_desktop","user":"alice","superuser_denied":1,"ttl_seconds":60}`},
 		{"desktop without a mode", `{"session_id":"sess","kind":"desktop","ttl_seconds":60}`},
 		{"desktop with an unknown mode", `{"session_id":"sess","kind":"desktop","mode":"second_screen","ttl_seconds":60}`},
 		{"current_screen with a user", `{"session_id":"sess","kind":"desktop","mode":"current_screen","user":"root","ttl_seconds":60}`},
@@ -14248,6 +14250,23 @@ func TestSessionToken_Refusals(t *testing.T) {
 			}
 		})
 	}
+
+	// The status alone would not tell this refusal from that of a member the
+	// mock does not know.
+	t.Run("current_screen with superuser_denied", func(t *testing.T) {
+		_, ts := newTestServer(t)
+		resp := mintMockSessionToken(t, ts.URL, `{"session_id":"sess","kind":"desktop","mode":"current_screen","superuser_denied":true,"ttl_seconds":60}`)
+		defer resp.Body.Close()
+		var answer struct {
+			Error string `json:"error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if want := "superuser_denied belongs to an ssh or a new_desktop token"; resp.StatusCode != http.StatusBadRequest || answer.Error != want {
+			t.Errorf("answer = %d %q, want %d %q", resp.StatusCode, answer.Error, http.StatusBadRequest, want)
+		}
+	})
 }
 
 func TestSessionToken_WrongMethod_Returns405(t *testing.T) {
@@ -16777,15 +16796,16 @@ func TestDesktopRoutes_WrongMethod_Returns405(t *testing.T) {
 }
 
 // The pull carries a desktop entry as the contract writes it: user only for
-// new_desktop, and approval_required and direct_path_disabled only when they
-// are true.
+// new_desktop, and approval_required, direct_path_disabled and superuser_denied
+// only when they are true.
 func TestState_ServesDesktopTargets(t *testing.T) {
 	for _, target := range []string{
 		`{"desktop":{"mode":"current_screen"}}`,
 		`{"desktop":{"mode":"current_screen","approval_required":true}}`,
 		`{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true}}`,
-		// The contract's example of a desktop entry since the desktop relay.
 		`{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true}}`,
+		// The contract's example of a desktop entry.
+		`{"desktop":{"mode":"new_desktop","user":"alice","direct_path_disabled":true,"superuser_denied":true}}`,
 	} {
 		t.Run(target, func(t *testing.T) {
 			_, ts := newTestServer(t)
@@ -17172,10 +17192,10 @@ func mintDesktopToken(t *testing.T, baseURL, body string) string {
 }
 
 // TestSessionToken_Desktop reads the claims of a desktop token, whose target
-// carries user, approval_required and direct_path_disabled only where the
-// contract has them, and shows that the mock's key signed it and that it opens
-// no ssh session: plexd's ssh check verifies the signature before it refuses
-// the kind.
+// carries user, approval_required, direct_path_disabled and superuser_denied
+// only where the contract has them, and shows that the mock's key signed it and
+// that it opens no ssh session: plexd's ssh check verifies the signature before
+// it refuses the kind.
 func TestSessionToken_Desktop(t *testing.T) {
 	for _, tt := range []struct {
 		name, body, wantTarget string
@@ -17196,9 +17216,15 @@ func TestSessionToken_Desktop(t *testing.T) {
 		{"direct_path_disabled", `{"session_id":"sess-token","kind":"desktop","mode":"current_screen","direct_path_disabled":true,"ttl_seconds":600}`,
 			`{"direct_path_disabled":true,"kind":"desktop","mode":"current_screen"}`,
 			tunnel.DesktopTokenClaims{Mode: "current_screen", DirectPathDisabled: true}},
-		{"every member", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true,"ttl_seconds":600}`,
-			`{"approval_required":true,"direct_path_disabled":true,"kind":"desktop","mode":"new_desktop","user":"alice"}`,
-			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true}},
+		{"superuser_denied false", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","superuser_denied":false,"ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"new_desktop","user":"alice"}`,
+			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"superuser_denied", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","superuser_denied":true,"ttl_seconds":600}`,
+			`{"kind":"desktop","mode":"new_desktop","superuser_denied":true,"user":"alice"}`,
+			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", SuperuserDenied: true}},
+		{"every member", `{"session_id":"sess-token","kind":"desktop","mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true,"superuser_denied":true,"ttl_seconds":600}`,
+			`{"approval_required":true,"direct_path_disabled":true,"kind":"desktop","mode":"new_desktop","superuser_denied":true,"user":"alice"}`,
+			tunnel.DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true, SuperuserDenied: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, ts := newTestServer(t)
@@ -17254,6 +17280,44 @@ func TestSessionToken_ExplicitSSHKind(t *testing.T) {
 	now := time.Now()
 	if _, err := tunnel.VerifySessionToken(token, verifier.TrustedKeys(now), "sess-token", "root", now); err != nil {
 		t.Errorf("VerifySessionToken() error: %v", err)
+	}
+}
+
+// An ssh token carries superuser_denied only when the body asks for it with
+// true.
+func TestSessionToken_SSHSuperuserDenied(t *testing.T) {
+	for _, tt := range []struct {
+		name, member, wantTarget string
+		want                     bool
+	}{
+		{"true", `"superuser_denied":true,`, `{"kind":"ssh","superuser_denied":true,"user":"toor"}`, true},
+		{"false", `"superuser_denied":false,`, `{"kind":"ssh","user":"toor"}`, false},
+		{"absent", "", `{"kind":"ssh","user":"toor"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ts := newTestServer(t)
+			verifier := mockVerifier(t, ts.URL)
+			token := mintDesktopToken(t, ts.URL, `{"session_id":"sess-token","user":"toor",`+tt.member+`"ttl_seconds":600}`)
+
+			now := time.Now()
+			got, err := tunnel.VerifySessionToken(token, verifier.TrustedKeys(now), "sess-token", "toor", now)
+			if err != nil || got.SuperuserDenied != tt.want {
+				t.Errorf("VerifySessionToken() = %+v, %v, want SuperuserDenied %t", got, err, tt.want)
+			}
+			raw, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+			if err != nil {
+				t.Fatalf("decode claims: %v", err)
+			}
+			var claims struct {
+				Target json.RawMessage `json:"target"`
+			}
+			if err := json.Unmarshal(raw, &claims); err != nil {
+				t.Fatalf("decode claims: %v", err)
+			}
+			if string(claims.Target) != tt.wantTarget {
+				t.Errorf("target = %s, want %s", claims.Target, tt.wantTarget)
+			}
+		})
 	}
 }
 
