@@ -2392,6 +2392,19 @@ func TestTypesNodeStateSession(t *testing.T) {
 			targetKeys: []string{"user", "allowed_commands"},
 		},
 		{
+			name: "ssh, not as the superuser",
+			session: NodeStateSession{
+				SessionID:          "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b5",
+				JTI:                "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b5",
+				Kind:               SessionKindSSH,
+				Target:             SessionTarget{SSH: &SessionTargetSSH{User: "operator", SuperuserDenied: true}},
+				ExpiresAt:          now.Add(30 * time.Minute),
+				IdleTimeoutSeconds: 300,
+			},
+			targetKey:  "ssh",
+			targetKeys: []string{"user", "superuser_denied"},
+		},
+		{
 			name: "k8s",
 			session: NodeStateSession{
 				SessionID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b1",
@@ -2436,6 +2449,23 @@ func TestTypesNodeStateSession(t *testing.T) {
 			},
 			targetKey:  "desktop",
 			targetKeys: []string{"mode", "user", "approval_required"},
+		},
+		{
+			name: "desktop, a new desktop not as the superuser",
+			session: NodeStateSession{
+				SessionID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b6",
+				JTI:       "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0b6",
+				Kind:      SessionKindDesktop,
+				Target: SessionTarget{Desktop: &SessionTargetDesktop{
+					Mode:            DesktopModeNewDesktop,
+					User:            "alice",
+					SuperuserDenied: true,
+				}},
+				ExpiresAt:          now.Add(1 * time.Hour),
+				IdleTimeoutSeconds: 900,
+			},
+			targetKey:  "desktop",
+			targetKeys: []string{"mode", "user", "superuser_denied"},
 		},
 		{
 			name: "desktop, the current screen without approval",
@@ -2522,14 +2552,13 @@ func TestTypesNodeStateSession(t *testing.T) {
 
 // contractDesktopSessionExample is the desktop entry of the pull's sessions
 // block that the contract prints in "The desktop entry of the pull", a part of
-// its section "Desktop sessions" (plexsphere/plexsphere@22ca4725e5,
-// docs/reference/api/plexd-agent-contract.md). Since the relayed path it
-// carries direct_path_disabled.
+// its section "Desktop sessions" (plexsphere/plexsphere@e04db42814,
+// docs/reference/api/plexd-agent-contract.md).
 const contractDesktopSessionExample = `{
   "session_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "jti": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0f2",
   "kind": "desktop",
-  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true } },
+  "target": { "desktop": { "mode": "new_desktop", "user": "alice", "direct_path_disabled": true, "superuser_denied": true } },
   "expires_at": "2026-12-14T14:00:00Z",
   "idle_timeout_seconds": 900
 }`
@@ -2546,8 +2575,8 @@ func TestSessionTargetDesktop_DecodesContractExample(t *testing.T) {
 		Target: SessionTarget{Desktop: &SessionTargetDesktop{
 			Mode:               DesktopModeNewDesktop,
 			User:               "alice",
-			ApprovalRequired:   true,
 			DirectPathDisabled: true,
+			SuperuserDenied:    true,
 		}},
 		ExpiresAt:          time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC),
 		IdleTimeoutSeconds: 900,
@@ -2571,9 +2600,10 @@ func TestSessionTargetDesktop_DecodesContractExample(t *testing.T) {
 
 // A desktop target decodes into the Desktop member alone, and a target of
 // another kind leaves that member nil. The control plane sends
-// approval_required and direct_path_disabled only when they are true, so an
-// absent approval_required asks nobody and an absent direct_path_disabled
-// leaves the direct path open.
+// approval_required, direct_path_disabled and superuser_denied only when they
+// are true, so an absent approval_required asks nobody, an absent
+// direct_path_disabled leaves the direct path open, and an absent
+// superuser_denied makes no statement on the account.
 func TestSessionTarget_DecodesEachKind(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2601,9 +2631,21 @@ func TestSessionTarget_DecodesEachKind(t *testing.T) {
 			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeNewDesktop, User: "alice"}},
 		},
 		{
+			name: "desktop, every member",
+			raw:  `{"desktop":{"mode":"new_desktop","user":"alice","approval_required":true,"direct_path_disabled":true,"superuser_denied":true}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{
+				Mode: DesktopModeNewDesktop, User: "alice", ApprovalRequired: true, DirectPathDisabled: true, SuperuserDenied: true,
+			}},
+		},
+		{
 			name: "ssh",
 			raw:  `{"ssh":{"user":"operator","allowed_commands":["uptime"]}}`,
 			want: SessionTarget{SSH: &SessionTargetSSH{User: "operator", AllowedCommands: []string{"uptime"}}},
+		},
+		{
+			name: "ssh, not as the superuser",
+			raw:  `{"ssh":{"user":"operator","allowed_commands":["uptime"],"superuser_denied":true}}`,
+			want: SessionTarget{SSH: &SessionTargetSSH{User: "operator", AllowedCommands: []string{"uptime"}, SuperuserDenied: true}},
 		},
 		{
 			name: "k8s",
@@ -2636,25 +2678,56 @@ func TestSessionTarget_DecodesEachKind(t *testing.T) {
 		})
 	}
 
-	// The control plane never sends the two flags as false, but a false one
-	// reads as an absent one, and the node leaves a false one out.
-	t.Run("desktop, both flags false", func(t *testing.T) {
-		var got SessionTarget
-		if err := json.Unmarshal([]byte(`{"desktop":{"mode":"current_screen","approval_required":false,"direct_path_disabled":false}}`), &got); err != nil {
-			t.Fatalf("decode: %v", err)
-		}
-		want := SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen}}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("target = %+v, want %+v", got.Desktop, want.Desktop)
-		}
-		data, err := json.Marshal(got)
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		if string(data) != `{"desktop":{"mode":"current_screen"}}` {
-			t.Errorf(`marshal = %s, want {"desktop":{"mode":"current_screen"}}`, data)
-		}
-	})
+	// The control plane never sends a flag as false or null, but either reads as
+	// an absent one, and the node leaves a false one out.
+	for _, tt := range []struct {
+		name string
+		raw  string
+		want SessionTarget
+		out  string
+	}{
+		{
+			name: "desktop, every flag false",
+			raw:  `{"desktop":{"mode":"current_screen","approval_required":false,"direct_path_disabled":false,"superuser_denied":false}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeCurrentScreen}},
+			out:  `{"desktop":{"mode":"current_screen"}}`,
+		},
+		{
+			name: "desktop, superuser_denied null",
+			raw:  `{"desktop":{"mode":"new_desktop","user":"alice","superuser_denied":null}}`,
+			want: SessionTarget{Desktop: &SessionTargetDesktop{Mode: DesktopModeNewDesktop, User: "alice"}},
+			out:  `{"desktop":{"mode":"new_desktop","user":"alice"}}`,
+		},
+		{
+			name: "ssh, superuser_denied false",
+			raw:  `{"ssh":{"user":"operator","superuser_denied":false}}`,
+			want: SessionTarget{SSH: &SessionTargetSSH{User: "operator"}},
+			out:  `{"ssh":{"user":"operator"}}`,
+		},
+		{
+			name: "ssh, superuser_denied null",
+			raw:  `{"ssh":{"user":"operator","superuser_denied":null}}`,
+			want: SessionTarget{SSH: &SessionTargetSSH{User: "operator"}},
+			out:  `{"ssh":{"user":"operator"}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got SessionTarget
+			if err := json.Unmarshal([]byte(tt.raw), &got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			data, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("target = %s, want %s", data, tt.out)
+			}
+			if string(data) != tt.out {
+				t.Errorf("marshal = %s, want %s", data, tt.out)
+			}
+		})
+	}
 }
 
 func TestTypesIntegrityViolationsRequest(t *testing.T) {
