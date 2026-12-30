@@ -315,15 +315,18 @@ expect_rows() {
 # characters of either in a row holds one of them. A token that names a user is
 # one of the mode new_desktop, which starts a desktop for that user; any other is
 # one of the mode current_screen. With DIRECT_PATH_DISABLED=true the token turns
-# the direct path off, so the stream has the relayed path alone.
+# the direct path off, so the stream has the relayed path alone. With
+# SUPERUSER_DENIED=true it denies the superuser, which the mock signs for a new
+# desktop alone.
 mint_token() {
     local token part i
     token=$(mock POST /test/session-token "$(jq -cn --arg id "$1" --argjson approval "${2:-false}" --arg user "${3:-}" \
-        --argjson relayed "${DIRECT_PATH_DISABLED:-false}" \
+        --argjson relayed "${DIRECT_PATH_DISABLED:-false}" --argjson denied "${SUPERUSER_DENIED:-false}" \
         '{session_id: $id, kind: "desktop", ttl_seconds: 600} +
          if $user == "" then {mode: "current_screen"} else {mode: "new_desktop", user: $user} end +
          if $approval then {approval_required: true} else {} end +
-         if $relayed then {direct_path_disabled: true} else {} end')" | jq -er .token) || return 1
+         if $relayed then {direct_path_disabled: true} else {} end +
+         if $denied then {superuser_denied: true} else {} end')" | jq -er .token) || return 1
     for part in "$(cut -d. -f2 <<<"${token}")" "${token##*.}"; do
         for ((i = 0; i + 24 <= ${#part}; i += 24)); do
             echo "${part:i:24}"
@@ -1678,10 +1681,17 @@ new_endings_on_a_busy_node() {
 }
 
 phase_new_refusals() {
-    local session="desktop-new-refusals"
+    local session="desktop-new-refusals" units
     open_session "${session}" "$(new_entry alice)"
     new_desktops_drained
     expect_decline "${session}" user_unknown 'user "nosuch" does not exist on this node' false nosuch
+    # The keeper declines the superuser before it starts a unit. The attach for
+    # locked below starts one, so this is the place to look.
+    SUPERUSER_DENIED=true expect_decline "${session}" new_desktop_unavailable \
+        'the session may not run as the superuser: user "root" has user id 0' false root
+    units=$(desktop_units) || fail "could not list the desktop units"
+    [ -z "${units}" ] || fail "a desktop unit exists after the decline for root: ${units}"
+    pass "no desktop unit exists for root"
     expect_decline "${session}" new_desktop_unavailable "PAM's login service refused a session for user \"locked\"" false locked
     # Each connection of the helper reads the configuration anew.
     write_config "new_desktop_session: kde"
@@ -1699,8 +1709,8 @@ phase_new_refusals() {
     expect_decline "${session}" new_desktop_unavailable \
         "the session helper is not installed; run plexd install and restart plexd" false alice
     node systemctl start plexd-session-helper.socket || fail "the helper's socket did not start again"
-    watch a "${session}" alice
-    pass "with the socket back, the attach gets a new desktop"
+    SUPERUSER_DENIED=true watch a "${session}" alice
+    pass "with the socket back, the attach gets a new desktop, though its token denies the superuser"
     leave a
     configure_sessions "[]"
 }

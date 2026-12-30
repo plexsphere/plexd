@@ -34,6 +34,10 @@ RUN apt-get update && \
 # switched uid.
 RUN useradd --create-home --shell /bin/bash e2e
 
+# A second name of user id 0: a session as it proves that plexd judges the user
+# id of an account and not its name.
+RUN useradd --non-unique --uid 0 --gid 0 --no-create-home --home-dir /root --shell /bin/bash toor
+
 # Mask units that cannot run inside a container.
 RUN systemctl mask \
     dev-hugepages.mount \
