@@ -67,9 +67,10 @@ type HelperDesktopConfig struct {
 // RunSessionHelper serves one request of the session helper protocol on conn
 // (see SessionHelperClient) and verifies it against keys: the session token,
 // the mode against the token's allowed commands, and the login user against
-// the node's local accounts (loginUserLookup). It then starts the shell or
-// command as that user, in its own session and process group, with the
-// received descriptors as its standard streams, and answers with its exit
+// the node's local accounts (loginUserLookup). A token that denies the
+// superuser starts nothing as an account with user id 0. The helper then starts
+// the shell or command as that user, in its own session and process group, with
+// the received descriptors as its standard streams, and answers with its exit
 // status. runDesktopHelper serves a request for the screen.
 //
 // It returns nil once it wrote a response, a refusal included, and an error
@@ -136,6 +137,9 @@ func RunSessionHelper(conn *net.UnixConn, keys []ed25519.PublicKey, cfg HelperDe
 	account, err := loginUserLookup(req.User)
 	if err != nil {
 		return refuse(err.Error())
+	}
+	if reason := superuserRefusal(claims.SuperuserDenied, account); reason != "" {
+		return refuse(reason)
 	}
 	// The pty changes owner below, so nothing but a pty slave may stand in for
 	// it.
@@ -312,6 +316,16 @@ type loginUser struct {
 	uid, gid    uint32
 	home, shell string
 	groups      []uint32
+}
+
+// superuserRefusal returns why a session whose token denies the superuser may
+// not run as account, or "" when it may. It goes by the user id, because a
+// second name of user id 0 is the superuser too.
+func superuserRefusal(denied bool, account loginUser) string {
+	if !denied || account.uid != 0 {
+		return ""
+	}
+	return fmt.Sprintf("the session may not run as the superuser: user %q has user id 0", account.name)
 }
 
 // errLoginUserUnknown is in the chain of lookupPasswdUser's error for a name the

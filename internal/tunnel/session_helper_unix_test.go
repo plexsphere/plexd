@@ -306,8 +306,8 @@ func TestSessionHelper_PTYShell(t *testing.T) {
 	}
 }
 
-// newSocketHelperAs is newSocketHelper with helperUser mapped to uid, so the
-// helper has to switch users, which needs root.
+// newSocketHelperAs is newSocketHelper with helperUser mapped to uid. For any
+// uid but the current one the helper has to switch users, which needs root.
 func newSocketHelperAs(t *testing.T, uid int) *helperFixture {
 	t.Helper()
 	passwd := filepath.Join(t.TempDir(), "passwd")
@@ -576,6 +576,81 @@ func TestSessionHelper_RefusesUnknownUserAndBadShell(t *testing.T) {
 		want := ": start /nonexistent/sh as " + helperUser + ": "
 		if !errors.Is(res.err, ErrSessionHelperRefused) || !strings.Contains(res.err.Error(), want) {
 			t.Errorf("Launch() error = %v, want %q", res.err, want)
+		}
+	})
+}
+
+// The helper judges the account it resolved, whatever plexd checked before: a
+// token that denies the superuser starts nothing as user id 0, under any name.
+func TestSessionHelper_SuperuserDenied(t *testing.T) {
+	// request is f's request with a token for user, which denies the superuser
+	// when denied is true.
+	request := func(t *testing.T, f *helperFixture, user, mode, command string, denied bool) LaunchRequest {
+		t.Helper()
+		target := map[string]any{"kind": "ssh", "user": user}
+		if denied {
+			target["superuser_denied"] = true
+		}
+		claims := validSSHClaims("sess-helper", user, time.Now())
+		claims["target"] = target
+		req := f.request(t, mode, command, nil)
+		req.User = user
+		req.Token = mintSessionToken(t, f.priv, sessionTokenHeaderFields(), claims)
+		return req
+	}
+	const superuser = `the session may not run as the superuser: user "` + helperUser + `" has user id 0`
+
+	t.Run("user id 0", func(t *testing.T) {
+		f := newSocketHelperAs(t, 0)
+		marker := filepath.Join(t.TempDir(), "marker")
+		for _, req := range []LaunchRequest{
+			request(t, f, helperUser, LaunchModeShell, "", true),
+			request(t, f, helperUser, LaunchModeExec, "touch "+marker, true),
+		} {
+			res := launchPiped(context.Background(), t, f.client, req, nil)
+			if !errors.Is(res.err, ErrSessionHelperRefused) || !strings.HasSuffix(res.err.Error(), ": "+superuser) {
+				t.Errorf("%s: Launch() error = %v, want the refusal %q", req.Mode, res.err, superuser)
+			}
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a refused exec left %s behind (stat error %v)", marker, err)
+		}
+	})
+
+	// Without root the kernel refuses the switch to user id 0, which shows that
+	// the helper got that far.
+	t.Run("user id 0 without the member", func(t *testing.T) {
+		f := newSocketHelperAs(t, 0)
+		res := launchPiped(context.Background(), t, f.client, request(t, f, helperUser, LaunchModeExec, "id -u", false), nil)
+		if os.Getuid() == 0 {
+			if res.err != nil || res.status != 0 || res.stdout != "0\n" {
+				t.Errorf("Launch() = %+v, want id -u to print 0", res)
+			}
+			return
+		}
+		want := ": start /bin/sh as " + helperUser + ": "
+		if !errors.Is(res.err, ErrSessionHelperRefused) || !strings.Contains(res.err.Error(), want) {
+			t.Errorf("Launch() error = %v, want %q", res.err, want)
+		}
+	})
+
+	t.Run("another user id", func(t *testing.T) {
+		uid := os.Getuid()
+		if uid == 0 {
+			uid = 65534
+		}
+		f := newSocketHelperAs(t, uid)
+		res := launchPiped(context.Background(), t, f.client, request(t, f, helperUser, LaunchModeExec, "id -u", true), nil)
+		if want := fmt.Sprintf("%d\n", uid); res.err != nil || res.status != 0 || res.stdout != want {
+			t.Errorf("Launch() = %+v, want id -u to print %q", res, want)
+		}
+	})
+
+	t.Run("unknown user", func(t *testing.T) {
+		f := newSocketHelperAs(t, 0)
+		res := launchPiped(context.Background(), t, f.client, request(t, f, "ghost", LaunchModeExec, "id", true), nil)
+		if !errors.Is(res.err, ErrSessionHelperRefused) || !strings.HasSuffix(res.err.Error(), `: user "ghost" does not exist on this node`) {
+			t.Errorf("Launch() error = %v, want the unknown user refused", res.err)
 		}
 	})
 }
