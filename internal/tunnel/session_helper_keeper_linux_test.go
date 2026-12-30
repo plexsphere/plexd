@@ -39,9 +39,9 @@ const keeperWait = 5 * time.Second
 var keeperUnitCommand = []string{"/usr/local/bin/plexd", "desktop-agent", "--new-desktop"}
 
 // keeperRig runs a desktopKeeper with the seams of a test: a passwd fixture with
-// alice and bob, a keeper directory under /tmp, a peer that is root, signals
-// from a channel, and a start that hands the test the agent's end of the unit's
-// standard input as a keeperFakeAgent.
+// alice, bob and toor, a second name of user id 0, a keeper directory under
+// /tmp, a peer that is root, signals from a channel, and a start that hands the
+// test the agent's end of the unit's standard input as a keeperFakeAgent.
 type keeperRig struct {
 	t       *testing.T
 	priv    ed25519.PrivateKey
@@ -83,7 +83,7 @@ func newKeeperRig(t *testing.T) *keeperRig {
 		os.RemoveAll(parent)
 	})
 	passwd := filepath.Join(parent, "passwd")
-	entries := "root:x:0:0:root:/root:/bin/sh\nalice:x:2001:2001:alice:/home/alice:/bin/sh\nbob:x:2002:2002:bob:/home/bob:/bin/sh\n"
+	entries := "root:x:0:0:root:/root:/bin/sh\nalice:x:2001:2001:alice:/home/alice:/bin/sh\nbob:x:2002:2002:bob:/home/bob:/bin/sh\ntoor:x:0:0:toor:/root:/bin/sh\n"
 	if err := os.WriteFile(passwd, []byte(entries), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +124,15 @@ func (r *keeperRig) token(sessionID, mode, user string, exp time.Time) string {
 // aliceToken is a token for alice's new desktop of session sess-1.
 func (r *keeperRig) aliceToken() string {
 	return r.token("sess-1", api.DesktopModeNewDesktop, "alice", time.Time{})
+}
+
+// superuserDeniedToken is a token for user's new desktop of session sess-1 that
+// denies the superuser.
+func (r *keeperRig) superuserDeniedToken(user string) string {
+	r.t.Helper()
+	claims := desktopClaims("sess-1")
+	claims["target"] = map[string]any{"kind": "desktop", "mode": api.DesktopModeNewDesktop, "user": user, "superuser_denied": true}
+	return desktopToken(r.t, r.priv, claims)
 }
 
 // socket is the path of the keeper socket of sess-1.
@@ -841,6 +850,9 @@ func keeperSignalChild(t *testing.T, sig syscall.Signal, role string) {
 // user_unknown.
 func TestDesktopKeeper_UnknownUser(t *testing.T) {
 	unreadable := declinedEnd(api.DesktopDeclineNewDesktopUnavailable, "the session helper cannot read the users of this Node")
+	refused := func(string) (loginUser, error) {
+		return loginUser{}, fmt.Errorf("read /etc/passwd: %w", &fs.PathError{Op: "open", Path: "/etc/passwd", Err: syscall.EACCES})
+	}
 	for _, tt := range []struct {
 		name   string
 		user   string
@@ -848,14 +860,17 @@ func TestDesktopKeeper_UnknownUser(t *testing.T) {
 		// unreadable takes the read right of the passwd fixture away, and denied
 		// says that the lookup's error holds fs.ErrPermission.
 		unreadable, denied bool
-		cfg                func(*HelperDesktopConfig)
-		want               *frame.End
+		// superuserDenied has the token deny the superuser, which changes none
+		// of these answers.
+		superuserDenied bool
+		cfg             func(*HelperDesktopConfig)
+		want            *frame.End
 	}{
 		{name: "not in passwd", user: "nosuch", want: declinedEnd(api.DesktopDeclineUserUnknown, `user "nosuch" does not exist on this node`)},
+		{name: "not in passwd, not as the superuser", user: "nosuch", superuserDenied: true, want: declinedEnd(api.DesktopDeclineUserUnknown, `user "nosuch" does not exist on this node`)},
 		{name: "passwd not readable", user: "alice", unreadable: true, denied: true, want: unreadable},
-		{name: "passwd refused", user: "nosuch", denied: true, lookup: func(string) (loginUser, error) {
-			return loginUser{}, fmt.Errorf("read /etc/passwd: %w", &fs.PathError{Op: "open", Path: "/etc/passwd", Err: syscall.EACCES})
-		}, want: unreadable},
+		{name: "passwd refused", user: "nosuch", denied: true, lookup: refused, want: unreadable},
+		{name: "passwd refused, not as the superuser", user: "alice", denied: true, superuserDenied: true, lookup: refused, want: unreadable},
 		{name: "passwd read fails", user: "alice", lookup: func(string) (loginUser, error) {
 			return loginUser{}, errors.New("read /etc/passwd: input/output error")
 		}, want: unreadable},
@@ -881,7 +896,11 @@ func TestDesktopKeeper_UnknownUser(t *testing.T) {
 			if tt.cfg != nil {
 				tt.cfg(&r.k.cfg)
 			}
-			first := r.run(r.token("sess-1", api.DesktopModeNewDesktop, tt.user, time.Time{}))
+			token := r.token("sess-1", api.DesktopModeNewDesktop, tt.user, time.Time{})
+			if tt.superuserDenied {
+				token = r.superuserDeniedToken(tt.user)
+			}
+			first := r.run(token)
 			first.wantEnd(tt.want)
 			if err := r.wait(); err != nil {
 				t.Errorf("run() = %v", err)
@@ -894,6 +913,67 @@ func TestDesktopKeeper_UnknownUser(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A token that denies the superuser gets no desktop of an account with user id
+// 0, whatever its name: neither a new one nor the one another token started.
+func TestDesktopKeeper_SuperuserDenied(t *testing.T) {
+	want := declinedEnd(api.DesktopDeclineNewDesktopUnavailable, `the session may not run as the superuser: user "toor" has user id 0`)
+
+	t.Run("first attach", func(t *testing.T) {
+		r := newKeeperRig(t)
+		first := r.run(r.superuserDeniedToken("toor"))
+		first.wantEnd(want)
+		if err := r.wait(); err != nil {
+			t.Errorf("run() = %v", err)
+		}
+		if specs := r.startSpecs(); len(specs) != 0 {
+			t.Errorf("the keeper started %d units", len(specs))
+		}
+		if _, err := os.Stat(r.dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the keeper made its directory: %v", err)
+		}
+		r.wantLog("level=WARN", "session helper declined a request", "reason=new_desktop_unavailable")
+	})
+
+	t.Run("another user id", func(t *testing.T) {
+		r := newKeeperRig(t)
+		first := r.run(r.superuserDeniedToken("alice"), keeperFrame{typ: frame.Start})
+		r.agent().open()
+		first.want(frame.Opened)
+		if specs := r.startSpecs(); len(specs) != 1 || specs[0].User != "alice" {
+			t.Errorf("started %+v, want one unit for alice", specs)
+		}
+	})
+
+	t.Run("later attaches", func(t *testing.T) {
+		r := newKeeperRig(t)
+		token := r.token("sess-1", api.DesktopModeNewDesktop, "toor", time.Time{})
+		first := r.run(token, keeperFrame{typ: frame.Start})
+		a := r.agent()
+		a.open()
+		first.want(frame.Opened)
+		a.want(frame.Start)
+
+		denied := LaunchRequest{Version: launchRequestVersion, SessionID: "sess-1", Token: r.superuserDeniedToken("toor"), Mode: LaunchModeDesktop}
+		if got := r.decline(denied); got != *want {
+			t.Errorf("the later attach read %+v, want %+v", got, *want)
+		}
+		// The declined attach took nothing from the first one.
+		key := keeperKeyFrame("picture")
+		a.send(key)
+		first.wantMessage(key)
+
+		second := r.attach(token, keeperFrame{typ: frame.Start})
+		first.wantEnd(closedEnd("a later attach took the desktop"))
+		a.want(frame.Pause)
+		a.want(frame.Start)
+		a.send(key)
+		second.wantMessage(key)
+		if specs := r.startSpecs(); len(specs) != 1 || specs[0].User != "toor" {
+			t.Errorf("started %+v, want one unit for toor", specs)
+		}
+	})
 }
 
 // The first attach starts the unit once, with the setup of a new desktop; later

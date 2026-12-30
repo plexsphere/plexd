@@ -30,7 +30,7 @@ import (
 )
 
 // The details of a new desktop that the keeper gives itself. The others come
-// from the unit and from the agent.
+// from superuserRefusal, from the unit and from the agent.
 const (
 	keeperNoUser          = "the session token names no user"
 	keeperUsersUnreadable = "the session helper cannot read the users of this Node"
@@ -112,9 +112,10 @@ type desktopKeeper struct {
 	// has to leave once told to.
 	ioTimeout, stopGrace time.Duration
 
-	// sessionID and user are the first attach's, which every later one is
-	// checked against.
-	sessionID, user string
+	// sessionID and account are the first attach's, which every later one is
+	// checked against. The desktop runs as account.
+	sessionID string
+	account   loginUser
 
 	// The ways to the goroutine of loop.
 	attaches  chan *keeperAttach
@@ -234,7 +235,10 @@ func (k *desktopKeeper) run(conn *net.UnixConn, req decodedLaunchRequest, claims
 		k.logger.Warn("session helper cannot read the users", "error", err)
 		return writeDecline(conn, declinedEnd(api.DesktopDeclineNewDesktopUnavailable, keeperUsersUnreadable), k.logger)
 	}
-	k.user = account.name
+	if reason := superuserRefusal(claims.SuperuserDenied, account); reason != "" {
+		return writeDecline(conn, declinedEnd(api.DesktopDeclineNewDesktopUnavailable, reason), k.logger)
+	}
+	k.account = account
 
 	ln, err := k.listen()
 	if errors.Is(err, errKeptElsewhere) {
@@ -343,7 +347,7 @@ func (k *desktopKeeper) launch(ctx context.Context) <-chan keeperStart {
 	k.routines.Go(k.readAgent)
 	k.routines.Go(k.agent.write)
 	k.routines.Go(func() {
-		unit, err := k.start(ctx, desktopUnitSpec{User: k.user, Command: k.cfg.DesktopUnitCommand, Stdin: remote})
+		unit, err := k.start(ctx, desktopUnitSpec{User: k.account.name, Command: k.cfg.DesktopUnitCommand, Stdin: remote})
 		// The unit has its own copy now. The keeper's would keep the agent's
 		// connection open past the agent's end.
 		remote.Close()
@@ -415,7 +419,7 @@ func (k *desktopKeeper) started(r keeperStart) *keeperEnd {
 		return &keeperEnd{reason: "the desktop unit did not start", decline: declinedEnd(decline.Reason, decline.Detail)}
 	}
 	k.unit = r.unit
-	k.logger.Info("desktop started", "user", k.user, "unit", r.unit.Name, "pid", r.unit.PID, "logind_session", r.unit.Session)
+	k.logger.Info("desktop started", "user", k.account.name, "unit", r.unit.Name, "pid", r.unit.PID, "logind_session", r.unit.Session)
 	// A new desktop has nobody to ask, so ApprovalRequired is never set.
 	payload, err := json.Marshal(frame.SetupMessage{Display: frame.DisplayNew, Session: k.cfg.NewDesktopSession})
 	if err != nil {
@@ -681,7 +685,7 @@ func (k *desktopKeeper) finish(ln *net.UnixListener, end keeperEnd, cancel conte
 		if r := <-started; r.err == nil {
 			// The start won the race with the end.
 			k.unit = r.unit
-			k.logger.Info("desktop started", "user", k.user, "unit", r.unit.Name, "pid", r.unit.PID, "logind_session", r.unit.Session)
+			k.logger.Info("desktop started", "user", k.account.name, "unit", r.unit.Name, "pid", r.unit.PID, "logind_session", r.unit.Session)
 		}
 	}
 	k.stopAgent()
@@ -839,8 +843,9 @@ func (k *desktopKeeper) handshake(conn *net.UnixConn) {
 // check checks a later attach as runDesktopHelper checks the first: the
 // configuration, the token, and what the request names. The token must be one
 // of the keeper's own session, whatever session the request names, for the
-// mode new_desktop and the desktop's user. check returns the attach, or the
-// refusal or the decline the connection reads instead.
+// mode new_desktop and the desktop's user, and must not deny the superuser when
+// the desktop runs as user id 0. check returns the attach, or the refusal or
+// the decline the connection reads instead.
 //
 // DECISION: the configuration is read again for each later attach (Reload), so
 // an opt-out or a new pinned key reaches a kept desktop as it reaches a fresh
@@ -866,8 +871,11 @@ func (k *desktopKeeper) check(conn *net.UnixConn, req decodedLaunchRequest) (*ke
 	if req.User != "" || req.Command != "" || req.Term != "" || req.PTY {
 		return nil, "desktop request names a user, a command or a terminal", nil
 	}
-	if claims.Mode != api.DesktopModeNewDesktop || claims.User != k.user {
-		return nil, "", declinedEnd(api.DesktopDeclineNewDesktopUnavailable, fmt.Sprintf("the desktop of this session runs for user %q", k.user))
+	if claims.Mode != api.DesktopModeNewDesktop || claims.User != k.account.name {
+		return nil, "", declinedEnd(api.DesktopDeclineNewDesktopUnavailable, fmt.Sprintf("the desktop of this session runs for user %q", k.account.name))
+	}
+	if reason := superuserRefusal(claims.SuperuserDenied, k.account); reason != "" {
+		return nil, "", declinedEnd(api.DesktopDeclineNewDesktopUnavailable, reason)
 	}
 	return &keeperAttach{conn: conn, in: io.MultiReader(bytes.NewReader(req.rest), conn), expiry: claims.Expiry}, "", nil
 }
