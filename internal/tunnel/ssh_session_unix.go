@@ -329,7 +329,8 @@ func (s *sshSession) handleConn(ctx context.Context, raw net.Conn, connectionID 
 }
 
 // checkPassword admits the session's user with a token VerifySessionToken
-// accepts, and hands the token and its allowed-command list to the connection.
+// accepts, unless the token denies the superuser and the user has user id 0, and
+// hands the token and its allowed-command list to the connection.
 // Neither the token nor any part of it is logged. The connection's RemoteAddr is
 // its sessionConnAddr, so the log names the connection_id.
 func (s *sshSession) checkPassword(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
@@ -349,6 +350,11 @@ func (s *sshSession) checkPassword(conn ssh.ConnMetadata, password []byte) (*ssh
 	if err != nil {
 		return refuse(err)
 	}
+	if claims.SuperuserDenied {
+		if err := checkNotSuperuser(conn.User()); err != nil {
+			return refuse(err)
+		}
+	}
 	s.logger.Info("ssh login accepted",
 		"connection_id", conn.RemoteAddr().String(),
 		"user", conn.User(),
@@ -360,6 +366,30 @@ func (s *sshSession) checkPassword(conn ssh.ConnMetadata, password []byte) (*ssh
 		Extensions: map[string]string{sshExtToken: string(password)},
 		ExtraData:  map[any]any{sshExtAllowedCommands: claims.AllowedCommands},
 	}, nil
+}
+
+// checkNotSuperuser returns why name may not log in with a token that denies the
+// superuser, or nil when it may. It costs one lookup of the account.
+//
+// DECISION: a user the node does not list passes. The session helper resolves
+// the user again before it starts a process, and its answer reaches the client,
+// which a refused login would hide. Any other failed lookup refuses the login: a
+// login that reattaches to the kept shell starts no process, so no helper judges
+// it. What this leaves open is a kept shell of user id 0, started with a token
+// that did not deny the superuser, whose account root removes or renumbers while
+// the shell runs: a login with a token that denies it can still reattach.
+func checkNotSuperuser(name string) error {
+	account, err := loginUserLookup(name)
+	if errors.Is(err, errLoginUserUnknown) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("tunnel: ssh: %w", err)
+	}
+	if reason := superuserRefusal(true, account); reason != "" {
+		return errors.New("tunnel: ssh: " + reason)
+	}
+	return nil
 }
 
 // channelState is what the requests of one session channel set up before its

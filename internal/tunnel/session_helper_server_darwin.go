@@ -16,11 +16,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// loginUserLookup resolves the login user of a request. It is a variable so
+// loginUserLookup resolves the login user of a request to the session helper,
+// and of an ssh login whose token denies the superuser. It is a variable so
 // tests can point it at a passwd fixture.
 var loginUserLookup = lookupLocalDirectoryUser
 
-// dsclPath is the directory service command the helper reads accounts with.
+// dsclPath is the directory service command loginUserLookup reads accounts with.
 // It is a variable so tests can make it fail.
 var dsclPath = "/usr/bin/dscl"
 
@@ -60,7 +61,7 @@ func lookupLocalDirectoryUser(name string) (loginUser, error) {
 		var exitErr *exec.ExitError
 		switch {
 		case errors.As(err, &exitErr) && strings.Contains(msg, "eDSRecordNotFound"):
-			return loginUser{}, fmt.Errorf("user %q does not exist on this node", name)
+			return loginUser{}, fmt.Errorf("user %q %w", name, errLoginUserUnknown)
 		case msg != "":
 			return loginUser{}, fmt.Errorf("read user %q from the local directory: %w: %s", name, err, msg)
 		default:
@@ -116,7 +117,7 @@ func parseDirectoryUser(name string, plist []byte) (loginUser, error) {
 		return loginUser{}, malformed
 	}
 	if recordName != name {
-		return loginUser{}, fmt.Errorf("user %q does not exist on this node", name)
+		return loginUser{}, fmt.Errorf("user %q %w", name, errLoginUserUnknown)
 	}
 	u := loginUser{name: name, uid: uint32(uid), gid: uint32(gid), home: attrs["NFSHomeDirectory"], shell: attrs["UserShell"]}
 	if u.shell == "" {

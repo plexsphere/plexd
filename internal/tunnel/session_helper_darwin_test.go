@@ -97,12 +97,27 @@ func TestParseDirectoryUser(t *testing.T) {
 		}
 	})
 
+	// A second name of user id 0 is an account of its own, and the superuser.
+	t.Run("another account with user id 0", func(t *testing.T) {
+		u, err := parseDirectoryUser("toor", dsclRecord(strings.Replace(rootRecord, "<string>root</string>", "<string>toor</string>", 1)))
+		if err != nil {
+			t.Fatalf("parseDirectoryUser() error: %v", err)
+		}
+		if u.name != "toor" || u.uid != 0 {
+			t.Errorf("parseDirectoryUser() = %+v, want toor with user id 0", u)
+		}
+		const want = `the session may not run as the superuser: user "toor" has user id 0`
+		if got := superuserRefusal(true, u); got != want {
+			t.Errorf("superuserRefusal() = %q, want %q", got, want)
+		}
+	})
+
 	// dscl finds root as ROOT or by its alias as well; only the record's own
 	// name is that account.
 	for _, name := range []string{"ROOT", `BUILTIN\Local System`} {
 		want := fmt.Sprintf("user %q does not exist on this node", name)
-		if _, err := parseDirectoryUser(name, dsclRecord(rootRecord)); err == nil || err.Error() != want {
-			t.Errorf("parseDirectoryUser(%q) error = %v, want %q", name, err, want)
+		if _, err := parseDirectoryUser(name, dsclRecord(rootRecord)); !errors.Is(err, errLoginUserUnknown) || err.Error() != want {
+			t.Errorf("parseDirectoryUser(%q) error = %v, want errLoginUserUnknown as %q", name, err, want)
 		}
 	}
 
@@ -146,8 +161,8 @@ func TestLookupLocalDirectoryUser(t *testing.T) {
 
 	t.Run("absent user", func(t *testing.T) {
 		const want = `user "plexd-no-such-user" does not exist on this node`
-		if _, err := lookupLocalDirectoryUser("plexd-no-such-user"); err == nil || err.Error() != want {
-			t.Errorf("lookupLocalDirectoryUser() error = %v, want %q", err, want)
+		if _, err := lookupLocalDirectoryUser("plexd-no-such-user"); !errors.Is(err, errLoginUserUnknown) || err.Error() != want {
+			t.Errorf("lookupLocalDirectoryUser() error = %v, want errLoginUserUnknown as %q", err, want)
 		}
 	})
 
@@ -155,8 +170,8 @@ func TestLookupLocalDirectoryUser(t *testing.T) {
 	t.Run("another case or an alias", func(t *testing.T) {
 		for _, name := range []string{"ROOT", "www"} {
 			want := `user "` + name + `" does not exist on this node`
-			if _, err := lookupLocalDirectoryUser(name); err == nil || err.Error() != want {
-				t.Errorf("lookupLocalDirectoryUser(%q) error = %v, want %q", name, err, want)
+			if _, err := lookupLocalDirectoryUser(name); !errors.Is(err, errLoginUserUnknown) || err.Error() != want {
+				t.Errorf("lookupLocalDirectoryUser(%q) error = %v, want errLoginUserUnknown as %q", name, err, want)
 			}
 		}
 	})
