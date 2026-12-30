@@ -9,7 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// loginUserLookup resolves the login user of a request. It is a variable so
+// loginUserLookup resolves the login user of a request to the session helper,
+// and of an ssh login whose token denies the superuser. It is a variable so
 // tests can point it at a passwd fixture.
 var loginUserLookup = func(name string) (loginUser, error) {
 	return lookupPasswdUser("/etc/passwd", name)

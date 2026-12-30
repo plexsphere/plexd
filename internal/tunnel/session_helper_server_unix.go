@@ -328,9 +328,9 @@ func superuserRefusal(denied bool, account loginUser) string {
 	return fmt.Sprintf("the session may not run as the superuser: user %q has user id 0", account.name)
 }
 
-// errLoginUserUnknown is in the chain of lookupPasswdUser's error for a name the
-// passwd file does not list, so the keeper of a new desktop tells it from a
-// file it cannot read.
+// errLoginUserUnknown is in the chain of loginUserLookup's error for a name the
+// node does not list, so the ssh login and the keeper of a new desktop tell it
+// from accounts they cannot read.
 var errLoginUserUnknown = errors.New("does not exist on this node")
 
 // lookupPasswdUser resolves name from the passwd file at path. Supplementary

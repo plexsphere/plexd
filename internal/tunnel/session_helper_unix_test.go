@@ -72,8 +72,8 @@ func passwdFixtureLookup(path string) func(string) (loginUser, error) {
 	return func(name string) (loginUser, error) { return lookupPasswdUser(path, name) }
 }
 
-// useLoginUserLookup points the helper's user lookup at the passwd file at
-// path until the test ends.
+// useLoginUserLookup points the user lookup of the helper and of the ssh login
+// at the passwd file at path until the test ends.
 func useLoginUserLookup(t *testing.T, path string) {
 	t.Helper()
 	prev := loginUserLookup

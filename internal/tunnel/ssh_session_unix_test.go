@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -262,6 +263,150 @@ func TestSSHSession_RefusesBadLogins(t *testing.T) {
 	if n := strings.Count(h.logs.String(), `msg="ssh login refused"`); n < 4 {
 		t.Errorf("logged %d refused logins, want at least 4", n)
 	}
+}
+
+// superuserDeniedToken mints a valid token for the harness's session and user
+// that denies the superuser.
+func (h *sshHarness) superuserDeniedToken(t *testing.T) string {
+	t.Helper()
+	claims := validSSHClaims(h.entry.SessionID, sshTestUser, time.Now())
+	claims["target"] = map[string]any{"kind": "ssh", "user": sshTestUser, "superuser_denied": true}
+	return mintSessionToken(t, h.priv, sessionTokenHeaderFields(), claims)
+}
+
+// usePasswd points the user lookup at a passwd file of root and lines until the
+// test ends. It goes before startSSHHarness, so that the session has ended by
+// the time the lookup is restored.
+func usePasswd(t *testing.T, lines string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(path, []byte("root:x:0:0:root:/root:/bin/sh\n"+lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	useLoginUserLookup(t, path)
+}
+
+// A token that denies the superuser opens no session as user id 0, whatever the
+// account's name is. The token decides, never the pull's entry, and without the
+// member plexd does not look the account up.
+func TestSSHSession_SuperuserDenied(t *testing.T) {
+	const (
+		superuserOps = "ops:x:0:0:ops:/root:/bin/sh\n"
+		plainOps     = "ops:x:1000:1000:ops:/home/ops:/bin/sh\n"
+	)
+	missing := func(t *testing.T) { useLoginUserLookup(t, filepath.Join(t.TempDir(), "passwd")) }
+	passwd := func(lines string) func(*testing.T) {
+		return func(t *testing.T) { usePasswd(t, lines) }
+	}
+
+	for _, tc := range []struct {
+		name  string
+		users func(t *testing.T)
+		// denied is what the token says, and entry what the pull's entry says.
+		denied, entry bool
+		// refused is part of the error of ssh login refused, as the text handler
+		// writes it; empty means that the login is accepted.
+		refused string
+	}{
+		{name: "user id 0", users: passwd(superuserOps), denied: true,
+			refused: `error="tunnel: ssh: the session may not run as the superuser: user \"ops\" has user id 0"`},
+		{name: "user id 0, the entry says so too", users: passwd(superuserOps), denied: true, entry: true,
+			refused: `error="tunnel: ssh: the session may not run as the superuser: user \"ops\" has user id 0"`},
+		{name: "user id 0 without the member", users: passwd(superuserOps)},
+		{name: "user id 0, only the entry says so", users: passwd(superuserOps), entry: true},
+		{name: "another user id", users: passwd(plainOps), denied: true},
+		{name: "no passwd file", users: missing, denied: true, refused: "no such file or directory"},
+		{name: "a user id that is no number", users: passwd("ops:x:zero:0:ops:/root:/bin/sh\n"), denied: true,
+			refused: `user \"ops\" has a malformed entry in`},
+		{name: "no passwd file without the member", users: missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.users(t)
+			launcher := &fakeLauncher{}
+			h := startSSHHarness(t, launcher, func(e *api.NodeStateSession) { e.Target.SSH.SuperuserDenied = tc.entry })
+			token := h.token(t, nil)
+			if tc.denied {
+				token = h.superuserDeniedToken(t)
+			}
+
+			client, err := h.dial(sshTestUser, token)
+			if tc.refused == "" {
+				if err != nil {
+					t.Fatalf("ssh login: %v", err)
+				}
+				defer client.Close()
+				if got := exitStatus(t, newSSHChannel(t, client).Run("uptime")); got != 0 || len(launcher.launches()) != 1 {
+					t.Errorf("exit status = %d after %d launches, want 0 after 1", got, len(launcher.launches()))
+				}
+				return
+			}
+			if err == nil {
+				client.Close()
+				t.Fatal("the handshake succeeded, want it refused")
+			}
+			lines := h.logLines("ssh login refused")
+			if len(lines) != 1 || !strings.Contains(lines[0], tc.refused) || !strings.Contains(lines[0], "level=WARN") {
+				t.Errorf("ssh login refused lines = %q, want one Warn line with %s", lines, tc.refused)
+			}
+			if lines := h.logLines("ssh login accepted"); len(lines) != 0 {
+				t.Errorf("a refused login was logged as accepted: %q", lines)
+			}
+			if n := len(launcher.launches()); n != 0 {
+				t.Errorf("a refused login launched %d processes", n)
+			}
+			if rows := h.reporter.commands(); len(rows) != 0 {
+				t.Errorf("a refused login recorded commands: %+v", rows)
+			}
+			for _, part := range strings.Split(token, ".") {
+				if strings.Contains(h.logs.String(), part) {
+					t.Errorf("the logs carry the part %q of the refused token", part)
+				}
+			}
+		})
+	}
+
+	// The helper refuses a user the node does not list, and the client reads
+	// why. A refused login would hide that.
+	t.Run("unknown user", func(t *testing.T) {
+		usePasswd(t, "")
+		launcher := &fakeLauncher{run: func(context.Context, LaunchRequest, []*os.File) (int, error) {
+			return 0, errors.New(`user "ops" does not exist on this node`)
+		}}
+		h := startSSHHarness(t, launcher, nil)
+		session := newSSHChannel(t, h.loginWith(t, h.superuserDeniedToken(t)))
+		var stderr bytes.Buffer
+		session.Stderr = &stderr
+		if got := exitStatus(t, session.Run("uptime")); got != 1 {
+			t.Errorf("exit status = %d, want 1", got)
+		}
+		if n := len(launcher.launches()); n != 1 {
+			t.Errorf("the launcher was asked %d times, want once", n)
+		}
+		if !strings.Contains(stderr.String(), `user "ops" does not exist on this node`) {
+			t.Errorf("stderr = %q, want the launcher's reason", stderr.String())
+		}
+	})
+
+	// A login that reattaches to the kept shell starts no process, so no helper
+	// judges it. Two tokens of one session can differ in the member.
+	t.Run("kept shell of user id 0", func(t *testing.T) {
+		usePasswd(t, superuserOps)
+		launcher := newFakeShellLauncher()
+		h := startSSHHarness(t, launcher.fakeLauncher, nil)
+		first := h.login(t, nil)
+		openKeptShell(t, first, "xterm", 24, 80)
+		wantShellState(t, first, shellStateStarted)
+
+		if client, err := h.dial(sshTestUser, h.superuserDeniedToken(t)); err == nil {
+			client.Close()
+			t.Error("the handshake succeeded while the kept shell runs, want it refused")
+		}
+
+		second := h.login(t, nil)
+		openKeptShell(t, second, "xterm", 24, 80)
+		wantShellState(t, second, shellStateReattached)
+		awaitLaunches(t, launcher, 1)
+	})
 }
 
 func TestSSHSession_RefusesForwarding(t *testing.T) {
