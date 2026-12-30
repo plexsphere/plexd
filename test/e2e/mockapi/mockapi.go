@@ -7523,6 +7523,7 @@ type sessionTokenBody struct {
 	Mode               string   `json:"mode"`
 	ApprovalRequired   bool     `json:"approval_required"`
 	DirectPathDisabled bool     `json:"direct_path_disabled"`
+	SuperuserDenied    bool     `json:"superuser_denied"`
 	TTLSeconds         int      `json:"ttl_seconds"`
 }
 
@@ -7531,7 +7532,8 @@ type sessionTokenBody struct {
 // a user and may carry allowed_commands. A desktop target carries a mode, a
 // user for new_desktop and for no other mode, and approval_required and
 // direct_path_disabled each only when it is true, flat beside kind as the
-// control plane signs them.
+// control plane signs them. An ssh target and a new_desktop target carry
+// superuser_denied, only when it is true.
 func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal string) {
 	target = map[string]any{"kind": body.Kind}
 	if body.User != "" {
@@ -7554,6 +7556,8 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 			return nil, "mode must be current_screen or new_desktop for a desktop token"
 		case (body.Mode == api.DesktopModeNewDesktop) != (body.User != ""):
 			return nil, "user is required for new_desktop and belongs to no other mode"
+		case body.SuperuserDenied && body.Mode != api.DesktopModeNewDesktop:
+			return nil, "superuser_denied belongs to an ssh or a new_desktop token"
 		case len(body.AllowedCommands) > 0:
 			return nil, "allowed_commands belongs to an ssh token"
 		}
@@ -7567,6 +7571,9 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 	default:
 		return nil, "kind must be ssh or desktop"
 	}
+	if body.SuperuserDenied {
+		target["superuser_denied"] = true
+	}
 	return target, ""
 }
 
@@ -7576,7 +7583,7 @@ func sessionTokenTarget(body sessionTokenBody) (target map[string]any, refusal s
 // the way the control plane signs one with the Domain key, so plexd and its
 // session helper accept it against the key registration or the last pull handed
 // out. The body is
-// {"session_id","kind"?,"user"?,"allowed_commands"?,"mode"?,"approval_required"?,"direct_path_disabled"?,"ttl_seconds"},
+// {"session_id","kind"?,"user"?,"allowed_commands"?,"mode"?,"approval_required"?,"direct_path_disabled"?,"superuser_denied"?,"ttl_seconds"},
 // strict-decoded; the answer is 200 {"token":"..."}. An empty session_id, a
 // target sessionTokenTarget refuses, and a ttl_seconds outside 1 to 3600 are a
 // 400.
