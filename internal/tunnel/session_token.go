@@ -25,11 +25,14 @@ var _ SigningKeySource = (*api.Ed25519Verifier)(nil)
 
 // SessionTokenClaims is what VerifySessionToken hands back from a token it
 // accepted. AllowedCommands is empty when the token lists no commands, which
-// means the session may run a shell or any command.
+// means the session may run a shell or any command. SuperuserDenied means that
+// the session may not run as an account with user id 0; false makes no statement
+// on the account.
 type SessionTokenClaims struct {
 	SessionID       string
 	User            string
 	AllowedCommands []string
+	SuperuserDenied bool
 	NotBefore       time.Time
 	Expiry          time.Time
 }
@@ -48,6 +51,9 @@ type DesktopTokenClaims struct {
 	// DirectPathDisabled means that the session's Domain turned the direct
 	// path off: the stream runs through a bridge's relay, or not at all.
 	DirectPathDisabled bool
+	// SuperuserDenied means that a new desktop may not run as an account with
+	// user id 0; false makes no statement on the account.
+	SuperuserDenied bool
 	// Expiry is the token's exp. A stream it opened ends there.
 	Expiry time.Time
 }
@@ -89,9 +95,12 @@ type sessionTokenPayload struct {
 		Kind            string   `json:"kind"`
 		User            string   `json:"user"`
 		AllowedCommands []string `json:"allowed_commands"`
-		// Mode, ApprovalRequired and DirectPathDisabled are members of a
-		// desktop target. The control plane signs the last two only when they
-		// are true, so an absent one reads false.
+		// SuperuserDenied is a member of an ssh target and of a desktop target
+		// of the mode new_desktop, and Mode, ApprovalRequired and
+		// DirectPathDisabled are members of a desktop target. The control plane
+		// signs the three flags only when they are true, so an absent one reads
+		// false.
+		SuperuserDenied    bool   `json:"superuser_denied"`
 		Mode               string `json:"mode"`
 		ApprovalRequired   bool   `json:"approval_required"`
 		DirectPathDisabled bool   `json:"direct_path_disabled"`
@@ -135,6 +144,7 @@ func VerifySessionToken(token string, keys []ed25519.PublicKey, sessionID, user 
 		SessionID:       payload.JTI,
 		User:            payload.Target.User,
 		AllowedCommands: payload.Target.AllowedCommands,
+		SuperuserDenied: payload.Target.SuperuserDenied,
 		NotBefore:       nbf,
 		Expiry:          exp,
 	}, nil
@@ -142,8 +152,8 @@ func VerifySessionToken(token string, keys []ed25519.PublicKey, sessionID, user 
 
 // VerifyDesktopSessionToken checks a desktop session token, which the viewer
 // sends in its hello, and returns its signed target. The checks are 1 to 6 of
-// VerifySessionToken, with "desktop" as the kind. There is no seventh: the pull's
-// entry is unsigned, so the token is not compared with it.
+// VerifySessionToken, with "desktop" as the kind. There is no seventh: the token
+// decides whatever the pull's entry says, so the two are not compared.
 func VerifyDesktopSessionToken(token string, keys []ed25519.PublicKey, sessionID string, now time.Time) (DesktopTokenClaims, error) {
 	payload, err := verifyTokenOfKind(api.SessionKindDesktop, token, keys, sessionID, now)
 	if err != nil {
@@ -156,6 +166,7 @@ func VerifyDesktopSessionToken(token string, keys []ed25519.PublicKey, sessionID
 		User:               payload.Target.User,
 		ApprovalRequired:   payload.Target.ApprovalRequired,
 		DirectPathDisabled: payload.Target.DirectPathDisabled,
+		SuperuserDenied:    payload.Target.SuperuserDenied,
 		Expiry:             exp,
 	}, nil
 }

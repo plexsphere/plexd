@@ -100,6 +100,32 @@ func TestVerifySessionToken_Valid(t *testing.T) {
 		}
 	})
 
+	// The control plane signs superuser_denied only when it is true, so its
+	// absence reads false.
+	for _, tc := range []struct {
+		name   string
+		target map[string]any
+		want   bool
+	}{
+		{"superuser denied", map[string]any{"kind": "ssh", "user": "ubuntu", "superuser_denied": true}, true},
+		{"superuser not mentioned", map[string]any{"kind": "ssh", "user": "ubuntu"}, false},
+		{"superuser denied null", map[string]any{"kind": "ssh", "user": "ubuntu", "superuser_denied": nil}, false},
+		{"superuser denied false", map[string]any{"kind": "ssh", "user": "ubuntu", "superuser_denied": false}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claimSet := validSSHClaims("sess-1", "ubuntu", now)
+			claimSet["target"] = tc.target
+			token := mintSessionToken(t, priv, sessionTokenHeaderFields(), claimSet)
+			claims, err := VerifySessionToken(token, []ed25519.PublicKey{pub}, "sess-1", "ubuntu", now)
+			if err != nil {
+				t.Fatalf("VerifySessionToken() error: %v", err)
+			}
+			if claims.SuperuserDenied != tc.want {
+				t.Errorf("SuperuserDenied = %v, want %v", claims.SuperuserDenied, tc.want)
+			}
+		})
+	}
+
 	// RFC 7519 NumericDates may carry a fraction, and a signer may write them
 	// in exponent form.
 	t.Run("fractional and exponent NumericDates", func(t *testing.T) {
@@ -236,6 +262,9 @@ func TestVerifySessionToken_Refusals(t *testing.T) {
 		{"another target user", priv, func(_, c map[string]any) {
 			c["target"] = map[string]any{"kind": "ssh", "user": "root"}
 		}, ErrSessionTokenUser},
+		{"superuser denied as a string", priv, func(_, c map[string]any) {
+			c["target"] = map[string]any{"kind": "ssh", "user": "ubuntu", "superuser_denied": "true"}
+		}, ErrSessionTokenMalformed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, c := with(tc.mutate)
@@ -283,8 +312,9 @@ func TestVerifyDesktopSessionToken(t *testing.T) {
 		target map[string]any
 		want   DesktopTokenClaims
 	}{
-		// The control plane signs approval_required and direct_path_disabled
-		// only when they are true, so their absence reads false.
+		// The control plane signs approval_required, direct_path_disabled and
+		// superuser_denied only when they are true, so their absence reads
+		// false.
 		{"current screen", map[string]any{"kind": "desktop", "mode": "current_screen"},
 			DesktopTokenClaims{Mode: "current_screen"}},
 		{"approval required", map[string]any{"kind": "desktop", "mode": "current_screen", "approval_required": true},
@@ -295,9 +325,15 @@ func TestVerifyDesktopSessionToken(t *testing.T) {
 			DesktopTokenClaims{Mode: "current_screen"}},
 		{"new desktop", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice"},
 			DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"superuser denied", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice", "superuser_denied": true},
+			DesktopTokenClaims{Mode: "new_desktop", User: "alice", SuperuserDenied: true}},
+		{"superuser denied null", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice", "superuser_denied": nil},
+			DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
+		{"superuser denied false", map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice", "superuser_denied": false},
+			DesktopTokenClaims{Mode: "new_desktop", User: "alice"}},
 		{"every member", map[string]any{
-			"kind": "desktop", "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true,
-		}, DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true}},
+			"kind": "desktop", "mode": "new_desktop", "user": "alice", "approval_required": true, "direct_path_disabled": true, "superuser_denied": true,
+		}, DesktopTokenClaims{Mode: "new_desktop", User: "alice", ApprovalRequired: true, DirectPathDisabled: true, SuperuserDenied: true}},
 		{"later mode", map[string]any{"kind": "desktop", "mode": "wall"}, DesktopTokenClaims{Mode: "wall"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -338,6 +374,9 @@ func TestVerifyDesktopSessionToken(t *testing.T) {
 		}, ErrSessionTokenMalformed},
 		{"direct path disabled as a string", priv, func(_, c map[string]any) {
 			c["target"] = map[string]any{"kind": "desktop", "mode": "current_screen", "direct_path_disabled": "true"}
+		}, ErrSessionTokenMalformed},
+		{"superuser denied as a string", priv, func(_, c map[string]any) {
+			c["target"] = map[string]any{"kind": "desktop", "mode": "new_desktop", "user": "alice", "superuser_denied": "true"}
 		}, ErrSessionTokenMalformed},
 		{"another session", priv, func(_, c map[string]any) { c["jti"] = "sess-2" }, ErrSessionTokenSession},
 		{"not yet valid", priv, func(_, c map[string]any) { c["nbf"] = now.Add(time.Minute).Unix() }, ErrSessionTokenNotYetValid},
