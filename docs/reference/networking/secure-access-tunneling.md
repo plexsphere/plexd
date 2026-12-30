@@ -466,8 +466,11 @@ Exactly one member is set, matching `Kind` — `SessionKindSSH` (`ssh`),
 (`desktop`). This agent provisions `tcp` entries, `ssh` entries on Linux and macOS,
 and `desktop` entries on Linux on amd64 and arm64; `k8s` entries, and `ssh` and
 `desktop` entries elsewhere, are decoded and settled as unsupported. The ssh listener takes the allowed-command
-list from the session token, not from `SessionTargetSSH.AllowedCommands`. A desktop session takes its mode, user and `approval_required` from the
-signed target of the session token, not from `SessionTargetDesktop`.
+list and `superuser_denied` from the session token, not from `SessionTargetSSH`. A desktop session takes its mode, user, `approval_required`,
+`direct_path_disabled` and `superuser_denied` from the signed target of the session token, not from `SessionTargetDesktop`.
+The entry's copy of `superuser_denied` decides nothing: the token's signature
+does not cover it, and a control plane replica of an earlier release leaves it
+out.
 
 ```go
 type SessionTarget struct {
@@ -480,6 +483,7 @@ type SessionTarget struct {
 type SessionTargetSSH struct {
     User            string   `json:"user"`
     AllowedCommands []string `json:"allowed_commands,omitempty"`
+    SuperuserDenied bool     `json:"superuser_denied,omitempty"`
 }
 
 type SessionTargetK8s struct {
@@ -493,9 +497,11 @@ type SessionTargetTCP struct {
 }
 
 type SessionTargetDesktop struct {
-    Mode             string `json:"mode"`
-    User             string `json:"user,omitempty"`
-    ApprovalRequired bool   `json:"approval_required,omitempty"`
+    Mode               string `json:"mode"`
+    User               string `json:"user,omitempty"`
+    ApprovalRequired   bool   `json:"approval_required,omitempty"`
+    DirectPathDisabled bool   `json:"direct_path_disabled,omitempty"`
+    SuperuserDenied    bool   `json:"superuser_denied,omitempty"`
 }
 ```
 
@@ -901,6 +907,19 @@ Domain. The checks run in this order:
 6. `nbf <= now < exp`, where a missing `exp` counts as expired; there is no clock-skew leeway
 7. `target.user` is the login user
 
+When the token's target carries `superuser_denied: true`, plexd then resolves the
+login user to an account of the node, the way the session helper does (see
+[Session helper](#session-helper)), and refuses the login when the account has
+user id 0, whatever its name is: `the session may not run as the superuser: user
+"<name>" has user id 0`. A user the node does not list passes, because the helper
+answers `user "<name>" does not exist on this node`, which the client reads. Any
+other failed lookup refuses the login, because plexd cannot rule out user id 0
+then, and a login that reattaches to the kept shell reaches no helper. Without
+the member the token makes no statement: plexd resolves no account and accepts
+the user the token names, user id 0 included. A token reads that way when the
+allowed login users that apply to the session name `root`, and when a control
+plane before plexsphere/plexsphere#1442 signed it.
+
 A refusal fails the handshake and is logged at Warn (`ssh login refused`). No log
 line and no error carries the token. `iss` and `aud` are not checked.
 
@@ -1024,7 +1043,7 @@ Whatever plexd checked, the helper:
 
 1. verifies the token again: the socket-activated helper against its own trust anchor, a child helper (always on macOS) against the keys plexd passed it;
 2. enforces the allowed-command list and the mode rules;
-3. resolves the user:
+3. resolves the user, and refuses an account with user id 0 when the token carries `superuser_denied: true`:
    - on Linux from `/etc/passwd`, with supplementary groups from `/etc/group`; NSS sources such as LDAP are not consulted, and an empty shell field means `/bin/sh`;
    - on macOS from the local directory node, with `dscl -plist . -read /Users/<name> RecordName UniqueID PrimaryGroupID NFSHomeDirectory UserShell`. A name that is empty, `.`, `..` or contains `/` is refused before `dscl` runs. `dscl` also finds a record by any of its names and in any case, so the name must be the record's first `RecordName` exactly: `ROOT`, or `www` for `_www`, is refused as not existing. An account absent from the local node, such as an Active Directory or Open Directory network account, is refused as not existing. A missing `UserShell` means `/bin/sh`. Supplementary groups come from `getgrouplist`, and at most the first 16 apply (macOS's `NGROUPS_MAX`);
 4. starts a login shell, or `<shell> -c <command>`, as that user in a new session and process group, in the home directory, with exactly `HOME`, `USER`, `LOGNAME`, `SHELL` and `PATH` in the environment, plus `TERM` with a pty, which it first hands to that user, as sshd does;
@@ -1119,7 +1138,8 @@ desktop session there.
 
 For a `new_desktop` token the helper becomes the keeper of the session's
 desktop, which [New desktops](../desktop/desktop-sessions.md#new-desktops)
-describes. It looks the token's user up in `/etc/passwd`, listens on
+describes. It looks the token's user up in `/etc/passwd`, declines an account
+with user id 0 when the token carries `superuser_denied: true`, listens on
 `/run/plexd-desktops/<id>.sock`, where `<id>` is the first 32 hex characters of
 the SHA-256 of the session id, in a directory of mode 0700 under its exclusive
 `flock`, and asks systemd over D-Bus for the transient unit
@@ -1135,7 +1155,8 @@ connections of uid 0 alone, and requests of the mode `desktop` and of the mode
 `desktop-end`, which carries no token and ends the desktop; plexd sends it when
 the session closes for any reason but its own shutdown, and when it sweeps the
 desktops of sessions that are neither live nor left for a retry. The keeper
-reads the node's configuration and its trust anchor again for each later attach.
+reads the node's configuration and its trust anchor again for each later attach,
+and judges the desktop's account by that attach's own token.
 It ends the desktop at the latest `exp` of the tokens it admitted, and on
 `SIGTERM`, `SIGINT` or `SIGHUP`.
 
@@ -1276,9 +1297,12 @@ no `github.com/pion` symbol in the builds for linux/mipsle and windows/amd64.
 
 plexd verifies the token with `VerifyDesktopSessionToken(token, keys, sessionID, now)`,
 which runs the checks of `VerifySessionToken` with the kind `desktop` and returns
-the signed target's `mode`, `user` and `approval_required`. Its errors are the
+the signed target's `mode`, `user`, `approval_required`, `direct_path_disabled`
+and `superuser_denied`, and the token's `exp`. Its errors are the
 same sentinels, and the decline detail is the sentinel's text without the
-`tunnel: session token: ` prefix, such as `expired`.
+`tunnel: session token: ` prefix, such as `expired`. plexd does not act on
+`superuser_denied` here: the root session helper does, without which no new
+desktop starts.
 
 ## Logging
 
