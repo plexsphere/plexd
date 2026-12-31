@@ -31,9 +31,9 @@ type nftConn interface {
 
 var _ nftConn = (*nftables.Conn)(nil)
 
-// ownTable reports whether name is a table plexd owns: inet plexd, ip
-// plexd-nat, ip plexd-mesh-nat and ip plexd-mss. Its chains are never
-// foreign, and its events never trigger a check.
+// ownTable reports whether name is a table plexd owns: inet plexd, inet
+// plexd-devices, ip plexd-nat, ip plexd-mesh-nat and ip plexd-mss. Its chains
+// are never foreign, and its events never trigger a check.
 func ownTable(name string) bool {
 	return name == "plexd" || strings.HasPrefix(name, "plexd-")
 }

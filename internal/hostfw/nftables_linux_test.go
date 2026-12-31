@@ -419,6 +419,7 @@ func TestOwnTable(t *testing.T) {
 		want bool
 	}{
 		{"plexd", true},
+		{"plexd-devices", true},
 		{"plexd-mss", true},
 		{"plexd-mesh-nat", true},
 		{"plexd-nat", true},

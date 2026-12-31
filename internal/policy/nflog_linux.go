@@ -127,9 +127,11 @@ func nflogConfigMessages(group uint16) []netlink.Message {
 
 // parseNflogPacket turns an NFLOG packet message into the event it reports.
 // The hook in byte 2 of NFULA_PACKET_HDR gives the direction, the prefix up to
-// its NUL the tag, and NFULA_PAYLOAD the addresses, protocol and ports. It
-// returns false for any other message type, a hook other than input, forward
-// and output, a missing attribute, and a payload parseIPTuple refuses.
+// its NUL the tag, and NFULA_PAYLOAD the addresses, protocol and ports. The
+// prerouting hook is in, as input is: a device rule logs there what a device
+// sends to the bridge's own mesh address. It returns false for any other
+// message type, a hook other than prerouting, input, forward and output, a
+// missing attribute, and a payload parseIPTuple refuses.
 func parseNflogPacket(msg netlink.Message) (ConnEvent, bool) {
 	if msg.Header.Type != netlink.HeaderType(unix.NFNL_SUBSYS_ULOG<<8|nfulnlMsgPacket) || len(msg.Data) < nfgenmsgLen {
 		return ConnEvent{}, false
@@ -156,7 +158,7 @@ func parseNflogPacket(msg netlink.Message) (ConnEvent, bool) {
 
 	var ev ConnEvent
 	switch hdr[2] {
-	case unix.NF_INET_LOCAL_IN:
+	case unix.NF_INET_PRE_ROUTING, unix.NF_INET_LOCAL_IN:
 		ev.Dir = ConnIn
 	case unix.NF_INET_FORWARD:
 		ev.Dir = ConnForward
@@ -182,8 +184,7 @@ func parseNflogPacket(msg netlink.Message) (ConnEvent, bool) {
 // An overflowed receive buffer makes the kernel drop records and report
 // ENOBUFS once; the reader counts that as one lost record and goes on, since
 // the kernel does not say how many it dropped. Any other error ends the loop
-// with a Warn line, and the next ApplyRules with a logged rule opens a new
-// reader.
+// with a Warn line, and the next apply with a logged rule opens a new reader.
 func (r *nflogReader) read(receive func() ([]netlink.Message, error)) {
 	defer close(r.done)
 	for {

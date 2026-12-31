@@ -249,8 +249,18 @@ func (n *realNetns) listen(t *testing.T, addr string) *realListener {
 	return l
 }
 
-// accepted returns the connection l accepted from client.
+// accepted returns the connection l accepted from client, which dialed an
+// address of l.
 func (l *realListener) accepted(t *testing.T, client net.Conn) net.Conn {
+	t.Helper()
+	return l.acceptedAt(t, client, client.RemoteAddr().String())
+}
+
+// acceptedAt returns the connection l accepted from client at local, which is
+// not what client dialed when a port translation is on the way. It compares
+// both ends: Linux can give two connections to different addresses of l the
+// same source port.
+func (l *realListener) acceptedAt(t *testing.T, client net.Conn, local string) net.Conn {
 	t.Helper()
 
 	want := client.LocalAddr().(*net.TCPAddr)
@@ -261,7 +271,8 @@ func (l *realListener) accepted(t *testing.T, client net.Conn) net.Conn {
 			if !ok {
 				t.Fatalf("listener %s closed before it accepted %s", l.ln.Addr(), want)
 			}
-			if got := c.RemoteAddr().(*net.TCPAddr); got.IP.Equal(want.IP) && got.Port == want.Port {
+			if got := c.RemoteAddr().(*net.TCPAddr); got.IP.Equal(want.IP) && got.Port == want.Port &&
+				c.LocalAddr().String() == local {
 				t.Cleanup(func() { _ = c.Close() })
 				return c
 			}
@@ -1138,5 +1149,554 @@ func addServiceNAT(service, endpoint string, port uint16, meshIface string) erro
 		Priority: nftables.ChainPriorityNATSource,
 	})
 	conn.AddRule(&nftables.Rule{Table: table, Chain: post, Exprs: append(ifaceMatchExprs(meshIface, dirOut), &expr.Masq{})})
+	return conn.Flush()
+}
+
+// TestNftablesController_RealDeviceRules proves with traffic what the table
+// inet plexd-devices lets a user access device reach. It builds four network
+// namespaces like TestNftablesController_Real. Veth pairs join the bridge B to
+// the devices D over wg-ua-a0a0a0e1, which stands in for a provider's
+// interface, to the mesh node M over plexd0, and to the host H over lan0. D
+// holds the addresses of two devices, 10.77.0.2 and 10.77.0.3. A nat table of
+// another program publishes port 8001 of H on port 8080 of B's mesh address.
+//
+// The checks share the namespaces and build on each other, so they run in
+// this order: the first one needs a kernel without device rules, and the
+// policy chains stand from the fourth one on.
+func TestNftablesController_RealDeviceRules(t *testing.T) {
+	if os.Getenv("PLEXD_TEST_REAL_NFTABLES") != "1" {
+		t.Skip("set PLEXD_TEST_REAL_NFTABLES=1 to load real nftables rules in test network namespaces")
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("creating network namespaces and loading nftables rules needs root; run with sudo")
+	}
+
+	const provider, chain = "wg-ua-a0a0a0e1", DefaultChainName
+
+	d := newRealNetns(t, "D")
+	b := newRealNetns(t, "B")
+	m := newRealNetns(t, "M")
+	h := newRealNetns(t, "H")
+	for _, n := range []*realNetns{d, b, m, h} {
+		// The policy's default deny would count the neighbour discovery of
+		// IPv6 on plexd0, which comes on its own, among the refused packets.
+		if err := n.do(func() error {
+			return os.WriteFile("/proc/sys/net/ipv6/conf/all/disable_ipv6", []byte("1\n"), 0o644)
+		}); err != nil {
+			t.Fatalf("namespace %s: disable IPv6: %v", n.name, err)
+		}
+	}
+	for _, pair := range []struct {
+		name string
+		peer *realNetns
+	}{
+		{provider, d},
+		{"plexd0", m},
+		{"lan0", h},
+	} {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = pair.name
+		veth := netlink.NewVeth(attrs)
+		veth.PeerName = "eth0"
+		veth.PeerNamespace = netlink.NsFd(pair.peer.ns)
+		if err := b.nl.LinkAdd(veth); err != nil {
+			t.Fatalf("namespace B: add veth %s with its peer in %s: %v", pair.name, pair.peer.name, err)
+		}
+	}
+	for _, n := range []*realNetns{d, m, h} {
+		n.up(t, "lo", "eth0")
+	}
+	b.up(t, "lo", provider, "plexd0", "lan0")
+
+	d.addAddr(t, "eth0", "10.77.0.2/24")
+	d.addAddr(t, "eth0", "10.77.0.3/24")
+	b.addAddr(t, provider, "10.77.0.1/24")
+	b.addAddr(t, "plexd0", "10.42.0.1/16")
+	b.addAddr(t, "lan0", "192.0.2.1/24")
+	m.addAddr(t, "eth0", "10.42.0.7/16")
+	h.addAddr(t, "eth0", "192.0.2.2/24")
+	d.addRoute(t, "eth0", "", "10.77.0.1")
+	m.addRoute(t, "eth0", "10.77.0.0/24", "10.42.0.1")
+	h.addRoute(t, "eth0", "", "192.0.2.1")
+	if err := b.do(func() error {
+		return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
+	}); err != nil {
+		t.Fatalf("namespace B: enable IPv4 forwarding: %v", err)
+	}
+	if err := b.do(func() error { return publishPort("10.42.0.1", 8080, "192.0.2.2", 8001) }); err != nil {
+		t.Fatalf("namespace B: publish port 8080: %v", err)
+	}
+
+	m7101 := m.listen(t, ":7101")
+	m.listen(t, ":7102")
+	b7103 := b.listen(t, ":7103")
+	b.listen(t, ":7104")
+	h8001 := h.listen(t, ":8001")
+	h.listen(t, ":8002")
+	d9001 := d.listen(t, ":9001")
+
+	ctrl := NewNftablesController(tunTestLogger(t))
+	sink := newTunConnSink()
+	ctrl.SetConnSink(sink)
+	t.Cleanup(ctrl.closeLog)
+
+	ruleset := func(iface string, rules ...FirewallRule) DeviceRuleset {
+		return DeviceRuleset{
+			Interface:     iface,
+			MeshInterface: "plexd0",
+			MeshPrefix:    netip.MustParsePrefix("10.42.0.0/16"),
+			Rules:         rules,
+		}
+	}
+	apply := func(t *testing.T, rules ...FirewallRule) {
+		t.Helper()
+		if err := b.do(func() error { return ctrl.ApplyDeviceRules(ruleset(provider, rules...)) }); err != nil {
+			t.Fatalf("ApplyDeviceRules() error = %v, want nil", err)
+		}
+	}
+	// allow is a rule of the first device for one TCP port of dst.
+	allow := func(dst string, port int) FirewallRule {
+		return FirewallRule{SrcIP: "10.77.0.2/32", DstIP: dst, Port: port, Protocol: "tcp", Action: "allow"}
+	}
+	logged := func(rule FirewallRule, tag string) FirewallRule {
+		rule.LogTag = tag
+		return rule
+	}
+	send := func(t *testing.T, c net.Conn, msg string) {
+		t.Helper()
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatalf("write %q from %s: %v", msg, c.LocalAddr(), err)
+		}
+	}
+	// read returns what arrives on c within wait, and "" when nothing does.
+	read := func(t *testing.T, c net.Conn, wait time.Duration) string {
+		t.Helper()
+		if err := c.SetReadDeadline(time.Now().Add(wait)); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 16)
+		n, err := c.Read(buf)
+		var netErr net.Error
+		if err != nil && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+			t.Errorf("read on %s: %v, want data or a timeout", c.LocalAddr(), err)
+		}
+		return string(buf[:n])
+	}
+	arrives := func(t *testing.T, c net.Conn, want string) {
+		t.Helper()
+		if got := read(t, c, 5*time.Second); got != want {
+			t.Errorf("%s read %q within 5 s, want %q", c.LocalAddr(), got, want)
+		}
+	}
+	nothingArrives := func(t *testing.T, c net.Conn) {
+		t.Helper()
+		if got := read(t, c, 2*time.Second); got != "" {
+			t.Errorf("%s read %q, want nothing within 2 s", c.LocalAddr(), got)
+		}
+	}
+	// open connects the first device to addr, which ln serves, and returns
+	// both ends once a byte of the device arrived.
+	open := func(t *testing.T, addr string, ln *realListener) (client, server net.Conn) {
+		t.Helper()
+		if client = d.connects(t, addr); client == nil {
+			t.FailNow()
+		}
+		server = ln.accepted(t, client)
+		send(t, client, "a")
+		arrives(t, server, "a")
+		return client, server
+	}
+	// dialFrom opens a TCP connection from src, an address of n.
+	dialFrom := func(n *realNetns, src, addr string, timeout time.Duration) (net.Conn, error) {
+		var c net.Conn
+		err := n.do(func() error {
+			dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}, Timeout: timeout}
+			var err error
+			c, err = dialer.Dial("tcp", addr)
+			return err
+		})
+		return c, err
+	}
+
+	t.Run("no rule set", func(t *testing.T) {
+		d.connects(t, "10.42.0.7:7101")
+		d.connects(t, "10.42.0.1:7103")
+		d.connects(t, "10.42.0.1:8080")
+	})
+
+	t.Run("empty set", func(t *testing.T) {
+		apply(t)
+		d.timesOut(t, "10.42.0.7:7101")
+		d.timesOut(t, "10.42.0.1:7103")
+		d.timesOut(t, "10.42.0.1:8080")
+		d.connects(t, "10.77.0.1:7103")
+		d.connects(t, "192.0.2.1:7103")
+		d.connects(t, "192.0.2.2:8002")
+	})
+
+	t.Run("answers under an empty set", func(t *testing.T) {
+		apply(t)
+		for _, from := range []struct {
+			n    *realNetns
+			addr string
+		}{{m, "10.42.0.7"}, {b, "10.42.0.1"}} {
+			client, err := dialFrom(from.n, from.addr, "10.77.0.2:9001", 5*time.Second)
+			if err != nil {
+				t.Errorf("%s could not connect from %s to the device: %v", from.n.name, from.addr, err)
+				continue
+			}
+			server := d9001.accepted(t, client)
+			send(t, client, "q")
+			arrives(t, server, "q")
+			send(t, server, "r")
+			arrives(t, client, "r")
+			_ = client.Close()
+		}
+	})
+
+	// The policy lets M open to the device, so that nothing left of the
+	// connection above counts as refused.
+	if err := b.do(func() error {
+		if err := ctrl.EnsureChain(chain); err != nil {
+			return err
+		}
+		return ctrl.ApplyRules(chain, []FirewallRule{
+			{Interface: "plexd0", SrcIP: "10.42.0.7/32", DstIP: "10.77.0.2/32", Port: 9001, Protocol: "tcp", Action: "allow"},
+			{Interface: "plexd0", Action: "deny"},
+		})
+	}); err != nil {
+		t.Fatalf("namespace B: install the policy chains: %v", err)
+	}
+
+	t.Run("policy drop counts", func(t *testing.T) {
+		dropped := func() uint64 {
+			t.Helper()
+			var packets uint64
+			if err := b.do(func() error {
+				var err error
+				packets, _, err = ctrl.DropCounts(chain)
+				return err
+			}); err != nil {
+				t.Fatalf("DropCounts() error = %v, want nil", err)
+			}
+			return packets
+		}
+		apply(t)
+		before := dropped()
+		d.timesOut(t, "10.42.0.7:7101")
+		d.timesOut(t, "10.42.0.1:7103")
+		after := dropped()
+		if after != before {
+			t.Errorf("DropCounts() went from %d to %d packets over what the device rules refused, want no change", before, after)
+		}
+		m.timesOut(t, "10.42.0.1:7103")
+		if got := dropped(); got <= after {
+			t.Errorf("DropCounts() = %d packets after the policy refused M, want more than %d", got, after)
+		}
+	})
+
+	t.Run("rule for one device and port", func(t *testing.T) {
+		apply(t, allow("10.42.0.7/32", 7101))
+		d.connects(t, "10.42.0.7:7101")
+		d.timesOut(t, "10.42.0.7:7102")
+		c, err := dialFrom(d, "10.77.0.3", "10.42.0.7:7101", 2*time.Second)
+		var netErr net.Error
+		switch {
+		case err == nil:
+			_ = c.Close()
+			t.Error("the second device connected to 10.42.0.7:7101, want the connection attempt dropped")
+		case !errors.As(err, &netErr) || !netErr.Timeout():
+			t.Errorf("the second device dialing 10.42.0.7:7101: %v, want a timeout", err)
+		}
+	})
+
+	// Every rule add and every set element is echoed back on the batch's
+	// netlink socket, which needs buffers of the batch's size (newListConn).
+	t.Run("3000 rules", func(t *testing.T) {
+		rules := make([]FirewallRule, 0, 3001)
+		for i := range 3000 {
+			rules = append(rules, FirewallRule{
+				SrcIP: fmt.Sprintf("10.77.%d.%d/32", 1+i/250, i%250+1), DstIP: "10.42.0.7/32",
+				Port: 7101, Protocol: "tcp", Action: "allow",
+			})
+		}
+		apply(t, append(rules, allow("10.42.0.7/32", 7101))...)
+		d.connects(t, "10.42.0.7:7101")
+		d.timesOut(t, "10.42.0.7:7102")
+	})
+
+	t.Run("mesh address and published port", func(t *testing.T) {
+		t.Log("port 8001, which the packet carries after the translation, does not open port 8080")
+		apply(t, allow("10.42.0.1/32", 7103), allow("10.42.0.1/32", 8001))
+		d.connects(t, "10.42.0.1:7103")
+		d.timesOut(t, "10.42.0.1:8080")
+		apply(t, allow("10.42.0.1/32", 8080))
+		d.connects(t, "10.42.0.1:8080")
+		d.timesOut(t, "10.42.0.1:7103")
+	})
+
+	t.Run("logged rules", func(t *testing.T) {
+		apply(t, logged(allow("10.42.0.7/32", 7101), "d1/0"), logged(allow("10.42.0.1/32", 7103), "d1/1"), allow("10.42.0.1/32", 7104))
+		from := sink.mark()
+		toNode, _ := open(t, "10.42.0.7:7101", m7101)
+		toBridge, _ := open(t, "10.42.0.1:7103", b7103)
+		d.connects(t, "10.42.0.1:7104")
+		event := func(tag string, dir ConnDir, c net.Conn) ConnEvent {
+			src, dst := c.LocalAddr().(*net.TCPAddr).AddrPort(), c.RemoteAddr().(*net.TCPAddr).AddrPort()
+			return ConnEvent{Tag: tag, Dir: dir, Src: src.Addr().Unmap(), Dst: dst.Addr().Unmap(), Protocol: protoTCP, SrcPort: src.Port(), DstPort: dst.Port()}
+		}
+		sink.expectEvents(t, from, "one connection to M, one to the mesh address and one no rule logs",
+			event("d1/0", ConnForward, toNode), event("d1/1", ConnIn, toBridge))
+	})
+
+	t.Run("revoked rule", func(t *testing.T) {
+		apply(t, allow("10.42.0.7/32", 7101), allow("10.42.0.1/32", 7103))
+		toNode, node := open(t, "10.42.0.7:7101", m7101)
+		toBridge, bridge := open(t, "10.42.0.1:7103", b7103)
+		apply(t)
+		send(t, toNode, "b")
+		nothingArrives(t, node)
+		send(t, toBridge, "b")
+		nothingArrives(t, bridge)
+	})
+
+	// A device that lost its rule can end the conntrack entry of its
+	// connection with an RST, which the prerouting chain keeps from the
+	// service. forget stands for that RST. What the service sends then belongs
+	// to no connection conntrack knows: accepted, it would open a new entry
+	// and make the device's segments its replies.
+	t.Run("revoked connection conntrack forgot", func(t *testing.T) {
+		apply(t, allow("10.42.0.1/32", 7103))
+		device, service := open(t, "10.42.0.1:7103", b7103)
+		apply(t)
+		b.forget(t, device)
+		send(t, service, "x")
+		nothingArrives(t, device)
+		send(t, device, "y")
+		nothingArrives(t, service)
+
+		t.Log("both ends still hold the connection: with the rule back it goes on")
+		apply(t, allow("10.42.0.1/32", 7103))
+		arrives(t, service, "y")
+		arrives(t, device, "x")
+	})
+
+	// While no rule set stands, as when plexd restarts, nothing drops what the
+	// service sends on a connection conntrack forgot. It opens an entry with
+	// the service as the side that started it, whose replies every set lets
+	// pass. A fresh set ends it, and leaves what a mesh node opened.
+	t.Run("revoked connection the service reopened while no set stood", func(t *testing.T) {
+		apply(t, allow("10.42.0.1/32", 7103), allow("10.42.0.7/32", 7101))
+		device, service := open(t, "10.42.0.1:7103", b7103)
+		toNode, node := open(t, "10.42.0.7:7101", m7101)
+		fromNode := m.connects(t, "10.77.0.2:9001")
+		if fromNode == nil {
+			t.FailNow()
+		}
+		atDevice := d9001.accepted(t, fromNode)
+		if err := b.do(func() error { return ctrl.KeepDeviceRules(nil) }); err != nil {
+			t.Fatalf("KeepDeviceRules() error = %v, want nil", err)
+		}
+		b.forget(t, device)
+		send(t, service, "x")
+		arrives(t, device, "x")
+
+		rs := ruleset(provider, allow("10.42.0.7/32", 7101))
+		rs.Fresh, rs.Sources = true, netip.MustParsePrefix("10.77.0.0/24")
+		if err := b.do(func() error { return ctrl.ApplyDeviceRules(rs) }); err != nil {
+			t.Fatalf("ApplyDeviceRules() of a fresh set error = %v, want nil", err)
+		}
+		send(t, device, "y")
+		nothingArrives(t, service)
+		send(t, toNode, "z")
+		arrives(t, node, "z")
+		send(t, atDevice, "q")
+		arrives(t, fromNode, "q")
+	})
+
+	// What H sends for the published port takes the forward hook, and it does
+	// not come from the address the device dialed. A segment that reached the
+	// device would draw an RST, which ends the read of H with an error.
+	t.Run("revoked connection to a published port conntrack forgot", func(t *testing.T) {
+		apply(t, allow("10.42.0.1/32", 8080))
+		device := d.connects(t, "10.42.0.1:8080")
+		if device == nil {
+			t.FailNow()
+		}
+		service := h8001.acceptedAt(t, device, "192.0.2.2:8001")
+		apply(t)
+		b.forget(t, device)
+		send(t, service, "x")
+		nothingArrives(t, service)
+		send(t, device, "y")
+		nothingArrives(t, service)
+
+		t.Log("both ends still hold the connection: with the rule back it goes on")
+		apply(t, allow("10.42.0.1/32", 8080))
+		arrives(t, service, "y")
+		arrives(t, device, "x")
+	})
+
+	t.Run("connection of a mesh node conntrack forgot", func(t *testing.T) {
+		apply(t)
+		node := m.connects(t, "10.77.0.2:9001")
+		if node == nil {
+			t.FailNow()
+		}
+		device := d9001.accepted(t, node)
+		b.forget(t, node)
+		send(t, node, "x")
+		arrives(t, device, "x")
+		send(t, device, "y")
+		arrives(t, node, "y")
+	})
+
+	// Tailscale and NetBird assign from 100.64.0.0/10, which the mesh prefix
+	// may lie in. 10.42.200.5 stands for the address a vendor gave B.
+	t.Run("provider address in the mesh prefix", func(t *testing.T) {
+		b.addAddr(t, provider, "10.42.200.5/32")
+		apply(t)
+		device, service := open(t, "10.42.200.5:7103", b7103)
+		d.timesOut(t, "10.42.0.1:7103")
+
+		t.Log("what B sends from it is not judged either, also when conntrack forgot the connection")
+		b.forget(t, device)
+		send(t, service, "x")
+		arrives(t, device, "x")
+	})
+
+	t.Run("moved mesh address", func(t *testing.T) {
+		apply(t, allow("10.42.0.0/16", 7103))
+		d.connects(t, "10.42.0.1:7103")
+		addr, err := netlink.ParseAddr("10.42.0.1/16")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.nl.AddrDel(b.link(t, "plexd0"), addr); err != nil {
+			t.Fatalf("namespace B: delete %s from plexd0: %v", addr, err)
+		}
+		b.addAddr(t, "plexd0", "10.42.0.9/16")
+		d.connects(t, "10.42.0.9:7103")
+		d.timesOut(t, "10.42.0.9:7104")
+	})
+
+	t.Run("KeepDeviceRules", func(t *testing.T) {
+		keep := func(ifaces ...string) {
+			t.Helper()
+			if err := b.do(func() error { return ctrl.KeepDeviceRules(ifaces) }); err != nil {
+				t.Errorf("KeepDeviceRules(%q) error = %v, want nil", ifaces, err)
+			}
+		}
+		apply(t, allow("10.42.0.0/16", 7103))
+		if err := b.do(func() error {
+			return ctrl.ApplyDeviceRules(ruleset("wg-ua-b0b0b0e2", allow("10.42.0.0/16", 7103)))
+		}); err != nil {
+			t.Fatalf("ApplyDeviceRules() of the second interface error = %v, want nil", err)
+		}
+		both := []string{
+			"wg-ua-a0a0a0e1-forward", "wg-ua-a0a0a0e1-output", "wg-ua-a0a0a0e1-prerouting",
+			"wg-ua-b0b0b0e2-forward", "wg-ua-b0b0b0e2-output", "wg-ua-b0b0b0e2-prerouting",
+		}
+		if chains, _ := b.deviceTable(t); !slices.Equal(chains, both) {
+			t.Fatalf("table inet %s holds the chains %q, want %q", deviceTableName, chains, both)
+		}
+
+		keep(provider)
+		if chains, _ := b.deviceTable(t); !slices.Equal(chains, both[:3]) {
+			t.Errorf("table inet %s holds the chains %q after one interface was kept, want %q", deviceTableName, chains, both[:3])
+		}
+		d.connects(t, "10.42.0.9:7103")
+		d.timesOut(t, "10.42.0.9:7104")
+
+		keep()
+		if chains, found := b.deviceTable(t); found {
+			t.Errorf("table inet %s is still there with the chains %q, want it gone", deviceTableName, chains)
+		}
+		d.connects(t, "10.42.0.9:7104")
+		keep()
+	})
+}
+
+// forget deletes the conntrack entry of the TCP connection client opened.
+func (n *realNetns) forget(t *testing.T, client net.Conn) {
+	t.Helper()
+	src, dst := client.LocalAddr().(*net.TCPAddr), client.RemoteAddr().(*net.TCPAddr)
+	if err := n.do(func() error {
+		filter := &netlink.ConntrackFilter{}
+		if err := errors.Join(
+			filter.AddProtocol(unix.IPPROTO_TCP),
+			filter.AddPort(netlink.ConntrackOrigSrcPort, uint16(src.Port)),
+			filter.AddIP(netlink.ConntrackOrigDstIP, dst.IP),
+			filter.AddPort(netlink.ConntrackOrigDstPort, uint16(dst.Port)),
+		); err != nil {
+			return err
+		}
+		deleted, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, filter)
+		if err == nil && deleted != 1 {
+			err = fmt.Errorf("deleted %d entries, want 1", deleted)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("namespace %s: delete the conntrack entry of %s to %s: %v", n.name, src, dst, err)
+	}
+}
+
+// deviceTable returns the names of the chains of table inet plexd-devices
+// inside the namespace, sorted, and whether the table is there.
+func (n *realNetns) deviceTable(t *testing.T) (chains []string, found bool) {
+	t.Helper()
+	if err := n.do(func() error {
+		conn, err := nftables.New()
+		if err != nil {
+			return err
+		}
+		tables, err := conn.ListTablesOfFamily(nftables.TableFamilyINet)
+		if err != nil {
+			return err
+		}
+		found = slices.ContainsFunc(tables, func(table *nftables.Table) bool { return table.Name == deviceTableName })
+		all, err := conn.ListChainsOfTableFamily(nftables.TableFamilyINet)
+		if err != nil {
+			return err
+		}
+		for _, ch := range all {
+			if ch.Table.Name == deviceTableName {
+				chains = append(chains, ch.Name)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("namespace %s: list the device chains: %v", n.name, err)
+	}
+	slices.Sort(chains)
+	return chains, found
+}
+
+// publishPort adds what a container runtime adds for a published port: ahead
+// of the routing decision TCP to addr:port is DNATed to target:targetPort.
+func publishPort(addr string, port uint16, target string, targetPort uint16) error {
+	conn, err := nftables.New()
+	if err != nil {
+		return err
+	}
+	table := conn.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: "plexd-test-publish"})
+	pre := conn.AddChain(&nftables.Chain{
+		Name:     "prerouting",
+		Table:    table,
+		Type:     nftables.ChainTypeNAT,
+		Hooknum:  nftables.ChainHookPrerouting,
+		Priority: nftables.ChainPriorityNATDest,
+	})
+	conn.AddRule(&nftables.Rule{Table: table, Chain: pre, Exprs: []expr.Any{
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: net.ParseIP(addr).To4()},
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: portBytes(port)},
+		&expr.Immediate{Register: 1, Data: net.ParseIP(target).To4()},
+		&expr.Immediate{Register: 2, Data: portBytes(targetPort)},
+		&expr.NAT{Type: expr.NATTypeDestNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1, RegProtoMin: 2},
+	}})
 	return conn.Flush()
 }

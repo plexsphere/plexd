@@ -214,6 +214,7 @@ func TestParseNflogPacket(t *testing.T) {
 		hook uint8
 		want ConnDir
 	}{
+		{unix.NF_INET_PRE_ROUTING, ConnIn},
 		{unix.NF_INET_LOCAL_IN, ConnIn},
 		{unix.NF_INET_FORWARD, ConnForward},
 		{unix.NF_INET_LOCAL_OUT, ConnOut},
