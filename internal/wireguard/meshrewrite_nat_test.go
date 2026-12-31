@@ -25,9 +25,21 @@ var (
 )
 
 const (
-	rwMesh   = "plexd0"
+	rwMesh = "plexd0"
+	// rwJudged is the interface of a second provider, whose devices are judged
+	// by an empty device rule set. addJudged adds it.
+	rwJudged = "wg-ua-b0b0b0e1"
+)
+
+// The source interfaces of the provider and of the tunnel. They and
+// besideJudged, which has newNATTest add rwJudged, are variables for
+// TestMeshRewriteRules_DeviceRules_OtherInterfacesAsBefore alone: it runs the
+// tests of the rows beside rwJudged, once with the two names swapped.
+var (
 	rwAccess = "wg-ua-a0a0a0e1"
 	rwTunnel = "wg-s2s-a0a0a0e1"
+
+	besideJudged bool
 )
 
 // rwStart is the fake clock's time when a rule test starts.
@@ -271,7 +283,21 @@ func newNATTest(t *testing.T) *natTest {
 	if o := nt.n.addRewrite(rwTunnel, rwMesh, rwMeshAddr, nil); o != addAdded {
 		t.Fatalf("addRewrite(%s) = %d, want added", rwTunnel, o)
 	}
+	if besideJudged {
+		nt.addJudged(t)
+	}
 	return nt
+}
+
+// addJudged adds rwJudged with a rewrite into rwMesh and an empty device rule
+// set.
+func (nt *natTest) addJudged(t *testing.T) {
+	t.Helper()
+	nt.n.register(rwJudged, &fakeNATDevice{name: rwJudged, mtu: 1420})
+	if o := nt.n.addRewrite(rwJudged, rwMesh, rwMeshAddr, []netip.Prefix{rwPoolPrefix}); o != addAdded {
+		t.Fatalf("addRewrite(%s) = %d, want added", rwJudged, o)
+	}
+	nt.judge(t, rwJudged)
 }
 
 func (nt *natTest) advance(d time.Duration) { nt.clock.Set(nt.clock.Now().Add(d)) }
@@ -1072,7 +1098,7 @@ func TestMeshRewriteRules_DropReports(t *testing.T) {
 }
 
 func TestMeshRewriteRules_DropReasonNames(t *testing.T) {
-	want := []string{"queue_full", "fragment", "unsupported_protocol", "ttl", "oversize", "table_full"}
+	want := []string{"queue_full", "fragment", "unsupported_protocol", "ttl", "oversize", "table_full", "device_rules"}
 	for i, w := range want {
 		if got := dropReason(i).String(); got != w {
 			t.Errorf("dropReason(%d) = %q, want %q", i, got, w)

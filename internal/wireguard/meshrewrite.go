@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
+
+	"github.com/plexsphere/plexd/internal/policy"
 )
 
 // meshQueueLen is how many translated packets wait for a device to read them.
@@ -37,10 +39,16 @@ const maxPacketSize = 65535
 // it, and a mesh peer's reply goes back the same way. The rules are in
 // meshrewrite_nat.go.
 //
+// For the same reason no filter of Windows can judge what a device of a
+// wireguard user access provider opens toward the mesh, so the rewriter is the
+// policy.DeviceFirewall on Windows. It judges a packet by the device rule set
+// of its interface before it translates it. These rules are in
+// meshrewrite_device.go.
+//
 // The three rewrite methods have the signatures of bridge.MeshSourceRewriter;
 // this package does not import internal/bridge, so the assertion sits with
 // the wiring in cmd/plexd/cmd. All of them are idempotent. Nothing of a
-// rewrite outlives the process.
+// rewrite or a rule set outlives the process.
 type MeshRewriter struct {
 	logger *slog.Logger
 	nat    *meshNAT
@@ -50,10 +58,13 @@ type MeshRewriter struct {
 	// tests supply the prefixes of channel tuns, which are no interfaces of
 	// the host.
 	addrs func(iface string) ([]netip.Prefix, error)
+
+	sinkMu sync.RWMutex // guards sink
+	sink   policy.ConnSink
 }
 
-// NewMeshRewriter returns a rewriter that knows no device and holds no
-// rewrite.
+// NewMeshRewriter returns a rewriter that knows no device and holds neither a
+// rewrite nor a device rule set.
 func NewMeshRewriter(logger *slog.Logger) *MeshRewriter {
 	return &MeshRewriter{
 		logger: logger,
@@ -148,7 +159,8 @@ func (r *MeshRewriter) added(o addOutcome, fromIface, meshIface string) (bool, e
 }
 
 // RemoveMeshSourceRewrite forgets the rewrite of fromIface and its flows.
-// meshIface is not needed to find it and is only logged.
+// meshIface is not needed to find it and is only logged. A device rule set of
+// fromIface stays and goes on judging.
 // Idempotent: an interface without a rewrite returns nil.
 func (r *MeshRewriter) RemoveMeshSourceRewrite(fromIface, meshIface string) error {
 	if _, ok := r.nat.removeRewrite(fromIface); !ok {
@@ -438,7 +450,8 @@ func (w *meshTUN) errClosed() error {
 // bufs once Write returns. It returns len(bufs) and the wrapped device's
 // error.
 func (w *meshTUN) Write(bufs [][]byte, offset int) (int, error) {
-	// A device that takes part in no rewrite passes every packet.
+	// A device that takes part in no rewrite and has no device rule set
+	// passes every packet.
 	if !w.r.nat.involved(w.name) {
 		_, err := w.dev.Write(bufs, offset)
 		return len(bufs), err
@@ -460,6 +473,9 @@ func (w *meshTUN) Write(bufs [][]byte, offset int) (int, error) {
 		if res.icmp != nil {
 			w.r.enqueue(res.icmpTo, res.icmp)
 		}
+		if res.event != nil {
+			w.r.report(*res.event)
+		}
 		w.r.logDrops(res.reports)
 	}
 
@@ -472,7 +488,8 @@ func (w *meshTUN) Write(bufs [][]byte, offset int) (int, error) {
 
 // Close closes the wrapped device, ends the goroutine that reads it, and
 // forgets the name, every rewrite the interface took part in and that
-// rewrite's flows.
+// rewrite's flows. A device rule set of the interface stays for the next device
+// of that name.
 func (w *meshTUN) Close() error {
 	w.closeOnce.Do(func() {
 		w.r.nat.unregister(w.name, w)

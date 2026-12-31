@@ -86,7 +86,6 @@ func (w *mssClampTUN) Write(bufs [][]byte, offset int) (int, error) {
 func clampSYN(pkt []byte, mss uint16) bool {
 	const (
 		tcpHeaderLen = 20
-		tcpFlagSYN   = 0x02
 
 		optEnd    = 0
 		optNOP    = 1
