@@ -123,6 +123,10 @@ const RTTProbePort = 7911
 // tagging each rule inbound or outbound, needs the node's own mesh address,
 // which the engine does not receive.
 //
+// A device rule, a rule of a DeviceRuleset, is narrower: it applies to what
+// arrives on Interface alone, and there to what is for the mesh or for the
+// node's own mesh address.
+//
 // SrcPort matches the source port, one port and never a range. The engine
 // sets none: a policy rule names the ports of its destination only. A
 // pinhole (Pinhole) sets it on its allow for what plexd's own socket sends.
@@ -232,9 +236,12 @@ func (r *FirewallRule) Validate() error {
 // source port. The connection logger uses it to drop an event a backend
 // attributed to the wrong rule.
 func (r *FirewallRule) admits(ev ConnEvent) bool {
-	if !addrAdmits(r.SrcIP, ev.Src) || !addrAdmits(r.DstIP, ev.Dst) {
-		return false
-	}
+	return addrAdmits(r.SrcIP, ev.Src) && addrAdmits(r.DstIP, ev.Dst) && r.admitsTransport(ev)
+}
+
+// admitsTransport is admits without the addresses, which a DeviceMatcher keeps
+// parsed: it compares the protocol and the ports.
+func (r *FirewallRule) admitsTransport(ev ConnEvent) bool {
 	switch r.Protocol {
 	case "":
 	case "tcp":
@@ -334,8 +341,8 @@ func (d ConnDir) String() string {
 	return fmt.Sprintf("ConnDir(%d)", int(d))
 }
 
-// ConnEvent is one connection a logged rule admitted, as a backend's kernel
-// reported it. SrcPort and DstPort are 0 unless Protocol is TCP or UDP.
+// ConnEvent is one connection a logged rule admitted, as a backend reported
+// it. SrcPort and DstPort are 0 unless Protocol is TCP or UDP.
 type ConnEvent struct {
 	Tag              string
 	Dir              ConnDir

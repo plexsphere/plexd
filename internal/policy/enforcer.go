@@ -16,7 +16,8 @@ import (
 // ErrInvalidRuleset marks a policy revision the engine cannot translate into
 // firewall rules. It is a permanent property of the revision's rules, not a
 // transient backend failure: retrying the identical revision can never succeed,
-// so callers must not hold state back waiting for it to clear.
+// so callers must not hold state back waiting for it to clear. It also marks a
+// provider's device rules that DeviceEnforcer.Apply cannot translate.
 var ErrInvalidRuleset = errors.New("policy: invalid ruleset")
 
 // Enforcer combines a PolicyEngine with a FirewallController to enforce
