@@ -273,7 +273,7 @@ jobs:
           grep -q -- '--- PASS: TestMDNS_RealNetns ' "$RUNNER_TEMP/real-links.txt"
 
       # Creating a utun device needs root, and so do altering the routing table
-      # and the forwarding sysctl, so the eleven macOS tests against the real
+      # and the forwarding sysctl, so the twelve macOS tests against the real
       # kernel skip in the unprivileged run above. The bridge controller test
       # creates its utuns through the bridge controllers and routes over them.
       # The peer route test TestPeerRoutes_RealUTUN sets a WireGuard manager up
@@ -287,7 +287,7 @@ jobs:
       # the new address once ReplaceAddress has pointed them at it, so the
       # step also fails unless its PASS line is in the output.
       # Loading a pf anchor and taking a pf enable reference need root as well;
-      # the four pf tests also ask for PLEXD_TEST_REAL_PF, so sudo go test
+      # the five pf tests also ask for PLEXD_TEST_REAL_PF, so sudo go test
       # ./... on a developer's Mac leaves the host's pf alone. The pf traffic
       # test TestPFController_RealTraffic and the connection-log test
       # TestPFController_RealConnLog each create a utun of their own and send
@@ -295,8 +295,11 @@ jobs:
       # source rewrite test TestPFController_RealMeshSourceRewrite creates a
       # mesh utun and a provider's and a tunnel's utun beside it, switches
       # net.inet.ip.forwarding on and restores it, and forwards packets
-      # between them through the rewrite's pf lines. The
-      # connection-log test creates pflog0 when the host has none and reads it
+      # between them through the rewrite's pf lines. The device rule test
+      # TestPFController_RealDeviceRules creates a mesh utun, a provider's
+      # utun and one for a third network, switches forwarding in the same way,
+      # and sends a device's packets through the lines of its rules. It and the
+      # connection-log test create pflog0 when the host has none and read it
       # through a BPF device, which needs root too. The absolute go path is
       # resolved before sudo resets PATH, and the two cache variables let root
       # reuse what the step above downloaded and built instead of filling a
@@ -309,12 +312,15 @@ jobs:
       # host's resolver configuration while it runs; it also asks for
       # PLEXD_TEST_REAL_RESOLVER, so sudo go test ./... on a developer's Mac
       # leaves their resolver alone. The pf traffic test is the only proof of
-      # what a Mac's pf lines let out and back in, the connection-log test the
-      # only proof of how pf numbers and logs plexd's logged lines, and the
-      # mesh source rewrite test the only proof that a tag set on the way in
-      # reaches the nat line on the way out and that nat pass skips the
-      # filter rules, so the step also fails unless all three PASS lines are
-      # in the output: a skip would pass otherwise.
+      # what a Mac's pf lines let out and back in, the connection-log test and
+      # the device rule test the only proofs of how pf numbers and logs plexd's
+      # logged lines, the mesh source rewrite test and the device rule test the
+      # only proofs that a tag set on the way in reaches the nat line on the way
+      # out and that nat pass skips the filter rules, and the device rule test
+      # the only proof that a line reads the tag an earlier line of the same
+      # evaluation set, that the fragment lines catch what those lines miss and
+      # that pfctl -k ends a rewritten connection, so the step also fails unless
+      # all four PASS lines are in the output: a skip would pass otherwise.
       # The tcp session listener test TestSession_RealUTUN and the probe test
       # TestRTTProbe_RealUTUN each create a mesh utun and a utun for another
       # network, switch net.inet.ip.forwarding on and restore it, and write
@@ -324,12 +330,13 @@ jobs:
       # sudo go test ./... on a developer's Mac skips them. They
       # run in a command of their own with -p 1, after the first command
       # finished, because both switch the host's one forwarding knob and
-      # restore it, as TestDarwinRouteController_Real and
-      # TestPFController_RealMeshSourceRewrite in the first command also do.
+      # restore it, as TestDarwinRouteController_Real,
+      # TestPFController_RealMeshSourceRewrite and
+      # TestPFController_RealDeviceRules in the first command also do.
       # Two test processes that restore it at different times would switch it
       # off under each other. The step fails unless both PASS lines are in
       # that command's output. The first command has -p 1 for the same
-      # reason: its two tests are in different packages, and go test
+      # reason: its three tests are in two packages, and go test
       # otherwise runs the test binaries of several packages at once.
       - name: Run privileged macOS tests
         if: runner.os == 'macOS'
@@ -338,12 +345,13 @@ jobs:
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" \
             PLEXD_TEST_REAL_PF=1 PLEXD_TEST_REAL_RESOLVER=1 \
             "$(command -v go)" test -race -count=1 -v -p 1 \
-            -run '^(TestDarwinController_RealUTUN|TestDarwinController_RealReplaceAddress|TestDarwinRouteController_Real|TestPFController_Real|TestPFController_RealTraffic|TestPFController_RealConnLog|TestPFController_RealMeshSourceRewrite|TestWGControllers_RealUTUN|TestPeerRoutes_RealUTUN|TestSessionHelper_PTYBelongsToLoginUser|TestSessionHelper_RefusedPTYKeepsItsOwner|TestScutilRegistrar_Real)$' \
+            -run '^(TestDarwinController_RealUTUN|TestDarwinController_RealReplaceAddress|TestDarwinRouteController_Real|TestPFController_Real|TestPFController_RealTraffic|TestPFController_RealConnLog|TestPFController_RealMeshSourceRewrite|TestPFController_RealDeviceRules|TestWGControllers_RealUTUN|TestPeerRoutes_RealUTUN|TestSessionHelper_PTYBelongsToLoginUser|TestSessionHelper_RefusedPTYKeepsItsOwner|TestScutilRegistrar_Real)$' \
             ./internal/wireguard/ ./internal/bridge/ ./internal/policy/ ./internal/tunnel/ ./internal/meshdns/ \
             | tee "$RUNNER_TEMP/real-darwin.txt"
           grep -q -- '--- PASS: TestPFController_RealTraffic ' "$RUNNER_TEMP/real-darwin.txt"
           grep -q -- '--- PASS: TestPFController_RealConnLog ' "$RUNNER_TEMP/real-darwin.txt"
           grep -q -- '--- PASS: TestPFController_RealMeshSourceRewrite ' "$RUNNER_TEMP/real-darwin.txt"
+          grep -q -- '--- PASS: TestPFController_RealDeviceRules ' "$RUNNER_TEMP/real-darwin.txt"
           grep -q -- '--- PASS: TestPeerRoutes_RealUTUN ' "$RUNNER_TEMP/real-darwin.txt"
           grep -q -- '--- PASS: TestDarwinController_RealReplaceAddress ' "$RUNNER_TEMP/real-darwin.txt"
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_LINKS=1 \

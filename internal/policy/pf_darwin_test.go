@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -15,10 +16,11 @@ import (
 )
 
 // PFController is the macOS FirewallController the enforcer is handed, it
-// reports what its logged rules admit, and it counts what its block lines
-// drop.
+// judges what the devices of a provider send, it reports what its logged rules
+// admit, and it counts what the block lines of its chains drop.
 var (
 	_ FirewallController = (*PFController)(nil)
+	_ DeviceFirewall     = (*PFController)(nil)
 	_ ConnReporter       = (*PFController)(nil)
 	_ DropCounter        = (*PFController)(nil)
 )
@@ -1377,6 +1379,23 @@ func TestPFController_RenderParses(t *testing.T) {
 	// filter lines that keep state, one of them with tag.
 	ctrl.rewrites["utun7"] = "utun4"
 
+	// A device rule set stands in for those two filter lines with a block of
+	// its own: deny lines with tagged and with fragment, a pass in line with
+	// tag and one with fragment, both without state, and an allow line for each
+	// rule, all of them labelled.
+	ctrl.rewrites["utun9"] = "utun4"
+	ctrl.devices["utun9"] = pfDeviceRules{rs: DeviceRuleset{
+		Interface:     "utun9",
+		MeshInterface: "utun4",
+		Sources:       netip.MustParsePrefix("10.9.0.0/24"),
+		Rules: []FirewallRule{
+			{SrcIP: "10.9.0.2/32", DstIP: "10.5.0.7/32", Port: 443, Protocol: "tcp", Action: "allow", LogTag: "d1/0"},
+			{DstIP: "10.5.0.0/16", Protocol: "icmp", Action: "allow"},
+			{SrcIP: "10.9.0.2/32", DstIP: "10.5.0.0/16", Port: 53, PortTo: 60, Protocol: "udp", Action: "allow"},
+			{SrcIP: "10.9.0.3/32", DstIP: "0.0.0.0/0", Action: "allow"},
+		},
+	}}
+
 	text, _ := ctrl.render()
 
 	// The anchor has to hold every line form, or pfctl would pass without
@@ -1411,6 +1430,17 @@ func TestPFController_RenderParses(t *testing.T) {
 		"pass out quick on utun8 inet proto tcp from 10.4.0.1 port 7202 to 10.4.0.2 port 443 keep state",
 		"pass out quick on utun8 inet proto tcp from 10.4.0.2 port 443 to 10.4.0.1 port 7202 flags A/A no state",
 		"block out quick on utun8 inet proto udp from (utun8) port 7203 to 10.4.0.2 label \"plexd-default-deny\"",
+		"block out quick on utun4 inet all tagged plexd-device-deny label \"plexd-device-deny\"",
+		"block out quick on utun4 inet from 10.9.0.0/24 to any fragment label \"plexd-device-deny\"",
+		"pass out on utun9 inet all keep state label \"plexd-device\"",
+		"pass in on utun9 inet all no state tag plexd-device-deny label \"plexd-device\"",
+		"pass in on utun9 inet proto icmp from any to 10.5.0.0/16 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"",
+		"pass in on utun9 inet proto udp from 10.9.0.2 to 10.5.0.0/16 port 53:60 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"",
+		"pass in on utun9 inet from 10.9.0.3 to any keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"",
+		"pass in log on utun9 inet proto tcp from 10.9.0.2 to 10.5.0.7 port 443 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"",
+		"pass in on utun9 inet all fragment no state label \"plexd-device\"",
+		"block in quick on utun9 inet from any to (utun4) tagged plexd-device-deny label \"plexd-device-deny\"",
+		"block in quick on utun9 inet from any to (utun4) fragment label \"plexd-device-deny\"",
 	} {
 		if !slices.Contains(lines, form) {
 			t.Errorf("rendered anchor misses %q:\n%s", form, text)
@@ -2489,4 +2519,525 @@ func TestPFController_Real(t *testing.T) {
 			t.Errorf("pf was left enabled on a host that had it off:\n%s", info)
 		}
 	}
+}
+
+// pfDeviceSet is a rule set of a provider on iface with the pool 10.99.0.0/24,
+// in front of the mesh 10.42.0.0/16 on utun5.
+func pfDeviceSet(iface string, rules ...FirewallRule) DeviceRuleset {
+	return DeviceRuleset{
+		Interface:     iface,
+		MeshInterface: "utun5",
+		MeshPrefix:    netip.MustParsePrefix("10.42.0.0/16"),
+		Sources:       netip.MustParsePrefix("10.99.0.0/24"),
+		Rules:         rules,
+	}
+}
+
+// pfDeviceAllow is a rule for the device 10.99.0.2 and one TCP port, spelled as
+// the DeviceEnforcer spells it. It names no Interface, which the pf lines take
+// from the set.
+func pfDeviceAllow(dst string, port int, tag string) FirewallRule {
+	return FirewallRule{SrcIP: "10.99.0.2/32", DstIP: dst, Port: port, Protocol: "tcp", Action: "allow", LogTag: tag}
+}
+
+// pfDeviceICMP is a rule without a device.
+var pfDeviceICMP = FirewallRule{DstIP: "10.42.0.0/16", Protocol: "icmp", Action: "allow"}
+
+// The lines of a rule set on utun6, in the order of its block. utun6LoggedBlock
+// holds pfDeviceICMP and a logged allow of 10.42.0.7 port 443.
+const (
+	utun6TaggedOutLine = "block out quick on utun5 inet all tagged plexd-device-deny label \"plexd-device-deny\"\n"
+	utun6FragOutLine   = "block out quick on utun5 inet from 10.99.0.0/24 to any fragment label \"plexd-device-deny\"\n"
+	utun6PassLines     = "pass out on utun6 inet all keep state label \"plexd-device\"\n" +
+		"pass in on utun6 inet all no state tag plexd-device-deny label \"plexd-device\"\n"
+	utun6ICMPLine   = "pass in on utun6 inet proto icmp from any to 10.42.0.0/16 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"\n"
+	utun6LoggedLine = "pass in log on utun6 inet proto tcp from 10.99.0.2 to 10.42.0.7 port 443 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"\n"
+	utun6BlockTail  = "pass in on utun6 inet all fragment no state label \"plexd-device\"\n" +
+		"block in quick on utun6 inet from any to (utun5) tagged plexd-device-deny label \"plexd-device-deny\"\n" +
+		"block in quick on utun6 inet from any to (utun5) fragment label \"plexd-device-deny\"\n"
+
+	utun6BlockHead   = "# device rules utun6\n" + utun6TaggedOutLine + utun6FragOutLine + utun6PassLines
+	utun6EmptyBlock  = utun6BlockHead + utun6BlockTail
+	utun6LoggedBlock = utun6BlockHead + utun6ICMPLine + utun6LoggedLine + utun6BlockTail
+)
+
+// newDevicePFController returns a controller that holds the empty chain
+// plexd-mesh and the pf reference, and whose pflog reader opens.
+func newDevicePFController(t *testing.T) (*PFController, *recordingRunner) {
+	t.Helper()
+
+	ctrl, runner := newTestPFController(t)
+	runner.outputs[enableKey] = []byte(tokenOut)
+	seedProbe(runner)
+	reader, _ := idlePflogReader()
+	t.Cleanup(reader.close)
+	ctrl.SetConnSink(&pflogTestSink{})
+	ctrl.openLog = func() (*pflogReader, error) { return reader, nil }
+	if err := ctrl.EnsureChain("plexd-mesh"); err != nil {
+		t.Fatalf("EnsureChain() error = %v, want nil", err)
+	}
+	return ctrl, runner
+}
+
+// applyPFDevices applies rs and returns the pfctl calls that took.
+func applyPFDevices(t *testing.T, ctrl *PFController, runner *recordingRunner, rs DeviceRuleset) []runnerCall {
+	t.Helper()
+
+	before := len(runner.callsFor(pfctlPath))
+	if err := ctrl.ApplyDeviceRules(rs); err != nil {
+		t.Fatalf("ApplyDeviceRules() error = %v, want nil", err)
+	}
+	return runner.callsFor(pfctlPath)[before:]
+}
+
+// pfKillArgs returns the arguments of each pfctl -k among calls.
+func pfKillArgs(calls []runnerCall) []string {
+	var kills []string
+	for _, c := range calls {
+		if len(c.Args) > 0 && c.Args[0] == "-k" {
+			kills = append(kills, strings.Join(c.Args, " "))
+		}
+	}
+	return kills
+}
+
+// The block of a rule set stands between the nat lines and the first chain, in
+// place of the two filter lines of the interface's rewrite.
+func TestPFController_ApplyDeviceRules_Render(t *testing.T) {
+	const chain = "# chain plexd-mesh\n"
+
+	t.Run("in place of the rewrite's filter lines", func(t *testing.T) {
+		const (
+			natLine     = "nat pass on utun5 inet from any to any tagged plexd-mesh-rewrite -> (utun5)\n"
+			filterLines = "pass out on utun6 inet all keep state\n" +
+				"pass in on utun6 inet all keep state tag plexd-mesh-rewrite\n"
+		)
+		ctrl, runner := newDevicePFController(t)
+
+		// The DeviceEnforcer hands the logged rules over first.
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d1/0"), pfDeviceICMP))
+		if got, want := lastLoad(t, runner), pfHeader+utun6LoggedBlock+chain; got != want {
+			t.Errorf("before the rewrite pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+		if err := ctrl.AddMeshSourceRewrite("utun6", "utun5"); err != nil {
+			t.Fatalf("AddMeshSourceRewrite() error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), pfHeader+natLine+utun6LoggedBlock+chain; got != want {
+			t.Errorf("with the rewrite pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+		if err := ctrl.KeepDeviceRules(nil); err != nil {
+			t.Fatalf("KeepDeviceRules(nil) error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), pfHeader+natLine+chain+filterLines; got != want {
+			t.Errorf("without the set pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("an empty set", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6"))
+		if got, want := lastLoad(t, runner), pfHeader+utun6EmptyBlock+chain; got != want {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	// The deny line on the tag names no provider, so one is enough.
+	t.Run("two providers on one mesh interface", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun7"))
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6"))
+		utun7Block := strings.ReplaceAll("# device rules utun6\n"+utun6FragOutLine+utun6PassLines+utun6BlockTail, "utun6", "utun7")
+		if got, want := lastLoad(t, runner), pfHeader+utun6EmptyBlock+utun7Block+chain; got != want {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("any address and a port range", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6",
+			FirewallRule{SrcIP: "10.99.0.3/32", DstIP: "0.0.0.0/0", Action: "allow"},
+			FirewallRule{DstIP: "10.42.0.0/16", Port: 53, PortTo: 60, Protocol: "udp", Action: "allow"},
+		))
+		want := pfHeader + utun6BlockHead +
+			"pass in on utun6 inet from 10.99.0.3 to any keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"\n" +
+			"pass in on utun6 inet proto udp from any to 10.42.0.0/16 port 53:60 keep state tag plexd-mesh-rewrite label \"plexd-device-allow\"\n" +
+			utun6BlockTail + chain
+		if got := lastLoad(t, runner); got != want {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// A logged rule loses its log keyword, not its line, when nobody can report
+// what it admits.
+func TestPFController_ApplyDeviceRules_ConnLog(t *testing.T) {
+	set := pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d1/0"))
+	unlogged := pfHeader + utun6BlockHead +
+		strings.Replace(utun6LoggedLine, "pass in log ", "pass in ", 1) + utun6BlockTail
+
+	t.Run("no sink", func(t *testing.T) {
+		ctrl, runner := newTestPFController(t)
+		runner.outputs[enableKey] = []byte(tokenOut)
+		ctrl.openLog = func() (*pflogReader, error) {
+			t.Error("openLog called without a sink")
+			return nil, errors.New("no sink")
+		}
+		applyPFDevices(t, ctrl, runner, set)
+		if got := lastLoad(t, runner); got != unlogged {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, unlogged)
+		}
+	})
+
+	t.Run("no reader", func(t *testing.T) {
+		ctrl, runner := newTestPFController(t)
+		runner.outputs[enableKey] = []byte(tokenOut)
+		var buf bytes.Buffer
+		ctrl.logger = captureLogger(&buf)
+		ctrl.SetConnSink(&pflogTestSink{})
+		ctrl.openLog = func() (*pflogReader, error) { return nil, errors.New("policy: pf: pflog: no free bpf device") }
+		applyPFDevices(t, ctrl, runner, set)
+		if got := lastLoad(t, runner); got != unlogged {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, unlogged)
+		}
+		if got := countLines(buf.String(), `level=WARN msg="`+connLogUnavailable+`"`); got != 1 {
+			t.Errorf("Warn lines = %d, want 1:\n%s", got, buf.String())
+		}
+	})
+
+	// The last matching line names a connection, so the first logged rule has
+	// to be the last line.
+	t.Run("two logged rules", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6",
+			pfDeviceAllow("10.42.0.7/32", 443, "d1/0"),
+			pfDeviceAllow("10.42.0.0/16", 443, "d1/2"),
+			pfDeviceICMP,
+		))
+		want := map[uint32]string{5: "d1/2", 6: "d1/0"}
+		if !maps.Equal(ctrl.logTags, want) {
+			t.Errorf("logTags = %v, want %v:\n%s", ctrl.logTags, want, lastLoad(t, runner))
+		}
+	})
+}
+
+// pf passes an open connection on its state, whatever the rules say, so every
+// load ends the states the new set may no longer allow.
+func TestPFController_ApplyDeviceRules_KillsStates(t *testing.T) {
+	many := func(n int) []FirewallRule {
+		var rules []FirewallRule
+		for i := range n {
+			rules = append(rules, pfDeviceAllow(fmt.Sprintf("10.42.1.%d/32", i+1), 443, ""))
+		}
+		return rules
+	}
+	a, b := pfDeviceAllow("10.42.0.7/32", 443, ""), pfDeviceAllow("10.42.0.8/32", 22, "")
+	aOtherPort := pfDeviceAllow("10.42.0.7/32", 8443, "")
+	otherPool := pfDeviceSet("utun6", a)
+	otherPool.Sources = netip.MustParsePrefix("10.98.0.0/24")
+
+	for _, tc := range []struct {
+		name  string
+		first []FirewallRule
+		next  DeviceRuleset
+		want  []string
+	}{
+		{"another pool", []FirewallRule{a}, otherPool, []string{"-k 10.98.0.0/24"}},
+		{"rules that went", []FirewallRule{a, b, pfDeviceICMP}, pfDeviceSet("utun6", a), []string{
+			"-k 10.99.0.2 -k 10.42.0.8", "-k 10.99.0.0/24 -k 10.42.0.0/16",
+		}},
+		{"a rule that allowed every destination", []FirewallRule{{DstIP: "0.0.0.0/0", Action: "allow"}}, pfDeviceSet("utun6"),
+			[]string{"-k 10.99.0.0/24 -k 0.0.0.0/0"}},
+		{"another port", []FirewallRule{a}, pfDeviceSet("utun6", aOtherPort), []string{"-k 10.99.0.2 -k 10.42.0.7"}},
+		{"two ports of one destination", []FirewallRule{a, aOtherPort}, pfDeviceSet("utun6"), []string{"-k 10.99.0.2 -k 10.42.0.7"}},
+		{"an added rule", []FirewallRule{a}, pfDeviceSet("utun6", a, b), nil},
+		{"a changed log", []FirewallRule{a}, pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d2/0")), nil},
+		{"the tag of the next apply", []FirewallRule{pfDeviceAllow("10.42.0.7/32", 443, "d1/0")},
+			pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d2/0")), nil},
+		{"one of two copies", []FirewallRule{a, a}, pfDeviceSet("utun6", a), nil},
+		{"65 rules", many(65), pfDeviceSet("utun6"), []string{"-k 10.99.0.0/24"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, runner := newDevicePFController(t)
+
+			calls := applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", tc.first...))
+			if got, want := pfKillArgs(calls), []string{"-k 10.99.0.0/24"}; !slices.Equal(got, want) {
+				t.Errorf("kills of the first set = %q, want %q", got, want)
+			}
+			calls = applyPFDevices(t, ctrl, runner, tc.next)
+			if len(calls) == 0 || !slices.Equal(calls[0].Args, []string{"-a", pfAnchor, "-f", "-"}) {
+				t.Errorf("calls = %+v, want the load first", calls)
+			}
+			if got := pfKillArgs(calls); !slices.Equal(got, tc.want) {
+				t.Errorf("kills = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("64 rules", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", many(64)...))
+		got := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6")))
+		if len(got) != 64 || got[0] != "-k 10.99.0.2 -k 10.42.1.1" {
+			t.Errorf("kills = %q, want 64, one for each rule", got)
+		}
+	})
+}
+
+func TestPFController_ApplyDeviceRules_Fails(t *testing.T) {
+	const prefix = "policy: pf: apply device rules: "
+	a, b := pfDeviceAllow("10.42.0.7/32", 443, ""), pfDeviceAllow("10.42.0.8/32", 443, "")
+
+	t.Run("the load", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", a))
+		old := lastLoad(t, runner)
+
+		loadErr := errors.New("exit status 1")
+		runner.errs[loadKey] = loadErr
+		before := len(runner.callsFor(pfctlPath))
+		// utun6 has a rule set already, utun7 has none.
+		for _, iface := range []string{"utun6", "utun7"} {
+			err := ctrl.ApplyDeviceRules(pfDeviceSet(iface, b))
+			if want := prefix + "/sbin/pfctl -a com.apple/plexd -f -:"; err == nil || !strings.HasPrefix(err.Error(), want) || !errors.Is(err, loadErr) {
+				t.Fatalf("ApplyDeviceRules() on %s error = %v, want prefix %q and the runner's error", iface, err, want)
+			}
+		}
+		if got := pfKillArgs(runner.callsFor(pfctlPath)[before:]); len(got) != 0 {
+			t.Errorf("kills after a refused load = %q, want none", got)
+		}
+
+		delete(runner.errs, loadKey)
+		if err := ctrl.EnsureChain("plexd-other"); err != nil {
+			t.Fatalf("EnsureChain() error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), old+"# chain plexd-other\n"; got != want {
+			t.Errorf("the next load is\n%s\nwant the old block\n%s", got, want)
+		}
+		// The next set is compared with the old one, not with the refused one.
+		if got, want := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", b))), []string{"-k 10.99.0.2 -k 10.42.0.7"}; !slices.Equal(got, want) {
+			t.Errorf("kills = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("a kill", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", a, b))
+
+		killErr := errors.New("exit status 1")
+		runner.errs[pfKey("-k", "10.99.0.2", "-k", "10.42.0.8")] = killErr
+		err := ctrl.ApplyDeviceRules(pfDeviceSet("utun6", a))
+		if want := prefix + "/sbin/pfctl -k 10.99.0.2 -k 10.42.0.8:"; err == nil || !strings.HasPrefix(err.Error(), want) || !errors.Is(err, killErr) {
+			t.Fatalf("ApplyDeviceRules() error = %v, want prefix %q and the runner's error", err, want)
+		}
+
+		// The new set stands: the next load has its block, whatever asks for it.
+		loaded := lastLoad(t, runner)
+		if err := ctrl.EnsureChain("plexd-other"); err != nil {
+			t.Fatalf("EnsureChain() error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), loaded+"# chain plexd-other\n"; got != want {
+			t.Errorf("the next load is\n%s\nwant the new block\n%s", got, want)
+		}
+		// A refused load in between does not make up for the failed kill.
+		runner.errs[loadKey] = errors.New("exit status 1")
+		if err := ctrl.ApplyDeviceRules(pfDeviceSet("utun6", a)); err == nil {
+			t.Fatal("ApplyDeviceRules() error = nil, want the runner's")
+		}
+		delete(runner.errs, loadKey)
+
+		// An equal set kills nothing after a kill that worked.
+		if got, want := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", a))), []string{"-k 10.99.0.0/24"}; !slices.Equal(got, want) {
+			t.Errorf("kills of the next set = %q, want %q", got, want)
+		}
+		if got := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", a))); len(got) != 0 {
+			t.Errorf("kills of the set after it = %q, want none", got)
+		}
+	})
+
+	// The pool of the next set is that of the first one, so only the failed kill
+	// tells that states older than both are left.
+	t.Run("the kill of a first set", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		poolKill := pfKey("-k", "10.99.0.0/24")
+		runner.errs[poolKill] = errors.New("exit status 1")
+		if err := ctrl.ApplyDeviceRules(pfDeviceSet("utun6", a)); err == nil {
+			t.Fatal("ApplyDeviceRules() error = nil, want the runner's")
+		}
+
+		delete(runner.errs, poolKill)
+		if got, want := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", a))), []string{"-k 10.99.0.0/24"}; !slices.Equal(got, want) {
+			t.Errorf("kills of the next set = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("before pfctl", func(t *testing.T) {
+		with := func(change func(*DeviceRuleset)) DeviceRuleset {
+			rs := pfDeviceSet("utun6", a)
+			change(&rs)
+			return rs
+		}
+		for _, tc := range []struct {
+			rs   DeviceRuleset
+			want string
+		}{
+			{with(func(rs *DeviceRuleset) { rs.Interface = "utun6\npass all" }), `invalid interface name "utun6\npass all"`},
+			{with(func(rs *DeviceRuleset) { rs.MeshInterface = "" }), `invalid interface name ""`},
+			{with(func(rs *DeviceRuleset) { rs.Sources = netip.Prefix{} }), `interface "utun6" has no IPv4 pool`},
+			{with(func(rs *DeviceRuleset) { rs.Sources = netip.MustParsePrefix("fd00::/64") }), `interface "utun6" has no IPv4 pool`},
+			{pfDeviceSet("utun6", a, FirewallRule{DstIP: "fd00::/64", Action: "allow"}),
+				"rule 1: a device rule names an IPv6 address"},
+			{pfDeviceSet("utun6", FirewallRule{DstIP: "10.42.0.7/32", Action: "deny"}),
+				`rule 0: action "deny" is no allow`},
+			{pfDeviceSet("utun6", FirewallRule{DstIP: "10.42.0.7/32", Protocol: "udp", SrcPort: 53, Action: "allow"}),
+				"rule 0: source port 53 cannot be matched"},
+			{pfDeviceSet("utun6", FirewallRule{DstIP: "10.42.0.7/32", Port: 443, Action: "allow"}),
+				"rule 0: policy: firewall rule: port 443 requires protocol tcp or udp"},
+		} {
+			ctrl, runner := newTestPFController(t)
+			if err := ctrl.ApplyDeviceRules(tc.rs); err == nil || err.Error() != prefix+tc.want {
+				t.Errorf("ApplyDeviceRules() error = %v, want %q", err, prefix+tc.want)
+			}
+			checkCalls(t, runner)
+			if len(ctrl.devices) != 0 {
+				t.Errorf("devices = %v, want none", ctrl.devices)
+			}
+		}
+	})
+}
+
+func TestPFController_KeepDeviceRules(t *testing.T) {
+	t.Run("nothing to remove", func(t *testing.T) {
+		ctrl, runner := newTestPFController(t)
+		if err := ctrl.KeepDeviceRules(nil); err != nil {
+			t.Fatalf("KeepDeviceRules(nil) error = %v, want nil", err)
+		}
+		checkCalls(t, runner)
+
+		runner.outputs[enableKey] = []byte(tokenOut)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6"))
+		before := len(runner.callsFor(pfctlPath))
+		if err := ctrl.KeepDeviceRules([]string{"utun9", "utun6"}); err != nil {
+			t.Fatalf("KeepDeviceRules() error = %v, want nil", err)
+		}
+		if got := runner.callsFor(pfctlPath)[before:]; len(got) != 0 {
+			t.Errorf("calls = %+v, want none", got)
+		}
+	})
+
+	t.Run("one of two", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6"))
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun7"))
+
+		loadErr := errors.New("exit status 1")
+		runner.errs[loadKey] = loadErr
+		err := ctrl.KeepDeviceRules([]string{"utun6"})
+		if want := "policy: pf: keep device rules:"; err == nil || !strings.HasPrefix(err.Error(), want) || !errors.Is(err, loadErr) {
+			t.Fatalf("KeepDeviceRules() error = %v, want prefix %q and the runner's error", err, want)
+		}
+		if len(ctrl.devices) != 2 {
+			t.Errorf("devices = %v, want both sets restored", ctrl.devices)
+		}
+
+		delete(runner.errs, loadKey)
+		if err := ctrl.KeepDeviceRules([]string{"utun6"}); err != nil {
+			t.Fatalf("KeepDeviceRules() error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), pfHeader+utun6EmptyBlock+"# chain plexd-mesh\n"; got != want {
+			t.Errorf("pfctl loaded\n%s\nwant\n%s", got, want)
+		}
+		// The set of utun7 is forgotten, so the next one is a first one.
+		if got, want := pfKillArgs(applyPFDevices(t, ctrl, runner, pfDeviceSet("utun7"))), []string{"-k 10.99.0.0/24"}; !slices.Equal(got, want) {
+			t.Errorf("kills = %q, want %q", got, want)
+		}
+	})
+
+	// plexd deletes its chain when it shuts down, and the rule sets once the
+	// mesh interface is gone.
+	t.Run("after the last chain", func(t *testing.T) {
+		ctrl, runner := newDevicePFController(t)
+		applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d1/0"), pfDeviceICMP))
+		reader := ctrl.reader
+
+		if err := ctrl.DeleteChain("plexd-mesh"); err != nil {
+			t.Fatalf("DeleteChain() error = %v, want nil", err)
+		}
+		if got, want := lastLoad(t, runner), pfHeader+utun6LoggedBlock; got != want {
+			t.Errorf("DeleteChain() loaded\n%s\nwant the block alone\n%s", got, want)
+		}
+		if reader.running() || ctrl.reader != nil {
+			t.Error("the pflog reader still runs without a chain")
+		}
+		if ctrl.token == "" {
+			t.Error("the pf reference went with the last chain")
+		}
+
+		before := len(runner.callsFor(pfctlPath))
+		if err := ctrl.KeepDeviceRules(nil); err != nil {
+			t.Fatalf("KeepDeviceRules(nil) error = %v, want nil", err)
+		}
+		want := []runnerCall{
+			{Args: []string{"-a", pfAnchor, "-F", "all"}},
+			{Args: []string{"-X", "13971906727590307623"}},
+		}
+		if got := runner.callsFor(pfctlPath)[before:]; !slices.EqualFunc(got, want, func(a, b runnerCall) bool { return slices.Equal(a.Args, b.Args) }) {
+			t.Errorf("KeepDeviceRules(nil) ran %+v, want %+v", got, want)
+		}
+	})
+}
+
+// A reset that finds nothing but a device rule set loads its block instead of
+// flushing the anchor.
+func TestPFController_ResetMeshSourceRewrite_KeepsDeviceRules(t *testing.T) {
+	ctrl, runner := newTestPFController(t)
+	runner.outputs[enableKey] = []byte(tokenOut)
+	seedProbe(runner)
+	applyPFDevices(t, ctrl, runner, pfDeviceSet("utun6"))
+	if err := ctrl.AddMeshSourceRewrite("utun6", "utun5"); err != nil {
+		t.Fatalf("AddMeshSourceRewrite() error = %v, want nil", err)
+	}
+	if err := ctrl.ResetMeshSourceRewrite(); err != nil {
+		t.Fatalf("ResetMeshSourceRewrite() error = %v, want nil", err)
+	}
+
+	calls := runner.callsFor(pfctlPath)
+	last := calls[len(calls)-1]
+	if want := pfHeader + utun6EmptyBlock; !slices.Equal(last.Args, []string{"-a", pfAnchor, "-f", "-"}) || last.Stdin != want {
+		t.Errorf("the reset ran %v with\n%s\nwant a load of\n%s", last.Args, last.Stdin, want)
+	}
+}
+
+// The block of a device rule set stands ahead of the chains, so its lines move
+// the numbers of a chain's logged lines by their count.
+func TestPFController_RenderLogTags_DeviceBlock(t *testing.T) {
+	ctrl := NewPFController(testLogger())
+	ctrl.chains["plexd-mesh"] = []FirewallRule{
+		{Interface: "utun5", SrcIP: "10.0.0.0/24", DstIP: "10.1.0.6", Port: 8443, Protocol: "tcp", Action: "allow", LogTag: "1/1"},
+		{Interface: "utun5", Action: "deny"},
+	}
+
+	check := func(name string, want map[uint32]string) {
+		t.Helper()
+		text, tags := ctrl.render()
+		if !maps.Equal(tags, want) {
+			t.Errorf("%s: render() tags = %v, want %v:\n%s", name, tags, want, text)
+		}
+		// No line ahead of a logged one holds a brace list here, so the number
+		// of a tag is the index of its line.
+		var lines []string
+		for line := range strings.Lines(string(text)) {
+			if !strings.HasPrefix(line, "#") && !strings.HasPrefix(line, "nat ") {
+				lines = append(lines, line)
+			}
+		}
+		for nr, tag := range tags {
+			if int(nr) >= len(lines) || !strings.Contains(lines[nr], " log ") {
+				t.Errorf("%s: number %d of tag %s is no logged line:\n%s", name, nr, tag, text)
+			}
+		}
+	}
+
+	check("without a block", map[uint32]string{3: "1/1", 5: "1/1"})
+	ctrl.devices["utun6"] = pfDeviceRules{rs: pfDeviceSet("utun6", pfDeviceAllow("10.42.0.7/32", 443, "d1/0"), pfDeviceICMP)}
+	check("with a block", map[uint32]string{5: "d1/0", 12: "1/1", 14: "1/1"})
 }
