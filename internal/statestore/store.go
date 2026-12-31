@@ -78,6 +78,15 @@ type File struct {
 	Peers         []api.SnapshotPeer  `json:"peers"`
 	Policy        *api.PolicySnapshot `json:"policy"`
 	Bridge        *api.BridgeSnapshot `json:"bridge"`
+	// DeviceRules says that the release that wrote the file knew the device
+	// rules of a user access provider, so a provider of Bridge without rules
+	// had none in the pull the file holds. This release sets it in every file
+	// it writes. An earlier one knows neither and drops both when it next
+	// writes, so a file without the member cannot say whether the pull carried
+	// rules (see Load). Without a maximum age an earlier release writes only
+	// when something it knows has changed, so after a downgrade the file can
+	// still have the member and hold an older pull than the last one.
+	DeviceRules bool `json:"device_rules,omitempty"`
 	// Secrets is the pull's secret inventory, names and versions only, which
 	// the bridge's ingress, user access and site-to-site managers take before
 	// a restore applies the bridge block, so a part whose Secret the control
@@ -144,6 +153,13 @@ func New(dataDir, nodeID string, logger *slog.Logger) *Store {
 // decode or version error is returned wrapped as "statestore: load: ...".
 // Only ErrInterrupted removes anything. A loaded file becomes the Store's
 // record of what is on disk.
+//
+// In a file without DeviceRules, Load gives each user access provider without
+// rules an empty list. On a bridge that applies device rules the provider's
+// devices then reach nothing in the mesh until the next pull, where an absent
+// list would have the bridge forward their traffic unfiltered. The record keeps
+// the file as it was read, so the next pull rewrites it, also when it carries
+// the same state.
 func (s *Store) Load() (*File, error) {
 	marker := filepath.Join(s.dataDir, MarkerName)
 	switch _, err := os.Lstat(marker); {
@@ -168,7 +184,23 @@ func (s *Store) Load() (*File, error) {
 		return nil, fmt.Errorf("statestore: load: %w", err)
 	}
 	s.record, s.failureDetection, s.secrets = key, f.FailureDetection, f.Secrets
+	if !f.DeviceRules {
+		closeUserAccess(f.Bridge)
+	}
 	return f, nil
+}
+
+// closeUserAccess gives each user access provider of b that has no rules an
+// empty list, which allows its devices nothing.
+func closeUserAccess(b *api.BridgeSnapshot) {
+	if b == nil || b.UserAccess == nil {
+		return
+	}
+	for i := range b.UserAccess.Providers {
+		if p := &b.UserAccess.Providers[i]; p.Rules == nil {
+			p.Rules = []api.UserAccessRule{}
+		}
+	}
 }
 
 // loadFile reads the stored state of the node nodeID under dataDir. It returns
@@ -256,7 +288,9 @@ func (s *Store) EndRestore() error {
 // it holds, and so does a pull whose secrets block is null, as the bridge
 // managers keep the inventory they hold.
 // The area block is stored as the pull carries it: its null is a state, so a
-// pull without it stores none, whatever the file held before.
+// pull without it stores none, whatever the file held before. DeviceRules is
+// always set: the bridge block holds each provider's rules as the control plane
+// sent them.
 //
 // It writes the file, mode 0600, when the content, compared without
 // saved_at, differs from what is on disk, and on every pull while
@@ -280,6 +314,7 @@ func (s *Store) Observer(
 			Peers:            desired.Peers,
 			Policy:           desired.Policy,
 			Bridge:           desired.Bridge,
+			DeviceRules:      true,
 			Secrets:          desired.Secrets,
 			SharedSubnets:    desired.SharedSubnets,
 			FailureDetection: desired.FailureDetection,

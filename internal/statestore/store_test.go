@@ -139,6 +139,7 @@ func TestStore_RoundTrip(t *testing.T) {
 		Peers:            pull.Peers,
 		Policy:           pull.Policy,
 		Bridge:           pull.Bridge,
+		DeviceRules:      true,
 		Secrets:          pull.Secrets,
 		SharedSubnets:    pull.SharedSubnets,
 		FailureDetection: pull.FailureDetection,
@@ -185,6 +186,7 @@ func TestStore_LoadErrors(t *testing.T) {
 		{name: "another node", content: new(`{"version":1,"node_id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0ff","saved_at":"2026-11-28T12:00:00Z","peers":[],"policy":null,"bridge":null,"shared_subnets":null}`), want: ErrForeign},
 		{name: "truncated", content: new(`{"version":1,"node_id":"` + testNodeID + `","peers":[`), wrapped: true},
 		{name: "empty", content: new(""), wrapped: true},
+		{name: "not JSON", content: new("not json"), wrapped: true},
 		{name: "version 2", content: new(`{"version":2,"node_id":"` + testNodeID + `","peers":[]}`), wrapped: true},
 	}
 	for _, tt := range tests {
@@ -420,6 +422,143 @@ func TestStore_LoadWithoutAnAreaMember(t *testing.T) {
 	}
 	if len(f.Peers) != 1 {
 		t.Errorf("Load() Peers = %+v, want the one stored peer", f.Peers)
+	}
+}
+
+// A provider's device rules come back from Load as the pull carried them, an
+// absent list as absent and an empty one as empty, and the file says that the
+// release that wrote it knew the rules.
+func TestStore_KeepsTheDeviceRulesAsPulled(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := newTestStore(dir)
+	pull := fullPull()
+	pull.Bridge.UserAccess.Providers = []api.UserAccessProvider{
+		{ID: "ua-absent", Slug: "contractors", Kind: api.UserAccessKindWireGuard},
+		{ID: "ua-empty", Slug: "tailnet", Kind: api.UserAccessKindTailscale, Rules: []api.UserAccessRule{}},
+		{ID: "ua-filled", Slug: "field-team", Kind: api.UserAccessKindWireGuard, Rules: []api.UserAccessRule{
+			{DeviceID: "dev-1", Protocol: "tcp", DestinationCIDR: "10.42.0.7/32", Ports: &api.PortRange{From: 443, To: 443}, Log: true},
+		}},
+	}
+	s.Observer(nil, nil, nil, nil)(context.Background(), pull)
+
+	restarted, _, _ := newTestStore(dir)
+	f, err := restarted.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !reflect.DeepEqual(f.Bridge, pull.Bridge) {
+		gotJSON, _ := json.Marshal(f.Bridge)
+		wantJSON, _ := json.Marshal(pull.Bridge)
+		t.Errorf("Load() Bridge =\n%s\nwant\n%s", gotJSON, wantJSON)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"device_rules":true`,
+		`{"id":"ua-absent","slug":"contractors","kind":"wireguard"}`,
+		`{"id":"ua-empty","slug":"tailnet","kind":"tailscale","rules":[]}`,
+		`"rules":[{"device_id":"dev-1","protocol":"tcp","destination_cidr":"10.42.0.7/32","ports":{"from":443,"to":443},"log":true}]`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("the stored state holds no %s: %s", want, raw)
+		}
+	}
+}
+
+// A file without device_rules comes from a release that dropped the rules, so
+// it cannot say whether the pull carried any: Load gives each provider without
+// rules an empty list, which allows nothing, whatever its kind. A file without
+// a provider to close loads as it is.
+func TestStore_LoadClosesTheProvidersOfAnEarlierRelease(t *testing.T) {
+	tests := []struct {
+		name string
+		// bridge is the file's bridge member and the comma after it.
+		bridge string
+		want   *api.BridgeSnapshot
+	}{
+		{
+			name:   "providers without rules",
+			bridge: `"bridge":{"relay":null,"user_access":{"enabled":true,"providers":[{"id":"ua-1","slug":"field-team","kind":"wireguard","listen_port":51821},{"id":"ua-2","slug":"tailnet","kind":"tailscale","auth_secret_name":"ts-join"}]},"ingress":null,"site_to_site":null,"desktop_relay":null},`,
+			want: &api.BridgeSnapshot{UserAccess: &api.UserAccessConfig{Enabled: true, Providers: []api.UserAccessProvider{
+				{ID: "ua-1", Slug: "field-team", Kind: api.UserAccessKindWireGuard, ListenPort: 51821, Rules: []api.UserAccessRule{}},
+				{ID: "ua-2", Slug: "tailnet", Kind: api.UserAccessKindTailscale, AuthSecretName: "ts-join", Rules: []api.UserAccessRule{}},
+			}}},
+		},
+		{
+			name:   "a provider with rules keeps them",
+			bridge: `"bridge":{"user_access":{"enabled":true,"providers":[{"id":"ua-1","slug":"field-team","kind":"wireguard","rules":[{"protocol":"icmp","destination_cidr":"10.42.0.0/16"}]}]}},`,
+			want: &api.BridgeSnapshot{UserAccess: &api.UserAccessConfig{Enabled: true, Providers: []api.UserAccessProvider{
+				{ID: "ua-1", Slug: "field-team", Kind: api.UserAccessKindWireGuard, Rules: []api.UserAccessRule{{Protocol: "icmp", DestinationCIDR: "10.42.0.0/16"}}},
+			}}},
+		},
+		{
+			name:   "providers null",
+			bridge: `"bridge":{"user_access":{"enabled":true,"providers":null}},`,
+			want:   &api.BridgeSnapshot{UserAccess: &api.UserAccessConfig{Enabled: true}},
+		},
+		{name: "user_access null", bridge: `"bridge":{"relay":null,"user_access":null},`, want: &api.BridgeSnapshot{}},
+		{name: "no user_access", bridge: `"bridge":{"relay":null},`, want: &api.BridgeSnapshot{}},
+		{name: "bridge null", bridge: `"bridge":null,`},
+		{name: "no bridge"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRaw(t, dir, `{"version":1,"node_id":"`+testNodeID+`","saved_at":"2026-11-28T12:00:00Z","peers":[],"policy":null,`+tt.bridge+`"shared_subnets":null}`)
+			s, _, _ := newTestStore(dir)
+
+			f, err := s.Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if !reflect.DeepEqual(f.Bridge, tt.want) {
+				gotJSON, _ := json.Marshal(f.Bridge)
+				wantJSON, _ := json.Marshal(tt.want)
+				t.Errorf("Load() Bridge =\n%s\nwant\n%s", gotJSON, wantJSON)
+			}
+		})
+	}
+}
+
+// The first pull after an upgrade writes the earlier release's file anew with
+// device_rules, also when it carries the state the file holds. An equal pull
+// after it writes nothing.
+func TestStore_TheNextPullMarksAnEarlierReleasesFile(t *testing.T) {
+	dir := t.TempDir()
+	// The pull has no bridge block, so the member is the only difference
+	// between it and the file.
+	pull := fullPull()
+	pull.Bridge = nil
+	s, _, _ := newTestStore(dir)
+	s.Observer(nil, nil, nil, nil)(context.Background(), pull)
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const member = `"device_rules":true,`
+	if !bytes.Contains(raw, []byte(member)) {
+		t.Fatalf("the stored state holds no %s: %s", member, raw)
+	}
+	writeRaw(t, dir, strings.Replace(string(raw), member, "", 1))
+
+	restarted, _, clock := newTestStore(dir)
+	if _, err := restarted.Load(); err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	observe := restarted.Observer(nil, nil, nil, nil)
+	*clock = clock.Add(time.Minute)
+	observe(context.Background(), pull)
+	marked := readFile(t, dir)
+	if !marked.DeviceRules || !marked.SavedAt.Equal(*clock) {
+		t.Errorf("stored state after the first pull: device_rules %t and saved_at %v, want true and %v", marked.DeviceRules, marked.SavedAt, *clock)
+	}
+
+	*clock = clock.Add(time.Minute)
+	observe(context.Background(), pull)
+	if got := readFile(t, dir).SavedAt; !got.Equal(marked.SavedAt) {
+		t.Errorf("saved_at after an equal pull = %v, want %v", got, marked.SavedAt)
 	}
 }
 
