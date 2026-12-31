@@ -330,3 +330,140 @@ func TestConnLogger_Concurrent(t *testing.T) {
 	wg.Wait()
 	c.summarize()
 }
+
+// deviceSet is the set of one interface as DeviceEnforcer records it: rule 0
+// opens 10.42.0.7:443 to the device at 10.99.0.2, rule 3 opens ICMP to the
+// whole provider.
+func deviceSet(generation string) map[string]deviceConnRule {
+	return map[string]deviceConnRule{
+		generation + "/0": {providerID: "P", deviceID: "D", index: 0, rule: FirewallRule{SrcIP: "10.99.0.2/32", DstIP: "10.42.0.7/32", Port: 443, Protocol: "tcp", Action: "allow", LogTag: generation + "/0"}},
+		generation + "/3": {providerID: "P", index: 3, rule: FirewallRule{DstIP: "10.42.0.0/16", Protocol: "icmp", Action: "allow", LogTag: generation + "/3"}},
+	}
+}
+
+func TestConnLogger_DeviceLine(t *testing.T) {
+	var buf bytes.Buffer
+	c := NewConnLogger(debugLogger(&buf))
+	var forwarded []string
+	c.ForwardTo(func(_ time.Time, severity, message string) {
+		forwarded = append(forwarded, severity+" "+message+"\n")
+	})
+	c.setDeviceRules("wg-ua-1", deviceSet("d1"))
+	for _, tt := range []struct {
+		name string
+		ev   ConnEvent
+		want string
+	}{
+		{
+			"tcp of a device", https443("d1/0", "10.99.0.2"),
+			`provider_id=P device_id=D rule=0 direction=forward protocol=tcp src=10.99.0.2 dst=10.42.0.7 dst_port=443`,
+		},
+		{
+			"icmp under a rule without a device",
+			ConnEvent{Tag: "d1/3", Dir: ConnIn, Src: netip.MustParseAddr("10.99.0.2"), Dst: netip.MustParseAddr("10.42.0.1"), Protocol: ipProtoICMP},
+			`provider_id=P rule=3 direction=in protocol=icmp src=10.99.0.2 dst=10.42.0.1`,
+		},
+	} {
+		buf.Reset()
+		forwarded = nil
+		c.Event(tt.ev)
+		want := `level=INFO msg="device rule allowed connection" component=policy ` + tt.want + "\n"
+		if countLines(buf.String(), "level=") != 1 || !strings.HasSuffix(buf.String(), want) {
+			t.Errorf("%s: log = %q, want one line ending in %q", tt.name, buf.String(), want)
+		}
+		if len(forwarded) != 1 || !strings.HasPrefix(forwarded[0], "info ") || !strings.HasSuffix(forwarded[0], want) {
+			t.Errorf("%s: forwarded %q, want one info record ending in %q", tt.name, forwarded, want)
+		}
+	}
+}
+
+func TestConnLogger_DeviceSets(t *testing.T) {
+	const (
+		noRule  = "policy connection event names no logged rule"
+		noMatch = "policy connection event does not match its rule"
+	)
+	var buf bytes.Buffer
+	c := NewConnLogger(debugLogger(&buf))
+	// expect sends ev and wants one line with the message msg.
+	expect := func(what string, ev ConnEvent, msg string) {
+		t.Helper()
+		buf.Reset()
+		c.Event(ev)
+		if countLines(buf.String(), "level=") != 1 || !strings.Contains(buf.String(), `msg="`+msg+`"`) {
+			t.Errorf("%s: log = %q, want one line %q", what, buf.String(), msg)
+		}
+	}
+
+	c.setDeviceRules("wg-ua-1", deviceSet("d1"))
+	c.setDeviceRules("wg-ua-2", deviceSet("d2"))
+	// Two policy applies between two device applies push out no device tag,
+	// and a device apply pushes out no policy tag.
+	c.SetRuleset("R1", []FirewallRule{tcp7001("1/0")})
+	c.SetRuleset("R2", []FirewallRule{tcp7001("2/0")})
+	c.setDeviceRules("wg-ua-1", deviceSet("d3"))
+	expect("the current set", https443("d3/0", "10.99.0.2"), deviceConnLine)
+	expect("the previous set", https443("d1/0", "10.99.0.2"), deviceConnLine)
+	expect("the set of another interface", https443("d2/0", "10.99.0.2"), deviceConnLine)
+	expect("the current revision", syn7001("2/0", 41001), connLine)
+	expect("the previous revision", syn7001("1/0", 41001), connLine)
+	expect("a device the rule does not name", https443("d3/0", "10.99.0.3"), noMatch)
+
+	// An apply on another interface, and one taken back there or of the
+	// policy, change none of the other sets.
+	c.setDeviceRules("wg-ua-2", deviceSet("d4"))
+	c.revertDeviceRules("wg-ua-2")
+	c.SetRuleset("R3", []FirewallRule{tcp7001("3/0")})
+	c.Revert()
+	expect("a set that was taken back", https443("d4/0", "10.99.0.2"), noRule)
+	expect("the set before it", https443("d2/0", "10.99.0.2"), deviceConnLine)
+	expect("the current set beside it", https443("d3/0", "10.99.0.2"), deviceConnLine)
+	expect("the previous set beside it", https443("d1/0", "10.99.0.2"), deviceConnLine)
+	expect("the revision before the one taken back", syn7001("2/0", 41001), connLine)
+
+	c.setDeviceRules("wg-ua-1", deviceSet("d5"))
+	expect("a set two applies back", https443("d1/0", "10.99.0.2"), noRule)
+
+	c.keepDeviceRules([]string{"wg-ua-2"})
+	expect("the current set of a forgotten interface", https443("d5/0", "10.99.0.2"), noRule)
+	expect("the previous set of a forgotten interface", https443("d3/0", "10.99.0.2"), noRule)
+	expect("the set of a kept interface", https443("d2/0", "10.99.0.2"), deviceConnLine)
+
+	// The backends' readers report while the DeviceEnforcer changes the sets.
+	// One call beside one event is enough: without the lock nothing orders the
+	// two, and the race detector reports them whichever runs first.
+	for name, change := range map[string]func(c *ConnLogger){
+		"setDeviceRules":    func(c *ConnLogger) { c.setDeviceRules("wg-ua-1", deviceSet("d2")) },
+		"revertDeviceRules": func(c *ConnLogger) { c.revertDeviceRules("wg-ua-1") },
+		"keepDeviceRules":   func(c *ConnLogger) { c.keepDeviceRules(nil) },
+	} {
+		t.Run(name+" beside an event", func(*testing.T) {
+			c := NewConnLogger(testLogger())
+			c.setDeviceRules("wg-ua-1", deviceSet("d1"))
+			var wg sync.WaitGroup
+			wg.Go(func() { change(c) })
+			wg.Go(func() { c.Event(https443("d1/0", "10.99.0.2")) })
+			wg.Wait()
+		})
+	}
+}
+
+func TestConnLogger_DeviceAndPolicyLinesShareTheLimit(t *testing.T) {
+	var buf bytes.Buffer
+	c := NewConnLogger(debugLogger(&buf))
+	c.now, _ = fixedClock(time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC))
+	c.SetRuleset("R", []FirewallRule{tcp7001("1/0")})
+	c.setDeviceRules("wg-ua-1", deviceSet("d1"))
+	for i := range 40 {
+		c.Event(syn7001("1/0", uint16(40000+i)))
+		c.Event(https443("d1/0", "10.99.0.2"))
+	}
+	policy, device := countLines(buf.String(), connLine), countLines(buf.String(), deviceConnLine)
+	if policy != 25 || device != 25 {
+		t.Errorf("80 events at one instant logged %d policy and %d device lines, want 25 and 25", policy, device)
+	}
+	buf.Reset()
+	c.summarize()
+	if !strings.Contains(buf.String(), "rate_limited=30 lost=0") {
+		t.Errorf("log = %q, want a summary of the 15 lines of each kind that were dropped", buf.String())
+	}
+}

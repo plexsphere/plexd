@@ -63,14 +63,9 @@ func (e *PolicyEngine) BuildFirewallRules(rules []api.PolicyRule, iface string) 
 			return nil, fmt.Errorf("policy: rule %d: unsupported action %q", i, *r.LegacyAction)
 		}
 
-		var proto string
-		switch r.Protocol {
-		case "tcp", "udp", "icmp":
-			proto = r.Protocol
-		case "any":
-			proto = ""
-		default:
-			return nil, fmt.Errorf("policy: rule %d: unsupported protocol %q", i, r.Protocol)
+		proto, err := translateProtocol(r.Protocol)
+		if err != nil {
+			return nil, fmt.Errorf("policy: rule %d: %w", i, err)
 		}
 
 		src, err := validateCIDR(r.SourceCIDR)
@@ -86,22 +81,9 @@ func (e *PolicyEngine) BuildFirewallRules(rules []api.PolicyRule, iface string) 
 				i, r.SourceCIDR, r.DestinationCIDR)
 		}
 
-		// Ports are only valid for tcp/udp; a portless protocol with ports set
-		// violates the contract.
-		if r.Ports != nil && proto != "tcp" && proto != "udp" {
-			return nil, fmt.Errorf("policy: rule %d: ports set on portless protocol %q", i, r.Protocol)
-		}
-
-		var port, portTo int
-		if r.Ports != nil {
-			if r.Ports.From < 1 || r.Ports.From > 65535 || r.Ports.To < r.Ports.From || r.Ports.To > 65535 {
-				return nil, fmt.Errorf("policy: rule %d: port range %d-%d out of bounds",
-					i, r.Ports.From, r.Ports.To)
-			}
-			port = r.Ports.From
-			if r.Ports.To > r.Ports.From {
-				portTo = r.Ports.To
-			}
+		port, portTo, err := translatePorts(r.Protocol, r.Ports)
+		if err != nil {
+			return nil, fmt.Errorf("policy: rule %d: %w", i, err)
 		}
 
 		fw := FirewallRule{
@@ -134,7 +116,40 @@ func (e *PolicyEngine) BuildFirewallRules(rules []api.PolicyRule, iface string) 
 	return fwRules, nil
 }
 
-// validateCIDR parses a policy rule address, which must be an IPv4 or IPv6
+// translateProtocol returns the FirewallRule protocol of a rule the control
+// plane compiled, for the policy or for user access devices: tcp, udp and icmp
+// stay, and any becomes "", every protocol.
+func translateProtocol(protocol string) (string, error) {
+	switch protocol {
+	case "tcp", "udp", "icmp":
+		return protocol, nil
+	case "any":
+		return "", nil
+	}
+	return "", fmt.Errorf("unsupported protocol %q", protocol)
+}
+
+// translatePorts returns the Port and PortTo of a compiled rule's ports.
+// protocol is the rule's own spelling, any included, because the error names
+// it. Ports are valid for tcp and udp alone. Absent ports are 0 and 0, every
+// port; a caller whose format requires them checks that itself.
+func translatePorts(protocol string, ports *api.PortRange) (from, to int, err error) {
+	if ports == nil {
+		return 0, 0, nil
+	}
+	if protocol != "tcp" && protocol != "udp" {
+		return 0, 0, fmt.Errorf("ports set on portless protocol %q", protocol)
+	}
+	if ports.From < 1 || ports.From > 65535 || ports.To < ports.From || ports.To > 65535 {
+		return 0, 0, fmt.Errorf("port range %d-%d out of bounds", ports.From, ports.To)
+	}
+	if ports.To > ports.From {
+		to = ports.To
+	}
+	return ports.From, to, nil
+}
+
+// validateCIDR parses a compiled rule's address, which must be an IPv4 or IPv6
 // prefix. The zero value is rejected explicitly: the backends read an empty
 // address as "match any", so an omitted field would widen the rule instead of
 // narrowing it. An IPv4-mapped IPv6 prefix is rejected too: it names an IPv4
