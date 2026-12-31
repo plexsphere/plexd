@@ -163,8 +163,24 @@ func copyUserAccess(src *api.UserAccessConfig) *api.UserAccessConfig {
 	cp.Providers = slices.Clone(src.Providers)
 	for i := range cp.Providers {
 		cp.Providers[i].Devices = slices.Clone(src.Providers[i].Devices)
+		cp.Providers[i].Rules = copyUserAccessRules(src.Providers[i].Rules)
 	}
 	return &cp
+}
+
+// copyUserAccessRules returns a deep copy of src, each rule's Ports included.
+// slices.Clone keeps a nil list nil and an empty one empty, and the two differ:
+// nil comes from a control plane that predates device rules, and an empty list
+// allows a provider's devices nothing.
+func copyUserAccessRules(src []api.UserAccessRule) []api.UserAccessRule {
+	dst := slices.Clone(src)
+	for i := range dst {
+		if src[i].Ports != nil {
+			ports := *src[i].Ports
+			dst[i].Ports = &ports
+		}
+	}
+	return dst
 }
 
 func copyIngress(src *api.IngressConfig) *api.IngressConfig {

@@ -114,6 +114,15 @@ const (
 // every other such issue with 409 desktop_relay_not_served.
 const FeatureDesktopRelay = "desktop_relay"
 
+// FeatureUserAccessPolicy is the feature of the "User access" section of the
+// agent contract. A bridge that declares it judges what the devices of a user
+// access provider send into the mesh, and to the bridge's own mesh address,
+// by UserAccessProvider.Rules, and reports a provider whose rules it cannot
+// apply as down. The control plane opens the destination nodes of a Policy
+// whose source is a provider or a device only while the bridge's latest
+// heartbeat declared it.
+const FeatureUserAccessPolicy = "user_access_policy"
+
 type HeartbeatRequest struct {
 	ClientNow      time.Time      `json:"client_now"`
 	BinaryChecksum string         `json:"binary_checksum"`
@@ -2985,9 +2994,10 @@ type UserAccessConfig struct {
 }
 
 // UserAccessProvider is one provider of the block, the control plane's
-// NodeStateBridgeUserAccessProvider. It carries the members of its Kind and no
-// others: ListenPort, AddressPool, MaxDevices and Devices for wireguard,
-// AuthSecretName for tailscale and netbird.
+// NodeStateBridgeUserAccessProvider. Besides ID, Slug, Kind and Rules it
+// carries the members of its Kind and no others: ListenPort, AddressPool,
+// MaxDevices and Devices for wireguard, AuthSecretName for tailscale and
+// netbird.
 type UserAccessProvider struct {
 	// ID is a UUID; ValidUserAccessProviderID checks it.
 	ID   string `json:"id"`
@@ -3009,6 +3019,14 @@ type UserAccessProvider struct {
 	// netbird provider joins with, a Tailscale auth key or a NetBird setup
 	// key as plain text.
 	AuthSecretName string `json:"auth_secret_name,omitempty"`
+	// Rules are the provider's device rules: what its devices may reach in
+	// the mesh, the bridge's own mesh address included. An empty list allows
+	// them nothing. A nil list is an absent or null member: a control plane
+	// that predates device rules sends none, and the bridge forwards the
+	// provider's traffic unfiltered. omitzero keeps the two apart in the
+	// stored state, where omitempty would write an empty list as an absent
+	// one.
+	Rules []UserAccessRule `json:"rules,omitzero"`
 }
 
 // UserAccessDevice is one device of a wireguard provider, the control plane's
@@ -3019,6 +3037,23 @@ type UserAccessDevice struct {
 	Slug      string `json:"slug"`
 	PublicKey string `json:"public_key"`
 	Address   string `json:"address"`
+}
+
+// UserAccessRule is one device rule of a provider, the control plane's
+// NodeStateBridgeUserAccessRule: it allows the traffic to DestinationCIDR that
+// its protocol and port range match. The order of the rules carries no
+// meaning. Replies aside, a device's traffic into the mesh, or to the bridge's
+// own mesh address, is dropped when no rule allows it. A rule with a DeviceID
+// matches the packets from the Address of that entry in Devices, and none while
+// Devices holds no such entry; a rule without one matches every packet of the
+// provider. Protocol is tcp, udp, icmp or any. Ports is present iff Protocol is
+// tcp or udp. Log asks for a log line per connection the rule allows.
+type UserAccessRule struct {
+	DeviceID        string     `json:"device_id,omitempty"`
+	Protocol        string     `json:"protocol"`
+	DestinationCIDR string     `json:"destination_cidr"`
+	Ports           *PortRange `json:"ports,omitempty"`
+	Log             bool       `json:"log,omitempty"`
 }
 
 // The kinds of a user access provider.

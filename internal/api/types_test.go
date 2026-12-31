@@ -2986,8 +2986,10 @@ func TestUserAccessConfig_JSONRoundTrip(t *testing.T) {
 }
 
 // TestUserAccessConfig_DecodesContractBlock decodes the example block of the
-// agent contract's User access section (plexsphere/plexsphere@4935e06,
-// docs/reference/api/plexd-agent-contract.md).
+// agent contract's User access section (plexsphere/plexsphere@27d679ef,
+// docs/reference/api/plexd-agent-contract.md) and encodes it to the same JSON:
+// a provider with a rule for one device and one for all of them, and one whose
+// empty rules allow nothing.
 func TestUserAccessConfig_DecodesContractBlock(t *testing.T) {
 	const block = `{
   "user_access": {
@@ -3013,13 +3015,27 @@ func TestUserAccessConfig_DecodesContractBlock(t *testing.T) {
             "public_key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
             "address": "10.99.0.3"
           }
+        ],
+        "rules": [
+          {
+            "device_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1",
+            "protocol": "tcp",
+            "destination_cidr": "10.42.0.7/32",
+            "ports": { "from": 443, "to": 443 },
+            "log": true
+          },
+          {
+            "protocol": "icmp",
+            "destination_cidr": "10.42.0.0/16"
+          }
         ]
       },
       {
         "id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2",
         "slug": "tailnet",
         "kind": "tailscale",
-        "auth_secret_name": "tailscale-auth-key"
+        "auth_secret_name": "tailscale-auth-key",
+        "rules": []
       }
     ]
   }
@@ -3056,16 +3072,78 @@ func TestUserAccessConfig_DecodesContractBlock(t *testing.T) {
 				{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", Slug: "alice-laptop", PublicKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", Address: "10.99.0.2"},
 				{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d2", Slug: "bob-phone", PublicKey: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=", Address: "10.99.0.3"},
 			},
+			Rules: []UserAccessRule{
+				{DeviceID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", Protocol: "tcp", DestinationCIDR: "10.42.0.7/32", Ports: &PortRange{From: 443, To: 443}, Log: true},
+				{Protocol: "icmp", DestinationCIDR: "10.42.0.0/16"},
+			},
 		},
 		{
 			ID:             "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2",
 			Slug:           "tailnet",
 			Kind:           UserAccessKindTailscale,
 			AuthSecretName: "tailscale-auth-key",
+			Rules:          []UserAccessRule{},
 		},
 	}
+	// DeepEqual tells the empty list of the second provider from a nil one.
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Providers =\n  %+v\nwant\n  %+v", got, want)
+		gotJSON, _ := json.Marshal(got)
+		wantJSON, _ := json.Marshal(want)
+		t.Errorf("Providers =\n  %s\nwant\n  %s", gotJSON, wantJSON)
+	}
+
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(block), &members); err != nil {
+		t.Fatalf("decode the example's members: %v", err)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, members["user_access"]); err != nil {
+		t.Fatalf("compact the contract's example: %v", err)
+	}
+	data, err := json.Marshal(bridge.UserAccess)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(data) != compact.String() {
+		t.Errorf("JSON =\n  %s\nwant the contract's example\n  %s", data, compact.String())
+	}
+}
+
+// TestUserAccessProvider_RulesAbsentNullAndEmpty decodes a provider without
+// rules and one with "rules": null into a nil Rules, which marshals without
+// the key, and one with "rules": [] into an empty Rules, which marshals as [].
+// An absent list leaves the provider's traffic unfiltered and an empty one
+// allows nothing, so neither may turn into the other. The test also pins the
+// name of the feature by which a bridge declares that it applies the rules.
+func TestUserAccessProvider_RulesAbsentNullAndEmpty(t *testing.T) {
+	const head = `{"id":"0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2","slug":"tailnet","kind":"tailscale","auth_secret_name":"tailscale-auth-key"`
+	for _, tc := range []struct {
+		member  string
+		wantNil bool
+		want    string
+	}{
+		{member: ``, wantNil: true, want: ``},
+		{member: `,"rules":null`, wantNil: true, want: ``},
+		{member: `,"rules":[]`, wantNil: false, want: `,"rules":[]`},
+	} {
+		var p UserAccessProvider
+		if err := json.Unmarshal([]byte(head+tc.member+`}`), &p); err != nil {
+			t.Fatalf("decode %q: %v", tc.member, err)
+		}
+		if (p.Rules == nil) != tc.wantNil || len(p.Rules) != 0 {
+			t.Errorf("decode %q: Rules = %#v, want no rule and nil %t", tc.member, p.Rules, tc.wantNil)
+		}
+		data, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("marshal %q: %v", tc.member, err)
+		}
+		if want := head + tc.want + `}`; string(data) != want {
+			t.Errorf("decode %q, marshal: %s, want %s", tc.member, data, want)
+		}
+	}
+
+	if got := FeatureUserAccessPolicy; got != "user_access_policy" {
+		t.Errorf("FeatureUserAccessPolicy = %q, want user_access_policy", got)
 	}
 }
 
