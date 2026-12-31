@@ -141,7 +141,7 @@ jobs:
           grep -q -- '--- PASS: TestTimeServer_RealHost ' "$RUNNER_TEMP/real-timeserver.txt"
 
       # Creating network namespaces and loading nftables rules need root, so
-      # fourteen of the fifteen Linux tests against the real kernel skip in the
+      # fifteen of the sixteen Linux tests against the real kernel skip in the
       # unprivileged run above. They build their namespaces, links and TUN
       # devices themselves and leave the runner's own links and ruleset alone.
       # The traffic test TestNftablesController_RealTraffic runs the same
@@ -149,8 +149,12 @@ jobs:
       # TestNftablesController_RealConnLog the same checks as the macOS one,
       # each through a TUN device in a fresh namespace. The
       # connection-log test reads what plexd's log rules send to NFLOG group
-      # 28772 in that namespace. All three ask for PLEXD_TEST_REAL_NFTABLES,
-      # so sudo go test ./... on a developer's machine creates nothing unasked.
+      # 28772 in that namespace. The device rules test
+      # TestNftablesController_RealDeviceRules joins a bridge to the
+      # namespaces of a user access device, a mesh node and a host, and
+      # proves with traffic what the table inet plexd-devices lets the
+      # device reach. All four ask for PLEXD_TEST_REAL_NFTABLES, so sudo go
+      # test ./... on a developer's machine creates nothing unasked.
       # The site-to-site link test TestNetlinkVPNController_RealLinks creates
       # an xfrm interface, a tun device and WireGuard interfaces in a
       # namespace of its own and asks for PLEXD_TEST_REAL_LINKS for the same
@@ -236,7 +240,7 @@ jobs:
       # with its ID and TTL 10.
       # The absolute go path is resolved before sudo resets PATH, and the two
       # cache variables let root reuse what the step above downloaded and
-      # built. The step fails unless all fifteen tests passed: a skip would
+      # built. The step fails unless all sixteen tests passed: a skip would
       # pass as well otherwise, so it greps the -v output for each PASS line.
       # The space after each name keeps one test's line from matching
       # another's.
@@ -246,11 +250,12 @@ jobs:
           set -o pipefail
           command -v iptables-legacy >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends iptables; }
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_NFTABLES=1 \
-            "$(command -v go)" test -race -count=1 -v -run '^TestNftablesController_Real(Traffic|ConnLog)?$' ./internal/policy/ \
+            "$(command -v go)" test -race -count=1 -v -run '^TestNftablesController_Real(Traffic|ConnLog|DeviceRules)?$' ./internal/policy/ \
             | tee "$RUNNER_TEMP/real-nftables.txt"
           grep -q -- '--- PASS: TestNftablesController_Real ' "$RUNNER_TEMP/real-nftables.txt"
           grep -q -- '--- PASS: TestNftablesController_RealTraffic ' "$RUNNER_TEMP/real-nftables.txt"
           grep -q -- '--- PASS: TestNftablesController_RealConnLog ' "$RUNNER_TEMP/real-nftables.txt"
+          grep -q -- '--- PASS: TestNftablesController_RealDeviceRules ' "$RUNNER_TEMP/real-nftables.txt"
           sudo env GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)" PLEXD_TEST_REAL_LINKS=1 \
             "$(command -v go)" test -race -count=1 -v -run '^(TestNetlinkVPNController_RealLinks|TestNetlinkRouteController_RealRoutes|TestRTTProbe_RealAnswersOnlyTheMeshInterface|TestSession_RealAcceptsOnlyMeshAndLocal|TestServer_RealAnswersNoOtherNetwork|TestNetlinkController_RealReplaceAddress|TestNetlinkController_RealClampMSS|TestRelay_SocketBuffers|TestRelayKernel_Real|TestAreaForwarding_Real|TestGuard_Real|TestMDNS_RealNetns)$' ./internal/bridge/ ./internal/wireguard/ ./internal/tunnel/ ./internal/meshdns/ ./internal/hostfw/ ./internal/dnssd/ \
             | tee "$RUNNER_TEMP/real-links.txt"

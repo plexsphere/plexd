@@ -26,7 +26,7 @@ import (
 const tableName = "plexd"
 
 // netlinkBufferBase and netlinkBufferPerRule size the netlink socket of one
-// ApplyRules batch: the base plus the allowance for every rule the batch
+// batch of rules: the base plus the allowance for every rule the batch
 // adds. The kernel echoes every rule add back on the socket, and the echoes
 // of a batch queue there until the batch is acknowledged, so the default
 // buffer of about 208 KiB overflows (ENOBUFS) once a batch adds about 110
@@ -63,8 +63,8 @@ const ctDirectionReply = 1
 const nflogGroup uint16 = 28772
 
 // NftablesController implements FirewallController using the Linux nftables subsystem
-// via the google/nftables netlink library. It manages one inet filter table
-// ("plexd"), which matches IPv4 and IPv6 alike, and gives every configured
+// via the google/nftables netlink library. For the policy it manages the inet
+// table "plexd", which matches IPv4 and IPv6 alike, and gives every configured
 // chain name three base chains in it: one on the input hook for traffic
 // addressed to the node, one on the forward hook for traffic it routes, and
 // one on the output hook for traffic the node's own sockets send. All three
@@ -87,6 +87,11 @@ const nflogGroup uint16 = 28772
 // An interface SetTransit gave a transit mode gets a rule ahead of the
 // others in the forward and output chains, which decides what arrives on it
 // and leaves through it (chainRuleExprs).
+//
+// It implements DeviceFirewall in a second inet table, "plexd-devices", whose
+// chains judge what user access devices send into the mesh
+// (ApplyDeviceRules). The methods that take a chain name never touch that
+// table, and the device rules never touch "plexd".
 type NftablesController struct {
 	logger *slog.Logger
 
@@ -98,20 +103,30 @@ type NftablesController struct {
 	// batch. It is writeChains, which tests replace.
 	write func(chain string, lists [3][]chainEntry) error
 
+	// writeDevice writes the forward, prerouting and output list of a device
+	// rule set into the kernel in one batch. It is writeDeviceChains, which
+	// tests replace.
+	writeDevice func(iface string, lists [3][]chainEntry) error
+
+	// endFlows ends the flows toward an address in sources that may carry a
+	// connection whose rule was revoked. It is endDeviceFlows, which tests
+	// replace.
+	endFlows func(mesh, sources netip.Prefix) (ended uint, err error)
+
 	mu     sync.Mutex // guards sink, reader, listOnly and transit
 	sink   ConnSink
 	reader *nflogReader
 	// listOnly is set once the kernel refused a ruleset with sets and took
-	// it as a list. Every later apply writes the list until the process
-	// ends.
+	// it as a list. Every later apply, of policy and of device rules, writes
+	// the list until the process ends.
 	listOnly bool
 	// transit holds the transit mode of every interface SetTransit gave
 	// one other than TransitUnset.
 	transit map[string]TransitMode
 }
 
-// ruleSetsUnavailable is the Warn line ApplyRules logs when the kernel
-// refused the rule sets and took the rules as a list.
+// ruleSetsUnavailable is the Warn line ApplyRules and ApplyDeviceRules log
+// when the kernel refused the rule sets and took the rules as a list.
 const ruleSetsUnavailable = "policy rule sets unavailable, rules are installed as a list"
 
 var (
@@ -124,6 +139,8 @@ var (
 func NewNftablesController(logger *slog.Logger) *NftablesController {
 	c := &NftablesController{logger: logger, openLog: openNflog}
 	c.write = c.writeChains
+	c.writeDevice = c.writeDeviceChains
+	c.endFlows = endDeviceFlows
 	return c
 }
 
@@ -146,9 +163,9 @@ func (c *NftablesController) SetTransit(iface string, mode TransitMode) {
 }
 
 // SetConnSink sets the sink the NFLOG reader hands the connections of logged
-// rules to. Without a sink ApplyRules installs no log rule. A reader opened
-// for an earlier sink is closed, and the next ApplyRules with a logged rule
-// opens one for this sink.
+// rules to, those of the policy and of the device rules. Without a sink no
+// log rule is installed. A reader opened for an earlier sink is closed, and
+// the next apply with a logged rule opens one for this sink.
 func (c *NftablesController) SetConnSink(sink ConnSink) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -156,11 +173,12 @@ func (c *NftablesController) SetConnSink(sink ConnSink) {
 	c.closeReaderLocked()
 }
 
-// prepareLogging returns the rules ApplyRules installs. Rules without a log
-// tag come back as they are. For rules with one it makes sure a reader of the
-// NFLOG group runs, opening one when none does, and returns them as they are.
-// Without a sink, or when the reader cannot be opened, it returns them
-// without their log tags, and a failed open is logged at Warn.
+// prepareLogging returns the rules ApplyRules and ApplyDeviceRules install.
+// Rules without a log tag come back as they are. For rules with one it makes
+// sure a reader of the NFLOG group runs, opening one when none does, and
+// returns them as they are. Without a sink, or when the reader cannot be
+// opened, it returns them without their log tags, and a failed open is logged
+// at Warn.
 //
 // DECISION: logging never blocks enforcement (#179). A
 // reader that cannot start leaves the logged rules enforced without logging,
@@ -411,17 +429,19 @@ func (c *NftablesController) EnsureChain(chain string) error {
 // DECISION: the output chain filters only what the node itself sends from
 // an address of the mesh interface (author, 2026-11-12): the packets of its
 // own sockets, and the ICMP errors and TCP resets its kernel generates, which
-// pass as related or reply traffic. A packet the node forwards into the mesh,
-// from a user-access client, a site-to-site peer, a host behind a bridge, or
-// a container or Pod masqueraded onto the node's address, takes the forward
-// hook, whose chain matches the interface the packet arrived on, so it is not
-// filtered on its way out. Some packets reach the output chain with another
+// pass as related or reply traffic. A packet the node forwards into the mesh
+// takes the forward hook, whose chain matches the interface the packet
+// arrived on. One from a site-to-site peer, a host behind a bridge, or a
+// container or Pod masqueraded onto the node's address is therefore not
+// filtered on its way out. One from a user access device is judged on the
+// same hook by the rule set the control plane sent for its provider
+// (ApplyDeviceRules). Some packets reach the output chain with another
 // source: IPVS sends a Pod's packet to a Service endpoint behind the mesh
 // through the output hook with the Pod's address, and a socket can bind
 // another address of the node. Masquerade gives such a packet the mesh
 // address only after this hook, at postrouting, so no rule could match it;
-// the foreign-source rule (foreignSourceExprs) lets it out unfiltered, as
-// forwarded traffic leaves. A packet that leaves with a foreign source is
+// the foreign-source rule (foreignSourceExprs) lets it out unfiltered, as a
+// site-to-site peer's packet leaves. A packet with a foreign source is
 // dropped by the receiving peer's WireGuard, which accepts from a peer only
 // the addresses it allows for that peer. kube-proxy's DNAT of a host-network
 // connection to a Service never meets the output chain as plexd0 traffic:
@@ -445,9 +465,11 @@ func (c *NftablesController) EnsureChain(chain string) error {
 // Linux 5.6, and what an older kernel answers was not measured.
 func (c *NftablesController) ApplyRules(chain string, rules []FirewallRule) error {
 	rules = c.prepareLogging(rules)
-	// transit is a copy of the modes SetTransit set, taken below, so both
-	// builds of one call render the same modes.
-	var transit map[string]TransitMode
+	// transit is a copy of the modes SetTransit set, so both builds of one
+	// call render the same modes.
+	c.mu.Lock()
+	transit := maps.Clone(c.transit)
+	c.mu.Unlock()
 	// build returns the three lists and whether they hold a set.
 	build := func(sets bool) (lists [3][]chainEntry, held bool, err error) {
 		segments, err := segmentRules(rules, sets)
@@ -462,39 +484,48 @@ func (c *NftablesController) ApplyRules(chain string, rules []FirewallRule) erro
 		return lists, slices.ContainsFunc(segments, func(s segment) bool { return s.sets != nil }), nil
 	}
 
-	c.mu.Lock()
-	sets := !c.listOnly
-	transit = maps.Clone(c.transit)
-	c.mu.Unlock()
-	lists, held, err := build(sets)
-	if err != nil {
+	if err := c.writeBuilt(build, c.write, "chain", chain); err != nil {
 		return err
-	}
-	if err := c.write(chain, lists); err != nil {
-		if !held {
-			return err
-		}
-		lists, _, buildErr := build(false)
-		if buildErr != nil {
-			return buildErr
-		}
-		if listErr := c.write(chain, lists); listErr != nil {
-			return listErr
-		}
-		c.mu.Lock()
-		c.listOnly = true
-		c.mu.Unlock()
-		c.logger.Warn(ruleSetsUnavailable,
-			"component", "policy",
-			"chain", chain,
-			"error", err,
-		)
 	}
 
 	c.logger.Debug("nftables rules applied",
 		"component", "policy",
 		"chain", chain,
 		"count", len(rules),
+	)
+	return nil
+}
+
+// writeBuilt writes the lists build returns under name with write, and a second
+// time without sets when the kernel refused the ones with sets, for the reasons
+// given at ApplyRules. kind says on the log line what name is.
+func (c *NftablesController) writeBuilt(build func(sets bool) (lists [3][]chainEntry, held bool, err error),
+	write func(name string, lists [3][]chainEntry) error, kind, name string) error {
+	c.mu.Lock()
+	sets := !c.listOnly
+	c.mu.Unlock()
+	lists, held, err := build(sets)
+	if err != nil {
+		return err
+	}
+	err = write(name, lists)
+	if err == nil || !held {
+		return err
+	}
+	lists, _, buildErr := build(false)
+	if buildErr != nil {
+		return buildErr
+	}
+	if listErr := write(name, lists); listErr != nil {
+		return listErr
+	}
+	c.mu.Lock()
+	c.listOnly = true
+	c.mu.Unlock()
+	c.logger.Warn(ruleSetsUnavailable,
+		"component", "policy",
+		kind, name,
+		"error", err,
 	)
 	return nil
 }
@@ -660,16 +691,58 @@ func sumDropCounters(rules []*nftables.Rule) (packets, bytes uint64) {
 	return packets, bytes
 }
 
-// applyBufferBytes returns the netlink socket buffer size for an ApplyRules
-// batch that adds rules rules and elements set elements across the three
-// chains.
+// applyBufferBytes returns the netlink socket buffer size for a batch that
+// adds rules rules and elements set elements across all of its chains.
 func applyBufferBytes(rules, elements int) int {
 	return netlinkBufferBase + rules*netlinkBufferPerRule + elements*netlinkBufferPerElement
 }
 
 // writeChains writes lists, the input, forward and output list in that
-// order, into the three base chains of the named chain in one batch: per
-// chain AddChain, FlushChain and one AddRule per entry, then one Flush.
+// order, into the three base chains of the named chain in one batch
+// (writeLists), then one Flush.
+func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) error {
+	conn, err := newListConn(lists[:])
+	if err != nil {
+		return fmt.Errorf("policy: nftables: apply rules: %w", err)
+	}
+	table := c.ensureTable(conn)
+	input, forward, output := baseChains(table, chain)
+	if err := writeLists(conn, table, []*nftables.Chain{input, forward, output}, lists[:]); err != nil {
+		return fmt.Errorf("policy: nftables: apply rules: %w", err)
+	}
+	if err := conn.Flush(); err != nil {
+		return fmt.Errorf("policy: nftables: apply rules to chain %q: %w", chain, err)
+	}
+	return nil
+}
+
+// newListConn returns a connection for one batch that writes lists, with
+// socket buffers sized to the rules and set elements they hold
+// (applyBufferBytes).
+func newListConn(lists [][]chainEntry) (*nftables.Conn, error) {
+	rules, elements := 0, 0
+	for _, list := range lists {
+		rules += len(list)
+		for _, entry := range list {
+			if entry.set != nil {
+				elements += len(entry.set.elems)
+			}
+		}
+	}
+	return nftables.New(nftables.WithSockOptions(sizeSocketBuffers(applyBufferBytes(rules, elements))))
+}
+
+// setIDMu guards the variable google/nftables v0.3.0 counts the sets of all
+// connections in, which AddSet raises under the lock of its own connection
+// alone. The policy rules and the device rules are applied from different
+// goroutines, and a lost count would give two sets of one batch the same ID, by
+// which their rules name them.
+var setIDMu sync.Mutex
+
+// writeLists adds the base chains of table and their lists, the first list for
+// the first chain and so on, to the batch of conn: per chain AddChain,
+// FlushChain and one AddRule per entry. Its errors carry no prefix, so each
+// caller adds its own.
 //
 // A transit entry's rule carries the comment transitComment as its user data
 // (entryUserData), every other rule none.
@@ -681,24 +754,10 @@ func applyBufferBytes(rules, elements int) int {
 // add to an anonymous set, and the copy keeps the name, ID and table that
 // address the same set inside the batch. The entry's rule gets a copy of its
 // lookup that names the set.
-func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) error {
-	rules, elements := 0, 0
-	for _, list := range lists {
-		rules += len(list)
-		for _, entry := range list {
-			if entry.set != nil {
-				elements += len(entry.set.elems)
-			}
-		}
-	}
-	conn, err := nftables.New(nftables.WithSockOptions(sizeSocketBuffers(applyBufferBytes(rules, elements))))
-	if err != nil {
-		return fmt.Errorf("policy: nftables: apply rules: %w", err)
-	}
-
-	table := c.ensureTable(conn)
-	input, forward, output := baseChains(table, chain)
-	for i, nftChain := range []*nftables.Chain{input, forward, output} {
+func writeLists(conn *nftables.Conn, table *nftables.Table, chains []*nftables.Chain, lists [][]chainEntry) error {
+	setIDMu.Lock()
+	defer setIDMu.Unlock()
+	for i, nftChain := range chains {
 		conn.AddChain(nftChain)
 		conn.FlushChain(nftChain)
 		for _, entry := range lists[i] {
@@ -718,13 +777,13 @@ func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) er
 					first, chunks = chunks[0], chunks[1:]
 				}
 				if err := conn.AddSet(set, first); err != nil {
-					return fmt.Errorf("policy: nftables: apply rules: add set: %w", err)
+					return fmt.Errorf("add set: %w", err)
 				}
 				named := *set
 				named.Anonymous = false
 				for _, chunk := range chunks {
 					if err := conn.SetAddElements(&named, chunk); err != nil {
-						return fmt.Errorf("policy: nftables: apply rules: add set: %w", err)
+						return fmt.Errorf("add set: %w", err)
 					}
 				}
 				exprs = slices.Clone(exprs)
@@ -739,10 +798,6 @@ func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) er
 			conn.AddRule(&nftables.Rule{Table: table, Chain: nftChain, Exprs: exprs, UserData: entryUserData(entry)})
 		}
 	}
-
-	if err := conn.Flush(); err != nil {
-		return fmt.Errorf("policy: nftables: apply rules to chain %q: %w", chain, err)
-	}
 	return nil
 }
 
@@ -754,8 +809,8 @@ func (c *NftablesController) writeChains(chain string, lists [3][]chainEntry) er
 //
 // DECISION: the option never fails. google/nftables v0.3.0 leaves the netlink
 // socket open when a socket option returns an error, and a batch that still
-// does not fit fails on its own, with the kernel's ENOBUFS or EMSGSIZE in
-// ApplyRules's error.
+// does not fit fails on its own, with the kernel's ENOBUFS or EMSGSIZE in the
+// error of the apply.
 func sizeSocketBuffers(size int) nftables.SockOption {
 	return func(conn *netlink.Conn) error {
 		raw, err := conn.SyscallConn()
@@ -809,7 +864,7 @@ type ruleSet struct {
 	elems  []nftables.SetElement
 }
 
-// segment is one piece of the ruleset as ApplyRules writes it: one rule
+// segment is one piece of a ruleset as its chains hold it: one rule
 // (sets is nil, iface its Interface) or a run of rules written as sets (sets
 // holds one ruleSet per layer, iface the run's Interface).
 type segment struct {
@@ -1065,7 +1120,7 @@ func setKeyType(family addrFamily, shape setShape) nftables.SetDatatype {
 // protocol into the next, for shapePort the destination port into the one
 // after, then the lookup, a counter and accept. nft lists it as ip saddr . ip
 // daddr . meta l4proto . th dport @set counter accept. The lookup names no
-// set yet: writeChains gives each chain's copy its own.
+// set yet: writeLists gives each chain's copy its own.
 func setLookupExprs(iface string, dir ifaceDir, family addrFamily, shape setShape) []expr.Any {
 	nfproto := byte(unix.NFPROTO_IPV4)
 	srcOffset, dstOffset, length := uint32(12), uint32(16), uint32(4)
@@ -1103,7 +1158,7 @@ func elementChunks(elems []nftables.SetElement) [][]nftables.SetElement {
 
 // chainEntry is one rule of a list: its expressions, for a set rule the set
 // its lookup reads, which set is nil for every other rule, and whether it is
-// a transit rule, which writeChains marks with transitComment.
+// a transit rule, which writeLists marks with transitComment.
 type chainEntry struct {
 	exprs   []expr.Any
 	set     *ruleSet
@@ -1127,7 +1182,7 @@ func isTransitRule(rule *nftables.Rule, tag []byte) bool {
 	return bytes.Equal(rule.UserData, tag)
 }
 
-// entryUserData returns the user data writeChains gives the rule of entry:
+// entryUserData returns the user data writeLists gives the rule of entry:
 // transitTag for a transit rule, nil, which adds no user data attribute, for
 // every other one.
 func entryUserData(entry chainEntry) []byte {
@@ -1176,10 +1231,8 @@ const icmpTypeRedirect = 5
 // in order of first appearance, with its two connection tracking rules. In
 // the input list its round-trip probe rule follows them, and in the output
 // list its foreign-source rule, its relay probe rule and its round-trip
-// probe rule; the forward list holds the pair alone. Then per segment, in
-// the order given, either the rule, with the log rule of a rule that carries
-// a LogTag directly in front of it, or the set rules of the run, one per
-// set.
+// probe rule; the forward list holds the pair alone. Then come the entries of
+// the segments (segmentEntries).
 func chainRuleExprs(segments []segment, hook chainHook, transit map[string]TransitMode) ([]chainEntry, error) {
 	var ifaces []string
 	seen := make(map[string]bool)
@@ -1234,6 +1287,20 @@ func chainRuleExprs(segments []segment, hook chainHook, transit map[string]Trans
 		}
 	}
 
+	entries, err := segmentEntries(segments, dir)
+	if err != nil {
+		return nil, fmt.Errorf("policy: nftables: apply rules: %w", err)
+	}
+	return append(list, entries...), nil
+}
+
+// segmentEntries builds the entries of segments in the order given: per
+// segment either the rule, with the log rule of a rule that carries a LogTag
+// directly in front of it, or the set rules of the run, one per set. dir
+// selects the interface their interface matches read. Its errors carry no
+// prefix, so each caller adds its own.
+func segmentEntries(segments []segment, dir ifaceDir) ([]chainEntry, error) {
+	var list []chainEntry
 	for _, s := range segments {
 		if s.sets != nil {
 			for i := range s.sets {
@@ -1245,13 +1312,13 @@ func chainRuleExprs(segments []segment, hook chainHook, transit map[string]Trans
 		if s.rule.LogTag != "" {
 			logExprs, err := logRuleExprs(s.rule, dir)
 			if err != nil {
-				return nil, fmt.Errorf("policy: nftables: apply rules: build expressions: %w", err)
+				return nil, fmt.Errorf("build expressions: %w", err)
 			}
 			list = append(list, chainEntry{exprs: logExprs})
 		}
 		exprs, err := buildRuleExprs(s.rule, dir)
 		if err != nil {
-			return nil, fmt.Errorf("policy: nftables: apply rules: build expressions: %w", err)
+			return nil, fmt.Errorf("build expressions: %w", err)
 		}
 		list = append(list, chainEntry{exprs: exprs})
 	}
