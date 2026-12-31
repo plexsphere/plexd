@@ -607,6 +607,58 @@ func TestStateSnapshot_CopiesUserAccessDevices(t *testing.T) {
 	}
 }
 
+// TestStateSnapshot_CopiesUserAccessRules proves copyUserAccess clones each
+// provider's device rules and each rule's Ports on both Update and Get, so
+// changing a copied rule leaves the stored one unchanged, and keeps a nil list
+// nil and an empty one empty: a copy that turned one into the other would make
+// ComputeDiff report bridge drift on every pull.
+func TestStateSnapshot_CopiesUserAccessRules(t *testing.T) {
+	served := func() []api.UserAccessProvider {
+		return []api.UserAccessProvider{
+			{
+				ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e1", Slug: "field-team", Kind: api.UserAccessKindWireGuard,
+				Rules: []api.UserAccessRule{
+					{DeviceID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", Protocol: "tcp", DestinationCIDR: "10.42.0.7/32", Ports: &api.PortRange{From: 443, To: 443}, Log: true},
+					{Protocol: "icmp", DestinationCIDR: "10.42.0.0/16"},
+				},
+			},
+			{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2", Slug: "tailnet", Kind: api.UserAccessKindTailscale, Rules: []api.UserAccessRule{}},
+			{ID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e3", Slug: "without-rules", Kind: api.UserAccessKindNetbird},
+		}
+	}
+	snap := NewStateSnapshot()
+	// check compares the stored providers with the served ones. DeepEqual tells
+	// a nil list from an empty one and compares Ports by value.
+	check := func(when string) {
+		t.Helper()
+		if got := snap.Get().Bridge.UserAccess.Providers; !reflect.DeepEqual(got, served()) {
+			gotJSON, _ := json.Marshal(got)
+			wantJSON, _ := json.Marshal(served())
+			t.Errorf("stored providers after %s =\n  %s\nwant\n  %s", when, gotJSON, wantJSON)
+		}
+	}
+
+	desired := &api.NodeStateSnapshot{
+		Bridge: &api.BridgeSnapshot{UserAccess: &api.UserAccessConfig{Enabled: true, Providers: served()}},
+	}
+	snap.Update(desired)
+	check("Update")
+	got := snap.Get()
+	if diff := ComputeDiff(desired, &got); diff.BridgeChanged {
+		t.Error("an unchanged user access block with device rules reads as bridge drift")
+	}
+
+	// Mutate the source after Update: the snapshot must be unaffected.
+	desired.Bridge.UserAccess.Providers[0].Rules[0].Ports.From = 1
+	desired.Bridge.UserAccess.Providers[0].Rules[1].DestinationCIDR = "mutated"
+	check("mutating the source")
+
+	// Mutate the rules of the returned copy: the snapshot must be unaffected.
+	got.Bridge.UserAccess.Providers[0].Rules[0].Ports.To = 65535
+	got.Bridge.UserAccess.Providers[0].Rules[1].Protocol = "mutated"
+	check("mutating a copy")
+}
+
 // TestStateSnapshot_CopiesSharedSubnets proves copySharedSubnets clones the
 // entries and each entry's Bridges on both Update and Get, the Acceptance
 // Criterion "mutate a Bridges slice after Update and read the stored snapshot

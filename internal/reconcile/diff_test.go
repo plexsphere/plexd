@@ -437,6 +437,48 @@ func TestComputeDiff_IngressCertificateSourceIsBridgeDrift(t *testing.T) {
 	}
 }
 
+// TestComputeDiff_UserAccessRulesAreBridgeDrift proves a changed list of a
+// user access provider's device rules is bridge drift, so the user access
+// reconcile handler sees it. An absent and an empty list are two states: the
+// bridge forwards the devices' traffic into the mesh under the first and drops
+// it under the second.
+func TestComputeDiff_UserAccessRulesAreBridgeDrift(t *testing.T) {
+	// pull and rule return fresh values on every call, as every pull decodes
+	// them, so equal lists compare by value and not by identity.
+	pull := func(rules []api.UserAccessRule) *api.NodeStateSnapshot {
+		return &api.NodeStateSnapshot{Bridge: &api.BridgeSnapshot{UserAccess: &api.UserAccessConfig{
+			Enabled:   true,
+			Providers: []api.UserAccessProvider{{ID: "ua-1", Slug: "field-team", Kind: api.UserAccessKindWireGuard, Rules: rules}},
+		}}}
+	}
+	rule := func(port int, log bool) []api.UserAccessRule {
+		return []api.UserAccessRule{{Protocol: "tcp", DestinationCIDR: "10.42.0.7/32", Ports: &api.PortRange{From: port, To: port}, Log: log}}
+	}
+
+	tests := []struct {
+		name             string
+		desired, current []api.UserAccessRule
+		want             bool
+	}{
+		{"absent to empty", []api.UserAccessRule{}, nil, true},
+		{"empty to absent", nil, []api.UserAccessRule{}, true},
+		{"empty to one rule", rule(443, false), []api.UserAccessRule{}, true},
+		{"one rule to empty", []api.UserAccessRule{}, rule(443, false), true},
+		{"log changed", rule(443, true), rule(443, false), true},
+		{"port changed", rule(8443, false), rule(443, false), true},
+		{"absent no change", nil, nil, false},
+		{"empty no change", []api.UserAccessRule{}, []api.UserAccessRule{}, false},
+		{"one rule no change", rule(443, true), rule(443, true), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if diff := ComputeDiff(pull(tt.desired), pull(tt.current)); diff.BridgeChanged != tt.want {
+				t.Errorf("BridgeChanged = %v, want %v", diff.BridgeChanged, tt.want)
+			}
+		})
+	}
+}
+
 func TestComputeDiff_StateTransitions(t *testing.T) {
 	populated := &api.NodeStateBlock{Metadata: []api.StateEntry{{Key: "env", Value: "prod"}}}
 	changed := &api.NodeStateBlock{Metadata: []api.StateEntry{{Key: "env", Value: "staging"}}}
