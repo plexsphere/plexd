@@ -459,15 +459,20 @@ jobs:
       # tunnel's adapter, switches the adapters' forwarding flags on, applies a
       # WFP chain on the mesh adapter and creates the bridge NAT's NetNat
       # object and the tunnel's exemption object, so it needs all three
-      # variables of the steps above. Its echo socket on the provider's address
-      # takes unsolicited inbound UDP, which the Windows Firewall would block
-      # on its own, so the step turns every firewall profile off itself rather
-      # than rely on the WFP step before it. Its NetNat objects carry the names
-      # the WFP step's NAT tests use, and the test refuses to start beside an
-      # object of those names, so the two stay in steps of their own. The test
-      # is the only proof of the in-process mesh source rewrite and of the
-      # tunnel's NAT exemption on Windows, so the step fails unless its PASS
-      # line is in the output: a skip would pass otherwise.
+      # variables of the steps above. Its echo sockets on the provider's and
+      # on the mesh address take unsolicited inbound UDP, which the Windows
+      # Firewall would block on its own, so the step turns every firewall
+      # profile off itself rather than rely on the WFP step before it. Its
+      # NetNat objects carry the names the WFP step's NAT tests use, and the
+      # test refuses to start beside an object of those names, so the two stay
+      # in steps of their own. The test is the only proof of the in-process
+      # mesh source rewrite and of the tunnel's NAT exemption on Windows, so
+      # the step fails unless its PASS line is in the output: a skip would
+      # pass otherwise. The rewriter also judges the provider's device by
+      # device rules there. Its unit tests check the rules on every platform,
+      # and this test alone puts them in front of a Windows adapter. Whether
+      # Windows delivers that device's datagram for the mesh address is
+      # measured and not checked, and the output holds the result.
       - name: Run real mesh source rewrite tests
         if: runner.os == 'Windows'
         env:

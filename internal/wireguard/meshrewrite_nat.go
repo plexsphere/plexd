@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/plexsphere/plexd/internal/policy"
 )
 
 // The rules of the in-process mesh source rewrite. A wrapper around the tun
@@ -15,7 +17,9 @@ import (
 // wireguard-go writes to one of them to decide. A packet the far end of a
 // source interface sends into the mesh leaves through the mesh interface with
 // the mesh interface's address as its source, and the reply returns to the far
-// end, without the host's forwarding, NAT or firewall ever seeing either.
+// end, without the host's forwarding, NAT or firewall ever seeing either. So the
+// device rules of a source interface are judged here too, by the functions in
+// meshrewrite_device.go.
 //
 // The rules do no I/O: they read and write packets, the tables below and the
 // clock through now. Every piece of state sits under one mutex. Only IPv4 is
@@ -37,7 +41,9 @@ const (
 	ipv4HeaderLen = 20
 
 	tcpFlagFIN = 0x01
+	tcpFlagSYN = 0x02
 	tcpFlagRST = 0x04
+	tcpFlagACK = 0x10
 )
 
 // The range mesh ports and mesh ids are taken from. It lies below Windows'
@@ -96,6 +102,7 @@ const (
 	dropTTL
 	dropOversize
 	dropTableFull
+	dropDeviceRules
 	numDropReasons
 )
 
@@ -114,6 +121,8 @@ func (r dropReason) String() string {
 		return "oversize"
 	case dropTableFull:
 		return "table_full"
+	case dropDeviceRules:
+		return "device_rules"
 	}
 	return "unknown"
 }
@@ -159,6 +168,8 @@ type natResult struct {
 	// icmp is an ICMP error plexd sends in answer, to queue for icmpTo.
 	icmp   []byte
 	icmpTo natDevice
+	// event is the connection the packet opened under a logged device rule.
+	event *policy.ConnEvent
 	// reports are the drop reports that fell due while handling the packet.
 	reports []dropReport
 }
@@ -228,6 +239,8 @@ type natFlow struct {
 	replied  bool // a packet of the mesh peer's direction was seen
 	closing  bool // a TCP FIN or RST was seen
 	gone     bool // removed; a fragment record that names it is stale
+	// generation is the device rule set that admitted it last, 0 for none.
+	generation uint64
 }
 
 func (f *natFlow) portKey() portKey {
@@ -238,15 +251,27 @@ func (f *natFlow) expired(now time.Time) bool {
 	return !now.Before(f.last.Add(flowLifetime(f.key.proto, f.replied, f.closing)))
 }
 
-// hostFlow is a flow the host sent through a source interface: what a mesh
-// node or the host itself opened toward a far end, which Windows forwarded or
-// sent there. Its replies are the host's.
+// hostFlow is a flow between a far end and the host's side of a source
+// interface: what a mesh node or the host itself opened toward the far end,
+// which Windows forwarded or sent there, and what the far end opened toward the
+// mesh address or an address of the interface itself. The far end's packets of
+// it are the host's.
 type hostFlow struct {
 	key     flowKey
 	last    time.Time
 	replied bool
 	closing bool
 	gone    bool
+	// device marks a flow that counts as opened by the far end: one a device
+	// rule admitted, a TCP flow on which the host's side answered a SYN, one
+	// with the mesh address whose first segment from the host opens no
+	// connection, and a UDP flow with the mesh address that exists when the
+	// interface gets its first device rule set. Only a rule set reads the mark.
+	// It judges the far end's packets of such a flow, while those of any other
+	// are replies, apart from a SYN.
+	device bool
+	// generation is the device rule set that admitted it last, 0 for none.
+	generation uint64
 }
 
 func (h *hostFlow) expired(now time.Time) bool {
@@ -272,8 +297,8 @@ func flowLifetime(proto uint8, replied, closing bool) time.Duration {
 
 // fragRecord is what the first fragment of a datagram left for its later
 // fragments, which carry no ports: the flow they belong to. A record names a
-// translated flow (flow, with toMesh for the far end's direction) or a host
-// flow whose reply it is (host).
+// translated flow (flow, with toMesh for the far end's direction) or the host
+// flow the far end sent the datagram on (host).
 type fragRecord struct {
 	flow   *natFlow
 	toMesh bool
@@ -303,6 +328,13 @@ type meshNAT struct {
 	hostFlows map[flowKey]*hostFlow
 	frags     map[fragKey]*fragRecord
 
+	// rules holds the device rule sets by source interface. A set outlives
+	// the device and the rewrite of its interface.
+	rules map[string]*deviceRules
+	// ruleGeneration is the generation of the last set, over all interfaces.
+	// It never starts again, so no flow takes a later set for its own.
+	ruleGeneration uint64
+
 	lastSweep time.Time
 
 	// icmpWindow starts the second icmpSent counts the ICMP errors of.
@@ -328,6 +360,7 @@ func newMeshNAT(now func() time.Time) *meshNAT {
 		meshPorts:    make(map[portKey]*natFlow),
 		hostFlows:    make(map[flowKey]*hostFlow),
 		frags:        make(map[fragKey]*fragRecord),
+		rules:        make(map[string]*deviceRules),
 		maxFlows:     maxTranslatedFlows,
 		maxHostFlows: maxHostFlows,
 		portFirst:    meshPortFirst,
@@ -368,12 +401,12 @@ func (n *meshNAT) known(name string) bool {
 	return ok
 }
 
-// involved reports whether name takes part in a rewrite. A device that takes
-// part in none passes every packet.
+// involved reports whether name takes part in a rewrite or has a device rule
+// set. Any other device passes every packet.
 func (n *meshNAT) involved(name string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.rewrites[name] != nil || n.meshUse[name] > 0
+	return n.rewrites[name] != nil || n.meshUse[name] > 0 || n.rules[name] != nil
 }
 
 // addOutcome is what addRewrite did, or what it would do.
@@ -504,7 +537,8 @@ func (n *meshNAT) removeRewriteLocked(from string) {
 // decide decides a packet wireguard-go wrote to the device iface: one a far end
 // sent when iface is a source interface (rows A1 to A9), one a mesh peer sent
 // when it is a mesh interface (rows B1 to B4). Any other device's packet
-// passes. pkt is not changed; a translated packet is a copy.
+// passes, unless the device has a device rule set. pkt is not changed; a
+// translated packet is a copy.
 func (n *meshNAT) decide(iface string, pkt []byte) natResult {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -516,6 +550,8 @@ func (n *meshNAT) decide(iface string, pkt []byte) natResult {
 		n.fromFarEnd(&res, rw, pkt, now)
 	} else if n.meshUse[iface] > 0 {
 		n.fromMeshPeer(&res, iface, pkt, now)
+	} else if rs := n.rules[iface]; rs != nil {
+		n.withoutRewrite(&res, rs, pkt)
 	}
 	res.reports = n.dueReports(now)
 	return res
@@ -569,13 +605,31 @@ func (n *meshNAT) fromHost(rw *natRewrite, raw []byte, now time.Time) bool {
 
 	key := towardFarKey(rw.from, p, t)
 	h := n.hostFlow(key, now)
+	if h != nil && (h.device || h.closing) && t.opensTCP() && n.rules[rw.from] != nil {
+		// The host opens a new connection on the ports of an old one.
+		n.removeHostFlow(h)
+		h = nil
+	}
 	if h == nil {
 		if len(n.hostFlows) >= n.maxHostFlows {
 			n.count(dropTableFull)
 			return false
 		}
 		h = &hostFlow{key: key}
+		// A segment from the mesh address that opens no connection belongs
+		// to one the far end opened.
+		h.device = p.proto == protoTCP && p.src == rw.meshAddr && !t.opensTCP()
 		n.hostFlows[key] = h
+	} else if h.device && n.rules[rw.from] != nil && t.tcpFlags&tcpFlagSYN == 0 {
+		// The far end opened it, so this is the reply. A SYN-ACK is not
+		// enough: a half-open connection keeps the lifetime of an unanswered
+		// flow.
+		h.replied = true
+	}
+	if t.tcpFlags&tcpFlagSYN != 0 && !t.opensTCP() {
+		// A SYN-ACK answers a SYN of the far end. Without a rule set that
+		// passes also on a flow the host's side opened.
+		h.device = true
 	}
 	h.last = now
 	h.closing = h.closing || t.finOrRST()
@@ -583,11 +637,18 @@ func (n *meshNAT) fromHost(rw *natRewrite, raw []byte, now time.Time) bool {
 }
 
 // fromFarEnd applies rows A1 to A9 to a packet the far end behind rw.from sent.
-// wireguard-go has checked its source against the peer's allowed IPs.
+// wireguard-go has checked its source against the peer's allowed IPs. A device
+// rule set of rw.from judges a packet for the mesh address in place of row A2,
+// and one for the mesh ahead of row A7, so a refused packet draws no ICMP error.
 func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now time.Time) {
 	// A1: no IPv4 packet whose header length and total length fit its bytes.
 	p, ok := parseIPv4(raw)
 	if !ok {
+		return
+	}
+	rs := n.rules[rw.from]
+	if rs != nil && p.dst == rw.meshAddr {
+		n.toMeshAddr(res, rw, rs, p, now)
 		return
 	}
 	// A2: for the host.
@@ -607,15 +668,18 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 	}
 
 	// A3: the reply to a host flow.
-	if n.answersHostFlow(rw, p, t, now) {
+	if n.answersHostFlow(rw, p, t, rs != nil, now) {
 		return
 	}
 
-	// A4: an ICMP error about the reply of a translated flow.
+	// A4: an ICMP error about the reply of a translated flow. It is matched
+	// against no rule, so under a rule set it has to go to the sender of that
+	// reply, as every real one does.
 	if t.icmpError && !p.mf {
 		// The quoted packet went to the far end: a reply, so an echo in it
 		// is an echo reply.
-		if q, qt, ok := quotedPacket(p); ok && (q.proto != protoICMP || qt.icmpType == icmpEchoReply) {
+		if q, qt, ok := quotedPacket(p); ok && (q.proto != protoICMP || qt.icmpType == icmpEchoReply) &&
+			(rs == nil || q.src == p.dst) {
 			if f := n.flow(towardFarKey(rw.from, q, qt), now); f != nil {
 				e := newEdit(p, t)
 				e.setSrc(f.meshAddr)
@@ -636,6 +700,10 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 			n.drop(res, dropFragment)
 			return
 		}
+		if rs != nil && !n.admitsFlow(rs, r.flow) {
+			n.drop(res, dropDeviceRules)
+			return
+		}
 		r.flow.last = now
 		e := newEdit(p, t)
 		e.setSrc(r.flow.meshAddr)
@@ -647,6 +715,34 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 	if !t.ports || p.proto == protoICMP && t.icmpType != icmpEchoRequest {
 		n.drop(res, dropUnsupportedProtocol)
 		return
+	}
+
+	key := fromFarKey(rw.from, p, t)
+	f := n.flow(key, now)
+	var tag string
+	if rs != nil {
+		if f != nil && f.closing && t.opensTCP() {
+			// A new connection from the port of a closed one is judged and
+			// logged as its own.
+			n.removeFlow(f)
+			f = nil
+		}
+		if f != nil {
+			ok = n.admitsFlow(rs, f)
+		} else {
+			tag, ok = rs.matcher.Match(p.src, p.dst, p.proto, t.dstPort)
+		}
+		if !ok {
+			n.drop(res, dropDeviceRules)
+			return
+		}
+		if h := n.hostFlow(key, now); h != nil && t.opensTCP() {
+			// A SYN on the ports of a connection a mesh node opened. The
+			// device's next segment would pass as an answer there, untranslated.
+			// The flow is marked and not removed, because the node may still
+			// send on its old connection and so open a new one without the mark.
+			h.device = true
+		}
 	}
 
 	// A7: the packet would leave with a TTL of 0.
@@ -668,8 +764,6 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 	}
 
 	// A9: translate.
-	key := fromFarKey(rw.from, p, t)
-	f := n.flow(key, now)
 	if f == nil {
 		if len(n.flows) >= n.maxFlows {
 			n.drop(res, dropTableFull)
@@ -681,6 +775,10 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 			return
 		}
 		f = &natFlow{key: key, mesh: rw.mesh, meshAddr: rw.meshAddr, meshPort: port}
+		if rs != nil {
+			f.generation = rs.generation
+			res.event = deviceEvent(tag, policy.ConnForward, p, t)
+		}
 		n.flows[key] = f
 		n.meshPorts[f.portKey()] = f
 	}
@@ -699,11 +797,14 @@ func (n *meshNAT) fromFarEnd(res *natResult, rw *natRewrite, raw []byte, now tim
 
 // answersHostFlow reports whether a far end's packet answers a host flow of
 // rw.from: row A3. A reply refreshes the flow, and its first fragment leaves a
-// record so its later fragments are the host's too.
-func (n *meshNAT) answersHostFlow(rw *natRewrite, p ipv4, t transport, now time.Time) bool {
+// record so its later fragments are the host's too. judged is set when rw.from
+// has a device rule set. A packet of a flow the far end opened is no reply then,
+// and neither is a segment that opens a connection. An ICMP error about what the
+// host sent is one on any flow, if it goes to the sender of the packet it quotes.
+func (n *meshNAT) answersHostFlow(rw *natRewrite, p ipv4, t transport, judged bool, now time.Time) bool {
 	if p.off > 0 {
 		r := n.fragment(p, now)
-		if r == nil || r.host == nil || r.host.key.iface != rw.from {
+		if r == nil || r.host == nil || r.host.key.iface != rw.from || judged && r.host.device {
 			return false
 		}
 		r.host.last = now
@@ -716,7 +817,7 @@ func (n *meshNAT) answersHostFlow(rw *natRewrite, p ipv4, t transport, now time.
 		// The quoted packet is one the host sent, so an echo in it is a
 		// request, as every echo host flow starts with one.
 		q, qt, ok := quotedPacket(p)
-		if !ok || q.proto == protoICMP && qt.icmpType != icmpEchoRequest {
+		if !ok || q.proto == protoICMP && qt.icmpType != icmpEchoRequest || judged && q.src != p.dst {
 			return false
 		}
 		return n.hostFlow(towardFarKey(rw.from, q, qt), now) != nil
@@ -726,7 +827,7 @@ func (n *meshNAT) answersHostFlow(rw *natRewrite, p ipv4, t transport, now time.
 		return false
 	}
 	h := n.hostFlow(fromFarKey(rw.from, p, t), now)
-	if h == nil {
+	if h == nil || judged && (h.device || t.opensTCP()) {
 		return false
 	}
 	h.last = now
@@ -1107,6 +1208,12 @@ type transport struct {
 
 func (t transport) finOrRST() bool {
 	return t.tcpFlags&(tcpFlagFIN|tcpFlagRST) != 0
+}
+
+// opensTCP reports whether t is a TCP segment that opens a connection. Its SYN
+// may come with ECE and CWR (RFC 3168), but not with an ACK.
+func (t transport) opensTCP() bool {
+	return t.tcpFlags&(tcpFlagSYN|tcpFlagACK) == tcpFlagSYN
 }
 
 // parseTransport reads the transport header at the start of b, the payload of

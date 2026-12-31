@@ -548,7 +548,12 @@ func rttProbeFilters(chain string, ids ifaceIDs, epoch uint32, n int) ([]*wf.Rul
 // https://learn.microsoft.com/en-us/windows/win32/fwp/ale-stateful-filtering
 //
 // Forwarded traffic never reaches ALE_AUTH_CONNECT, so what the node forwards
-// into the mesh is not filtered on its way out.
+// into the mesh is not filtered on its way out. What a device of a wireguard
+// user access provider opens toward the mesh is no such traffic: the rewriter
+// of internal/wireguard hands it to the mesh device before any of these filters
+// could see it, and judges it first when the provider has device rules.
+// Tailscale and NetBird document that what a device behind their Windows client
+// sends leaves as the node's own connections, which the outbound filters judge.
 //
 // Ahead of the rule filters, every interface the rules name gets, once, the
 // relay probe permits of relayProbeFilters and then the round-trip probe
@@ -580,7 +585,8 @@ func rttProbeFilters(chain string, ids ifaceIDs, epoch uint32, n int) ([]*wf.Rul
 // DECISION: a forward filter is never in the map, so Windows logs the
 // connections a node accepts and opens, not the ones it forwards (author,
 // 2026-11-12, #179). The forward layers are not ALE layers: a forwarded flow
-// has no first-packet authorization to report.
+// has no first-packet authorization to report. The one exception is a connection
+// a logged device rule admits, which the rewriter of internal/wireguard reports.
 //
 // The caller holds c.mu.
 func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch uint32) ([]*wf.Rule, map[wf.RuleID]wfpLogFilter, error) {
@@ -678,9 +684,12 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 		}
 
 		for _, layers := range wfpLayersOf(fam) {
-			// Windows delivers a packet locally only when its destination is
-			// an address of the arrival interface, so the local interface is
-			// the arrival interface, the iifname the Linux chain matches.
+			// The local interface is the one that holds the address a packet
+			// is for: the arrival interface, the iifname the Linux chain
+			// matches, unless the host forwards. Windows then delivers what
+			// arrived on another interface too, as measured on Windows Server
+			// 2025, so these filters also judge what a user access device
+			// sends to the mesh address.
 			inbound := []*wf.Match{{Field: wf.FieldIPLocalInterface, Op: wf.MatchTypeEqual, Value: ids.luid}}
 			if srcOK {
 				inbound = append(inbound, addrMatch(wf.FieldIPRemoteAddress, src))
@@ -715,11 +724,13 @@ func (c *WFPController) buildFilters(chain string, rules []FirewallRule, epoch u
 				logged[id] = wfpLogFilter{tag: rule.LogTag, dir: ConnIn}
 			}
 
-			// Windows sends a packet only from an address of the interface
-			// it leaves through, so the local interface is the outgoing
-			// interface, the oifname the Linux output chain matches. The
-			// rule's source is the node's side of the flow here, and its
-			// destination the remote side.
+			// The local interface is the one that holds the address the node
+			// sends from: the outgoing interface, the oifname the Linux
+			// output chain matches, unless the host forwards. Windows then
+			// sends from that address through another interface too, as
+			// measured on Windows Server 2025. The rule's source is the
+			// node's side of the flow here, and its destination the remote
+			// side.
 			outbound := []*wf.Match{{Field: wf.FieldIPLocalInterface, Op: wf.MatchTypeEqual, Value: ids.luid}}
 			if srcOK {
 				outbound = append(outbound, addrMatch(wf.FieldIPLocalAddress, src))

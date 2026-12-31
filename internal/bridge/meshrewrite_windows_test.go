@@ -110,14 +110,20 @@ var (
 // reaches Windows. What N opens toward S crosses Windows forwarding, the WFP
 // forward layer and WinNAT, and so does S's answer.
 //
+// The rewriter also holds device rule sets for the provider's adapter, one
+// after the other, and judges D's packets by them, for N and for a socket on the
+// mesh address. Whether Windows hands that socket a datagram a rule allows is
+// measured and logged, not checked: the datagram arrives on the provider's
+// adapter, and its address belongs to the mesh adapter.
+//
 // It creates adapters, alters the routing table and the forwarding flags, and
 // programs the filter engine and WinNAT, so it runs only when
 // PLEXD_TEST_REAL_WINTUN, PLEXD_TEST_REAL_ROUTES and PLEXD_TEST_REAL_WFP are
 // all set, elevated. CI runs it in a step of its own with the Windows
-// Firewall's profiles off, because the echo socket on the provider's address
-// takes unsolicited inbound UDP. Every WireGuard port is one the kernel
-// picked: the runner holds persistent port reservations that refuse a fixed
-// bind with WSAEACCES.
+// Firewall's profiles off, because the echo sockets on the provider's and on
+// the mesh address take unsolicited inbound UDP. Every WireGuard port is one
+// the kernel picked: the runner holds persistent port reservations that refuse
+// a fixed bind with WSAEACCES.
 func TestMeshSourceRewrite_RealWintun(t *testing.T) {
 	if os.Getenv("PLEXD_TEST_REAL_WINTUN") != "1" || os.Getenv("PLEXD_TEST_REAL_ROUTES") != "1" || os.Getenv("PLEXD_TEST_REAL_WFP") != "1" {
 		t.Skip("set PLEXD_TEST_REAL_WINTUN=1, PLEXD_TEST_REAL_ROUTES=1 and PLEXD_TEST_REAL_WFP=1 to create real Wintun adapters, route between them and program the filter engine and WinNAT")
@@ -274,6 +280,7 @@ func TestMeshSourceRewrite_RealWintun(t *testing.T) {
 	})
 
 	msrEchoUDP(t, netip.AddrPortFrom(msrProviderAddr, 7002))
+	atMeshAddr := msrEchoUDP(t, netip.AddrPortFrom(msrMeshAddr, 7003))
 
 	for _, end := range []*msrFarEnd{nodeN, devD, siteS} {
 		end.waitHandshake(t)
@@ -297,6 +304,90 @@ func TestMeshSourceRewrite_RealWintun(t *testing.T) {
 		}
 	})
 
+	judge := func(t *testing.T, rules ...policy.FirewallRule) {
+		t.Helper()
+		if err := rewriter.ApplyDeviceRules(policy.DeviceRuleset{
+			Interface:     msrProviderName,
+			MeshInterface: msrMeshName,
+			MeshPrefix:    meshPrefix,
+			Sources:       netip.MustParsePrefix(msrProviderCIDR).Masked(),
+			Rules:         rules,
+		}); err != nil {
+			t.Fatalf("ApplyDeviceRules(%s) with %d rules: %v", msrProviderName, len(rules), err)
+		}
+	}
+	denyOnly := []policy.FirewallRule{{Interface: msrMeshName, Action: "deny"}}
+
+	t.Run("an empty device rule set refuses what D sends to the mesh address and to N", func(t *testing.T) {
+		// The control: what Windows does with the datagram when nothing
+		// judges it. If the socket answers, the answer opens a flow the
+		// first rule set must not take for the host's own, so the datagram
+		// under the empty set comes from the same port.
+		read, answered := msrToMeshAddress(t, devD, atMeshAddr, 5005, "without a device rule set")
+		t.Logf("D's datagram for the mesh address without a device rule set: read by the socket on %s: %t, answer read by D: %t", msrMeshAddr, read, answered)
+
+		const refusal = `msg="mesh source rewrite dropped packets" component=bridge reason=device_rules count=1`
+		if strings.Contains(logs.String(), refusal) {
+			t.Fatal("packets were dropped by device rules before the first set")
+		}
+		judge(t)
+		if read, _ := msrToMeshAddress(t, devD, atMeshAddr, 5005, "under an empty device rule set"); read {
+			t.Errorf("the socket on %s read D's datagram under an empty device rule set", msrMeshAddr)
+		}
+		// The first drop of a reason is logged at once, so this line tells
+		// the rewriter's refusal from a datagram Windows did not deliver.
+		if !strings.Contains(logs.String(), refusal) {
+			t.Errorf("no log line %q after D's datagram for the mesh address", refusal)
+		}
+
+		// It comes from port 5001, whose flow to N is open since the first
+		// subtest, when nothing judged it.
+		const payload = "plexd#259 udp from D to N under an empty device rule set"
+		devD.send(t, msrUDP(msrDeviceD, msrNodeN, 5001, 7001, []byte(payload)))
+		nodeN.expectNone(t, "D's datagram to N:7001 under an empty device rule set", msrUDPTo(msrNodeN, 7001, payload))
+
+		const echo = "plexd#259 udp from D to the echo socket under an empty device rule set"
+		devD.send(t, msrUDP(msrDeviceD, msrProviderAddr, 5003, 7002, []byte(echo)))
+		devD.expect(t, "the echo of the socket on 10.255.242.1:7002", msrUDPTo(msrDeviceD, 5003, echo))
+	})
+
+	t.Run("a device rule lets D reach N until it goes", func(t *testing.T) {
+		judge(t, policy.FirewallRule{SrcIP: "10.255.242.2/32", DstIP: "10.255.241.2/32", Protocol: "udp", Port: 7001, Action: "allow"})
+		msrRewriteRoundTrip(t, devD, nodeN, 5007, "udp from D under a device rule")
+		judge(t)
+		const payload = "plexd#259 udp from D on the open flow after the rule went"
+		devD.send(t, msrUDP(msrDeviceD, msrNodeN, 5007, 7001, []byte(payload)))
+		nodeN.expectNone(t, "D's datagram on the open flow after the rule went", msrUDPTo(msrNodeN, 7001, payload))
+	})
+
+	// A measurement: neither result fails the test. A bridge that applies
+	// device rules always has a policy chain on its mesh adapter, and its
+	// filters match the adapter that holds the address. So D sends one datagram
+	// without a chain, which the socket read on Windows Server 2025, and one
+	// under the default deny, which it did not. Each comes from a port of its
+	// own, since Windows authorizes a flow at its first packet.
+	t.Run("udp from D to the mesh address under a device rule", func(t *testing.T) {
+		judge(t, policy.FirewallRule{SrcIP: "10.255.242.2/32", DstIP: "10.255.241.1/32", Protocol: "udp", Port: 7003, Action: "allow"})
+		read, answered := msrToMeshAddress(t, devD, atMeshAddr, 5008, "under a device rule without a policy chain")
+		t.Logf("D's datagram for the mesh address under a device rule, without a policy chain: read by the socket on %s: %t, answer read by D: %t", msrMeshAddr, read, answered)
+
+		t.Cleanup(func() {
+			if err := wfp.DeleteChain(msrChain); err != nil {
+				t.Errorf("DeleteChain(%q) after the measurement: %v", msrChain, err)
+			}
+		})
+		if err := wfp.ApplyRules(msrChain, denyOnly); err != nil {
+			t.Fatalf("ApplyRules with the default deny alone: %v", err)
+		}
+		read, answered = msrToMeshAddress(t, devD, atMeshAddr, 5009, "under a device rule and the default deny")
+		t.Logf("D's datagram for the mesh address under a device rule, under the default deny of the policy chain: read by the socket on %s: %t, answer read by D: %t", msrMeshAddr, read, answered)
+	})
+
+	// The checks below run without device rules.
+	if err := rewriter.KeepDeviceRules(nil); err != nil {
+		t.Fatalf("KeepDeviceRules(nil): %v", err)
+	}
+
 	t.Run("no rewrite from D after RemoveMeshSourceRewrite", func(t *testing.T) {
 		if err := rewrite.RemoveMeshSourceRewrite(msrProviderName, msrMeshName); err != nil {
 			t.Fatalf("RemoveMeshSourceRewrite(%q, %q): %v", msrProviderName, msrMeshName, err)
@@ -316,7 +407,6 @@ func TestMeshSourceRewrite_RealWintun(t *testing.T) {
 		msrForwardRoundTrip(t, nodeN, siteS, 50001, "udp from N")
 	})
 
-	denyOnly := []policy.FirewallRule{{Interface: msrMeshName, Action: "deny"}}
 	allowSite := []policy.FirewallRule{
 		{Interface: msrMeshName, SrcIP: "10.255.241.2/32", DstIP: msrSiteSubnet, Action: "allow"},
 		denyOnly[0],
@@ -453,6 +543,29 @@ func msrRewriteRoundTrip(t *testing.T, from, nodeN *msrFarEnd, sport uint16, wha
 	if ok && (back.src != msrNodeN || back.sport != 7001 || !back.sumsOK) {
 		t.Errorf("%s read N's answer as %v, checksums valid %t, want it from %s:7001 with valid checksums", from.name, back, back.sumsOK, msrNodeN)
 	}
+}
+
+// msrToMeshAddress sends a datagram from D, from port sport, to the echo socket
+// on the mesh address, whose payloads come out of sock. It reports whether the
+// socket read it, and whether D read the socket's answer, each within
+// msrSilenceWait. what tells the payloads apart.
+func msrToMeshAddress(t *testing.T, devD *msrFarEnd, sock <-chan string, sport uint16, what string) (read, answered bool) {
+	t.Helper()
+
+	payload := "plexd#259 udp from D to the mesh address " + what
+	devD.send(t, msrUDP(msrDeviceD, msrMeshAddr, sport, 7003, []byte(payload)))
+	timeout := time.NewTimer(msrSilenceWait)
+	defer timeout.Stop()
+	for !read {
+		select {
+		case got := <-sock:
+			read = got == payload
+		case <-timeout.C:
+			return false, false
+		}
+	}
+	_, answered = devD.next(t, msrSilenceWait, msrUDPTo(msrDeviceD, sport, payload))
+	return true, answered
 }
 
 // msrSYNRoundTrip sends a TCP SYN of a new flow from D, from port sport, to
@@ -699,10 +812,11 @@ func (e *msrFarEnd) expectNone(t *testing.T, what string, match func(msrPacket) 
 }
 
 // msrEchoUDP binds a UDP socket on addr and sends every datagram it receives
-// back to its sender until the test ends. It waits up to 10 s for the bind,
-// since a host may hold a fresh address back for a moment after it is
-// assigned.
-func msrEchoUDP(t *testing.T, addr netip.AddrPort) {
+// back to its sender until the test ends. The payloads come out of the channel
+// it returns, which holds 64 and loses what comes on top. It waits up to 10 s
+// for the bind, since a host may hold a fresh address back for a moment after
+// it is assigned.
+func msrEchoUDP(t *testing.T, addr netip.AddrPort) <-chan string {
 	t.Helper()
 
 	var sock *net.UDPConn
@@ -718,6 +832,7 @@ func msrEchoUDP(t *testing.T, addr netip.AddrPort) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	payloads := make(chan string, 64)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -733,13 +848,22 @@ func msrEchoUDP(t *testing.T, addr netip.AddrPort) {
 				// works.
 				continue
 			}
-			_, _ = sock.WriteToUDPAddrPort(buf[:n], from)
+			select {
+			case payloads <- string(buf[:n]):
+			default:
+			}
+			// Windows may refuse to send from the mesh address through the
+			// provider's adapter, so a failed answer is logged.
+			if _, err := sock.WriteToUDPAddrPort(buf[:n], from); err != nil {
+				t.Logf("the socket on %s could not answer %s: %v", addr, from, err)
+			}
 		}
 	}()
 	t.Cleanup(func() {
 		_ = sock.Close()
 		<-done
 	})
+	return payloads
 }
 
 // msrHostPrefixes returns the IPv4 prefixes the host lists for the adapter
