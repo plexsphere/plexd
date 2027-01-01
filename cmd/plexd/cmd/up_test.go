@@ -7422,11 +7422,12 @@ func (r *recordingMeshDNSRegistrar) callsOf(method string) []meshDNSCall {
 type teardownRecordingWGController struct {
 	statsWGController
 	order *callLog
+	err   error // what DeleteInterface returns
 }
 
 func (c *teardownRecordingWGController) DeleteInterface(string) error {
 	c.order.add("DeleteInterface")
-	return nil
+	return c.err
 }
 
 // meshDNSControlPlane answers every state pull with a dns block that names the

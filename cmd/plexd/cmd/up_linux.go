@@ -140,6 +140,26 @@ func newMeshSourceRewriter(routes bridge.RouteController, _ policy.FirewallContr
 	return nil
 }
 
+// newDeviceFirewall returns the firewall controller itself on Linux:
+// NftablesController judges what the devices of a user access provider send in
+// a table of its own beside the policy's, and reads the connections of their
+// logged rules from the one NFLOG group plexd has. It returns an untyped nil
+// for any other firewall controller, a nil one included, which leaves the
+// bridge without device rules and without the user_access_policy feature. The
+// sink is unused: policy.NewEnforcer gave the controller the same one. The
+// in-process rewriter plays no part here.
+func newDeviceFirewall(fw policy.FirewallController, _ *wireguard.MeshRewriter, _ policy.ConnSink) policy.DeviceFirewall {
+	if c, ok := fw.(*policy.NftablesController); ok && c != nil {
+		return c
+	}
+	return nil
+}
+
+// vendorTrafficOnInterface is true on Linux: what the devices behind a
+// tailscale or netbird provider send arrives on the vendor client's interface,
+// where the device rules judge it.
+const vendorTrafficOnInterface = true
+
 // newTunnelProviders returns the providers of the site-to-site kinds other
 // than wireguard: strongSwan for ipsec, with its connection files in
 // swanctlDir, and an openvpn process for openvpn.

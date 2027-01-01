@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/plexsphere/plexd/internal/bridge"
@@ -121,6 +122,37 @@ func TestNewMeshSourceRewriter_Windows(t *testing.T) {
 	}
 	if got := newMeshSourceRewriter(routes, fw, nil); got != nil {
 		t.Errorf("newMeshSourceRewriter(routes, fw, nil) = %#v, want an untyped nil", got)
+	}
+}
+
+// TestNewDeviceFirewall_Windows pins the in-process rewriter as the device
+// firewall, whatever the firewall controller is, and an untyped nil without a
+// rewriter. The rewriter gets the sink, which it shows nowhere but in the
+// field: without one the connections of the logged device rules leave no line
+// and no error. What the devices behind a vendor client send reaches no device
+// of the process.
+func TestNewDeviceFirewall_Windows(t *testing.T) {
+	logger := discardLogger()
+	wfp := newFirewallController(logger, "plexd0")
+	sink := policy.NewConnLogger(logger)
+	for name, fw := range map[string]policy.FirewallController{"wfp": wfp, "nil": nil} {
+		rewriter := wireguard.NewMeshRewriter(logger)
+		if got, ok := newDeviceFirewall(fw, rewriter, sink).(*wireguard.MeshRewriter); !ok || got != rewriter {
+			t.Errorf("newDeviceFirewall(%s, rewriter, sink) = %T %p, want the rewriter %p itself", name, got, got, rewriter)
+		}
+		held := reflect.ValueOf(rewriter).Elem().FieldByName("sink")
+		if !held.IsValid() {
+			t.Fatal("wireguard.MeshRewriter has no field sink, which this test reads")
+		}
+		if held.IsNil() {
+			t.Errorf("newDeviceFirewall(%s, rewriter, sink) left the rewriter without the sink", name)
+		}
+	}
+	if got := newDeviceFirewall(wfp, nil, sink); got != nil {
+		t.Errorf("newDeviceFirewall(wfp, nil, sink) = %#v, want an untyped nil", got)
+	}
+	if vendorTrafficOnInterface {
+		t.Error("vendorTrafficOnInterface = true, want false on Windows")
 	}
 }
 

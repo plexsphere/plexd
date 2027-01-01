@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -64,7 +65,8 @@ func storedPolicy() *api.PolicySnapshot {
 
 // storedFile is the file the state store writes for upTestNodeID after a pull
 // of storedPeer and storedPolicy, with the peer's edge PSK sealed as the PSK
-// control plane serves it.
+// control plane serves it. It carries no device_rules, as a file of a release
+// before the device rules.
 func storedFile(t *testing.T, savedAt time.Time, maxAgeSeconds int64) statestore.File {
 	t.Helper()
 	return statestore.File{
@@ -705,5 +707,63 @@ func TestRunUp_SkipsTheStoredUplinkNodesOfAnotherNode(t *testing.T) {
 	}
 	if n := rig.logs.count(slog.LevelInfo, uplinksRestoredMsg); n != 0 {
 		t.Errorf("%q logged %d times, want never", uplinksRestoredMsg, n)
+	}
+}
+
+// earlierReleaseFile is what a release before the device rules stores for
+// upTestNodeID after a pull with one wireguard provider: it names no
+// device_rules, and the provider carries no rules, whether or not the pull did.
+const earlierReleaseFile = `{"version":1,"node_id":"` + upTestNodeID + `","saved_at":"2026-01-01T00:00:00Z","peers":null,"policy":null,` +
+	`"bridge":{"relay":null,"user_access":{"enabled":true,"providers":[` + deviceRulesProvider + `}]},` +
+	`"ingress":null,"site_to_site":null,"desktop_relay":null},"shared_subnets":null}`
+
+// A bridge that starts from the file of an earlier release, while the control
+// plane refuses every pull, hands its provider an empty rule set, which allows
+// the devices nothing: the file cannot say whether the control plane sent
+// rules. The set is in force before the provider's interface forwards anything
+// or has a peer, and names the provider's pool and the mesh interface as the
+// operating system does.
+func TestRunUp_RestoresAnEarlierReleasesProviderUnderNoRules(t *testing.T) {
+	apiBase, pulls := unavailableControlPlane(t)
+	rig := newBridgeRig(t, apiBase, storedStateYAML(t), "")
+	rig.logs.mirrorTo(rig.order, userAccessUpMsg)
+	seedStoredStateRaw(t, rig.dataDir, []byte(earlierReleaseFile))
+	shutdown := startRunUpDaemon(t)
+	defer shutdown()
+
+	waitUntil(t, "the restore and a refused pull", func() bool {
+		return rig.logs.count(slog.LevelInfo, storedRestoredMsg) == 1 && pulls.Load() > 0
+	})
+
+	wantCalls := []string{
+		removeInterfacesCall,
+		resetRewritesCall,
+		"CreateInterface " + deviceRulesIface,
+		"ApplyDeviceRules " + deviceRulesIface,
+		"EnableForwarding " + deviceRulesIface,
+		"AddMeshSourceRewrite " + deviceRulesIface,
+		"ConfigurePeer " + deviceRulesIface,
+		userAccessUpMsg,
+		"KeepDeviceRules " + deviceRulesIface,
+	}
+	if got := rig.order.snapshot(); !slices.Equal(got, wantCalls) {
+		t.Errorf("calls = %q, want %q", got, wantCalls)
+	}
+	sets := rig.fw.rulesets()
+	if len(sets) != 1 {
+		t.Fatalf("rule sets applied = %+v, want one", sets)
+	}
+	if n := len(sets[0].Rules); n != 0 {
+		t.Errorf("the rule set holds %d rules, want none", n)
+	}
+	sets[0].Rules = nil
+	if want := (policy.DeviceRuleset{
+		Interface:     deviceRulesIface,
+		MeshInterface: deviceRulesMeshIface,
+		MeshPrefix:    netip.MustParsePrefix("100.64.0.0/10"),
+		Sources:       netip.MustParsePrefix("10.98.0.0/24"),
+		Fresh:         true,
+	}); !reflect.DeepEqual(sets[0], want) {
+		t.Errorf("rule set = %+v, want %+v", sets[0], want)
 	}
 }
