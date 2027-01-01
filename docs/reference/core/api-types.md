@@ -88,7 +88,7 @@ SSE `peer_*` events.
 | `BinaryChecksum` | `string`         | `"binary_checksum"` | SHA-256 of the running binary (64-char hex or 44-char base64 of 32 bytes) |
 | `BinaryVersion`  | `string`         | `"binary_version"`  | Build version (`dev` when unset); never empty |
 | `NATSummary`     | `map[string]any` | `"nat_summary"`     | Always a JSON object: `{}` before discovery, else `{"endpoint", "nat_type"}` |
-| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes`, `FeatureDesktopRelay` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
+| `Features`       | `[]string`       | `"features,omitempty"` | The features the node declares, such as `FeatureMeshReaddress`, `FeatureAreaRoutes`, `FeatureDesktopRelay`, `FeatureUserAccessPolicy` and `FeatureAreaForwarding`; a nil or empty list leaves the member off |
 | `ForwardingBlocked` | `[]ForwardingBlocked` | `"forwarding_blocked,omitempty"` | Each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, at most `MaxForwardingBlocked` entries sorted by `Path`, `ID`, `In` and `Out`; a nil or empty list leaves the member off |
 | `Platform` | `*NodePlatform` | `"platform,omitempty"` | The platform the node runs on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
 | `ControlPlanePath` | `*ControlPlanePath` | `"control_plane_path,omitempty"` | The path the node reaches the control plane on; a nil value leaves the member off. `plexd up` sets it on every heartbeat |
@@ -116,10 +116,11 @@ heartbeat declared it (see
 | `FeatureAreaRoutes` | `"area_routes"` | The node applies `NodeStateSnapshot.Area`. The control plane shapes a node's peers by its Area only while the node's latest heartbeat declared it |
 | `FeatureAreaForwarding` | `"area_forwarding"` | The node also forwards between its peers as a border Node. The control plane counts a marked border Node active only while it declared both. Only a Linux node declares it |
 | `FeatureDesktopRelay` | `"desktop_relay"` | The node keeps to `SessionTargetDesktop.DirectPathDisabled`, fetches the relay offer for every attach (`FetchDesktopRelays`) and streams through a bridge's relay. In a Domain whose `desktop_direct_path_disabled` setting is on, the control plane issues a `desktop` session only on a node whose latest heartbeat declared it, and answers any other with `409 desktop_relay_not_served`. Only a Linux node on amd64 or arm64 that serves desktop sessions and whose WireGuard interface came up declares it |
+| `FeatureUserAccessPolicy` | `"user_access_policy"` | The bridge judges what the devices of a user access provider send into the mesh by `UserAccessProvider.Rules`, and reports a provider whose rules it cannot apply `down` with `policy_not_applied`. The control plane opens the destinations of a Policy whose source is a provider or a device only while the bridge's latest heartbeat declared it. Only a bridge that serves user access with `policy.enabled` on declares it |
 
 `plexd up` declares `FeatureMeshReaddress`, `FeatureAreaRoutes`,
-`FeatureDesktopRelay` and `FeatureAreaForwarding` in this order, each only when
-the node can do it (see
+`FeatureDesktopRelay`, `FeatureUserAccessPolicy` and `FeatureAreaForwarding` in
+this order, each only when the node can do it (see
 [Declaring the features](../networking/wireguard.md#declaring-the-features)).
 
 **ForwardingBlocked**
@@ -403,8 +404,9 @@ A single inclusive destination port range (`from <= to`).
 
 Carries the five bridge subtrees. Each child is present-but-nullable; there are
 no base fields on the wire. `RelayConfig`, `RelayAssignment`, `RelayPeer`, `UserAccessConfig`,
-`UserAccessProvider`, `UserAccessDevice`, `IngressConfig`, `IngressRule`,
-`SiteToSiteConfig`, `SiteToSiteTunnel` and `DesktopRelayConfig` follow below.
+`UserAccessProvider`, `UserAccessDevice`, `UserAccessRule`, `IngressConfig`,
+`IngressRule`, `SiteToSiteConfig`, `SiteToSiteTunnel` and `DesktopRelayConfig`
+follow below.
 
 | Field        | Type                | JSON Tag           | Description                     |
 |--------------|---------------------|--------------------|---------------------------------|
@@ -469,10 +471,14 @@ and a block in the shape before plexsphere/plexsphere#1108 (`interface_name`,
 **UserAccessProvider**
 
 One provider of the block, the control plane's
-`NodeStateBridgeUserAccessProvider`. It carries the members of its kind and no
-others. `UserAccessKindWireGuard`, `UserAccessKindTailscale` and
-`UserAccessKindNetbird` name the kinds, `"wireguard"`, `"tailscale"` and
-`"netbird"`, and a Linux bridge serves all three.
+`NodeStateBridgeUserAccessProvider`. Besides `ID`, `Slug`, `Kind` and `Rules` it
+carries the members of its kind and no others. `UserAccessKindWireGuard`,
+`UserAccessKindTailscale` and `UserAccessKindNetbird` name the kinds,
+`"wireguard"`, `"tailscale"` and `"netbird"`, and a Linux bridge serves all
+three. A macOS or Windows bridge serves a `tailscale` or `netbird` provider only
+while its `Rules` are `nil` or `policy.enabled` is `false`, and otherwise reports
+it `down` with `policy_not_applied` (see
+[Device rules on macOS and Windows](../bridge/vpn-providers.md#device-rules-on-macos-and-windows)).
 
 | Field            | Type                 | JSON Tag                       | Description |
 |------------------|----------------------|--------------------------------|-------------|
@@ -484,6 +490,7 @@ others. `UserAccessKindWireGuard`, `UserAccessKindTailscale` and
 | `MaxDevices`     | `int`                | `"max_devices,omitempty"`      | The most devices a `wireguard` provider admits; decoded, not enforced |
 | `Devices`        | `[]UserAccessDevice` | `"devices,omitempty"`          | The devices a `wireguard` provider admits |
 | `AuthSecretName` | `string`             | `"auth_secret_name,omitempty"` | The Secret that holds a `tailscale` or `netbird` provider's join key |
+| `Rules`          | `[]UserAccessRule`   | `"rules,omitzero"`             | What the provider's devices may reach in the mesh, the bridge's own mesh address included. An empty list allows them nothing. `nil`, which an absent member and `null` decode to, comes from a control plane that predates device rules, and the bridge forwards the provider's traffic unfiltered. `omitzero` keeps the two apart in the [stored state](reconciliation.md#stored-state) |
 
 **UserAccessDevice**
 
@@ -496,6 +503,27 @@ One device of a `wireguard` provider, the control plane's
 | `Slug`      | `string` | `"slug"`       | Device name within the provider |
 | `PublicKey` | `string` | `"public_key"` | The device's WireGuard public key, standard base64 |
 | `Address`   | `string` | `"address"`    | The device's IPv4 address in the pool, its one allowed IP as a `/32` |
+
+**UserAccessRule**
+
+One device rule of a provider, the control plane's
+`NodeStateBridgeUserAccessRule`, which it compiles from the Policies and
+delivers since
+[plexsphere/plexsphere#1174](https://github.com/plexsphere/plexsphere/issues/1174).
+Every rule is an allow, and rule order carries no meaning. Replies aside, the
+bridge drops what a device sends into the mesh, or to the bridge's own mesh
+address, when no rule allows it. `Ports` is present iff `Protocol` is `tcp` or
+`udp`. plexd refuses the whole list for one rule it cannot translate, and the
+provider then reads `down` with `policy_not_applied`. See
+[Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic).
+
+| Field             | Type         | JSON Tag                | Description |
+|-------------------|--------------|-------------------------|-------------|
+| `DeviceID`        | `string`     | `"device_id,omitempty"` | The `ID` of the entry of `Devices` the rule covers. Absent, the rule covers every device of the provider. A rule for a device the bridge does not serve matches no packet |
+| `Protocol`        | `string`     | `"protocol"`            | `tcp`, `udp`, `icmp` or `any` |
+| `DestinationCIDR` | `string`     | `"destination_cidr"`    | The prefix the devices may reach: a Node's mesh address, the bridge's own included, the Domain mesh CIDR, or a network behind a Node |
+| `Ports`           | `*PortRange` | `"ports,omitempty"`     | Inclusive destination port range, within 1 to 65535 |
+| `Log`             | `bool`       | `"log,omitempty"`       | Asks for the rule's traffic to be logged. plexd logs `device rule allowed connection` for each connection the rule allows; see [Connection logging](../networking/network-policy.md#connection-logging) |
 
 `ValidUserAccessProviderID(s string) bool` applies the check of
 `ValidIngressRuleID`: a UUID in canonical form, in either case, other than the
@@ -2241,7 +2269,7 @@ entries and a repeated id answer `400 invalid_user_access_status`. A body over
 |---|---|---|
 | `UserAccessStateEnabled` | `"enabled"` | The bridge's local configuration serves the user access providers the state pull enables: `bridge.user_access_enabled` is absent or `true` |
 | `UserAccessStateOptedOut` | `"opted_out"` | The bridge's local configuration, `bridge.user_access_enabled: false`, rules user access out: it serves no provider whatever the pull says |
-| `UserAccessHealthUp` | `"up"` | The bridge serves the provider |
+| `UserAccessHealthUp` | `"up"` | The bridge serves the provider and, when it declares `FeatureUserAccessPolicy`, applies the provider's current `Rules` |
 | `UserAccessHealthDown` | `"down"` | The bridge does not serve the provider; `Reason` says why |
 | `MaxUserAccessStatusProviders` | `256` | The most entries one report carries; a bridge with more reports the first ones in the order of the pull |
 
@@ -2374,6 +2402,9 @@ for how plexd builds the report.
 |-----------|---------|-------------|------------------------------------------------|
 | `Packets` | `int64` | `"packets"` | Packets the default deny dropped since plexd last installed the ruleset, at least 0 |
 | `Bytes`   | `int64` | `"bytes"`   | Bytes the default deny dropped since then, at least 0 |
+
+The report covers the `policy` block alone: neither counter holds what a bridge
+drops under the `Rules` of a user access provider.
 
 Every member of `PolicyStatusApplied`, `PolicyStatusRejected` and
 `PolicyStatusDrops` is required where its block is present, except

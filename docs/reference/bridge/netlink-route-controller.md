@@ -138,11 +138,12 @@ Deletes the entire `plexd-nat` table. Lists all IPv4 tables, finds `plexd-nat`, 
 | Table            | Package           | Purpose                                      |
 |------------------|-------------------|----------------------------------------------|
 | `plexd`          | `internal/policy` | Firewall filter rules                        |
+| `plexd-devices`  | `internal/policy` | Device rules of the user access providers' interfaces |
 | `plexd-nat`      | `internal/bridge` | NAT masquerade for bridge                    |
 | `plexd-mesh-nat` | `internal/bridge` | Mesh source rewrite of user access providers and site-to-site tunnels |
 | `plexd-mss`      | `internal/wireguard` | MSS clamp of forwarded TCP on the mesh interface |
 
-The tables are deliberately separated to avoid conflicts between the policy firewall and bridge NAT subsystems. `plexd-nat` cannot hold a second translation, because `AddNATMasquerade` flushes its chain and `RemoveNATMasquerade` deletes the table whole, so the mesh source rewrite has a table of its own. The MSS clamp is not a bridge table: every node writes it, a bridge or not, and the policy table cannot hold it, because a node with `policy.enabled: false` has no policy table (see [Forwarded TCP](../networking/wireguard.md#forwarded-tcp)).
+The tables are deliberately separated to avoid conflicts between the policy firewall and bridge NAT subsystems. `plexd-nat` cannot hold a second translation, because `AddNATMasquerade` flushes its chain and `RemoveNATMasquerade` deletes the table whole, so the mesh source rewrite has a table of its own. The MSS clamp is not a bridge table: every node writes it, a bridge or not, and the policy table cannot hold it, because a node with `policy.enabled: false` has no policy table (see [Forwarded TCP](../networking/wireguard.md#forwarded-tcp)). The device rules stay out of the policy table too; [Device rules](../networking/nftables-firewall.md#device-rules) says why.
 
 ## Mesh Source Rewrite
 
@@ -176,7 +177,7 @@ Finds the rule by its comment and deletes it. `meshIface` is only logged. A miss
 
 ### ResetMeshSourceRewrite
 
-Deletes the whole `plexd-mesh-nat` table with every rule in it, also the rules of a process that was killed. It touches neither `plexd-nat` nor the policy table `plexd`. Returns `nil` if the table does not exist (idempotent). `bridge.CleanupUserAccess` calls it when the user access manager starts, and once at start on a bridge that opts out of user access, so `plexd up` resets the table once per start in bridge mode, before the site-to-site manager starts. `bridge.CleanupSiteToSite` does not call it: the rewrites of the tunnels a killed process left behind are gone with that reset.
+Deletes the whole `plexd-mesh-nat` table with every rule in it, also the rules of a process that was killed. It touches neither `plexd-nat` nor the policy tables `plexd` and `plexd-devices`. Returns `nil` if the table does not exist (idempotent). `bridge.CleanupUserAccess` calls it when the user access manager starts, and once at start on a bridge that opts out of user access, so `plexd up` resets the table once per start in bridge mode, before the site-to-site manager starts. `bridge.CleanupSiteToSite` does not call it: the rewrites of the tunnels a killed process left behind are gone with that reset.
 
 The rewrite logs at Debug with `component=bridge`: `mesh source rewrite added`, `mesh source rewrite already present, idempotent success`, `mesh source rewrite removed` and `mesh source rewrite not found, idempotent success` with `from_iface` and `mesh_iface`, and `mesh source rewrite table removed` and `mesh source rewrite table not found, idempotent success` with `table`.
 

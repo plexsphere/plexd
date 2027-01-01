@@ -10,6 +10,8 @@ The `internal/policy` package enforces network policies on mesh nodes. It transl
 
 The package integrates with `internal/reconcile` for periodic convergence and with `internal/api` for real-time SSE-driven policy updates and the [policy status report](#policy-status-report) it sends back to the control plane.
 
+On a bridge that serves user access the package also holds each provider's devices to the `rules` of that provider. The [`DeviceEnforcer`](#deviceenforcer) does so, apart from the `Enforcer` of the policy block.
+
 > **Peer membership is not a policy concern.** WireGuard peer visibility comes solely from the snapshot `peers` block, applied by `wireguard.ReconcileHandler`. The policy package no longer filters peers: node-ID rule matching and `FilterPeers` have been removed, and policy rules are CIDR-scoped rather than node-ID-scoped.
 
 ## Data Flow
@@ -78,9 +80,9 @@ type FirewallRule struct {
 
 An address field holds a prefix or a single address, IPv4 or IPv6. The two fields of a rule name one family, and a rule with both empty matches both families. `0.0.0.0/0` and `::/0` match every address of their family and nothing of the other. The engine builds `allow` rules and one `deny`, the default deny, which carries no address. The Enforcer adds the two allows of every open [pinhole](#openpinhole) between the engine's rules and the default deny.
 
-`LogTag`, when set, asks the backend to report each connection the rule admits, carrying the tag; see [Connection logging](#connection-logging). Only an allow carries one. The engine sets none: the `Enforcer` tags the rules with `log: true` when it applies them; see [Log tags and rule order](#log-tags-and-rule-order).
+`LogTag`, when set, asks the backend to report each connection the rule admits, carrying the tag; see [Connection logging](#connection-logging). Only an allow carries one. The engine sets none: the `Enforcer` tags the rules with `log: true` when it applies them, and the [`DeviceEnforcer`](#deviceenforcer) those of a device rule set; see [Log tags and rule order](#log-tags-and-rule-order).
 
-A backend applies each rule in both directions: to what arrives on `Interface`, delivered to the node or forwarded through it, and to what the node's own sockets send over `Interface`. A rule matches by its addresses. The control plane compiles every authored rule for both ends (plexsphere/plexsphere#1056): the destination node gets a copy that names the source as sender, and the source node gets one that names itself. Each copy therefore matches one direction. `FirewallRule` has no direction field. The engine would need the node's own mesh address to tag a rule inbound or outbound, and it does not receive that address.
+A [`DeviceFirewall`](#devicefirewall) holds a rule against what arrives on `Interface` alone. A `FirewallController` applies each rule in both directions: to what arrives on `Interface`, delivered to the node or forwarded through it, and to what the node's own sockets send over `Interface`. A rule matches by its addresses. The control plane compiles every authored rule for both ends (plexsphere/plexsphere#1056): the destination node gets a copy that names the source as sender, and the source node gets one that names itself. Each copy therefore matches one direction. `FirewallRule` has no direction field. The engine would need the node's own mesh address to tag a rule inbound or outbound, and it does not receive that address.
 
 ### Validation Rules
 
@@ -163,12 +165,12 @@ type DropCounter interface {
 }
 ```
 
-`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, and a backend leaves the drops of its [transit rules](#transitcontroller) out, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install, the apply that opens or closes a [pinhole](#openpinhole) included.
+`DropCounts` returns the packets and bytes the deny rules of `chain` dropped since the chain was last loaded. The engine's only deny is the default deny, and a backend leaves the drops of its [transit rules](#transitcontroller) and of the [device rules](#devicefirewall) out, so that is what the default deny dropped. Every apply loads the chain anew, so the counts start from 0 at every install, the apply that opens or closes a [pinhole](#openpinhole) included.
 
 | Platform | Backend | Counts |
 |---|---|---|
 | Linux | `NftablesController` | The counters of every rule ending in a drop verdict in the input, forward and output chain, the transit rules left out; see [DropCounts](./nftables-firewall.md#dropcounts) |
-| macOS | `PFController` | The packets and bytes `pfctl -a com.apple/plexd -sl` prints for the label `plexd-default-deny`, which every `block` line carries; see [Drop counters](./pf-wfp-firewall.md#drop-counters) |
+| macOS | `PFController` | The packets and bytes `pfctl -a com.apple/plexd -sl` prints for the label `plexd-default-deny`, which the two `block` lines of the default deny carry; see [Drop counters](./pf-wfp-firewall.md#drop-counters) |
 | Windows | `WFPController` | Does not implement `DropCounter`: WFP keeps no per-filter counters, and its drop events carry no byte count. A Windows node reports no drops; see [Drop counters on Windows](./pf-wfp-firewall.md#drop-counters-on-windows) |
 
 ### TransitController
@@ -196,6 +198,41 @@ type TransitController interface {
 | Linux | `NftablesController` | The accept or the drop in the forward chain and the drop of ICMP redirects in the output chain, behind the guard; see [Transit Rules](./nftables-firewall.md#transit-rules) |
 | macOS | `PFController` | Does not implement `TransitController`; see [What the rules govern](./pf-wfp-firewall.md#what-the-rules-govern) |
 | Windows | `WFPController` | Does not implement `TransitController` either |
+
+### DeviceFirewall
+
+A backend that can hold the devices of a user access provider to the provider's rules implements `DeviceFirewall`. The [`DeviceEnforcer`](#deviceenforcer) hands it one rule set for each interface the devices of a provider arrive on.
+
+```go
+type DeviceRuleset struct {
+    Interface     string         // the provider's interface
+    MeshInterface string         // the mesh interface
+    MeshPrefix    netip.Prefix   // masked; the bridge's mesh address lies in it
+    Sources       netip.Prefix   // the address pool; the zero prefix for a vendor provider
+    Rules         []FirewallRule // allows only; the backend drops the rest
+    Fresh         bool           // no rule set judged the interface until now
+}
+
+type DeviceFirewall interface {
+    ApplyDeviceRules(rs DeviceRuleset) error
+    KeepDeviceRules(ifaces []string) error
+}
+```
+
+| Method | Description |
+|---|---|
+| `ApplyDeviceRules` | Replaces the rule set of `rs.Interface` whole. After an error the old or the new rule set is in force, never a mix |
+| `KeepDeviceRules` | Removes every rule set whose interface is not in `ifaces`, those an earlier process left included, unless the start of plexd has already removed them, as on macOS. After an error any of these may still stand. The rule sets of `ifaces` stay as they are either way |
+
+Both interface names are the operating system's, `utunN` on macOS. A rule set judges two kinds of packets that arrive on `Interface`: those that leave through `MeshInterface`, and those for the bridge's own mesh address. A packet a rule allows passes, so do the replies to a connection the other side opened, and everything else of these two kinds is dropped. What a device sends to another device, or to the host's address on the provider's interface, is not judged. A rule set stays in force until one of the two methods replaces or removes it, also while its interface is gone. `Fresh` says that a connection may have been opened toward the devices while nothing judged their replies. On Linux the backend then ends such connections (see [Stray TCP segments](./nftables-firewall.md#stray-tcp-segments)), and the other two backends do not read it.
+
+| Platform | Backend | Where it judges |
+|---|---|---|
+| Linux | `NftablesController` | In three chains per interface in the table `inet plexd-devices`, which also drop [stray TCP segments](./nftables-firewall.md#stray-tcp-segments) on their way to a device; see [Device rules](./nftables-firewall.md#device-rules) |
+| macOS | `PFController` | In a block of lines per interface in the anchor `com.apple/plexd`; see [Device rules](./pf-wfp-firewall.md#device-rules) |
+| Windows | `wireguard.MeshRewriter` | In plexd's own process, before Windows gets the packet; see [Device rules](./wireguard.md#device-rules). `WFPController` does not implement `DeviceFirewall` |
+
+`plexd up` picks the backend through `newDeviceFirewall`, which returns nil on any other platform. Without a backend plexd applies no device rule.
 
 ## PolicyEngine
 
@@ -230,7 +267,7 @@ Every rule is an allow, and rule order carries no meaning: a packet passes when 
 - **Log**: `log: true` asks for the rule's traffic to be logged. Absent and `false` mean the same. The engine translates a logged rule like any other and sets no `LogTag`. The `Enforcer` tags the rule when it applies the ruleset, and plexd then writes one line for each connection the rule allows; see [Connection logging](#connection-logging).
 - **Default deny**: `FirewallRule{Interface: iface, Action: "deny"}` with both addresses empty is always appended as the last rule, including when `rules` is empty or `nil`. Without addresses it covers IPv4 and IPv6, on every backend.
 
-One untranslatable rule rejects the whole revision. The engine returns the error, `ApplyFirewallRules` wraps it in `ErrInvalidRuleset`, and the node keeps the ruleset it enforces, reports the revision as rejected, and tries it again on every pull (see [Error Handling](#error-handling)). Skipping only that rule would merely narrow an allow-only ruleset, but the node would then enforce a ruleset that matches no revision, and a revision is either applied or rejected (plexsphere/plexd#177).
+One untranslatable rule rejects the whole revision. The engine returns the error, `ApplyFirewallRules` wraps it in `ErrInvalidRuleset`, and the node keeps the ruleset it enforces, reports the revision as rejected, and tries it again on every pull (see [Error Handling](#error-handling)). Skipping only that rule would merely narrow an allow-only ruleset, but the node would then enforce a ruleset that matches no revision, and a revision is either applied or rejected (plexsphere/plexd#177). A device rule set with one untranslatable rule is refused whole as well, but the provider goes down instead of keeping the rules before it; see [Translation](#translation).
 
 A plexd before this release rejects every rule of this format with `unsupported action ""` and keeps its previous ruleset.
 
@@ -267,7 +304,7 @@ func NewEnforcer(
 | `Changed`           | `() <-chan struct{}`                                          | A channel of capacity 1 that `Sync` signals when the reported state moves |
 | `DropCounts`        | `() (packets, bytes uint64, ok bool)`                         | What the installed ruleset's default deny dropped since it was installed; see [DropCounts](#dropcounts) |
 | `Teardown`          | `() error`                                                    | Flushes and deletes firewall chain; safe with nil firewall. Clears the record of the installed and the applied ruleset, forgets every open pinhole, and closes the Enforcer: a later `Sync`, `ApplyFirewallRules` or `OpenPinhole` touches the backend no more |
-| `ConnLogger`        | `() *ConnLogger`                                              | The logger that writes a line for each connection a logged rule admits; see [Connection logging](#connection-logging) |
+| `ConnLogger`        | `() *ConnLogger`                                              | The logger that writes a line for each connection a logged rule admits, which the [`DeviceEnforcer`](#deviceenforcer) shares; see [Connection logging](#connection-logging) |
 | `AdmitsTCPDial`     | `(src netip.Addr, dst netip.AddrPort) (admitted, enforced bool)` | Whether the ruleset the backend holds lets a socket of the node send TCP from `src`, the node's mesh address, to `dst`; see below |
 | `AdmitsUDPDial`     | `(src netip.Addr, dst netip.AddrPort) (admitted, enforced bool)` | Whether the ruleset the backend holds lets a socket of the node send UDP datagrams from `src`, the node's mesh address, to `dst`; see below |
 
@@ -462,6 +499,106 @@ The read holds the Enforcer's lock, so the counts always belong to the install i
 
 A ruleset the engine refuses to translate is additionally wrapped in the sentinel `ErrInvalidRuleset`, so callers can distinguish a permanently broken revision (`errors.Is(err, policy.ErrInvalidRuleset)`) from a transient netlink failure. The backend is never touched in that case — the previously installed chain stays in place. `Sync` records both kinds as a rejection and uses the sentinel only to choose its Error line.
 
+## DeviceEnforcer
+
+Holds the devices of a bridge's user access providers to the `rules` the control plane delivers with each provider. The [UserAccessManager](../bridge/user-access-integration.md#useraccessmanager) hands it a provider's rules with the devices it serves. The `DeviceEnforcer` translates them, tags the logged ones, and hands the result to a [`DeviceFirewall`](#devicefirewall). [Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic) says what that means for a device.
+
+It works apart from the `Enforcer`. The policy block and the device rules are applied, refused and removed on their own. They share the `ConnLogger`, and on Linux and macOS the firewall controller. The [policy status report](#policy-status-report) covers the policy block alone. A provider whose device rules plexd cannot apply shows in the [user access status report](../bridge/user-access-integration.md#user-access-status-report) as `down` with `policy_not_applied`.
+
+### Constructor
+
+```go
+func NewDeviceEnforcer(
+    fw DeviceFirewall,
+    connLog *ConnLogger,
+    meshIface string,
+    meshPrefix netip.Prefix,
+    logger *slog.Logger,
+) *DeviceEnforcer
+```
+
+- `connLog` is the `ConnLogger` of the `Enforcer`, so device and policy lines share one rate limit
+- `meshIface` is the operating system's name of the WireGuard interface, and `meshPrefix` the prefix it was set up with, the zero prefix when WireGuard did not come up
+- Logger is tagged with `component=policy`
+
+`plexd up` creates one on a bridge that serves user access, unless `policy.enabled` is false or the platform has no backend. A node that has one declares the [`user_access_policy`](./wireguard.md#declaring-the-features) feature, and no other node does. With `policy.enabled: false` plexd applies no device rule and removes those an earlier run left.
+
+### Apply
+
+```go
+type ProviderRules struct {
+    ProviderID string
+    Interface  string                // the operating system's name
+    Pool       netip.Prefix          // the address pool; the zero prefix for a vendor provider
+    Devices    map[string]netip.Addr // the served devices, by lower-case id
+    Rules      []api.UserAccessRule
+    Fresh      bool                  // the interface was created just now
+}
+
+func (e *DeviceEnforcer) Apply(p ProviderRules) error
+```
+
+`Apply` puts the rules of one provider into force on its interface, in place of the rule set that stands there:
+
+1. It refuses every rule set while the mesh prefix is zero. WireGuard did not come up then, and there is no mesh to judge for.
+2. It translates the rules and puts the logged ones ahead of the others; see [Translation](#translation).
+3. It compares the result with what the backend holds for the interface, and returns when both are equal. An unlogged rule at another position is no change, as long as the unlogged rules keep their order. A logged rule counts as changed when its position or its device does, because a connection line names both. An equal set reaches the backend all the same while `Fresh` is set.
+4. It tags the logged rules and hands the tags to the `ConnLogger`; see [Log tags and rule order](#log-tags-and-rule-order).
+5. It calls `ApplyDeviceRules`, with `Fresh` set when the backend held no rule set for the interface or the interface was created just now, and logs `applied device rules` at Info with `provider_id`, `interface` and `count`, the number of rules the backend got.
+
+After a failed call the `ConnLogger` gets back the tags of the rule set before, and the next `Apply` for that interface reaches the backend whatever its rules.
+
+### Keep
+
+```go
+func (e *DeviceEnforcer) Keep(ifaces []string) error
+```
+
+`Keep` removes the rule set of every interface `ifaces` does not name. It calls the backend on the first call of a run, which removes what an earlier process left, and later only when an interface with a rule set is missing from `ifaces` or the last call failed. It returns the backend's error as it is, and the `ConnLogger` forgets the tags of the interfaces it removed. For the call at shutdown see [Graceful Shutdown](#graceful-shutdown).
+
+Both methods are safe for concurrent use.
+
+### Translation
+
+A device rule is `{device_id?, protocol, destination_cidr, ports?, log?}`. Like a policy rule it is an allow, and the order of the rules carries no meaning. It becomes one `FirewallRule` with `Action: "allow"`, through the checks [`BuildFirewallRules`](#buildfirewallrules) makes, with these differences:
+
+| Member | Translation |
+|---|---|
+| `device_id` | `SrcIP` is the address of that device. The ids are compared without regard to case. A rule for a device the provider does not serve is left out, because it matches no packet. Without `device_id` the rule holds for every device of the provider, and `SrcIP` stays empty |
+| `destination_cidr` | `DstIP`, IPv4 or IPv6, with the bits behind the prefix length cleared. Behind an address pool, which is IPv4 only, a rule with an IPv6 destination is left out |
+| `ports` | Required for `tcp` and `udp`. A policy rule without `ports` means every port instead |
+
+No default deny is appended, because the backend drops what no rule allows. `Apply` reads a nil `Rules` like an empty list, which allows nothing. That a provider without `rules` is not judged at all is the manager's decision.
+
+One rule plexd cannot translate refuses the whole rule set, and the backend is not called. That holds for a rule that would be left out too. The manager then takes the provider down with `policy_not_applied` (see [Reasons](../bridge/user-access-integration.md#reasons)). `Apply` leaves the rule set before it in force. Where a vendor's client or an interface plexd could not remove may go on sending, the manager puts an empty rule set in its place.
+
+DECISION: a refused device rule set takes its provider down, rather than leaving the rule set before it in force as a refused policy revision does. The rule set before it may still allow a device what the control plane has revoked. The mesh nodes cannot stop that packet, because they see the bridge's address and accept it for the sake of the devices the bridge is to judge.
+
+### Error texts
+
+`Apply` puts `policy: device rules of provider "<id>": ` in front of every error:
+
+| Cause | Text behind the prefix |
+|---|---|
+| WireGuard did not come up | `the mesh prefix is not known` |
+| An unknown protocol | `rule <i>: unsupported protocol "<value>"` |
+| `tcp` or `udp` without `ports` | `rule <i>: protocol "<value>" needs ports` |
+| `ports` on `icmp` or `any` | `rule <i>: ports set on portless protocol "<value>"` |
+| A range outside 1 to 65535, or with `to < from` | `rule <i>: port range <from>-<to> out of bounds` |
+| A `destination_cidr` that is no prefix, or an IPv4-mapped IPv6 prefix | `rule <i>: destination_cidr: policy: firewall rule: <text>` |
+| A failure of the backend | The backend's error |
+
+`<i>` is the position in the provider's `rules`, counted from 0. The error of a rule plexd cannot translate matches `ErrInvalidRuleset`, and the backend's error stays reachable through `errors.Is`.
+
+### DeviceMatcher
+
+```go
+func NewDeviceMatcher(rules []FirewallRule) (*DeviceMatcher, error)
+func (m *DeviceMatcher) Match(src, dst netip.Addr, proto uint8, dstPort uint16) (tag string, ok bool)
+```
+
+`DeviceMatcher` finds the rule of a `DeviceRuleset` that allows a packet, for a backend that judges packets itself, which the [Windows rewriter](./wireguard.md#device-rules) does. `NewDeviceMatcher` parses the rules once. It refuses a rule `Validate` refuses, a deny, a rule with a source port, and an address that is no prefix. `Match` reports whether a rule allows the packet, and returns the tag of the first logged rule that does, `""` when only rules without a tag do. It takes port 0 for a packet without ports, which no rule with a port matches.
+
 ## DispatchHandler
 
 Factory function returning a `reconcile.DispatchHandler` that hands the policy block of every successful pull to `Enforcer.Sync`.
@@ -540,13 +677,15 @@ dispatcher.Register(api.EventPolicyUpdated, policy.HandlePolicyUpdated(reconcile
 > **Note:** The policy enforcement model is under active development. The behavior described here reflects the current design and may change in future versions.
 
 - Policy changes are signalled by the control plane via the `policy_updated` SSE event, which triggers a reconcile; the merged policy itself is pulled in the `NodeStateSnapshot` envelope.
-- Filtering operates at **L3/L4** (CIDR, port, protocol) on the mesh interface: an nftables input chain, forward chain and output chain on `plexd0` on Linux, pf rules on the kernel's `utunN` on macOS, WFP filters on the Wintun adapter on Windows.
+- The policy block filters at **L3/L4** (CIDR, port, protocol) on the mesh interface: an nftables input chain, forward chain and output chain on `plexd0` on Linux, pf rules on the kernel's `utunN` on macOS, WFP filters on the Wintun adapter on Windows.
 - On all three platforms the rules govern mesh traffic addressed to the node itself, the mesh traffic it forwards, and what the node's own sockets send over the mesh. A node therefore rejects unsolicited mesh traffic to its own addresses until a rule allows it, and it drops what it sends to a mesh address until a rule allows that too; see [What the rules govern](./pf-wfp-firewall.md#what-the-rules-govern). On Linux the replies to a connection the node, or a host behind it, opened pass through connection tracking without a rule of their own, and so do the replies the node sends to a connection the policy let in; see [Connection Tracking](./nftables-firewall.md#connection-tracking). On macOS only TCP keeps state: the node's own TCP connections keep their replies, and the replies to what a rule lets in leave through stateless mirror lines. On Windows those replies leave through the ALE flow the inbound accept authorized.
 - On Linux a border Node of an Area forwards a packet that arrives on the mesh interface from one peer and leaves through it to another ahead of its own ruleset, with the source unchanged: its [transit accept](./nftables-firewall.md#transit-rules) passes the packet before any policy rule or the default deny sees it. The sender's ruleset applies on the way out and the destination's on the way in, so the destination's ruleset judges the original sender, not the border Node. Every other Linux node that applies Areas drops such a packet ahead of its ruleset. The drop counts stay those of the default deny, because the transit drops are not counted. macOS and Windows render no transit rule (see [Forwarding on a border Node](./wireguard.md#forwarding-on-a-border-node)).
-- What the node forwards into the mesh is not filtered on its way out: traffic from a user-access client, a site-to-site peer or a host behind a bridge, and on Linux a container or Pod masqueraded onto the node's mesh address. On Linux the output chain also lets out unfiltered what leaves the mesh interface from a source that is not one of its addresses, such as a Pod's packet IPVS sends to a Service endpoint behind the mesh; see [Connection Tracking](./nftables-firewall.md#connection-tracking).
+- What the node forwards into the mesh passes no rule of the policy block on its way out: traffic from a site-to-site peer or a host behind a bridge, and on Linux a container or Pod masqueraded onto the node's mesh address. On Linux the output chain also lets out unfiltered what leaves the mesh interface from a source that is not one of its addresses, such as a Pod's packet IPVS sends to a Service endpoint behind the mesh; see [Connection Tracking](./nftables-firewall.md#connection-tracking).
+- What a device of a user access provider sends into the mesh, or to the bridge's mesh address, is held to the `rules` of that provider where it arrives on the bridge; see [DeviceEnforcer](#deviceenforcer). This covers a `wireguard` provider on Linux, macOS and Windows, and a `tailscale` or `netbird` provider on Linux. On Windows the default deny of the policy block also drops what a device sends to the bridge's mesh address, whatever the device rules say; see [The mesh address on a Windows bridge](./wireguard.md#the-mesh-address-on-a-windows-bridge). With `policy.enabled: false`, and for such a provider without `rules`, which a control plane that predates device rules delivers, no device rule applies, and the bridge forwards what the devices send into the mesh unfiltered.
+- On macOS and Windows a `tailscale` or `netbird` client opens connections of its own into the mesh, so no device rule can judge what its users send. While enforcement is on, a provider of these kinds is down when it carries `rules`, and without them the policy block judges its client's connections like every other one the bridge opens; see [Device rules on macOS and Windows](../bridge/vpn-providers.md#device-rules-on-macos-and-windows).
 - plexd's relay liveness probe, UDP to port 9 (`RelayProbePort`), leaves the mesh interface without a rule on every platform; see [Relay liveness probe](./wireguard.md#relay-liveness-probe). Its round-trip probe, UDP to port 7911 (`RTTProbePort`), passes the mesh interface without a rule in both directions on every platform, what the node sends and what arrives for it, but never what it forwards; see [Round-trip probe](./wireguard.md#round-trip-probe).
 - The relayed path of a desktop stream passes through a [pinhole](#openpinhole) at each end: UDP between one socket of plexd's and one peer, opened for one allocation on the bridge and for one stream on the Node, and closed with it. No policy rule names that leg. On macOS the answers of an NTP server on the mesh pass through a pinhole as well, while a rule admits the queries.
-- A rule with `log: true` makes plexd log each connection it allows, at a bounded rate, on Linux, macOS and Windows; Windows does not log the connections it forwards; see [Connection logging](#connection-logging).
+- A rule with `log: true` makes plexd log each connection it allows, at a bounded rate, on Linux, macOS and Windows; see [Connection logging](#connection-logging). Windows does not log what it forwards under a policy rule. A device rule with `log: true` is logged on every platform.
 - Every rule is an allow and rule order carries no meaning. The default stance is **deny-all**: the ruleset always ends with a default-deny rule that covers IPv4 and IPv6, and a `null` policy applies the default-deny-only ruleset.
 - Rules may name IPv4 or IPv6 prefixes on Linux, macOS and Windows. A peer's allowed IPs are its IPv4 mesh address and the IPv4 [routed subnets](./wireguard.md#routed-subnets) the node accepted today, so an IPv6 rule governs IPv6 traffic only once the mesh carries it.
 - A rule whose `destination_cidr` lies behind a bridge, inside a network a site-to-site tunnel reaches, governs what the node sends there: the node routes the bridge's routed subnets through the mesh interface, and the rules govern that traffic like any other the node sends over the mesh. A route admits nothing by itself. See [Site-to-Site VPN](../bridge/site-to-site-vpn.md) for where the bridge applies its own rules to a tunnel's traffic.
@@ -575,6 +714,22 @@ The keys come in this order:
 
 The line carries no source port. A connection that several logged rules allow is named after the first of them in the block's order.
 
+A connection a logged [device rule](#deviceenforcer) allows gets a line of its own kind:
+
+```text
+time=2026-11-12T10:00:00.000Z level=INFO msg="device rule allowed connection" component=policy provider_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e1 device_id=0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1 rule=0 direction=forward protocol=tcp src=10.99.0.2 dst=10.42.0.7 dst_port=443
+```
+
+Three keys differ from the policy line, and the others mean the same:
+
+| Key | Value |
+|---|---|
+| `provider_id` | The id of the provider the rule came with, in place of `revision_id` |
+| `device_id` | The device the rule names. Left out for a rule that names none |
+| `rule` | The rule's index in the provider's `rules`, counted from 0 |
+
+`direction` is `forward` for a connection into the mesh and `in` for one to the bridge's mesh address. `src` is the address the device sends from, although the mesh node sees the bridge's mesh address. A connection that several logged device rules allow is named after the first of them.
+
 ### Log tags and rule order
 
 After `BuildFirewallRules` succeeds, `Enforcer.ApplyFirewallRules`:
@@ -590,6 +745,8 @@ With enforcement disabled or no backend it returns before step 1. The generation
 
 DECISION: the logged rules go ahead of the unlogged ones. Every rule is an allow and rule order carries no verdict, so the move changes nothing that passes or drops. It makes every backend's first match a logged rule whenever one allows the connection, so a narrow logged rule still logs behind a Project's allow-all policy. A connection that several logged rules allow is named after the first of them in the policy's order. The backends get the reordered list, so a pf line's position follows it, while a connection line's `rule` stays the index in the policy. On Linux plexd writes the unlogged rules behind the logged ones as [nftables sets](./nftables-firewall.md#rule-sets) when they name an address, and each logged rule stays a rule of its own.
 
+The `DeviceEnforcer` orders and tags a device rule set the same way. Its tags read `d<generation>/<index>`, the index being the position in the provider's `rules`, and one generation counter covers the rule sets of every interface, so a tag names one rule of one provider. A policy tag starts with a digit, so the first byte tells the two kinds apart. The `ConnLogger` keeps the device tags per interface, those of the rule set applied last and those of the one before, and an apply of the policy forgets none of them.
+
 ### Per platform
 
 Each backend reads its kernel's own report and hands one `ConnEvent` per match to the `ConnLogger`:
@@ -600,13 +757,15 @@ Each backend reads its kernel's own report and hands one `ConnEvent` per match t
 | First packet only | `ct state new`; an unanswered flow's later packets are still new | TCP: a `flags S/SA` line in, `keep state` out; UDP, ICMP and other protocols: every packet | One event per ALE authorization: one per TCP connection and one per UDP or other flow. A connection open before its rule was logged is not reported |
 | Directions | `in`, `forward`, `out` from the NFLOG hook | `out` from pf's direction; `in`, or `forward` when the destination is no address of the Mac | `in` from the filter at `ALE_AUTH_RECV_ACCEPT`, `out` from the filter at `ALE_AUTH_CONNECT` |
 
-On macOS a UDP, ICMP or other non-TCP flow yields one line per packet, and on Linux a flow yields one line per packet until its first reply, both within the rate limit below. The backend pages describe each reader: [nftables Firewall Controller](./nftables-firewall.md#connection-logging) and [pflog](./pf-wfp-firewall.md#pflog).
+On macOS a UDP, ICMP or other non-TCP flow a policy rule allows yields one line per packet, and on Linux a flow yields one line per packet until its first reply, both within the rate limit below. The backend pages describe each reader: [nftables Firewall Controller](./nftables-firewall.md#connection-logging) and [pflog](./pf-wfp-firewall.md#pflog).
 
-On Windows plexd attributes each event to a rule by the filter that permitted it, never by its addresses. It logs no connection the node forwards: the forward layers are not ALE layers, so a forwarded flow has no authorization to report. The filter engine records permitted connections only while a host-wide engine option is on. plexd sets `collect_net_events` and the keyword `FWPM_NET_EVENT_KEYWORD_CLASSIFY_ALLOW` in `match_any_keywords` only while the applied ruleset holds a logged rule. It writes the host's previous values to `wfp-allow-events.json` under `data_dir` first, and restores them when no logged rule is left, at shutdown, and at the next start after a crash. While the option is on, Windows records every connection it permits on the host, not only those on the mesh adapter; see [Logged rules on Windows](./pf-wfp-firewall.md#logged-rules-on-windows).
+The logged device rules come through the same sources on Linux and macOS. On macOS every device rule keeps state, so pf reports one connection per flow for UDP and ICMP as well. On Windows the [rewriter](./wireguard.md#device-rules) judges the packets in plexd's own process and reports each flow a logged rule admits once, without an event of the filter engine.
+
+On Windows plexd attributes each event of a policy rule to that rule by the filter that permitted it, never by its addresses. It logs no connection the node forwards under a policy rule: the forward layers are not ALE layers, so a forwarded flow has no authorization to report. The filter engine records permitted connections only while a host-wide engine option is on. plexd sets `collect_net_events` and the keyword `FWPM_NET_EVENT_KEYWORD_CLASSIFY_ALLOW` in `match_any_keywords` only while the applied ruleset holds a logged rule. It writes the host's previous values to `wfp-allow-events.json` under `data_dir` first, and restores them when no logged rule is left, at shutdown, and at the next start after a crash. While the option is on, Windows records every connection it permits on the host, not only those on the mesh adapter; see [Logged rules on Windows](./pf-wfp-firewall.md#logged-rules-on-windows).
 
 ### Rate limit
 
-plexd writes at most 5 connection lines a second, with a burst of 50. At the default `log_fwd.report_interval` of 30 s that is at most 200 lines a batch, half of the forwarder's buffer of twice `batch_size`. A line beyond the limit is dropped and counted as rate limited. A record a reader knows it missed, through a full NFLOG socket on Linux or a BPF drop on macOS, is counted as lost. Windows reports no lost records: the `FwpmNetEventSubscribe4` subscription has no loss indicator. On the `windows-latest` runner it delivered all 50,000 events of a burst of 50,000 UDP flows sent in 3.7 s. Once a minute, when either count is above 0, plexd logs at Warn
+plexd writes at most 5 connection lines a second, with a burst of 50, the lines of policy and device rules taken together. At the default `log_fwd.report_interval` of 30 s that is at most 200 lines a batch, half of the forwarder's buffer of twice `batch_size`. A line beyond the limit is dropped and counted as rate limited. A record a reader knows it missed, through a full NFLOG socket on Linux or a BPF drop on macOS, is counted as lost. Windows reports no lost records: the `FwpmNetEventSubscribe4` subscription has no loss indicator. On the `windows-latest` runner it delivered all 50,000 events of a burst of 50,000 UDP flows sent in 3.7 s. Once a minute, when either count is above 0, plexd logs at Warn
 
 ```text
 level=WARN msg="policy connection lines dropped" component=policy rate_limited=10 lost=3
@@ -622,15 +781,15 @@ Logging never blocks enforcement. A backend whose reader cannot start installs t
 level=WARN msg="policy connection logging unavailable, logged rules are enforced without it" component=policy error="..."
 ```
 
-The rules still pass and drop the same traffic, and no line names them. The `error` names the cause, such as another process bound to NFLOG group 28772 on Linux or no free BPF device on macOS. On Windows the line also carries `chain`, and the causes include no state directory (`policy: wfp: allow events: no state directory`), an engine option plexd could not read or set (an `error` that starts `policy: wfp: allow events: read` or `policy: wfp: allow events: set`), a `fwpuclnt.dll` without `FwpmNetEventSubscribe4`, which the `error` names, or filter ids plexd could not read (`policy: wfp: list filters`). When turning the option on fails, plexd restores the host's previous values at once. On Linux and macOS a reader that started and then fails logs `policy connection log reader stopped` at Warn with `error`, and the next apply with a logged rule opens a new one.
+The rules still pass and drop the same traffic, and no line names them. The same holds for a device rule set on Linux and macOS, whose logged rules then write no line until the rule set changes, because plexd does not apply an unchanged one again. The Windows rewriter reads no kernel source for the device rules, so nothing there can fail to start. The `error` names the cause, such as another process bound to NFLOG group 28772 on Linux or no free BPF device on macOS. On Windows the line also carries `chain`, and the causes include no state directory (`policy: wfp: allow events: no state directory`), an engine option plexd could not read or set (an `error` that starts `policy: wfp: allow events: read` or `policy: wfp: allow events: set`), a `fwpuclnt.dll` without `FwpmNetEventSubscribe4`, which the `error` names, or filter ids plexd could not read (`policy: wfp: list filters`). When turning the option on fails, plexd restores the host's previous values at once. On Linux and macOS a reader that started and then fails logs `policy connection log reader stopped` at Warn with `error`, and the next apply with a logged rule opens a new one.
 
-The `ConnLogger` drops an event it cannot attribute and logs it at Debug with `tag`: `policy connection event names no logged rule` when the tag belongs to neither the ruleset applied last nor the one before, and `policy connection event does not match its rule` when the rule's addresses, protocol and port do not match the event.
+The `ConnLogger` drops an event it cannot attribute and logs it at Debug with `tag`: `policy connection event names no logged rule` when the tag belongs to neither the ruleset applied last nor the one before, for a device tag those of its interface, and `policy connection event does not match its rule` when the rule's addresses, protocol and port do not match the event. For a device rule without `device_id` the source also has to lie in the provider's address pool, if the provider has one.
 
 ### Where the lines go
 
 A connection line is a record of plexd's own log, so it lands where plexd's other lines do: the journal on Linux, `/Library/Logs/plexd/plexd.log` on macOS and the Application Event Log, provider `plexd`, on Windows. Log forwarding carries it to the control plane from there, as it carries every other plexd line.
 
-On Linux without `journalctl`, as in the Docker image, the Kubernetes DaemonSet and OpenWRT, plexd has no source for its own output. There, with `log_fwd.enabled`, `plexd up` creates a [`QueueSource`](../observability/log-forwarding.md#queuesource) and passes its `Add` to `ConnLogger.ForwardTo`, so the connection lines and the minute summary reach the control plane. plexd's other lines stay on stderr there, as before. On every platform `plexd up` runs `ConnLogger.Run` beside the log forwarder.
+On Linux without `journalctl`, as in the Docker image, the Kubernetes DaemonSet and OpenWRT, plexd has no source for its own output. There, with `log_fwd.enabled`, `plexd up` creates a [`QueueSource`](../observability/log-forwarding.md#queuesource) and passes its `Add` to `ConnLogger.ForwardTo`, so the connection lines of policy and device rules and the minute summary reach the control plane. plexd's other lines stay on stderr there, as before. On every platform `plexd up` runs `ConnLogger.Run` beside the log forwarder.
 
 ### ConnLogger
 
@@ -644,7 +803,7 @@ func NewConnLogger(logger *slog.Logger) *ConnLogger
 |---|---|
 | `SetRuleset(revisionID string, rules []FirewallRule)` | Records the revision and index of every tagged rule of a ruleset about to be applied, by tag. The ruleset it held becomes the previous one, and the one before that is forgotten |
 | `Revert()` | Makes the previous ruleset current again after a failed apply. Does nothing without a previous ruleset |
-| `Event(ev ConnEvent)` | Looks the tag up in the current, then the previous ruleset, checks that the rule admits the event, takes a token from the bucket and logs the line |
+| `Event(ev ConnEvent)` | Looks the tag up in the current, then the previous ruleset, or in those of the device rule sets for a device tag, checks that the rule admits the event, takes a token from the bucket and logs the line |
 | `Lost(n int)` | Adds `n` to the lost count |
 | `Run(ctx context.Context)` | Logs `policy connection lines dropped` once a minute when either count is above 0, and resets both. Returns when `ctx` ends |
 | `ForwardTo(fn func(ts time.Time, severity, message string))` | Also hands every line and summary to `fn`, with severity `info` or `warning` and the record as `slog.TextHandler` renders it, without the trailing newline. A nil `fn` stops forwarding |
@@ -726,9 +885,9 @@ An error that arrives once the reporter's context is done is the shutdown itself
 
 ### Drop counters
 
-Linux and macOS send `drops`. Windows never does: WFP keeps no per-filter counters and its drop events carry no byte count, so the contract's required `bytes` could not be filled. [DropCounter](#dropcounter) lists what each backend counts. `drops` is what the default deny dropped: the transit drops of a Linux node that applies Areas are left out, because neither belongs to the policy (see [Transit Rules](./nftables-firewall.md#transit-rules)). On every platform `drops` is left out while enforcement is disabled or unavailable and while nothing is installed.
+Linux and macOS send `drops`. Windows never does: WFP keeps no per-filter counters and its drop events carry no byte count, so the contract's required `bytes` could not be filled. [DropCounter](#dropcounter) lists what each backend counts. `drops` is what the default deny dropped: the transit drops of a Linux node that applies Areas are left out, because neither belongs to the policy (see [Transit Rules](./nftables-firewall.md#transit-rules)), and so is what the [device rules](#deviceenforcer) of a bridge drop. On every platform `drops` is left out while enforcement is disabled or unavailable and while nothing is installed.
 
-The counters start from 0 at every install, and the control plane reads a value below the previous one as a restart of the count. Opening and closing a [pinhole](#openpinhole) are installs too. The count therefore restarts with every allocation on a bridge that relays desktop streams. On a Linux Node it restarts with every desktop attach that offers the relayed path toward a bridge whose mesh address the Node knows, whatever path the stream then takes. Within one install a failed read sends the counts read last; see [DropCounts](#dropcounts).
+The counters start from 0 at every install, and the control plane reads a value below the previous one as a restart of the count. Opening and closing a [pinhole](#openpinhole) are installs too. The count therefore restarts with every allocation on a bridge that relays desktop streams. On a Linux Node it restarts with every desktop attach that offers the relayed path toward a bridge whose mesh address the Node knows, whatever path the stream then takes. On macOS it also restarts when plexd loads its pf anchor for another reason, such as a changed device rule set, because a load replaces the anchor whole. Within one install a failed read sends the counts read last; see [DropCounts](#dropcounts).
 
 ## Integration Points
 
@@ -761,6 +920,7 @@ r.RegisterHandler(wireguard.ReconcileHandler(mgr))
 | `api.PolicySnapshot` | `internal/api` | Merged policy block `{revision_id, fingerprint, rules[], revisions[]}`; `Clone` deep-copies it |
 | `api.PolicyRevisionRef` | `internal/api` | One `{policy_id, revision_id}` pair of the block's `revisions`, echoed in the report |
 | `api.PolicyRule` | `internal/api` | Allow rule: `protocol`, `source_cidr`, `destination_cidr`, `ports?`, `log?`; a legacy `action` key lands in `LegacyAction` |
+| `api.UserAccessRule` | `internal/api` | Allow rule of a user access provider: `device_id?`, `protocol`, `destination_cidr`, `ports?`, `log?`; `UserAccessProvider.Rules` holds them: nil for an absent or `null` member, which leaves the devices unjudged, and empty for `[]`, which allows nothing |
 | `api.PortRange`  | `internal/api` | Inclusive destination port range `{from, to}`             |
 | `api.NodeStateSnapshot` | `internal/api` | Desired-state envelope from the control plane        |
 | `api.PolicyStatusRequest` | `internal/api` | The policy status report: `enforcement`, `applied?`, `rejected?`, `drops?` |
@@ -780,3 +940,5 @@ if err := enforcer.Teardown(); err != nil {
 ```
 
 `Teardown` also clears the Enforcer's record of the installed and the applied ruleset, so `Status` no longer claims a ruleset the backend dropped, forgets every open pinhole, and closes the Enforcer. `plexd up` tears the chain down before it waits for the reconciler, which can still be inside a cycle whose pull it fetched before the shutdown; a closed Enforcer makes the `Sync` of that pull, and any `ApplyFirewallRules`, a no-op, so the chain is not installed again. The status reporter sends no report at shutdown: `Run` returns `nil` when its context ends, and the control plane keeps the last report.
+
+The device rules stay longer than the chain. A vendor client, or an interface plexd could not remove, can still bring packets of devices, so `plexd up` calls `DeviceEnforcer.Keep(nil)` only once the mesh interface is gone. When the mesh interface could not be deleted, the device rules stay in force. A failed `Keep` logs `device rules teardown error` at Error.

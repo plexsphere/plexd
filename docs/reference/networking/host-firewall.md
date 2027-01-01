@@ -72,7 +72,7 @@ The set is keyed by all four fields, so two kinds that forward between the same 
 
 ## Foreign Chains
 
-A check reads the chains of other tables, never plexd's own. A foreign chain is a base chain on the forward hook in a table of family `ip` or `inet` whose name is not `plexd` and does not start with `plexd-`. That rule, `ownTable`, covers every table plexd writes: `inet plexd`, `ip plexd-nat`, `ip plexd-mesh-nat` and `ip plexd-mss`. ip6 and the other families never see the IPv4 the paths carry, and base chains on other hooks are left out of the paths' walk, because no walk from the forward hook reaches them. For the [input port](#the-input-port) a check also reads the filter base chains on the input hook of foreign tables of family `ip`, `ip6` and `inet`.
+A check reads the chains of other tables, never plexd's own. A foreign chain is a base chain on the forward hook in a table of family `ip` or `inet` whose name is not `plexd` and does not start with `plexd-`. That rule, `ownTable`, covers every table plexd writes: `inet plexd`, `inet plexd-devices`, `ip plexd-nat`, `ip plexd-mesh-nat` and `ip plexd-mss`. ip6 and the other families never see the IPv4 the paths carry, and base chains on other hooks are left out of the paths' walk, because no walk from the forward hook reaches them. For the [input port](#the-input-port) a check also reads the filter base chains on the input hook of foreign tables of family `ip`, `ip6` and `inet`.
 
 `listForeign` lists them with one `ListChains` and one `GetRules` for each forward base chain and each regular chain of a foreign table. It skips a table without a forward base chain, and orders the tables by family and name and the base chains by name. Each rule carrying a comment that starts with `plexd forward `, or `plexd uplink ` for the input port, is one of plexd's own accepts, and the check keeps it for the [write pass](#where-the-accept-goes).
 
@@ -155,7 +155,7 @@ Each insert goes to the head of its chain, without a position, in a batch of its
 
 A wanted accept that exists is left alone, so a plexd that was killed and starts again leaves no gap. When a rule above it drops its direction, as an operator's `nft insert rule ... drop` does, the accept is no longer reached: the guard deletes it and inserts it at the head again, as a restart over the same ruleset would. An accept already at the head never moves, so a ruleset the walk misreads cannot make the guard move the same accept on every check. The start check also deletes the accepts of a killed run that no path wants. The pass runs while policy or opening is off too, so a plexd that starts with `policy.open_host_firewall: false` after a kill deletes the accepts the killed run left.
 
-The accept matches the interfaces of one direction and nothing else. The chain it sits in lets every packet of that direction pass, and plexd's own forward chain decides what the node forwards, which is why the guard writes only with `policy.enabled` on.
+The accept matches the interfaces of one direction and nothing else. The chain it sits in lets every packet of that direction pass, and plexd's own forward chain decides what the node forwards, which is why the guard writes only with `policy.enabled` on. What a `user_access` path carries into the mesh is decided by the [device rules](./nftables-firewall.md#device-rules) of the provider instead, and plexd forwards it unfiltered when the provider has no `rules`.
 
 ## Reasons
 
@@ -229,7 +229,7 @@ Input blocks never enter `Blocked()`, because the heartbeat's `forwarding_blocke
 
 While the set is empty and no input port is set, no check runs, except the start check and the one right after the set became empty, which deletes the accepts no path wants any more.
 
-`Run` subscribes to nftables change events with `Conn.AddMonitor`, for all actions and objects, and keeps only table, chain and rule events of families `ip`, `ip6` and `inet` whose table is not plexd's own. An event whose object could not be decoded counts, since a check costs little. plexd's own policy applies rewrite `inet plexd` on every pull that changes it, and never trigger a check. The monitor asks for everything and `Run` filters by type, because github.com/google/nftables v0.3.0 tests a message against a narrower filter as `(monitorFlags&1)<<msgType`, so a filter without new tables delivers nothing.
+`Run` subscribes to nftables change events with `Conn.AddMonitor`, for all actions and objects, and keeps only table, chain and rule events of families `ip`, `ip6` and `inet` whose table is not plexd's own. An event whose object could not be decoded counts, since a check costs little. plexd's own policy applies rewrite `inet plexd` on every pull that changes it, its device rules rewrite `inet plexd-devices`, and neither ever triggers a check. The monitor asks for everything and `Run` filters by type, because github.com/google/nftables v0.3.0 tests a message against a narrower filter as `(monitorFlags&1)<<msgType`, so a filter without new tables delivers nothing.
 
 A failed subscribe logs `host firewall change watch unavailable` at Warn with `error`, once per run of failures, and is tried again at each interval tick, so the guard then repairs at the interval alone. A closed event channel means the watch ended, after an overflow for instance, and changes may have been missed: it logs `host firewall change watch stopped` at Warn, checks at once with trigger `nftables_change`, and subscribes again at the next tick.
 
@@ -327,7 +327,7 @@ A control plane that predates [plexsphere/plexsphere#1228](https://github.com/pl
 - A reload of firewalld or ufw that rewrites the table removes plexd's accept. The change watch adds it back about 1 s after the change, or the next interval check when the watch is down, and the path drops in between.
 - The legacy table is read and reported, never written, and its changes are seen at the interval alone.
 - An `iif` or `oif` condition compares the index of the interface when the check runs, and a missing interface makes it false.
-- The accept lets every packet of its direction pass the chain it sits in. What the node forwards is then filtered by plexd's policy, not by the host firewall's other rules for that direction. Set `policy.open_host_firewall: false` to keep the host firewall's rules in charge.
+- The accept lets every packet of its direction pass the chain it sits in. What the node forwards is then filtered by plexd's policy, and what a user access device sends into the mesh by its provider's device rules, not by the host firewall's other rules for that direction. Set `policy.open_host_firewall: false` to keep the host firewall's rules in charge.
 
 ## Downgrade
 

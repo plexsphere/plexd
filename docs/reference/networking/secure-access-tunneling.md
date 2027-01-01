@@ -108,10 +108,10 @@ func NewSession(sessionID, targetHost string, targetPort int, meshIP string, exp
 ### Security
 
 - Listener binds to mesh IP only, never `0.0.0.0` or `localhost`. `SessionManager.CreateSession` parses the mesh IP and refuses to provision a tcp session at all unless it is a bindable unicast address, because `net.Listen` on an empty or unspecified host binds every unicast address the host has. The check runs on the address `net.Listen` would actually bind — zone stripped and IPv4-mapped form unwrapped — so `::ffff:0.0.0.0` and `::%eth0` are refused as the wildcards they bind to, not accepted as the distinct addresses they parse to
-- Listener is also bound to the mesh interface, which `SessionManager` sets on every tcp session. On Linux the kernel refuses a connection that arrives on another interface with a reset, so the client gets `ECONNREFUSED`, from its own address and from a mesh source alike. On Linux a local client that dials the mesh IP from its default source still connects: the kernel picks the mesh IP as the source and attributes the packet to the mesh interface, the device that owns that address. On Linux a local client that sends from `127.0.0.1` or another address of the node does not connect, because the answer leaves through the mesh interface. A Mac that does not forward, with `net.inet.ip.check_interface=1`, the value measured on macOS 26, drops a segment for the mesh IP that arrives on another interface in the kernel already, and a process on a Mac cannot reach its own mesh IP at all. On a forwarding Mac, such as a macOS bridge, `IP_BOUND_IF` confines only what the listener sends, so a client on another network gets no answer. One case remains: a client that forges a mesh source completes the handshake only if it can read the SYN-ACK the node sends into the mesh to the forged address. plexd accepts that case and does not close it. Windows binds nothing, because it receives on the strong host model by default. Whether an adapter with forwarding on still does is not measured
+- Listener is also bound to the mesh interface, which `SessionManager` sets on every tcp session. On Linux the kernel refuses a connection that arrives on another interface with a reset, so the client gets `ECONNREFUSED`, from its own address and from a mesh source alike. On Linux a local client that dials the mesh IP from its default source still connects: the kernel picks the mesh IP as the source and attributes the packet to the mesh interface, the device that owns that address. On Linux a local client that sends from `127.0.0.1` or another address of the node does not connect, because the answer leaves through the mesh interface. A Mac that does not forward, with `net.inet.ip.check_interface=1`, the value measured on macOS 26, drops a segment for the mesh IP that arrives on another interface in the kernel already, and a process on a Mac cannot reach its own mesh IP at all. On a forwarding Mac, such as a macOS bridge, `IP_BOUND_IF` confines only what the listener sends, so a client on another network gets no answer. One case remains: a client that forges a mesh source completes the handshake only if it can read the SYN-ACK the node sends into the mesh to the forged address. plexd accepts that case and does not close it. Windows binds nothing, because it receives on the strong host model by default, which drops a segment for the mesh IP that arrives on another adapter. The adapters of a Windows bridge forward, and there Windows delivered a UDP datagram for the mesh IP that arrived on another adapter (see [The mesh address on a Windows bridge](./wireguard.md#the-mesh-address-on-a-windows-bridge)); a TCP segment was not measured. Assume that on a Windows bridge only the policy keeps a client of another network from the listener, by its source address, and that nothing does with `policy.enabled: false`
 - At most one active forwarded connection per session
 - Context cancellation propagates to listener and active connection
-- The forward itself is **not** authenticated: whichever client reaches the listener first takes the single connection slot. Reaching the node's mesh IP over the mesh interface is the only control (see [WireGuard Mesh](#wireguard-mesh-internal-wireguard)). The bind address enforces the address. On Linux the interface binding enforces the interface. On macOS a Mac that does not forward enforces it in the kernel, and on a forwarding Mac the binding keeps the listener's answers in the mesh, which leaves the case above. On Windows the strong host model enforces it by default
+- The forward itself is **not** authenticated: whichever client reaches the listener first takes the single connection slot. Reaching the node's mesh IP over the mesh interface is the only control (see [WireGuard Mesh](#wireguard-mesh-internal-wireguard)). The bind address enforces the address. On Linux the interface binding enforces the interface. On macOS a Mac that does not forward enforces it in the kernel, and on a forwarding Mac the binding keeps the listener's answers in the mesh, which leaves the case above. On Windows the strong host model enforces it by default, and on a Windows bridge only the policy does, as above
 
 ## SessionManager
 
@@ -778,12 +778,21 @@ On Linux the binding therefore refuses every client whose packets arrive on an
 interface other than the mesh interface: a host on a LAN, a container or Pod on
 a bridge of the node, and a client behind a bridge's own user access or
 site-to-site interface that dials a session the bridge itself hosts. Each gets a
-reset. A forwarding Mac sends such a client no answer on its own network, apart
-from the forged mesh source case above. A session on another node that such a
-client reaches through the bridge arrives there over the mesh interface and is
-not affected. On Linux a client on the node itself connects when it dials the
-mesh IP from its default source (see [Security](#security)). A Mac cannot reach
-its own mesh IP at all, so no local client exists there.
+reset, except a user access device that its provider's device rules keep from the
+session's port: the bridge drops its packets ahead of the listener, so the dial
+times out. A forwarding Mac sends such a client no answer on its own network,
+apart from the forged mesh source case above. On Linux a client on the node
+itself connects when it dials the mesh IP from its default source (see
+[Security](#security)). A Mac cannot reach its own mesh IP at all, so no local
+client exists there.
+
+A session on another node that such a client reaches through the bridge arrives
+there over the mesh interface, so the binding does not affect it. Where the
+bridge applies device rules, a user access device reaches that session only when
+a rule allows TCP to the node's mesh IP on the session's port. The node's kernel
+picks that port when the session starts, so a `tcp` rule has to name a range
+that holds it, and an `any` rule covers every port (see
+[Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic)).
 
 `TestSession_RealAcceptsOnlyMeshAndLocal` proves the Linux half in network
 namespaces on a real kernel. A listener bound to the mesh IP alone hands a LAN

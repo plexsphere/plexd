@@ -23,7 +23,7 @@
 <polyline points="359,304 491,304" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
 <polygon points="500,304 487,310 487,298" fill="#2F8A57"/>
 <polygon points="350,304 363,298 363,310" fill="#2F8A57"/>
-<text x="425" y="273.25" font-size="17" fill="#55606E" text-anchor="middle">forwarding,</text>
+<text x="425" y="273.25" font-size="17" fill="#55606E" text-anchor="middle">device rules,</text>
 <text x="425" y="293.65" font-size="17" fill="#55606E" text-anchor="middle">source rewrite</text>
 <polyline points="809,304 921,304" fill="none" stroke="#2F8A57" stroke-width="2.5"/>
 <polygon points="930,304 917,310 917,298" fill="#2F8A57"/>

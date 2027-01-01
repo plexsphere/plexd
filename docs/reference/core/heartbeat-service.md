@@ -65,6 +65,8 @@ const (
 
 const FeatureDesktopRelay = "desktop_relay"
 
+const FeatureUserAccessPolicy = "user_access_policy"
+
 type NodePlatform struct {
     OS           string `json:"os"`
     Arch         string `json:"arch"`
@@ -116,7 +118,18 @@ on every heartbeat. The list holds, in this order:
    `desktop` session only on a node whose latest heartbeat declared it (see
    [the relay offer](api-endpoints.md#get-v1-nodes-node-id-sessions-session-id-desktop-relays)).
    Other builds never declare it.
-4. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
+4. `user_access_policy` (`api.FeatureUserAccessPolicy`), on a bridge alone, on
+   Linux, macOS and Windows, when `bridge.user_access_enabled` is not `false`
+   and `policy.enabled` is on. Such a bridge judges what the devices of a user
+   access provider send into the mesh by the provider's `rules`, and reports a
+   provider whose rules it cannot apply `down` with `policy_not_applied` (see
+   [Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic)).
+   It does not depend on the WireGuard interface: a bridge that runs on
+   although its interface did not come up declares it too, and keeps every
+   provider with `rules` down. The control plane opens the destinations of a
+   Policy whose source is a provider or a device only while the bridge's latest
+   heartbeat declared it.
+5. `area_forwarding` (`api.FeatureAreaForwarding`), on Linux alone, when
    `area_routes` is declared, `wireguard.area_forwarding` is not `false`, and
    `ProbeTransit` finds that the forwarding switch of the mesh interface can
    be written, or cannot be written and already reads `1`. The control plane
@@ -126,9 +139,12 @@ on every heartbeat. The list holds, in this order:
    `area forwarding unavailable, the forwarding switch of the mesh interface cannot be written`
    at Info at start; macOS and Windows log nothing.
 
-A node that can do all four sends
-`["mesh_readdress","area_routes","desktop_relay","area_forwarding"]`, and one
-whose WireGuard interface did not come up sends no `features` member.
+A bridge that can do all five sends
+`["mesh_readdress","area_routes","desktop_relay","user_access_policy","area_forwarding"]`,
+and a node that is no bridge sends the list without `user_access_policy`. A
+node whose WireGuard interface did not come up sends no `features` member,
+except a bridge that applies device rules, which sends
+`["user_access_policy"]`.
 The list is fixed for the run, except `area_forwarding`: the request builder
 checks the switch again for every heartbeat and parked probe. A switch plexd
 cannot write that drops to `0` withdraws the feature from the next heartbeat
@@ -409,7 +425,7 @@ A pair measures each other only when both nodes run a plexd with the probe. A pe
 
 No plexd release through v0.38.0 sends `shared_subnets` either, and a control plane that predates the member refuses a report that carries it with `400 malformed_handshake_report`, as an unknown member, and records nothing of that report. The reporter has no fallback for it either, as it has none for `rtt_microseconds`, and needs none: it sends the member only for a subnet a pull named in `shared_subnets`, which such a control plane never does. During a rolling deploy of a control plane that gains the member, a report with the member can reach a replica that refuses it. The reporter logs `agent: handshake report: send failed` for that tick, and the next tick builds a fresh report. A node on v0.38.0 or older beside upgraded nodes reports no `shared_subnets` and routes each shared subnet through its carrier.
 
-The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates a Heartbeat Member](#a-control-plane-that-predates-a-heartbeat-member)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member, so with a release through v0.44.0 it is not affected; a later release is refused for its `platform` and `control_plane_path` members (see below). A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
+The heartbeat follows the same rule. No plexd release through v0.39.0 sends the heartbeat's `features` member. The control plane decodes a heartbeat with unknown members refused, so a control plane that predates the member refuses every heartbeat of a plexd that declares a feature, such as `mesh_readdress` or `area_routes`, with `400 malformed_heartbeat_request` and records none of them. The node then reads as offline there, and it receives no `reconcile` or `rotate_keys` flag until the control plane is upgraded. The service logs the refusal at Error on every heartbeat (see [A Control Plane That Predates a Heartbeat Member](#a-control-plane-that-predates-a-heartbeat-member)) and sends the next one unchanged. Per the author there is no fallback: the service does not detect such a control plane and does not leave the member off for it. Upgrade the control plane first. A node that declares nothing, because its WireGuard interface did not come up, sends no `features` member, so with a release through v0.44.0 it is not affected; a later release is refused for its `platform` and `control_plane_path` members (see below). A node whose interface carries the host `/32` fallback declared nothing in earlier releases and declares `area_routes` now, so against such a control plane its heartbeats are refused as well; the same rule holds: the control plane is upgraded first. A control plane that reads `features` accepts a name it does not know, so one that predates device rules refuses no heartbeat for `user_access_policy`. A control plane that predates the pull's `mesh_ip` member leaves it out, and the node keeps its address.
 
 No plexd release through v0.43.0 sends the heartbeat's `forwarding_blocked` member, and the same rule holds for it. A control plane that predates [plexsphere/plexsphere#1228](https://github.com/plexsphere/plexsphere/issues/1228) refuses every heartbeat that carries it with `400 malformed_heartbeat_request`, and the service logs the same Error line. The member is `omitempty`, so only a Linux node whose host firewall drops a path it forwards, and which plexd did not open, sends it: a node that declares `area_forwarding` or runs a bridge, on a host whose firewall plexd may not or cannot open, such as one with `policy.open_host_firewall: false`, `policy.enabled: false` or a legacy iptables table that drops the path (see [Host Firewall Guard](../networking/host-firewall.md)). There is no fallback for it either. Upgrade the control plane first.
 
