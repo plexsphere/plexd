@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"net"
 	"os/exec"
 	"reflect"
 	"runtime"
@@ -162,6 +163,43 @@ func TestInterfaceByAddr(t *testing.T) {
 		if got := interfaceByAddr("127.0.0.1"); got != want {
 			t.Errorf("interfaceByAddr(\"127.0.0.1\") = %q, want %q", got, want)
 		}
+	}
+}
+
+// TestInterfaceWithAddr checks what the lookup makes of interfaces it cannot
+// read: the address may be on one of them, so it names the client's default
+// interface unless another one carries the address.
+func TestInterfaceWithAddr(t *testing.T) {
+	errBoom := errors.New("boom")
+	carried := map[string]string{"eth0": "192.0.2.7/24", "tailscale1": "100.64.0.1/32"}
+	for _, tc := range []struct {
+		name       string
+		ip         string
+		listErr    error
+		unreadable string // the interface whose addresses cannot be read
+		want       string
+	}{
+		{name: "an interface carries the address", ip: "100.64.0.1", want: "tailscale1"},
+		{name: "no interface carries the address", ip: "100.64.0.2"},
+		{name: "an unreadable interface beside the one that carries it", ip: "100.64.0.1", unreadable: "eth0", want: "tailscale1"},
+		{name: "an unreadable interface and none that carries it", ip: "100.64.0.1", unreadable: "tailscale1", want: "tailscale0"},
+		{name: "an unreadable list", ip: "100.64.0.1", listErr: errBoom, want: "tailscale0"},
+		{name: "no address", ip: "not-an-ip", listErr: errBoom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := interfaceWithAddr(tc.ip, func() ([]net.Interface, error) {
+				return []net.Interface{{Name: "eth0"}, {Name: "tailscale1"}}, tc.listErr
+			}, func(ifc *net.Interface) ([]net.Addr, error) {
+				if ifc.Name == tc.unreadable {
+					return nil, errBoom
+				}
+				ip, ipNet, err := net.ParseCIDR(carried[ifc.Name])
+				return []net.Addr{&net.IPNet{IP: ip, Mask: ipNet.Mask}}, err
+			})
+			if got != tc.want {
+				t.Errorf("interfaceWithAddr(%q) = %q, want %q", tc.ip, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -456,6 +494,79 @@ func TestTailscaleProvider_Stop_Idempotent(t *testing.T) {
 	if calls := runner.allCalls(); len(calls) != 0 {
 		t.Fatalf("expected 0 calls, got %d", len(calls))
 	}
+}
+
+// TestTailscaleProvider_Stop_DownFails verifies what Stop makes of a failed
+// tailscale down: a client whose address an interface still carries stays
+// running, and the next Stop runs the command again, while one whose interface
+// went with the daemon is stopped.
+func TestTailscaleProvider_Stop_DownFails(t *testing.T) {
+	errBoom := errors.New("boom")
+	started := func(t *testing.T, ifaceAfterStop string) (*TailscaleProvider, *mockCommandExecutor, *relayLog) {
+		t.Helper()
+		runner, daemon := newTailscaleRunner()
+		runner.runErrors[commandKey("tailscale", "down")] = errBoom
+		logger, logs := newRelayLogger()
+		p := NewTailscaleProvider(runner, logger)
+		p.ifaceByAddr = func(ip string) string {
+			if ip == "100.64.0.1" && daemon.stopCalls() == 0 {
+				return "tailscale1"
+			}
+			return ifaceAfterStop
+		}
+		if err := p.Start(t.Context(), "k", testMeshCIDR); err != nil {
+			t.Fatalf("Start() unexpected error: %v", err)
+		}
+		return p, runner, logs
+	}
+	downs := func(runner *mockCommandExecutor) int {
+		n := 0
+		for _, line := range callLines(runner.allCalls()) {
+			if reflect.DeepEqual(line, []string{"Run", "tailscale", "down"}) {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("an interface still carries the address", func(t *testing.T) {
+		p, runner, _ := started(t, "tailscale1")
+		err := p.Stop()
+		if !errors.Is(err, errBoom) || err.Error() != "bridge: tailscale: tailscale down: boom" {
+			t.Fatalf("Stop() = %v, want the error of tailscale down", err)
+		}
+		want := ProviderStatus{Running: true, InterfaceName: "tailscale1", IP: "100.64.0.1"}
+		if got := p.Status(); got != want {
+			t.Fatalf("Status() = %+v after a failed stop, want %+v", got, want)
+		}
+
+		delete(runner.runErrors, commandKey("tailscale", "down"))
+		if err := p.Stop(); err != nil {
+			t.Fatalf("second Stop() unexpected error: %v", err)
+		}
+		if got := p.Status(); got != (ProviderStatus{}) {
+			t.Errorf("Status() = %+v after the second stop, want the zero status", got)
+		}
+		if got := downs(runner); got != 2 {
+			t.Errorf("tailscale down ran %d times, want once per Stop", got)
+		}
+	})
+
+	t.Run("the interface went with the daemon", func(t *testing.T) {
+		p, runner, logs := started(t, "")
+		if err := p.Stop(); err != nil {
+			t.Fatalf("Stop() unexpected error: %v", err)
+		}
+		if got := p.Status(); got != (ProviderStatus{}) {
+			t.Errorf("Status() = %+v, want the zero status", got)
+		}
+		if got := logLines(logs, "level=ERROR", `msg="bridge: tailscale: tailscale down failed"`, "component=bridge", "error=boom"); got != 1 {
+			t.Errorf("%d lines on the failed command, want 1:\n%s", got, logs.String())
+		}
+		if err := p.Stop(); err != nil || downs(runner) != 1 {
+			t.Errorf("second Stop() = %v with %d tailscale down in all, want nil and 1", err, downs(runner))
+		}
+	})
 }
 
 func TestTailscaleProvider_Status_Running(t *testing.T) {

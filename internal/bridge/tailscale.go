@@ -16,6 +16,10 @@ type tailscaleStatus struct {
 	TailscaleIPs []string `json:"TailscaleIPs"`
 }
 
+// tailscaleInterface is the interface tailscaled creates on Linux, and the
+// one the client's status names when no interface carries its address.
+const tailscaleInterface = "tailscale0"
+
 // TailscaleProvider wraps the Tailscale CLI (tailscale/tailscaled) to join a
 // Tailscale network on a bridge node, enabling Tailscale users to access mesh
 // resources. TailscaleProvider is concurrent-safe via mu.
@@ -24,8 +28,8 @@ type TailscaleProvider struct {
 	logger *slog.Logger
 
 	// ifaceByAddr returns the name of the interface that carries an
-	// address, "" for none. It is a seam: interfaceByAddr in production, a
-	// fake in tests.
+	// address, "" when none does. It is a seam: interfaceByAddr in
+	// production, a fake in tests.
 	ifaceByAddr func(ip string) string
 
 	// mu protects running, ip, ifaceName, daemonHandle.
@@ -109,7 +113,7 @@ func (p *TailscaleProvider) Start(ctx context.Context, key string, meshCIDR stri
 	// tailscaled names its interface tailscale0 on Linux and runs on a utunN
 	// on macOS, and the client reports neither, so the interface is the one
 	// that carries the client's address.
-	p.ifaceName = "tailscale0"
+	p.ifaceName = tailscaleInterface
 	if p.ip != "" {
 		if name := p.ifaceByAddr(p.ip); name != "" {
 			p.ifaceName = name
@@ -128,6 +132,12 @@ func (p *TailscaleProvider) Start(ctx context.Context, key string, meshCIDR stri
 
 // Stop gracefully shuts down Tailscale and the daemon process.
 // Idempotent: calling Stop when not running returns nil.
+//
+// The daemon plexd started takes its interface with it, whatever tailscale
+// down returned. An interface that still carries the client's address after a
+// failed tailscale down belongs to a tailscaled of the host, which goes on
+// forwarding: Stop then returns the error and the client stays running, so
+// that the next Stop runs the command again.
 func (p *TailscaleProvider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,12 +147,7 @@ func (p *TailscaleProvider) Stop() error {
 	}
 
 	// Disconnect from Tailscale network.
-	if _, err := p.exec.Run(context.Background(), "tailscale", "down"); err != nil {
-		p.logger.Error("bridge: tailscale: tailscale down failed",
-			"component", "bridge",
-			"error", err,
-		)
-	}
+	_, downErr := p.exec.Run(context.Background(), "tailscale", "down")
 
 	// Stop daemon.
 	if p.daemonHandle != nil {
@@ -155,6 +160,16 @@ func (p *TailscaleProvider) Stop() error {
 		p.daemonHandle = nil
 	}
 
+	if downErr != nil {
+		if p.ip != "" && p.ifaceByAddr(p.ip) != "" {
+			return fmt.Errorf("bridge: tailscale: tailscale down: %w", downErr)
+		}
+		p.logger.Error("bridge: tailscale: tailscale down failed",
+			"component", "bridge",
+			"error", downErr,
+		)
+	}
+
 	p.running = false
 	p.ip = ""
 	p.ifaceName = ""
@@ -163,6 +178,20 @@ func (p *TailscaleProvider) Stop() error {
 		"component", "bridge",
 	)
 
+	return nil
+}
+
+// Leave runs tailscale down, whichever tailscaled answers it.
+func (p *TailscaleProvider) Leave() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if err := leaveNetwork(p.exec, "tailscale"); err != nil {
+		return fmt.Errorf("bridge: tailscale: tailscale down: %w", err)
+	}
+	p.running = false
+	p.ip = ""
+	p.ifaceName = ""
 	return nil
 }
 
@@ -179,20 +208,30 @@ func (p *TailscaleProvider) Status() ProviderStatus {
 }
 
 // interfaceByAddr returns the name of the first interface of the host that
-// carries ip, and "" when none does, ip is no address, or the interfaces
-// cannot be read. An interface whose addresses cannot be read is skipped.
+// carries ip, and "" when none does or ip is no address.
 func interfaceByAddr(ip string) string {
+	return interfaceWithAddr(ip, net.Interfaces, (*net.Interface).Addrs)
+}
+
+// interfaceWithAddr is interfaceByAddr over the interfaces list returns, with
+// the addresses addrsOf returns for each. When the list or the addresses of an
+// interface cannot be read and no other one carries ip, it returns
+// tailscaleInterface: Stop takes a client whose interface is gone for stopped,
+// and that is not known then.
+func interfaceWithAddr(ip string, list func() ([]net.Interface, error), addrsOf func(*net.Interface) ([]net.Addr, error)) string {
 	want, err := netip.ParseAddr(ip)
 	if err != nil {
 		return ""
 	}
-	ifaces, err := net.Interfaces()
+	ifaces, err := list()
 	if err != nil {
-		return ""
+		return tailscaleInterface
 	}
+	none := ""
 	for _, ifc := range ifaces {
-		addrs, err := ifc.Addrs()
+		addrs, err := addrsOf(&ifc)
 		if err != nil {
+			none = tailscaleInterface
 			continue
 		}
 		for _, a := range addrs {
@@ -205,5 +244,5 @@ func interfaceByAddr(ip string) string {
 			}
 		}
 	}
-	return ""
+	return none
 }

@@ -225,26 +225,43 @@ func IngressReconcileHandler(mgr *IngressManager, logger *slog.Logger) reconcile
 }
 
 // UserAccessPullHandler returns a reconcile.DispatchHandler that runs on every
-// successful pull. It hands the pull's secret inventory to the user access
-// manager, which brings up again each provider that is down for a reason a
-// retry can cure and whose next attempt is due. A pull whose only change is
-// the secrets block reports no drift, so no reconcile handler would see a
-// Secret the inventory newly lists, and a provider whose port was taken needs
-// a retry whatever drifted. A nil Secrets block, a control plane that did not
-// say this time, keeps the inventory the manager holds and only retries.
-// Dispatch handlers run before the reconcile handlers, so a cycle that brings
-// a new provider and its Secret hands the inventory over first. A nil
-// snapshot changes nothing.
+// successful pull. It hands the pulled bridge.user_access block to the user
+// access manager's TakeRules first, so that the device rules of the pull judge
+// what already runs before a provider comes up and before a reconcile handler
+// changes a peer. A nil Bridge or nil UserAccess child hands over the zero
+// block, as in UserAccessReconcileHandler.
+//
+// It then hands the pull's secret inventory to the manager, which brings up
+// again each provider that is down for a reason a retry can cure and whose
+// next attempt is due. A pull whose only change is the secrets block reports
+// no drift, so no reconcile handler would see a Secret the inventory newly
+// lists, and a provider whose port was taken needs a retry whatever drifted. A
+// nil Secrets block, a control plane that did not say this time, keeps the
+// inventory the manager holds and only retries. Dispatch handlers run before
+// the reconcile handlers, so a cycle that brings a new provider and its Secret
+// hands the inventory over first. A nil snapshot changes nothing.
+//
+// On a bridge that applies device rules it applies the block itself when the
+// pull before listed other providers than the manager holds and no Apply
+// followed it (see TakeRules).
 func UserAccessPullHandler(mgr *UserAccessManager) reconcile.DispatchHandler {
 	return func(ctx context.Context, desired *api.NodeStateSnapshot) {
 		if desired == nil {
 			return
 		}
+		var block api.UserAccessConfig
+		if desired.Bridge != nil && desired.Bridge.UserAccess != nil {
+			block = *desired.Bridge.UserAccess
+		}
+		overdue := mgr.TakeRules(block)
 		if desired.Secrets == nil {
 			mgr.Retry(ctx)
-			return
+		} else {
+			mgr.SyncSecretInventory(ctx, *desired.Secrets)
 		}
-		mgr.SyncSecretInventory(ctx, *desired.Secrets)
+		if overdue {
+			mgr.Apply(ctx, block)
+		}
 	}
 }
 

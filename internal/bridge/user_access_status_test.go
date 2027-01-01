@@ -1336,6 +1336,7 @@ func TestUserAccessReasons_AreReasonTokens(t *testing.T) {
 		UserAccessReasonAuthSecretUnreadable,
 		UserAccessReasonJoinFailed,
 		UserAccessReasonClientMissing,
+		UserAccessReasonPolicyNotApplied,
 	} {
 		if !grammar.MatchString(reason) {
 			t.Errorf("reason %q does not match %s", reason, grammar)

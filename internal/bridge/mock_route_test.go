@@ -3,7 +3,10 @@ package bridge
 import (
 	"bytes"
 	"log/slog"
+	"slices"
 	"sync"
+
+	"github.com/plexsphere/plexd/internal/policy"
 )
 
 // mockCall records a single method invocation on mockRouteController.
@@ -294,6 +297,93 @@ func (m *mockNATExempter) reset() {
 	m.mu.Lock()
 	m.calls, m.before = nil, nil
 	m.mu.Unlock()
+}
+
+// mockDeviceRules is a test double for DeviceRules. It records every call in
+// order and supports a configurable error per method, for Apply also per
+// interface. With snapshot set, each call also keeps what snapshot returned as
+// it was made, as a call of mockNATExempter does.
+type mockDeviceRules struct {
+	mu sync.Mutex
+
+	calls []deviceRulesCall
+	// snapshot, when set, is called by each method before it records the
+	// call, outside mu.
+	snapshot func() []string
+
+	applyErr    error
+	applyErrFor map[string]error // keyed by interface name
+	keepErr     error
+}
+
+// deviceRulesCall is one call of Apply, or of Keep when apply is nil.
+type deviceRulesCall struct {
+	apply  *policy.ProviderRules
+	keep   []string
+	before []string
+}
+
+// Verify mockDeviceRules satisfies DeviceRules at compile time.
+var _ DeviceRules = (*mockDeviceRules)(nil)
+
+func (m *mockDeviceRules) Apply(p policy.ProviderRules) error {
+	return m.record(deviceRulesCall{apply: &p}, func() error {
+		return errForKey(m.applyErrFor, p.Interface, m.applyErr)
+	})
+}
+
+func (m *mockDeviceRules) Keep(ifaces []string) error {
+	return m.record(deviceRulesCall{keep: slices.Clone(ifaces)}, func() error { return m.keepErr })
+}
+
+// record records call with the snapshot taken as it was made and returns what
+// result reads under mu.
+func (m *mockDeviceRules) record(call deviceRulesCall, result func() error) error {
+	m.mu.Lock()
+	snapshot := m.snapshot
+	m.mu.Unlock()
+	if snapshot != nil {
+		call.before = snapshot()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, call)
+	return result()
+}
+
+// set runs f on the double under its mutex.
+func (m *mockDeviceRules) set(f func(m *mockDeviceRules)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f(m)
+}
+
+// applies returns the recorded Apply calls, in order.
+func (m *mockDeviceRules) applies() []deviceRulesCall {
+	return m.recorded(func(c deviceRulesCall) bool { return c.apply != nil })
+}
+
+// keeps returns the recorded Keep calls, in order.
+func (m *mockDeviceRules) keeps() []deviceRulesCall {
+	return m.recorded(func(c deviceRulesCall) bool { return c.apply == nil })
+}
+
+func (m *mockDeviceRules) recorded(match func(deviceRulesCall) bool) []deviceRulesCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var result []deviceRulesCall
+	for _, c := range m.calls {
+		if match(c) {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
+// reset clears all recorded calls.
+func (m *mockDeviceRules) reset() {
+	m.set(func(m *mockDeviceRules) { m.calls = nil })
 }
 
 type nopWriter struct{}

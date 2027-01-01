@@ -20,6 +20,10 @@ type netbirdStatusResponse struct {
 	} `json:"interface"`
 }
 
+// netbirdInterface is the interface NetBird's client creates unless its
+// configuration names another.
+const netbirdInterface = "wt0"
+
 // NetbirdProvider implements UserAccessClient by wrapping the Netbird CLI.
 // It joins a Netbird network using a setup key, enabling Netbird users to
 // access mesh resources through the bridge node.
@@ -125,6 +129,17 @@ func (n *NetbirdProvider) Stop() error {
 	n.status = ProviderStatus{}
 	n.mu.Unlock()
 
+	return nil
+}
+
+// Leave runs `netbird down`, whether or not Start joined the network.
+func (n *NetbirdProvider) Leave() error {
+	if err := leaveNetwork(n.exec, "netbird"); err != nil {
+		return fmt.Errorf("bridge: netbird: down failed: %w", err)
+	}
+	n.mu.Lock()
+	n.status = ProviderStatus{}
+	n.mu.Unlock()
 	return nil
 }
 

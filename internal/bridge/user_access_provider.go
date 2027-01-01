@@ -12,6 +12,11 @@ import (
 // caller's context, which ends it.
 const vendorJoinTimeout = 60 * time.Second
 
+// vendorLeaveTimeout bounds the command Leave runs, which the user access
+// manager waits for under its lock. It does not bound a child of the command
+// that keeps its output open.
+const vendorLeaveTimeout = 10 * time.Second
+
 // ProviderStatus represents the current status of a user access VPN provider.
 type ProviderStatus struct {
 	// Running indicates whether the provider process is active.
@@ -53,9 +58,26 @@ type UserAccessClient interface {
 	Start(ctx context.Context, key string, meshCIDR string) error
 
 	// Stop gracefully shuts down the provider and removes its network interface.
-	// Idempotent: calling Stop when not running returns nil.
+	// Idempotent: calling Stop when not running returns nil. After an error the
+	// client may still run and forward. Status then reports it running, and the
+	// next Stop tries again.
 	Stop() error
+
+	// Leave disconnects the client from its vendor network whether or not
+	// this process connected it, under a timeout of vendorLeaveTimeout. It is
+	// for a platform on which nothing can judge what the client's users send
+	// into the mesh. After an error the client may still be connected; that
+	// includes a client plexd does not find.
+	Leave() error
 
 	// Status returns the current provider status.
 	Status() ProviderStatus
+}
+
+// leaveNetwork runs the down command of the vendor's CLI name for Leave.
+func leaveNetwork(e CommandExecutor, name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), vendorLeaveTimeout)
+	defer cancel()
+	_, err := e.Run(ctx, name, "down")
+	return err
 }

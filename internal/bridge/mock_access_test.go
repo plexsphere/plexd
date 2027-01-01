@@ -145,6 +145,14 @@ func (m *namerAccessController) OSInterfaceName(name string) (string, bool) {
 	return osName, ok
 }
 
+func (m *namerAccessController) RemoveInterface(name string) error {
+	err := m.mockAccessController.RemoveInterface(name)
+	if err == nil {
+		m.unmap(name)
+	}
+	return err
+}
+
 // unmap drops the mapping of name, as the utun controller does once the
 // interface is gone.
 func (m *namerAccessController) unmap(name string) {
