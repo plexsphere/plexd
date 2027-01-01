@@ -714,9 +714,8 @@ func TestRunUp_RestoresDeliveredHeartbeatInterval(t *testing.T) {
 // status reporter.
 //
 // The relay, ingress, user access, site-to-site and desktop relay status
-// reporters register only in bridge mode. No runUp test reaches bridge
-// mode: the bridge managers it builds and the relays it starts have no fakes
-// in this harness. Their five registrations are therefore not pinned here.
+// reporters register only in bridge mode, and the rig's node is no bridge.
+// Their five registrations are therefore not pinned here.
 func TestRunUp_RegistersTheHeartbeatLoops(t *testing.T) {
 	var fanout atomic.Pointer[intervalFanout]
 	build := newIntervalFanout
