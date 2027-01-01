@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/netip"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,12 +18,13 @@ import (
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/hostfw"
+	"github.com/plexsphere/plexd/internal/policy"
 )
 
 // The reasons a user access provider is down for. Each is the reason of the
 // provider's entry in a user access status report and of its "user access
-// provider down" line. invalid_provider, setup_failed and key_unavailable are
-// plexd's own; the control plane stores any token of the reason grammar.
+// provider down" line. The control plane's agent contract lists every one, and
+// the control plane stores any token of the reason grammar.
 const (
 	// UserAccessReasonInvalidProvider: a member of the entry is missing or
 	// malformed, or the entry clashes with an earlier one of the block. It is
@@ -54,6 +56,10 @@ const (
 	UserAccessReasonJoinFailed = "join_failed"
 	// UserAccessReasonClientMissing: the host has no client of the kind.
 	UserAccessReasonClientMissing = "client_missing"
+	// UserAccessReasonPolicyNotApplied: the provider's current device rules
+	// are not in force, or the platform cannot judge the traffic of its
+	// vendor client, so nothing the provider's devices send is forwarded.
+	UserAccessReasonPolicyNotApplied = "policy_not_applied"
 )
 
 // The reasons a device of a wireguard provider is not served, the reason of a
@@ -72,6 +78,20 @@ const (
 // read: the key a vendor user access provider joins its network with.
 type SecretValueFetcher interface {
 	FetchSecretValue(ctx context.Context, name string, version int) ([]byte, error)
+}
+
+// DeviceRules applies the device rules of the providers: what the devices of
+// one provider may send into the mesh and to the bridge's own mesh address.
+// *policy.DeviceEnforcer implements it. It takes interfaces by the operating
+// system's name.
+type DeviceRules interface {
+	// Apply puts the rules of p in force on p.Interface, in place of the
+	// ones before; without a rule nothing passes. After an error the ones
+	// before or the new ones may be in force, or none.
+	Apply(p policy.ProviderRules) error
+	// Keep removes the rules of every interface not in ifaces, also those a
+	// process that was killed left behind.
+	Keep(ifaces []string) error
 }
 
 // UserAccessDeps are what a UserAccessManager serves providers with.
@@ -95,9 +115,10 @@ type UserAccessDeps struct {
 	// wireguard.MeshRewriter inside the process, between a wireguard
 	// provider's device and the mesh device. A vendor client's adapter is no
 	// device of the process, so on Windows it gets no rewrite: the vendor's
-	// client already sends with the host's address. nil, on a platform
-	// without a rewrite: it serves no provider; one that passes its checks
-	// reads kind_not_served, one that fails them invalid_provider.
+	// client already sends with the host's address, and, while device rules
+	// are applied, is served only when its provider carries none. nil, on a
+	// platform without a rewrite: it serves no provider; one that passes its
+	// checks reads kind_not_served, one that fails them invalid_provider.
 	Rewriter MeshSourceRewriter
 	// Keys keeps the private key of each wireguard provider's interface. It
 	// must not be nil.
@@ -120,7 +141,19 @@ type UserAccessDeps struct {
 	// and removes them when it is torn down. nil, as on a platform without a
 	// guard, does nothing.
 	ForwardPaths hostfw.Paths
-	Logger       *slog.Logger
+	// DeviceRules applies the device rules of each provider that carries
+	// some, an empty list included, before the provider's interface forwards
+	// anything or has a peer. nil applies none: every provider is forwarded
+	// unfiltered, whatever its rules.
+	DeviceRules DeviceRules
+	// VendorTrafficOnInterface is whether what the users of a vendor client
+	// send arrives on the client's interface, where DeviceRules judges it.
+	// It is true on Linux alone: elsewhere the clients route subnet traffic
+	// in user space, so a tailscale or netbird provider with rules is down
+	// with policy_not_applied. Its client is not started, and is disconnected
+	// at each attempt, whoever connected it.
+	VendorTrafficOnInterface bool
+	Logger                   *slog.Logger
 }
 
 // UserAccessManager serves the user access providers of the state pull's
@@ -130,9 +163,10 @@ type UserAccessDeps struct {
 // address. Each provider is served on its own, so one that is down leaves the
 // others up. UserAccessManager is concurrent-safe via mu.
 //
-// Apply, SyncSecretInventory and Retry are called from the reconciler's
-// goroutine alone. They fetch a Secret and start a vendor client outside mu,
-// so Teardown and the status readers do not wait for a join.
+// TakeRules, Apply, SyncSecretInventory and Retry are called from the
+// reconciler's goroutine alone. The last three fetch a Secret and start a
+// vendor client outside mu, so Teardown and the status readers do not wait for
+// a join.
 type UserAccessManager struct {
 	access    AccessController
 	routes    RouteController
@@ -151,6 +185,11 @@ type UserAccessManager struct {
 	// concurrent use and never blocks on the firewall, so the manager calls
 	// it under mu.
 	forwardPaths hostfw.Paths
+	// deviceRules is UserAccessDeps.DeviceRules. The manager calls it under
+	// mu, as it calls the controllers.
+	deviceRules DeviceRules
+	// vendorOnInterface is UserAccessDeps.VendorTrafficOnInterface.
+	vendorOnInterface bool
 
 	// mu protects the fields below from concurrent access by the reconcile
 	// loop, Teardown and the status readers.
@@ -169,8 +208,31 @@ type UserAccessManager struct {
 	// until the first SyncSecretInventory.
 	inventory map[string]int
 	// invalidIDs holds the "user access provider down" lines of the last
-	// Apply for entries without state, so each is logged once.
+	// block Apply or TakeRules got for entries without state, so each is
+	// logged once.
 	invalidIDs map[string]struct{}
+	// applied is whether an Apply ran since Setup. keepRules calls nothing
+	// before: the pull handler runs ahead of the reconcile handler, and a
+	// Keep without names would remove the rules a killed process left on a
+	// vendor interface that still forwards.
+	applied bool
+	// pending is whether the last block TakeRules got lists other providers
+	// than the manager holds, which an Apply has to bring in line.
+	pending bool
+	// leftover holds, by the operating system's name, the interfaces on which
+	// the peers or the client of a provider may still send although it is
+	// down or gone, each with the empty rule set that closes it. Each stays
+	// in every Keep until the rules of a provider are in force on it again,
+	// one without rules is up on it, or a failed bring-up removed it.
+	leftover map[string]policy.ProviderRules
+	// clientOf holds, by vendor kind, the key of the provider whose users the
+	// client may carry: the one it was last started for, or whose rules judge
+	// a client that may run although plexd did not start it. It is "" while
+	// that may be more than one.
+	clientOf map[string]string
+	// clientIface holds, by vendor kind, the interface the client reported at
+	// its last start in this run, and until then the one it takes by default.
+	clientIface map[string]string
 
 	// changed carries ReportChanged's signal; capacity 1.
 	changed chan struct{}
@@ -184,7 +246,8 @@ const userAccessConnectedAge = 180 * time.Second
 // Its fields are read and written under the manager's mu while the manager
 // holds it; Teardown stops the providers it detached outside mu.
 type userAccessProvider struct {
-	// entry is the provider as the last Apply listed it; its ID is as pulled.
+	// entry is the provider as the last block Apply served lists it, or a
+	// later one TakeRules took over; its ID is as pulled.
 	entry api.UserAccessProvider
 	// key is the id lower-cased, which names the key file and the interface.
 	key string
@@ -203,6 +266,13 @@ type userAccessProvider struct {
 	// Retry may try again.
 	attempts    int
 	nextAttempt time.Time
+	// refusal is the text of the error that last kept the device rules from
+	// going in force, which a later attempt may fail with otherwise.
+	refusal string
+	// superseded is whether the last pulled block no longer lists the
+	// provider as the manager holds it. The Apply of the same cycle replaces
+	// or removes it, and Retry leaves it down until then.
+	superseded bool
 
 	// iface is the interface the provider serves on while it is up: its
 	// WireGuard interface, or the one its vendor client reports. It is the
@@ -219,18 +289,33 @@ type userAccessProvider struct {
 	// holds.
 	forwarded []hostfw.Path
 
-	// A wireguard provider while it is up: the public key of its interface,
-	// its pool and the interface's address in it, the devices configured on
-	// the interface by public key, and the "user access device not served"
-	// lines logged for its devices.
-	publicKey string
+	// pool and ifaceAddr are the pool of a wireguard provider and its
+	// interface's address in it, as of the last attempt to bring it up. They
+	// outlast the interface, because the rule set that closes one that was
+	// not removed names the pool.
 	pool      netip.Prefix
 	ifaceAddr netip.Addr
+
+	// A wireguard provider while it is up: the public key of its interface,
+	// the devices configured on the interface by public key, and the "user
+	// access device not served" lines logged for its devices.
+	publicKey string
 	devices   map[string]userAccessDevice
 	skipped   map[deviceSkip]struct{}
 
 	// client is a vendor provider's client while it is up.
 	client UserAccessClient
+
+	// judged is the interface the provider's device rules judge, by the
+	// operating system's name, whether or not the last ones went in force
+	// there; empty without rules. keepRules names it. A wireguard provider
+	// clears it when its interface goes, since macOS hands a freed utunN to
+	// the next device. A vendor provider keeps it while the block lists it,
+	// down or up, because its client may run while it is down.
+	judged string
+	// unfiltered is whether the line on a provider without device rules was
+	// logged; it is logged once while the rules are absent.
+	unfiltered bool
 }
 
 // userAccessDevice is a device configured on a provider's interface.
@@ -274,6 +359,8 @@ func NewUserAccessManager(deps UserAccessDeps) *UserAccessManager {
 
 		releaseForwarding: deps.ReleaseForwarding,
 		forwardPaths:      deps.ForwardPaths,
+		deviceRules:       deps.DeviceRules,
+		vendorOnInterface: deps.VendorTrafficOnInterface,
 	}
 }
 
@@ -293,6 +380,12 @@ func (m *UserAccessManager) Setup() error {
 		return fmt.Errorf("bridge: user access: clean up: %w", err)
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.leftover = make(map[string]policy.ProviderRules)
+	m.clientOf = make(map[string]string)
+	m.clientIface = map[string]string{
+		api.UserAccessKindTailscale: tailscaleInterface,
+		api.UserAccessKindNetbird:   netbirdInterface,
+	}
 	m.active = true
 
 	m.logger.Info("user access manager started", "component", "bridge")
@@ -303,8 +396,10 @@ func (m *UserAccessManager) Setup() error {
 // interface, cancels the context the clients run under and marks the manager
 // inactive. It keeps the key files, so a provider comes back with its key
 // after a restart. Errors are joined; the cleanup continues past a failure.
-// Idempotent: calling Teardown when inactive returns nil. It signals
-// ReportChanged when it returns.
+// Idempotent: calling Teardown when inactive returns nil. It leaves the
+// device rules in force, because a vendor client that does not count as
+// running is not stopped; plexd up removes them once the mesh interface is
+// gone. It signals ReportChanged when it returns.
 func (m *UserAccessManager) Teardown() error {
 	defer m.signalReport()
 	m.mu.Lock()
@@ -319,17 +414,32 @@ func (m *UserAccessManager) Teardown() error {
 	m.providers = nil
 	m.inventory = nil
 	m.invalidIDs = nil
+	m.applied = false
+	m.pending = false
 	m.mu.Unlock()
 
 	// Nothing reads the held providers once the manager is inactive, and a
-	// join that finishes now stops its own client.
+	// join that finishes now stops its own client. A provider that is up goes
+	// before cancel, which ends its client's daemon, and one that is down after
+	// it, because its client gives no status while it starts.
 	var errs []error
-	for _, p := range held {
-		if err := m.stopProvider(p); err != nil {
+	stop := func(p *userAccessProvider) {
+		if _, err := m.stopProvider(p); err != nil {
 			errs = append(errs, err)
 		}
 	}
+	var down []*userAccessProvider
+	for _, p := range held {
+		if p.up {
+			stop(p)
+		} else {
+			down = append(down, p)
+		}
+	}
 	cancel()
+	for _, p := range down {
+		stop(p)
+	}
 
 	if len(errs) == 0 {
 		m.logger.Info("user access manager stopped", "component", "bridge")
@@ -351,11 +461,15 @@ func (m *UserAccessManager) Teardown() error {
 //     interface are brought in line with the entry by public key. Any other
 //     change tears the provider down and brings it up again, with its kept
 //     key.
-//   - A new provider is brought up, in block order.
+//   - Changed device rules of a kept provider are put in force in place. When
+//     they cannot be, the provider is stopped and reads policy_not_applied.
+//   - A new provider is brought up, and so is one that reads
+//     policy_not_applied and whose rules changed, in block order.
 //
 // A provider that cannot be brought up is down with its reason, and Retry
-// tries again when the reason allows it. Apply signals ReportChanged when it
-// returns, after every join it started.
+// tries again when the reason allows it. Apply ends, after every join it
+// started, with one Keep of the interfaces whose device rules stay in force,
+// and signals ReportChanged when it returns.
 func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfig) {
 	defer m.signalReport()
 	m.mu.Lock()
@@ -364,6 +478,8 @@ func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfi
 		return
 	}
 	m.enabled = block.Enabled
+	m.applied = true
+	m.pending = false
 
 	keep := make(map[string]struct{})
 	for _, e := range block.Providers {
@@ -382,18 +498,25 @@ func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfi
 		held[p.key] = p
 	}
 	listed := make(map[string]struct{}, len(planned))
-	kept := make(map[*userAccessProvider]struct{})
-	var next, fresh []*userAccessProvider
+	// kept holds the providers that stay, each with what kept its rules from
+	// going in force.
+	kept := make(map[*userAccessProvider]error)
+	var next []*userAccessProvider
 	for _, np := range planned {
 		listed[np.key] = struct{}{}
-		if p := held[np.key]; p != nil && p.unchanged(np) {
-			p.entry = np.entry
-			kept[p] = struct{}{}
+		p := held[np.key]
+		if p != nil {
+			m.claimLocked(p, np)
+		}
+		if p != nil && p.unchanged(np) {
+			kept[p] = m.refreshLocked(p, p.take(np.entry))
 			next = append(next, p)
 			continue
 		}
+		if p != nil {
+			np.unfiltered = p.unfiltered && np.entry.Rules == nil
+		}
 		next = append(next, np)
-		fresh = append(fresh, np)
 	}
 
 	for _, p := range m.providers {
@@ -402,14 +525,7 @@ func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfi
 		}
 		_, relisted := listed[p.key]
 		iface := p.iface
-		if err := m.stopProvider(p); err != nil {
-			m.logger.Error("bridge: user access: tear down provider failed",
-				"component", "bridge",
-				"provider_id", p.entry.ID,
-				"interface", iface,
-				"error", err,
-			)
-		} else if !relisted {
+		if m.stopLocked(p) && !relisted {
 			m.logger.Info("user access provider removed",
 				"component", "bridge",
 				"provider_id", p.entry.ID,
@@ -426,13 +542,15 @@ func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfi
 		)
 	}
 
-	for _, p := range next {
-		if _, ok := kept[p]; ok && p.up && p.entry.Kind == api.UserAccessKindWireGuard {
-			m.syncDevicesLocked(p)
-		}
-	}
+	m.takeDownLocked(kept, false)
+	m.takeDownLocked(kept, true)
 	var joins []*userAccessJoin
-	for _, p := range fresh {
+	for _, p := range next {
+		// A provider without a time for its next attempt is new, or it got
+		// other rules after the last ones could not be applied.
+		if p.up || !p.nextAttempt.IsZero() {
+			continue
+		}
 		if j := m.attemptLocked(p); j != nil {
 			joins = append(joins, j)
 		}
@@ -440,6 +558,123 @@ func (m *UserAccessManager) Apply(ctx context.Context, block api.UserAccessConfi
 	m.mu.Unlock()
 
 	m.runJoins(ctx, joins)
+	m.keepRules()
+}
+
+// TakeRules puts the device rules of a pulled block in force on the providers
+// the manager holds. The pull handler calls it ahead of Retry, whose joins can
+// take minutes, and ahead of every reconcile handler of the cycle, one of
+// which may give a mesh address the rules before still allow to another node.
+// It does nothing without a DeviceRules, and nothing while the manager is not
+// active.
+//
+//   - A held provider that Apply would keep takes the pulled entry over, and
+//     its devices and rules are brought in line as Apply does it. Retry then
+//     brings one that is down up under the pulled entry, and at once when it
+//     reads policy_not_applied and its rules changed.
+//   - Any other held provider is superseded: the Apply of the cycle removes or
+//     replaces it, and Retry leaves it down until then. With rules, its own or
+//     those the block carries for it, its interface passes nothing meanwhile,
+//     and one that was up reads policy_not_applied; one that is down keeps its
+//     reason. It is stopped when the interface cannot be closed, or when
+//     nothing on this platform judges its client.
+//   - The client of a vendor provider with rules may run although no held
+//     provider judges it or is up on it. Its interface passes nothing until
+//     Apply then, or, where nothing judges it, it is disconnected.
+//
+// TakeRules brings no provider up, joins no network and calls no Keep. It
+// signals ReportChanged when it returns.
+//
+// overdue is whether the block of the call before listed other providers than
+// the manager held and no Apply ran since. The reconciler calls no reconcile
+// handler for a pull that equals the last state every handler applied, also
+// when a later cycle changed the providers and another handler failed in it.
+// What TakeRules superseded would stay down then, so the caller applies the
+// block.
+func (m *UserAccessManager) TakeRules(block api.UserAccessConfig) (overdue bool) {
+	if m.deviceRules == nil {
+		return false
+	}
+	defer m.signalReport()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.active {
+		return false
+	}
+	// A closing that failed is repeated ahead of everything that takes long.
+	m.closeLeftoverLocked()
+	var entries []api.UserAccessProvider
+	if block.Enabled {
+		entries = block.Providers
+	}
+	planned := m.planLocked(entries)
+	listed := make(map[string]*userAccessProvider)
+	for _, np := range planned {
+		listed[np.key] = np
+	}
+	kept := 0
+	errs := make(map[*userAccessProvider]error)
+	for _, p := range m.providers {
+		np := listed[p.key]
+		if np != nil {
+			m.claimLocked(p, np)
+		}
+		if np != nil && p.unchanged(np) {
+			errs[p] = m.refreshLocked(p, p.take(np.entry))
+			kept++
+			continue
+		}
+		p.superseded = true
+		switch {
+		case !p.up:
+			// The client of a vendor provider may run although plexd did not
+			// start it.
+			m.rememberLocked(p, p.judged)
+		case p.judged != "":
+			errs[p] = m.deviceRules.Apply(p.noRules(p.judged))
+		case np != nil && m.judges(np):
+			// claimLocked named no interface: nothing judges the client.
+			errs[p] = errNotJudged(p.entry.Kind)
+		}
+	}
+	m.takeDownLocked(errs, false)
+	m.shutClientsLocked(planned)
+	m.takeDownLocked(errs, true)
+
+	overdue = m.pending
+	m.pending = kept < max(len(m.providers), len(listed))
+	return overdue
+}
+
+// shutClientsLocked keeps the client of each vendor provider of planned with
+// rules out of the mesh until Apply. The host may have started the client
+// before, and the Apply that judges it comes behind the mesh peers and joins
+// that can take minutes. It leaves out a client whose provider stays, which is
+// judged already, and one a held provider is up on, which carries the users of
+// that one until Apply stops it. The caller holds mu.
+func (m *UserAccessManager) shutClientsLocked(planned []*userAccessProvider) {
+	for _, np := range planned {
+		kind := np.entry.Kind
+		client := m.clients[kind]
+		if client == nil || np.check != nil || !m.judges(np) ||
+			slices.ContainsFunc(m.providers, func(p *userAccessProvider) bool {
+				return p.entry.Kind == kind && (p.up || p.key == np.key && !p.superseded)
+			}) {
+			continue
+		}
+		if m.vendorOnInterface {
+			m.rememberLocked(np, m.clientIface[kind])
+			continue
+		}
+		if err := client.Leave(); err != nil {
+			m.logger.Error("bridge: user access: disconnect client failed",
+				"component", "bridge",
+				"provider_id", np.entry.ID,
+				"kind", kind,
+				"error", err,
+			)
+		}
+	}
 }
 
 // SyncSecretInventory replaces the secret inventory the vendor providers take
@@ -461,12 +696,15 @@ func (m *UserAccessManager) SyncSecretInventory(ctx context.Context, inventory [
 
 // Retry brings up again every provider that is down for bind_failed,
 // setup_failed, key_unavailable, auth_secret_not_listed,
-// auth_secret_unreadable, join_failed or client_missing and whose next
-// attempt is due on the manager's clock. The delay after a failed attempt is
-// 5 s, doubling per consecutive failure to 60 s, or the Retry-After of an API
-// error when that is longer. invalid_provider and kind_not_served are not
-// retried until the entry changes. It does nothing while the manager is not
-// active. It signals ReportChanged when it returns.
+// auth_secret_unreadable, join_failed, client_missing or policy_not_applied
+// and whose next attempt is due on the manager's clock. The delay after a
+// failed attempt is 5 s, doubling per consecutive failure to 60 s, or the
+// Retry-After of an API error when that is longer. invalid_provider and
+// kind_not_served are not retried until the entry changes, and a provider
+// TakeRules superseded is left to Apply. After the run's first Apply it ends,
+// after its joins, with one Keep of the interfaces whose device rules stay in
+// force, whether or not a provider was due. It does nothing while the manager
+// is not active. It signals ReportChanged when it returns.
 func (m *UserAccessManager) Retry(ctx context.Context) {
 	defer m.signalReport()
 	m.mu.Lock()
@@ -477,7 +715,7 @@ func (m *UserAccessManager) Retry(ctx context.Context) {
 	now := m.now()
 	var joins []*userAccessJoin
 	for _, p := range m.providers {
-		if p.up || !p.settled || !retryable(p.reason) || now.Before(p.nextAttempt) {
+		if p.up || !p.settled || p.superseded || !retryable(p.reason) || now.Before(p.nextAttempt) {
 			continue
 		}
 		if j := m.attemptLocked(p); j != nil {
@@ -487,6 +725,7 @@ func (m *UserAccessManager) Retry(ctx context.Context) {
 	m.mu.Unlock()
 
 	m.runJoins(ctx, joins)
+	m.keepRules()
 }
 
 // retryable reports whether Retry brings a provider down for reason up again.
@@ -494,7 +733,8 @@ func retryable(reason string) bool {
 	switch reason {
 	case UserAccessReasonBindFailed, UserAccessReasonSetupFailed, UserAccessReasonKeyUnavailable,
 		UserAccessReasonAuthSecretNotListed, UserAccessReasonAuthSecretUnreadable,
-		UserAccessReasonJoinFailed, UserAccessReasonClientMissing:
+		UserAccessReasonJoinFailed, UserAccessReasonClientMissing,
+		UserAccessReasonPolicyNotApplied:
 		return true
 	}
 	return false
@@ -505,8 +745,9 @@ func retryable(reason string) bool {
 // manager is not active. A provider whose first attempt has no outcome yet, a
 // vendor provider joining for the first time, is left out until it has one.
 //
-// A provider that is down reports its reason. A wireguard provider that is up
-// reports the public key of its interface and how many of the devices
+// A provider that is down reports its reason, and one that TakeRules superseded
+// and closed reads policy_not_applied until Apply. A wireguard provider that is
+// up reports the public key of its interface and how many of the devices
 // configured on it completed a handshake at most 180 s ago on the manager's
 // clock, read with one PeerHandshakes call per such provider; a failed read
 // counts none.
@@ -521,14 +762,9 @@ func (m *UserAccessManager) ProviderReports() []UserAccessProviderReport {
 		if !p.settled {
 			continue
 		}
-		r := UserAccessProviderReport{
-			ProviderID: p.entry.ID,
-			Kind:       p.entry.Kind,
-			Health:     api.UserAccessHealthDown,
-			Reason:     p.reason,
-		}
-		if p.up {
-			r.Health = api.UserAccessHealthUp
+		r := UserAccessProviderReport{ProviderID: p.entry.ID, Kind: p.entry.Kind}
+		r.Health, r.Reason = p.health()
+		if r.Health == api.UserAccessHealthUp {
 			r.PublicKey = p.publicKey
 			r.ConnectedDevices = m.connectedDevicesLocked(p)
 		}
@@ -539,10 +775,10 @@ func (m *UserAccessManager) ProviderReports() []UserAccessProviderReport {
 
 // ReportChanged returns the channel the manager signals, without blocking,
 // when what ProviderReports returns may have changed: at the end of every
-// Apply, every Retry, and so every SyncSecretInventory, and Teardown. Several
-// signals before the reader wakes collapse into one. The signals are liberal;
-// the reader compares before it acts. A change of connected devices alone
-// signals nothing.
+// Apply, every TakeRules on a bridge that applies device rules, every Retry,
+// and so every SyncSecretInventory, and Teardown. Several signals before the
+// reader wakes collapse into one. The signals are liberal; the reader compares
+// before it acts. A change of connected devices alone signals nothing.
 func (m *UserAccessManager) ReportChanged() <-chan struct{} {
 	return m.changed
 }
@@ -554,6 +790,19 @@ func (m *UserAccessManager) signalReport() {
 	case m.changed <- struct{}{}:
 	default:
 	}
+}
+
+// health returns the health and the reason the reports give for p. A provider
+// that TakeRules superseded and closed is down until Apply, since it applies no
+// rules of the last pull.
+func (p *userAccessProvider) health() (health, reason string) {
+	switch {
+	case !p.up:
+		return api.UserAccessHealthDown, p.reason
+	case p.superseded && p.judged != "":
+		return api.UserAccessHealthDown, UserAccessReasonPolicyNotApplied
+	}
+	return api.UserAccessHealthUp, ""
 }
 
 // connectedDevicesLocked returns how many devices configured on the interface
@@ -589,9 +838,9 @@ func (m *UserAccessManager) connectedDevicesLocked(p *userAccessProvider) int {
 
 // UserAccessStatus returns the user access status for the node API's
 // status.user-access report: the Enabled of the last applied block and one
-// entry per provider the manager holds, in block order, with the count of
-// connected devices ProviderReports reports. It returns nil while the manager
-// is not active.
+// entry per provider the manager holds, in block order, with the health, the
+// reason and the count of connected devices ProviderReports reports. It returns
+// nil while the manager is not active.
 func (m *UserAccessManager) UserAccessStatus() *api.UserAccessInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -609,12 +858,10 @@ func (m *UserAccessManager) UserAccessStatus() *api.UserAccessInfo {
 			Slug:      p.entry.Slug,
 			Kind:      p.entry.Kind,
 			Interface: p.iface,
-			Health:    api.UserAccessHealthDown,
-			Reason:    p.reason,
 			Devices:   len(p.devices),
 		}
-		if p.up {
-			pi.Health = api.UserAccessHealthUp
+		pi.Health, pi.Reason = p.health()
+		if pi.Health == api.UserAccessHealthUp {
 			pi.ConnectedDevices = m.connectedDevicesLocked(p)
 		}
 		if p.entry.Kind == api.UserAccessKindWireGuard {
@@ -684,7 +931,7 @@ func (m *UserAccessManager) planLocked(entries []api.UserAccessProvider) []*user
 // unchanged reports whether the held provider p serves np's entry as it is:
 // same kind, same verdict of the checks, and for a wireguard provider the same
 // listen_port and address_pool, for a vendor provider the same
-// auth_secret_name. Slug, max_devices and devices change in place.
+// auth_secret_name. Slug, max_devices, devices and rules change in place.
 func (p *userAccessProvider) unchanged(np *userAccessProvider) bool {
 	old, e := p.entry, np.entry
 	if old.Kind != e.Kind || errText(p.check) != errText(np.check) {
@@ -697,6 +944,34 @@ func (p *userAccessProvider) unchanged(np *userAccessProvider) bool {
 		return old.AuthSecretName == e.AuthSecretName
 	}
 	return true
+}
+
+// claimLocked names the interface p serves on as judged when np, the entry the
+// block lists for p now, carries rules. An entry without rules judged none, and
+// an interface that something may still send on after a call that failed is
+// closed only when it is judged. The client of a vendor provider is judged on
+// Linux alone. The caller holds mu.
+func (m *UserAccessManager) claimLocked(p, np *userAccessProvider) {
+	if p.up && m.judges(np) && (p.entry.Kind == api.UserAccessKindWireGuard || m.vendorOnInterface) {
+		p.judged = p.osIface
+	}
+}
+
+// take replaces the entry of p by one it serves as it is, and reports whether
+// the device rules changed. Rules that turned absent judge no interface. A
+// provider that is down because its rules could not be applied is due at once
+// when it gets others.
+func (p *userAccessProvider) take(entry api.UserAccessProvider) (rulesChanged bool) {
+	rulesChanged = !reflect.DeepEqual(p.entry.Rules, entry.Rules)
+	p.entry = entry
+	p.superseded = false
+	if entry.Rules == nil {
+		p.judged = ""
+	}
+	if rulesChanged && p.reason == UserAccessReasonPolicyNotApplied {
+		p.attempts, p.nextAttempt = 0, time.Time{}
+	}
+	return rulesChanged
 }
 
 // errText returns err's text, or "" for nil.
@@ -758,23 +1033,28 @@ func (m *UserAccessManager) attemptLocked(p *userAccessProvider) *userAccessJoin
 }
 
 // bringUpWireGuardLocked creates a wireguard provider's interface with its
-// kept key on its port, with the first host address of its pool, switches
-// forwarding on into the mesh, rewrites the source of what the interface
-// forwards there, and configures its devices. A failure after the interface
+// kept key on its port, with the first host address of its pool, puts its
+// device rules in force, switches forwarding on into the mesh, rewrites the
+// source of what the interface forwards there, and configures its devices, so
+// that no peer exists before the rules stand. A failure after the interface
 // was created removes it again. The caller holds mu.
 func (m *UserAccessManager) bringUpWireGuardLocked(p *userAccessProvider) {
 	name := userAccessInterfaceName(p.key)
-	pool, addr, _ := wireGuardEntry(p.entry) // checked by planLocked
+	p.pool, p.ifaceAddr, _ = wireGuardEntry(p.entry) // checked by planLocked
 
 	key, err := m.keys.LoadOrCreate(p.key)
 	if err != nil {
 		m.downLocked(p, UserAccessReasonKeyUnavailable, err)
 		return
 	}
-	if err := m.access.CreateInterface(name, key[:], p.entry.ListenPort, netip.PrefixFrom(addr, pool.Bits()).String()); err != nil {
+	if err := m.access.CreateInterface(name, key[:], p.entry.ListenPort, netip.PrefixFrom(p.ifaceAddr, p.pool.Bits()).String()); err != nil {
 		// The controller removes an interface it created before it fails;
-		// this also removes one of the same name it could not create over.
-		_ = m.access.RemoveInterface(name)
+		// this also removes one of the same name it could not create over,
+		// which may have peers from a time without rules.
+		if m.judges(p) {
+			p.judged = osInterfaceName(m.access, name)
+		}
+		m.dropInterfaceLocked(p, name)
 		reason := UserAccessReasonSetupFailed
 		if errors.Is(err, ErrListenPortInUse) {
 			reason = UserAccessReasonBindFailed
@@ -783,18 +1063,25 @@ func (m *UserAccessManager) bringUpWireGuardLocked(p *userAccessProvider) {
 		return
 	}
 	osIface := osInterfaceName(m.access, name)
+	want, order, skips := p.checkDevices()
+	if m.judges(p) {
+		if err := m.applyRulesLocked(p, osIface, want, order); err != nil {
+			m.dropInterfaceLocked(p, name)
+			m.downLocked(p, UserAccessReasonPolicyNotApplied, err)
+			return
+		}
+	}
 	if err := m.forwardIntoMesh(p, name, osIface); err != nil {
-		_ = m.access.RemoveInterface(name)
+		m.dropInterfaceLocked(p, name)
 		m.downLocked(p, UserAccessReasonSetupFailed, err)
 		return
 	}
 
 	p.iface, p.osIface = name, osIface
 	p.publicKey = key.PublicKey().String()
-	p.pool, p.ifaceAddr = pool, addr
 	p.devices = make(map[string]userAccessDevice)
 	p.skipped = nil
-	m.syncDevicesLocked(p)
+	m.configureDevicesLocked(p, want, order, skips)
 	m.upLocked(p)
 }
 
@@ -840,22 +1127,115 @@ func (m *UserAccessManager) disableForwarding(osIface string) error {
 	return nil
 }
 
-// syncDevicesLocked brings the peers of a running wireguard interface in line
-// with the devices of p's entry, by public key: a configured device the entry
-// no longer lists is removed, and a listed device that is not configured, or
-// is configured with another address, is configured with its address as a
-// /32. A device whose public key is not 44 characters of standard base64 of
-// 32 bytes, whose address is no IPv4 address inside the pool or is the
+// syncDevicesLocked brings the peers of a running wireguard interface, and with
+// device rules the rules, in line with p's entry. With rules the peers that
+// vanished or moved to another address go first, then the rules of the new
+// list go in force, then the new and moved devices are configured: in any other
+// order a device could use the rules of another that held its address before.
+// Without rules a moved device is configured again in place. An error means
+// that the rules of the entry are not in force. The caller holds mu.
+func (m *UserAccessManager) syncDevicesLocked(p *userAccessProvider) error {
+	want, order, skips := p.checkDevices()
+	judged := m.judges(p)
+	if err := m.removeDevicesLocked(p, want, judged); err != nil {
+		return err
+	}
+	if judged {
+		if err := m.applyRulesLocked(p, p.osIface, want, order); err != nil {
+			return err
+		}
+	}
+	m.configureDevicesLocked(p, want, order, skips)
+	return nil
+}
+
+// checkDevices checks the devices of p's entry against p's pool and returns the
+// ones to serve by public key, those keys in the entry's order, and the ones to
+// skip: a device whose public key is not 44 characters of standard base64 of 32
+// bytes, whose address is no IPv4 address inside the pool or is the
 // interface's address, or that repeats the key or the address of an earlier
-// device is skipped, and so is one the controller fails to configure. Each
-// skip is logged once while it lasts. The caller holds mu.
-func (m *UserAccessManager) syncDevicesLocked(p *userAccessProvider) {
-	want := make(map[string]userAccessDevice)
-	var order []string
+// device. No two devices to serve share an address.
+func (p *userAccessProvider) checkDevices() (want map[string]userAccessDevice, order []string, skips []deviceSkip) {
+	want = make(map[string]userAccessDevice)
 	addrs := make(map[netip.Addr]struct{})
+	skip := func(d api.UserAccessDevice, reason string) {
+		skips = append(skips, deviceSkip{deviceID: d.ID, reason: reason})
+	}
+
+	for _, d := range p.entry.Devices {
+		raw, err := base64.StdEncoding.DecodeString(d.PublicKey)
+		if len(d.PublicKey) != 44 || err != nil || len(raw) != 32 {
+			skip(d, userAccessDeviceInvalidKey)
+			continue
+		}
+		pk := base64.StdEncoding.EncodeToString(raw)
+		addr, err := netip.ParseAddr(d.Address)
+		switch {
+		case err != nil || !addr.Is4():
+			skip(d, userAccessDeviceInvalidAddress)
+			continue
+		case !p.pool.Contains(addr):
+			skip(d, userAccessDeviceOutsidePool)
+			continue
+		case addr == p.ifaceAddr:
+			skip(d, userAccessDeviceInterfaceAddress)
+			continue
+		}
+		if _, dup := want[pk]; dup {
+			skip(d, userAccessDeviceDuplicateKey)
+			continue
+		}
+		if _, dup := addrs[addr]; dup {
+			skip(d, userAccessDeviceDuplicateAddress)
+			continue
+		}
+		want[pk] = userAccessDevice{id: d.ID, address: addr}
+		addrs[addr] = struct{}{}
+		order = append(order, pk)
+	}
+	return want, order, skips
+}
+
+// removeDevicesLocked removes the peers of p's interface that want does not
+// hold, and with moved also those want holds with another address, which
+// configureDevicesLocked adds again. A peer the controller fails to remove
+// stays configured and is tried again the next time the devices are brought in
+// line. With moved it returns an error when such a peer still holds an address
+// that want gives to another device. The caller holds mu.
+func (m *UserAccessManager) removeDevicesLocked(p *userAccessProvider, want map[string]userAccessDevice, moved bool) error {
+	var held error
+	for _, pk := range slices.Sorted(maps.Keys(p.devices)) {
+		cur := p.devices[pk]
+		if d, ok := want[pk]; ok && (!moved || d.address == cur.address) {
+			continue
+		}
+		err := m.access.RemovePeer(p.iface, pk)
+		if err == nil {
+			delete(p.devices, pk)
+			continue
+		}
+		m.logger.Error("bridge: user access: remove device failed",
+			"component", "bridge",
+			"provider_id", p.entry.ID,
+			"device_id", cur.id,
+			"error", err,
+		)
+		for taker, d := range want {
+			if moved && taker != pk && d.address == cur.address {
+				held = errors.Join(held, fmt.Errorf("device %s still holds the address %s of device %s", cur.id, cur.address, d.id))
+			}
+		}
+	}
+	return held
+}
+
+// configureDevicesLocked configures each device of want that is not configured
+// with its address on p's interface, as a /32 and in the entry's order. Each
+// device of skips, and each one the controller fails to configure, is logged
+// once while it lasts. The caller holds mu.
+func (m *UserAccessManager) configureDevicesLocked(p *userAccessProvider, want map[string]userAccessDevice, order []string, skips []deviceSkip) {
 	skipped := make(map[deviceSkip]struct{})
-	skip := func(d api.UserAccessDevice, reason string, err error) {
-		s := deviceSkip{deviceID: d.ID, reason: reason}
+	skip := func(s deviceSkip, err error) {
 		skipped[s] = struct{}{}
 		if _, ok := p.skipped[s]; ok {
 			return
@@ -863,62 +1243,18 @@ func (m *UserAccessManager) syncDevicesLocked(p *userAccessProvider) {
 		attrs := []any{
 			"component", "bridge",
 			"provider_id", p.entry.ID,
-			"device_id", d.ID,
-			"reason", reason,
+			"device_id", s.deviceID,
+			"reason", s.reason,
 		}
 		if err != nil {
 			attrs = append(attrs, "error", err)
 		}
 		m.logger.Warn("user access device not served", attrs...)
 	}
-
-	for _, d := range p.entry.Devices {
-		raw, err := base64.StdEncoding.DecodeString(d.PublicKey)
-		if len(d.PublicKey) != 44 || err != nil || len(raw) != 32 {
-			skip(d, userAccessDeviceInvalidKey, nil)
-			continue
-		}
-		pk := base64.StdEncoding.EncodeToString(raw)
-		addr, err := netip.ParseAddr(d.Address)
-		switch {
-		case err != nil || !addr.Is4():
-			skip(d, userAccessDeviceInvalidAddress, nil)
-			continue
-		case !p.pool.Contains(addr):
-			skip(d, userAccessDeviceOutsidePool, nil)
-			continue
-		case addr == p.ifaceAddr:
-			skip(d, userAccessDeviceInterfaceAddress, nil)
-			continue
-		}
-		if _, dup := want[pk]; dup {
-			skip(d, userAccessDeviceDuplicateKey, nil)
-			continue
-		}
-		if _, dup := addrs[addr]; dup {
-			skip(d, userAccessDeviceDuplicateAddress, nil)
-			continue
-		}
-		want[pk] = userAccessDevice{id: d.ID, address: addr}
-		addrs[addr] = struct{}{}
-		order = append(order, pk)
+	for _, s := range skips {
+		skip(s, nil)
 	}
 
-	for _, pk := range slices.Sorted(maps.Keys(p.devices)) {
-		if _, ok := want[pk]; ok {
-			continue
-		}
-		if err := m.access.RemovePeer(p.iface, pk); err != nil {
-			m.logger.Error("bridge: user access: remove device failed",
-				"component", "bridge",
-				"provider_id", p.entry.ID,
-				"device_id", p.devices[pk].id,
-				"error", err,
-			)
-			continue
-		}
-		delete(p.devices, pk)
-	}
 	for _, pk := range order {
 		d := want[pk]
 		if cur, ok := p.devices[pk]; ok && cur.address == d.address {
@@ -926,7 +1262,7 @@ func (m *UserAccessManager) syncDevicesLocked(p *userAccessProvider) {
 			continue
 		}
 		if err := m.access.ConfigurePeer(p.iface, pk, []string{d.address.String() + "/32"}, ""); err != nil {
-			skip(api.UserAccessDevice{ID: d.id}, userAccessDeviceConfigureFailed, err)
+			skip(deviceSkip{deviceID: d.id, reason: userAccessDeviceConfigureFailed}, err)
 			continue
 		}
 		p.devices[pk] = d
@@ -934,9 +1270,262 @@ func (m *UserAccessManager) syncDevicesLocked(p *userAccessProvider) {
 	p.skipped = skipped
 }
 
-// prepareJoinLocked runs the checks of a vendor provider that need no fetch
-// and returns its join, or nil when a check put the provider down. The caller
+// judges reports whether the manager puts device rules in force for p: it has a
+// DeviceRules, and the entry carries rules. An empty list allows nothing. An
+// absent one comes from a control plane that predates device rules, and what
+// p's devices send is forwarded unfiltered.
+func (m *UserAccessManager) judges(p *userAccessProvider) bool {
+	return m.deviceRules != nil && p.entry.Rules != nil
+}
+
+// applyRulesLocked puts the device rules of p's entry in force on osIface, an
+// interface by the operating system's name, for the served devices, whose
+// public keys order lists as the entry does. A vendor provider has none. judged
+// takes the name before the call, because after an error the rules that stood on
+// osIface may still stand, and a Keep without the name would remove them. The
+// caller holds mu.
+//
+// Should two devices carry one id, a rule for that id judges the first, so that
+// equal entries give equal rules.
+//
+// The interface of a wireguard provider goes after an error. The client of a
+// vendor provider may run although plexd does not start it, so its interface
+// passes nothing from then on until the rules can be applied.
+func (m *UserAccessManager) applyRulesLocked(p *userAccessProvider, osIface string, served map[string]userAccessDevice, order []string) error {
+	p.judged = osIface
+	rules := p.noRules(osIface)
+	rules.Rules = p.entry.Rules
+	// A wireguard provider that is not up yet has an interface created just now.
+	rules.Fresh = p.entry.Kind == api.UserAccessKindWireGuard && !p.up
+	rules.Devices = make(map[string]netip.Addr, len(served))
+	for _, pk := range order {
+		id := strings.ToLower(served[pk].id)
+		if _, dup := rules.Devices[id]; !dup {
+			rules.Devices[id] = served[pk].address
+		}
+	}
+	err := m.deviceRules.Apply(rules)
+	switch {
+	case err == nil:
+		// They judge what an earlier provider left on osIface as well.
+		delete(m.leftover, osIface)
+	case p.entry.Kind != api.UserAccessKindWireGuard:
+		m.rememberLocked(p, osIface)
+	}
+	return err
+}
+
+// noRules returns the rule set that allows nothing on osIface, an interface of
+// p by the operating system's name.
+func (p *userAccessProvider) noRules(osIface string) policy.ProviderRules {
+	return policy.ProviderRules{ProviderID: p.entry.ID, Interface: osIface, Pool: p.pool}
+}
+
+// judgeVendorLocked puts the device rules of a vendor provider in force for its
+// client, before its first join as well, so that a client that already runs is
+// judged before plexd starts it. They go on the interface clientIface names. It
+// fails on a platform where the traffic of a client's users does not arrive on
+// its interface. The caller holds mu.
+//
+// When the client was another provider's before, p's rules would let the users
+// of that one through. Nothing passes then, and join puts p's rules in force
+// once the client started for p.
+func (m *UserAccessManager) judgeVendorLocked(p *userAccessProvider) error {
+	kind := p.entry.Kind
+	if !m.vendorOnInterface {
+		return errNotJudged(kind)
+	}
+	osIface := m.clientIface[kind]
+	if of, ok := m.clientOf[kind]; ok && of != p.key {
+		m.leftover[osIface] = p.noRules(osIface)
+		return m.deviceRules.Apply(m.leftover[osIface])
+	}
+	m.clientOf[kind] = p.key
+	return m.applyRulesLocked(p, osIface, nil, nil)
+}
+
+// errNotJudged returns why a vendor provider with device rules is down on a
+// platform where the traffic of its client's users does not arrive on the
+// client's interface.
+func errNotJudged(kind string) error {
+	return fmt.Errorf("this platform cannot judge the traffic of a %s client, so plexd disconnects it", kind)
+}
+
+// takeDownLocked takes down each provider that errs holds an error for: the
+// wireguard providers, or with vendor the others. Its callers put the rules of
+// every provider in force first and call it for the wireguard providers ahead
+// of the others: one whose rules were refused forwards under the ones before
+// until its interface is gone, and stopping or disconnecting a vendor client can
+// take long. The caller holds mu.
+func (m *UserAccessManager) takeDownLocked(errs map[*userAccessProvider]error, vendor bool) {
+	for _, p := range m.providers {
+		if err := errs[p]; err != nil && (p.entry.Kind != api.UserAccessKindWireGuard) == vendor {
+			m.notAppliedLocked(p, err)
+		}
+	}
+}
+
+// notAppliedLocked takes p down with policy_not_applied, because err kept its
+// device rules from going in force. The client of a vendor provider that is down
+// may still be connected: after a stop that failed, by an earlier plexd, or by
+// the host. Where nothing judges it, it is disconnected, and again at each later
+// attempt, since a client of the host can connect on its own. The caller holds
+// mu.
+func (m *UserAccessManager) notAppliedLocked(p *userAccessProvider, err error) {
+	switch {
+	case p.up:
+		m.stopLocked(p)
+	case p.entry.Kind != api.UserAccessKindWireGuard && !m.vendorOnInterface:
+		err = errors.Join(err, m.clients[p.entry.Kind].Leave())
+	}
+	m.downLocked(p, UserAccessReasonPolicyNotApplied, err)
+}
+
+// refreshLocked brings p, a provider that stays, in line with its entry: the
+// peers and rules of a running wireguard interface, and the rules of a vendor
+// provider. rulesChanged is whether the entry's rules are others than before.
+// Changed rules of a vendor provider that is down go in force too, because its
+// client may run; Retry looks after one whose rules did not change. An error
+// means that the rules of the entry are not in force. The caller holds mu.
+func (m *UserAccessManager) refreshLocked(p *userAccessProvider, rulesChanged bool) error {
+	m.logUnfilteredLocked(p)
+	switch {
+	case p.entry.Kind == api.UserAccessKindWireGuard:
+		if p.up {
+			return m.syncDevicesLocked(p)
+		}
+	case m.judges(p) && (p.up || rulesChanged && retryable(p.reason)):
+		return m.judgeVendorLocked(p)
+	}
+	return nil
+}
+
+// logUnfilteredLocked logs, once while it lasts, that p is up without device
+// rules although the manager applies them. The caller holds mu.
+func (m *UserAccessManager) logUnfilteredLocked(p *userAccessProvider) {
+	if m.deviceRules == nil || p.entry.Rules != nil {
+		p.unfiltered = false
+		return
+	}
+	if !p.up || p.unfiltered {
+		return
+	}
+	p.unfiltered = true
+	m.logger.Info("user access provider has no device rules, its traffic is forwarded unfiltered",
+		"component", "bridge",
+		"provider_id", p.entry.ID,
+		"slug", p.entry.Slug,
+		"kind", p.entry.Kind,
+	)
+}
+
+// dropInterfaceLocked removes the interface name of a bring-up of p that
+// failed, or the one that was in its way. The next Keep leaves it out, unless it
+// could not be removed, which is logged. The caller holds mu.
+func (m *UserAccessManager) dropInterfaceLocked(p *userAccessProvider, name string) {
+	osIface := osInterfaceName(m.access, name) // not known once it is gone
+	if err := m.access.RemoveInterface(name); err != nil {
+		m.logger.Error("bridge: user access: remove interface failed",
+			"component", "bridge",
+			"provider_id", p.entry.ID,
+			"interface", name,
+			"error", err,
+		)
+		m.rememberLocked(p, p.judged)
+	} else {
+		delete(m.leftover, osIface) // the name may go to another device
+	}
+	p.judged = ""
+}
+
+// stopLocked stops p, logs an error, and closes the interface p left. It
+// reports whether p stopped without an error. The caller holds mu.
+func (m *UserAccessManager) stopLocked(p *userAccessProvider) bool {
+	iface := p.iface
+	left, err := m.stopProvider(p)
+	m.rememberLocked(p, left)
+	if err != nil {
+		m.logger.Error("bridge: user access: tear down provider failed",
+			"component", "bridge",
+			"provider_id", p.entry.ID,
+			"interface", iface,
+			"error", err,
+		)
+		return false
+	}
+	return true
+}
+
+// rememberLocked closes osIface, an interface p left on which its peers or its
+// client may still send, and adds it to leftover. An empty name is no
+// interface. The caller holds mu.
+func (m *UserAccessManager) rememberLocked(p *userAccessProvider, osIface string) {
+	if osIface == "" {
+		return
+	}
+	m.leftover[osIface] = p.noRules(osIface)
+	m.closeLocked(m.leftover[osIface])
+}
+
+// closeLeftoverLocked closes every interface in leftover again, which costs
+// nothing while the empty set stands and repeats a call that failed. The caller
 // holds mu.
+func (m *UserAccessManager) closeLeftoverLocked() {
+	for _, osIface := range slices.Sorted(maps.Keys(m.leftover)) {
+		m.closeLocked(m.leftover[osIface])
+	}
+}
+
+// closeLocked puts none, the empty rule set of an interface, in force. After a
+// failure, which it logs, the rules before may still stand. The caller holds
+// mu.
+func (m *UserAccessManager) closeLocked(none policy.ProviderRules) {
+	if err := m.deviceRules.Apply(none); err != nil {
+		m.logger.Error("bridge: user access: close interface failed",
+			"component", "bridge",
+			"provider_id", none.ProviderID,
+			"interface", none.Interface,
+			"error", err,
+		)
+	}
+}
+
+// keepRules has the device rules removed of every interface that neither a
+// provider of the block is judged on nor an earlier one left something sending
+// on. What an earlier one left is closed again first. Apply and Retry call
+// keepRules once each, without mu, after their joins. It does nothing before
+// the first Apply, and nothing once the manager is not active: a pass that ends
+// after Teardown holds no provider, and a Keep without names would open what
+// still forwards. A failed Keep is logged, and the next pass makes it again.
+func (m *UserAccessManager) keepRules() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deviceRules == nil || !m.active || !m.applied {
+		return
+	}
+	keep := make(map[string]struct{}, len(m.providers)+len(m.leftover))
+	for _, p := range m.providers {
+		if p.judged != "" {
+			keep[p.judged] = struct{}{}
+		}
+	}
+	m.closeLeftoverLocked()
+	for osIface := range m.leftover {
+		keep[osIface] = struct{}{}
+	}
+	if err := m.deviceRules.Keep(slices.Sorted(maps.Keys(keep))); err != nil {
+		m.logger.Error("bridge: user access: remove device rules failed",
+			"component", "bridge",
+			"error", err,
+		)
+	}
+}
+
+// prepareJoinLocked runs the checks of a vendor provider that need no fetch
+// and returns its join, or nil when a check put the provider down. The
+// provider's device rules go in force ahead of the checks of its mesh CIDR and
+// its Secret, because its client may run although plexd does not start it. The
+// caller holds mu.
 func (m *UserAccessManager) prepareJoinLocked(p *userAccessProvider) *userAccessJoin {
 	client := m.clients[p.entry.Kind]
 	switch {
@@ -946,7 +1535,14 @@ func (m *UserAccessManager) prepareJoinLocked(p *userAccessProvider) *userAccess
 	case client == nil:
 		m.downLocked(p, UserAccessReasonKindNotServed, fmt.Errorf("no %s client is built in", p.entry.Kind))
 		return nil
-	case p.entry.Kind == api.UserAccessKindTailscale && m.meshCIDR == "":
+	}
+	if m.judges(p) {
+		if err := m.judgeVendorLocked(p); err != nil {
+			m.notAppliedLocked(p, err)
+			return nil
+		}
+	}
+	if p.entry.Kind == api.UserAccessKindTailscale && m.meshCIDR == "" {
 		// Checked before the inventory: without a route the client would
 		// join a tailnet that cannot reach the mesh.
 		m.downLocked(p, UserAccessReasonSetupFailed, errors.New("the node has no mesh CIDR to advertise"))
@@ -956,6 +1552,13 @@ func (m *UserAccessManager) prepareJoinLocked(p *userAccessProvider) *userAccess
 	if !listed {
 		m.downLocked(p, UserAccessReasonAuthSecretNotListed, fmt.Errorf("the secret inventory does not list %q", p.entry.AuthSecretName))
 		return nil
+	}
+	// A start that fails may have joined p's network, or left the client in
+	// that of another provider.
+	if of, ok := m.clientOf[p.entry.Kind]; ok && of != p.key {
+		m.clientOf[p.entry.Kind] = ""
+	} else {
+		m.clientOf[p.entry.Kind] = p.key
 	}
 	return &userAccessJoin{p: p, client: client, secret: p.entry.AuthSecretName, version: version, ctx: m.ctx}
 }
@@ -1002,6 +1605,18 @@ func (m *UserAccessManager) join(ctx context.Context, j *userAccessJoin) {
 		m.stopClient(j)
 		return
 	}
+	m.clientOf[j.p.entry.Kind], m.clientIface[j.p.entry.Kind] = j.p.key, iface
+	// The client may name its interface otherwise than the rules were put in
+	// force for ahead of its start, or they were not put in force, because the
+	// client was another provider's.
+	if _, closed := m.leftover[iface]; m.judges(j.p) && (closed || j.p.judged != iface) {
+		if err := m.applyRulesLocked(j.p, iface, nil, nil); err != nil {
+			m.mu.Unlock()
+			m.stopClient(j)
+			m.joinFailed(j, UserAccessReasonPolicyNotApplied, err)
+			return
+		}
+	}
 	if err := m.forwardIntoMesh(j.p, iface, iface); err != nil {
 		m.mu.Unlock()
 		m.stopClient(j)
@@ -1016,7 +1631,10 @@ func (m *UserAccessManager) join(ctx context.Context, j *userAccessJoin) {
 	m.mu.Unlock()
 }
 
-// joinFailed records a failed join, unless the manager went inactive.
+// joinFailed records a failed join, unless the manager went inactive. A start
+// that failed can leave the client running, netbird after netbird status
+// failed. Its interface stays judged while the block lists the provider, and is
+// closed when the provider leaves, whatever a later attempt made of the reason.
 func (m *UserAccessManager) joinFailed(j *userAccessJoin, reason string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1025,15 +1643,23 @@ func (m *UserAccessManager) joinFailed(j *userAccessJoin, reason string, err err
 	}
 }
 
-// stopClient stops the client of a join that does not serve.
+// stopClient stops the client of a join that does not serve, and closes the
+// interface of one that does not stop. It is called without mu.
 func (m *UserAccessManager) stopClient(j *userAccessJoin) {
-	if err := j.client.Stop(); err != nil {
-		m.logger.Error("bridge: user access: stop client failed",
-			"component", "bridge",
-			"provider_id", j.p.entry.ID,
-			"kind", j.p.entry.Kind,
-			"error", err,
-		)
+	err := j.client.Stop()
+	if err == nil {
+		return
+	}
+	m.logger.Error("bridge: user access: stop client failed",
+		"component", "bridge",
+		"provider_id", j.p.entry.ID,
+		"kind", j.p.entry.Kind,
+		"error", err,
+	)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active {
+		m.rememberLocked(j.p, j.p.judged)
 	}
 }
 
@@ -1041,18 +1667,38 @@ func (m *UserAccessManager) stopClient(j *userAccessJoin) {
 // stopped, a wireguard provider's interface removed, and the source rewrite of
 // either removed, its paths handed back to the host firewall guard, and with
 // ReleaseForwarding its forwarding claim is given back. A provider that is
-// down holds nothing. p reads down afterwards.
-func (m *UserAccessManager) stopProvider(p *userAccessProvider) error {
+// down holds nothing to tear down, apart from a client that a failed stop left
+// connected and that nothing judges. p reads down afterwards.
+//
+// left is the judged interface when something may still send there: the peers
+// of a wireguard provider whose interface was not removed, the client of a
+// vendor provider that did not stop, or that of one that was down, which may
+// run although plexd did not start it. An error of a later step leaves nothing.
+// stopProvider touches nothing of the manager, because Teardown calls it
+// without mu.
+func (m *UserAccessManager) stopProvider(p *userAccessProvider) (left string, err error) {
 	if !p.up {
-		return nil
+		// Where nothing judges it, such a client must not outlive its provider,
+		// the one of its kind that passed its checks.
+		if c := m.clients[p.entry.Kind]; c != nil && p.check == nil && !m.vendorOnInterface && c.Status().Running {
+			if err := c.Leave(); err != nil {
+				return "", fmt.Errorf("bridge: user access: disconnect %s client: %w", p.entry.Kind, err)
+			}
+		}
+		return p.judged, nil
 	}
 	var errs []error
 	if p.client != nil {
 		if err := p.client.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("bridge: user access: stop %s client: %w", p.entry.Kind, err))
+			left = p.judged
 		}
-	} else if err := m.access.RemoveInterface(p.iface); err != nil {
-		errs = append(errs, fmt.Errorf("bridge: user access: remove interface %s: %w", p.iface, err))
+	} else {
+		if err := m.access.RemoveInterface(p.iface); err != nil {
+			errs = append(errs, fmt.Errorf("bridge: user access: remove interface %s: %w", p.iface, err))
+			left = p.judged
+		}
+		p.judged = ""
 	}
 	if err := m.rewriter.RemoveMeshSourceRewrite(p.osIface, m.meshIface); err != nil {
 		errs = append(errs, fmt.Errorf("bridge: user access: remove mesh source rewrite %s: %w", p.osIface, err))
@@ -1067,14 +1713,17 @@ func (m *UserAccessManager) stopProvider(p *userAccessProvider) error {
 	p.iface, p.osIface, p.publicKey, p.client = "", "", "", nil
 	p.forwarded = nil
 	p.devices, p.skipped = nil, nil
-	return errors.Join(errs...)
+	return left, errors.Join(errs...)
 }
 
-// upLocked records that p is up and logs it. The caller holds mu.
+// upLocked records that p is up and logs it. What an earlier provider left on
+// its interface is judged by p's rules from here on, or, without rules, no
+// more. The caller holds mu.
 func (m *UserAccessManager) upLocked(p *userAccessProvider) {
 	p.settled, p.up = true, true
 	p.reason = ""
 	p.attempts, p.nextAttempt = 0, time.Time{}
+	delete(m.leftover, p.osIface)
 
 	attrs := []any{
 		"component", "bridge",
@@ -1087,13 +1736,19 @@ func (m *UserAccessManager) upLocked(p *userAccessProvider) {
 		attrs = append(attrs, "listen_port", p.entry.ListenPort)
 	}
 	m.logger.Info("user access provider up", attrs...)
+	m.logUnfilteredLocked(p)
 }
 
 // downLocked records a failed attempt to bring p up: p is down for reason,
 // and its next attempt is due after the retry delay. The provider's down line
-// is logged when the reason changed. The caller holds mu.
+// is logged when the reason changed, for the first attempt under changed
+// rules, whose error may name another rule, and when an attempt refused the
+// rules otherwise than the one before, as when a client that was disconnected
+// connected again and now stays connected. The caller holds mu.
 func (m *UserAccessManager) downLocked(p *userAccessProvider, reason string, err error) {
-	changed := !p.settled || p.up || p.reason != reason
+	changed := !p.settled || p.up || p.reason != reason || p.attempts == 0 ||
+		reason == UserAccessReasonPolicyNotApplied && p.refusal != errText(err)
+	p.refusal = errText(err)
 	p.settled, p.up = true, false
 	p.reason = reason
 	p.attempts++

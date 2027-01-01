@@ -107,7 +107,8 @@ const UserAccessInterfacePrefix = "wg-ua-"
 // backend does not: WinNAT translates nothing into the mesh beside the
 // NetNat object the bridge NAT keeps for the mesh prefix. A vendor client's
 // adapter is no device of the process, so the rewriter adds no rewrite for
-// it; the vendor's client already sends with the host's address.
+// it; the vendor's client already sends with the host's address, and, while
+// device rules are applied, is served only when its provider carries none.
 // All methods must be idempotent.
 type MeshSourceRewriter interface {
 	// AddMeshSourceRewrite rewrites the source of packets that arrive on
