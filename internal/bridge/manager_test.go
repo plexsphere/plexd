@@ -473,6 +473,33 @@ func TestManager_BridgeStatus_Disabled(t *testing.T) {
 	}
 }
 
+// plexd up tears the manager down while the status report publisher samples it
+// from a goroutine of its own. The race detector fails this test when the two
+// share the manager's state without a lock.
+func TestManager_BridgeStatus_DuringTeardown(t *testing.T) {
+	cfg := Config{
+		Enabled:         true,
+		AccessInterface: "eth1",
+		AccessSubnets:   []string{"10.0.0.0/24"},
+	}
+	mgr := NewManager(&mockRouteController{}, cfg, discardLogger())
+	if err := mgr.Setup("wg0"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for mgr.BridgeStatus() != nil {
+			runtime.Gosched()
+		}
+	}()
+	if err := mgr.Teardown(); err != nil {
+		t.Errorf("Teardown: %v", err)
+	}
+	<-done
+}
+
 func TestManager_BridgeCapabilities(t *testing.T) {
 	ctrl := &mockRouteController{}
 
