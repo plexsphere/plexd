@@ -81,13 +81,21 @@
 #     address, also after a pull moves that address and moves it back, the
 #     forwarded TCP MSS clamp at plexd0's MTU minus 40 in both rules of
 #     table ip plexd-mss and on its journal line, with an oifname counter
-#     that the device's SYN at MTU 1500 raises, a second provider on the
-#     port plexd0 holds reported
-#     bind_failed, a tailscale provider whose Secret is fetched once the
-#     inventory lists it and whose missing client is reported, a removed
-#     provider whose interface and key file go, and the opt-out with
-#     bridge.user_access_enabled: false, which serves no provider, keeps the
-#     keys, reports opted_out and names an ignored local key
+#     that the device's SYN at MTU 1500 raises, device rules, which the
+#     heartbeat declares as user_access_policy: an empty list allows the
+#     device nothing, a logged rule opens one port and writes one journal
+#     line per connection, a rule for another port or another device opens
+#     nothing, the bridge's own mesh address needs a rule that names it, a
+#     rule plexd cannot translate takes the provider down with
+#     policy_not_applied, the rules are in force again after a restart and
+#     after a kill, and a provider without the rules member is unfiltered; a
+#     second provider on the port plexd0 holds reported bind_failed, a
+#     tailscale provider whose Secret is fetched once the inventory lists it
+#     and whose missing client is reported, a removed provider whose interface
+#     and key file go, and the opt-out with bridge.user_access_enabled: false,
+#     which serves no provider, removes the interfaces and the device rules a
+#     killed process left, keeps the keys, reports opted_out and names an
+#     ignored local key
 #   - Site-to-site through a bridge: a wireguard tunnel on an interface of
 #     its own with a route for the site's network and a key file that
 #     survives a restart and a killed process, a site that reaches a mesh
@@ -176,10 +184,12 @@ PEBBLE_IMAGE="ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894b
 # namespace, both of the ingress target's meshpeer image.
 RELAY_PEER_CONTAINER="plexd-e2e-relay-peer"
 RELAY_HOLDER_CONTAINER="plexd-e2e-relay-holder"
-# The user access phase's mesh node and device, both of the ingress target's
-# meshpeer image.
+# The user access phase's mesh node and device, and the container that listens
+# on the bridge's mesh address in the bridge's network namespace, all of the
+# ingress target's meshpeer image.
 UA_MESHNODE_CONTAINER="plexd-e2e-meshnode"
 UA_DEVICE_CONTAINER="plexd-e2e-device"
+UA_LISTENER_CONTAINER="plexd-e2e-ua-listener"
 # The site-to-site phase's remote site, of the same image.
 S2S_SITE_CONTAINER="plexd-e2e-site"
 # The Area forwarding phase's node of another Area, of the same image.
@@ -331,6 +341,7 @@ cleanup() {
     docker rm -f "${RELAY_HOLDER_CONTAINER}" 2>/dev/null || true
     docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
+    docker rm -f "${UA_LISTENER_CONTAINER}" 2>/dev/null || true
     docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
     docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
     docker rm -f "${NTP_A_CONTAINER}" 2>/dev/null || true
@@ -359,6 +370,7 @@ docker rm -f "${RELAY_PEER_CONTAINER}" 2>/dev/null || true
 docker rm -f "${RELAY_HOLDER_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_MESHNODE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${UA_DEVICE_CONTAINER}" 2>/dev/null || true
+docker rm -f "${UA_LISTENER_CONTAINER}" 2>/dev/null || true
 docker rm -f "${S2S_SITE_CONTAINER}" 2>/dev/null || true
 docker rm -f "${AREA_CONTAINER}" 2>/dev/null || true
 docker rm -f "${NTP_A_CONTAINER}" 2>/dev/null || true
@@ -5038,10 +5050,12 @@ echo "=== Desktop relay on a bridge PASSED ==="
 # Two containers of the meshpeer image join the suite's network: a mesh node,
 # which becomes the fixture's peer ...a0b2 at 10.99.0.3 and listens on 7101,
 # and a device, which reaches the mesh node through a wireguard provider of
-# the bridge. The systemd image carries no ip or wg, so the kernel state of
-# the systemd container is read by a throwaway meshpeer container that shares
-# its network namespace, through bridge_netns of the desktop relay phase. The
-# phase ends with bridge.user_access_enabled: false, the opt-out.
+# the bridge. The systemd image carries no ip, wg or nft, so the kernel state
+# of the systemd container is read by a throwaway meshpeer container that
+# shares its network namespace, through bridge_netns of the desktop relay
+# phase. In that namespace a third container listens on port 7103 of the
+# bridge's own mesh address from step 5a to step 8. The phase ends with
+# bridge.user_access_enabled: false, the opt-out.
 echo "=== Testing user access through a bridge ==="
 docker run -d --name "${UA_MESHNODE_CONTAINER}" --network "${NETWORK_NAME}" --cap-add NET_ADMIN --init \
     "${INGRESS_TARGET_IMAGE}" >/dev/null
@@ -5111,34 +5125,46 @@ wait_user_access_report() {
     done
 }
 
+# ua_probe_at <address> <port> succeeds when the device opens a TCP connection
+# to the address and port through the bridge.
+ua_probe_at() {
+    docker exec "${UA_DEVICE_CONTAINER}" nc -z -w 3 "$1" "$2" 2>/dev/null
+}
+
 # ua_probe succeeds when the device opens a TCP connection to port 7101 of the
 # mesh node through the bridge.
 ua_probe() {
-    docker exec "${UA_DEVICE_CONTAINER}" nc -z -w 3 10.99.0.3 7101 2>/dev/null
+    ua_probe_at 10.99.0.3 7101
 }
 
-# ua_wait_probe <tag> waits up to 60s for the probe to succeed.
+# ua_wait_probe <tag> [<address> <port>] waits up to 60s for the device to
+# reach the address and port, port 7101 of the mesh node unless given.
 ua_wait_probe() {
-    local tag=$1 start=${SECONDS}
-    until ua_probe; do
+    local tag=$1 addr=${2:-10.99.0.3} port=${3:-7101} start=${SECONDS}
+    until ua_probe_at "${addr}" "${port}"; do
         if [ $((SECONDS - start)) -ge 60 ]; then
-            fail "[${tag}] the device reached no listener at 10.99.0.3:7101 through the bridge within 60s; device wg0: $(docker exec "${UA_DEVICE_CONTAINER}" wg show wg0 2>&1)"
+            fail "[${tag}] the device reached no listener at ${addr}:${port} through the bridge within 60s; device wg0: $(docker exec "${UA_DEVICE_CONTAINER}" wg show wg0 2>&1)"
         fi
         sleep 2
     done
-    echo "  PASS: [${tag}] the device reaches 10.99.0.3:7101 through the bridge"
+    echo "  PASS: [${tag}] the device reaches ${addr}:${port} through the bridge"
 }
 
-# ua_provider <id> <slug> <port> [devices-json] prints a wireguard provider
-# with the pool 10.77.0.0/24.
+# ua_provider <id> <slug> <port> [devices-json] [rules-json] prints a wireguard
+# provider with the pool 10.77.0.0/24. It carries the rules member only when
+# rules-json is given: [] allows its devices nothing, and without the member
+# the bridge forwards their traffic unfiltered.
 ua_provider() {
     jq -cn --arg id "$1" --arg slug "$2" --argjson port "$3" --argjson devices "${4:-[]}" \
+        --argjson rules "${5:-null}" \
         '{id: $id, slug: $slug, kind: "wireguard", listen_port: $port,
-          address_pool: "10.77.0.0/24", max_devices: 64, devices: $devices}'
+          address_pool: "10.77.0.0/24", max_devices: 64, devices: $devices}
+         + (if $rules == null then {} else {rules: $rules} end)'
 }
 
 UA_FIELD_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e1"
 UA_FIELD_IFACE="wg-ua-a0a0a0e1"
+UA_DEVICE_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1"
 UA_TS_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2"
 UA_CLASH_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e3"
 UA_KEPT_ID="0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e4"
@@ -5250,8 +5276,8 @@ echo "  PASS: [no-device] the device does not reach 10.99.0.3:7101 while the blo
 
 # 4. Admitted, the device reaches the mesh node, which sees the bridge's mesh
 # address, and the report counts it as connected.
-UA_DEVICES=$(jq -cn --arg key "${UA_DEVICE_PUBKEY}" \
-    '[{id: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", slug: "e2e-device", public_key: $key, address: "10.77.0.2"}]')
+UA_DEVICES=$(jq -cn --arg id "${UA_DEVICE_ID}" --arg key "${UA_DEVICE_PUBKEY}" \
+    '[{id: $id, slug: "e2e-device", public_key: $key, address: "10.77.0.2"}]')
 configure_user_access device "[$(ua_provider "${UA_FIELD_ID}" field-team 51900 "${UA_DEVICES}")]"
 ua_wait_probe device
 UA_LISTEN=$(docker exec "${UA_MESHNODE_CONTAINER}" cat /tmp/listen.log 2>&1) || fail "reading the mesh node's listener log failed: ${UA_LISTEN}"
@@ -5453,7 +5479,201 @@ ua_listener_names readdress 10.99.0.9
 ua_readdress "readdress back" 10.99.0.9 10.99.0.1
 ua_listener_names "readdress back" 10.99.0.1
 
+# 5a. Device rules. Up to here field-team carried no rules member, as from a
+# control plane that predates it, and the bridge forwarded its traffic
+# unfiltered. Once it carries the member, even as an empty list, table inet
+# plexd-devices drops what the device sends into the mesh, or to the bridge's
+# own mesh address, and no rule allows. The rules change under one process,
+# and the provider stays up until the one rule plexd cannot translate takes it
+# down.
+UA_RULES_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd 2>&1) \
+    || fail "[rules] systemctl show -p MainPID plexd failed: ${UA_RULES_PID}"
+UA_APPLIED_KEYS=('msg="applied device rules"' "provider_id=${UA_FIELD_ID}" "interface=${UA_FIELD_IFACE}")
+
+# ua_rule <device-id> <cidr> <port> [protocol] prints a list of one logged
+# device rule, for tcp unless a protocol is given.
+ua_rule() {
+    jq -cn --arg device "$1" --arg cidr "$2" --argjson port "$3" --arg protocol "${4:-tcp}" \
+        '[{device_id: $device, protocol: $protocol, destination_cidr: $cidr,
+           ports: {from: $port, to: $port}, log: true}]'
+}
+
+# ua_serve_rules <tag> <rules-json> <count> serves field-team with the device
+# and the rules, and waits up to 60s for the running plexd to log that count
+# rules are in force. A probe before that line would still meet the set before.
+# plexd writes no line for a set equal to the one in force, so two calls in a
+# row never name the same rules.
+ua_serve_rules() {
+    local tag=$1 rules=$2 base
+    local -a keys=("plexd[${UA_RULES_PID}]:" "${UA_APPLIED_KEYS[@]}" "count=$3")
+    ua_journal
+    base=$(journal_count "${UA_JOURNAL}" "${keys[@]}")
+    configure_user_access "${tag}" "[$(ua_provider "${UA_FIELD_ID}" field-team 51900 "${UA_DEVICES}" "${rules}")]"
+    relay_wait_journal "${tag}" 60 "${base}" "${keys[@]}"
+}
+
+# ua_device_table <tag> <present|absent> waits up to 30s until the bridge's
+# network namespace holds table inet plexd-devices, or holds it no more.
+ua_device_table() {
+    local tag=$1 want=$2 start=${SECONDS} tables has
+    while :; do
+        tables=$(bridge_netns nft list tables 2>&1) || fail "[${tag}] nft list tables failed: ${tables}"
+        has=absent
+        if has_line "${tables}" "table inet plexd-devices"; then
+            has=present
+        fi
+        if [ "${has}" = "${want}" ]; then
+            break
+        fi
+        if [ $((SECONDS - start)) -ge 30 ]; then
+            fail "[${tag}] table inet plexd-devices is ${has} 30s on, want it ${want}; nft printed: ${tables}"
+        fi
+        sleep 2
+    done
+    echo "  PASS: [${tag}] table inet plexd-devices is ${has}"
+}
+
+# ua_dropped <tag> leaves what nft lists for table inet plexd-devices in
+# UA_DEVICE_TABLE, and in UA_DROPPED how many packets its chains dropped, the
+# sum over the counters whose rule ends in drop.
+ua_dropped() {
+    local line packets
+    UA_DEVICE_TABLE=$(bridge_netns nft list table inet plexd-devices 2>&1) \
+        || fail "[$1] nft list table inet plexd-devices failed: ${UA_DEVICE_TABLE}"
+    UA_DROPPED=0
+    while IFS= read -r line; do
+        case "${line}" in
+            *"counter packets "*" drop")
+                packets=${line#*counter packets }
+                UA_DROPPED=$((UA_DROPPED + ${packets%% *}))
+                ;;
+        esac
+    done <<< "${UA_DEVICE_TABLE}"
+}
+
+# ua_refused <tag> <address> <port> checks that the device rules keep the
+# device from the address and port. A probe also fails while the device's
+# tunnel is down, so table inet plexd-devices has to drop packets meanwhile.
+ua_refused() {
+    local tag=$1 addr=$2 port=$3 before
+    ua_dropped "${tag}"
+    before=${UA_DROPPED}
+    if ua_probe_at "${addr}" "${port}"; then
+        fail "[${tag}] the device reached ${addr}:${port} through the bridge, which its rules do not allow; nft printed: ${UA_DEVICE_TABLE}"
+    fi
+    ua_dropped "${tag}"
+    if [ "${UA_DROPPED}" -le "${before}" ]; then
+        fail "[${tag}] the device did not reach ${addr}:${port}, but table inet plexd-devices dropped ${before} packet(s) before the probe and ${UA_DROPPED} after it, want more; device wg0: $(docker exec "${UA_DEVICE_CONTAINER}" wg show wg0 2>&1); nft printed: ${UA_DEVICE_TABLE}"
+    fi
+    echo "  PASS: [${tag}] the device does not reach ${addr}:${port}, and table inet plexd-devices dropped its packets"
+}
+
+# ua_listener_closed <tag> checks that the bridge's own network namespace
+# reaches the listener at 10.99.0.1:7103 and the device does not.
+ua_listener_closed() {
+    local out
+    out=$(bridge_netns nc -z -w 3 10.99.0.1 7103 2>&1) \
+        || fail "[$1] the bridge's own network namespace reaches no listener at 10.99.0.1:7103: '${out}'; the log of ${UA_LISTENER_CONTAINER}: $(docker logs "${UA_LISTENER_CONTAINER}" 2>&1)"
+    echo "  PASS: [$1] the bridge's own network namespace reaches 10.99.0.1:7103"
+    ua_refused "$1" 10.99.0.1 7103
+}
+
+# The heartbeat declares that this bridge applies device rules.
+UA_HB_BODY=$(curl -sf "http://localhost:18080/test/last-request/heartbeat" 2>&1) \
+    || fail "[rules] reading the last heartbeat body failed: ${UA_HB_BODY}"
+if ! printf '%s' "${UA_HB_BODY}" | jq -e 'any(.features[]?; . == "user_access_policy")' >/dev/null 2>&1; then
+    fail "[rules] the last heartbeat body declares no user_access_policy: ${UA_HB_BODY}"
+fi
+echo "  PASS: [rules] the last heartbeat body declares user_access_policy"
+
+# An empty list allows nothing, and the provider is up under it. The last
+# report read up before the change as well, so the lines on a provider that
+# went down are counted from here to the last set that has to keep it up.
+UA_DOWN_KEYS=("plexd[${UA_RULES_PID}]:" 'msg="user access provider down"' "provider_id=${UA_FIELD_ID}")
+ua_journal
+UA_DOWN_BASE=$(journal_count "${UA_JOURNAL}" "${UA_DOWN_KEYS[@]}")
+ua_serve_rules rules-empty '[]' 0
+wait_user_access_report rules-empty "field-team up under an empty list of rules" \
+    '.providers[0] | .id == $id and .health == "up"' --arg id "${UA_FIELD_ID}"
+ua_device_table rules-empty present
+ua_refused rules-empty 10.99.0.3 7101
+
+# A logged rule opens one port of one node, and each connection through it
+# writes one line. The kernel hands logged packets over up to a second late,
+# so the lines are counted 3s after the last one expected, before the one
+# probe and after it.
+UA_RULES=$(ua_rule "${UA_DEVICE_ID}" 10.99.0.3/32 7101)
+UA_CONN_KEYS=("plexd[${UA_RULES_PID}]:" 'msg="device rule allowed connection"')
+ua_serve_rules rules-allow "${UA_RULES}" 1
+ua_wait_probe rules-allow
+relay_wait_journal rules-allow 15 0 "${UA_CONN_KEYS[@]}"
+sleep 3
+ua_journal
+UA_CONN_BASE=$(journal_count "${UA_JOURNAL}" "${UA_CONN_KEYS[@]}")
+ua_probe || fail "[rules-allow] the device reached no listener at 10.99.0.3:7101 with one more probe"
+relay_wait_journal rules-allow 15 "${UA_CONN_BASE}" "${UA_CONN_KEYS[@]}" \
+    "provider_id=${UA_FIELD_ID}" "device_id=${UA_DEVICE_ID}" "rule=0" "direction=forward" "dst_port=7101"
+sleep 3
+ua_journal
+UA_CONN_COUNT=$(journal_count "${UA_JOURNAL}" "${UA_CONN_KEYS[@]}")
+if [ "${UA_CONN_COUNT}" -ne $((UA_CONN_BASE + 1)) ]; then
+    fail "[rules-allow] one probe took plexd[${UA_RULES_PID}] from ${UA_CONN_BASE} to ${UA_CONN_COUNT} lines 'device rule allowed connection', want one more"
+fi
+echo "  PASS: [rules-allow] one probe wrote one line 'device rule allowed connection'"
+
+# Neither the rule for another port opens 7101, nor the rule for a device the
+# provider does not list, which plexd leaves out of the set.
+ua_serve_rules rules-port "$(ua_rule "${UA_DEVICE_ID}" 10.99.0.3/32 7102)" 1
+ua_refused rules-port 10.99.0.3 7101
+ua_serve_rules rules-device "$(ua_rule 0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0df 10.99.0.3/32 7101)" 0
+ua_refused rules-device 10.99.0.3 7101
+
+# A listener on the bridge's own mesh address is closed to the device until a
+# rule names that address and port. Its socket stays bound while a restart of
+# plexd takes plexd0 away and puts it back, so it serves until step 8.
+docker run -d --name "${UA_LISTENER_CONTAINER}" --network "container:${SYSTEMD_CONTAINER}" \
+    "${INGRESS_TARGET_IMAGE}" socat -u TCP4-LISTEN:7103,bind=10.99.0.1,fork,reuseaddr OPEN:/dev/null >/dev/null
+UA_START=${SECONDS}
+until UA_SOCKETS=$(docker exec "${UA_LISTENER_CONTAINER}" ss -ltn 2>&1) \
+    && case "${UA_SOCKETS}" in *"10.99.0.1:7103 "*) ;; *) false ;; esac; do
+    if [ $((SECONDS - UA_START)) -ge 10 ]; then
+        fail "[rules-mesh] ${UA_LISTENER_CONTAINER} did not listen on 10.99.0.1:7103 within 10s: ${UA_SOCKETS}; its log: $(docker logs "${UA_LISTENER_CONTAINER}" 2>&1)"
+    fi
+    sleep 1
+done
+ua_listener_closed rules-mesh-closed
+ua_serve_rules rules-mesh "$(ua_rule "${UA_DEVICE_ID}" 10.99.0.1/32 7103)" 1
+ua_wait_probe rules-mesh 10.99.0.1 7103
+ua_journal
+if [ "$(journal_count "${UA_JOURNAL}" "${UA_DOWN_KEYS[@]}")" != "${UA_DOWN_BASE}" ]; then
+    fail "[rules-mesh] plexd[${UA_RULES_PID}] logged 'user access provider down' for ${UA_FIELD_ID} while its rules changed"
+fi
+echo "  PASS: [rules-mesh] plexd[${UA_RULES_PID}] kept field-team up while its rules changed"
+
+# A rule plexd cannot translate takes the provider down, so nothing passes
+# unjudged. The rule for 7101 brings it back with the key of step 2. The device
+# still holds the session of the interface that went, so the probe's packets
+# make it start a new handshake.
+configure_user_access rules-sctp "[$(ua_provider "${UA_FIELD_ID}" field-team 51900 "${UA_DEVICES}" "$(ua_rule "${UA_DEVICE_ID}" 10.99.0.3/32 7101 sctp)")]"
+wait_user_access_report rules-sctp "field-team down with policy_not_applied" \
+    '.providers[0] | .id == $id and .health == "down" and .reason == "policy_not_applied"' --arg id "${UA_FIELD_ID}"
+UA_START=${SECONDS}
+while docker exec "${SYSTEMD_CONTAINER}" test -e "/sys/class/net/${UA_FIELD_IFACE}"; do
+    if [ $((SECONDS - UA_START)) -ge 30 ]; then
+        fail "[rules-sctp] ${UA_FIELD_IFACE} still exists 30s after the report shows field-team down"
+    fi
+    sleep 2
+done
+echo "  PASS: [rules-sctp] ${UA_FIELD_IFACE} is gone"
+ua_serve_rules rules-again "${UA_RULES}" 1
+wait_user_access_report rules-again "field-team up with the key of step 2" \
+    '.providers[0] | .id == $id and .health == "up" and .public_key == $key' \
+    --arg id "${UA_FIELD_ID}" --arg key "${UA_PUBKEY}"
+ua_wait_probe rules-again
+
 # 6. A restart keeps the interface's key: the device connects again unchanged.
+# The new process puts the rule for 7101 in force again, which keeps the
+# listener on 7103 closed to the device.
 docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd
 UA_RESTART_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd)
 UA_START=${SECONDS}
@@ -5471,13 +5691,17 @@ echo "  PASS: [restart] plexd[${UA_RESTART_PID}] brought field-team up again"
 wait_user_access_report restart "field-team up with the key of step 2" \
     '.providers[0] | .id == $id and .health == "up" and .public_key == $key' \
     --arg id "${UA_FIELD_ID}" --arg key "${UA_PUBKEY}"
+relay_wait_journal restart 30 0 "plexd[${UA_RESTART_PID}]:" "${UA_APPLIED_KEYS[@]}" "count=1"
 ua_wait_probe restart
+ua_listener_closed restart
 
 # 7. A killed process leaves its interface in the kernel. The process the unit
 # starts next removes it and brings the provider up again with the same key.
 # The signal goes to the main process alone: in this container systemd cannot
 # signal the unit's other processes and would fail the command. systemd
 # records the kill in one line, which the shutdown phase knows is no crash.
+# The killed process also leaves table inet plexd-devices, so the new one's
+# own line on its rules is awaited before the listener on 7103 is probed.
 docker exec "${SYSTEMD_CONTAINER}" systemctl kill --kill-whom=main -s KILL plexd
 UA_KILLED_LINE="plexd.service: Sent signal SIGKILL to main process ${UA_RESTART_PID} (plexd) on client request."
 if docker exec "${SYSTEMD_CONTAINER}" test -e "/sys/class/net/${UA_FIELD_IFACE}"; then
@@ -5522,10 +5746,14 @@ echo "  PASS: [kill] plexd[${UA_KILL_PID}] logged no 'user access provider down'
 wait_user_access_report kill "field-team up with the key of step 2" \
     '.providers[0] | .id == $id and .health == "up" and .public_key == $key' \
     --arg id "${UA_FIELD_ID}" --arg key "${UA_PUBKEY}"
+relay_wait_journal kill 30 0 "plexd[${UA_KILL_PID}]:" "${UA_APPLIED_KEYS[@]}" "count=1"
 ua_wait_probe kill
+ua_listener_closed kill
 
 # 8. A second wireguard provider on the port plexd0 holds cannot bind, and
-# field-team keeps serving.
+# field-team keeps serving. It carries no rules member again, so its rule set
+# goes and the bridge forwards its traffic unfiltered: the device reaches the
+# listener on 7103 as well.
 UA_CLASH=$(ua_provider "${UA_CLASH_ID}" clash 51820)
 UA_FIELD=$(ua_provider "${UA_FIELD_ID}" field-team 51900 "${UA_DEVICES}")
 configure_user_access clash "[${UA_CLASH}, ${UA_FIELD}]"
@@ -5534,7 +5762,10 @@ wait_user_access_report clash "clash down with bind_failed and field-team up" \
      | $p[$clash].health == "down" and $p[$clash].reason == "bind_failed"
        and $p[$field].health == "up"' \
     --arg clash "${UA_CLASH_ID}" --arg field "${UA_FIELD_ID}"
+ua_device_table clash absent
 ua_wait_probe clash
+ua_wait_probe clash 10.99.0.1 7103
+docker rm -f "${UA_LISTENER_CONTAINER}" >/dev/null 2>&1 || fail "could not remove ${UA_LISTENER_CONTAINER}"
 
 # 9. A tailscale provider whose Secret the inventory does not list is down
 # with auth_secret_not_listed. Once the inventory lists it, the bridge fetches
@@ -5577,12 +5808,14 @@ if ua_probe; then
 fi
 echo "  PASS: [remove] the device no longer reaches 10.99.0.3:7101"
 
-# 11. bridge.user_access_enabled: false opts the bridge out. The restarted
-# process serves no provider, removes the interfaces the last one left, keeps
-# their keys, reports opted_out and names the ignored local key.
-configure_user_access kept "[${UA_CLASH}, ${UA_TS}, $(ua_provider "${UA_KEPT_ID}" kept 51901)]" '[{"name": "ts-join", "version": 1}]'
+# 11. bridge.user_access_enabled: false opts the bridge out. The next process
+# serves no provider, removes the interfaces and the device rules the last one
+# left, keeps their keys, reports opted_out and names the ignored local key.
+# The last one is killed, not stopped: an orderly stop removes both itself.
+configure_user_access kept "[${UA_CLASH}, ${UA_TS}, $(ua_provider "${UA_KEPT_ID}" kept 51901 '[]' '[]')]" '[{"name": "ts-join", "version": 1}]'
 UA_REPORT_WAIT=90 wait_user_access_report kept "kept up" \
     '.providers[] | select(.id == $id) | .health == "up"' --arg id "${UA_KEPT_ID}"
+ua_device_table kept present
 UA_CONFIG=$(docker exec "${SYSTEMD_CONTAINER}" cat /etc/plexd/config.yaml 2>&1) || fail "could not read /etc/plexd/config.yaml: ${UA_CONFIG}"
 UA_LAST_TOP=""
 UA_LAST_LINE=""
@@ -5606,8 +5839,19 @@ fi
 docker exec "${SYSTEMD_CONTAINER}" bash -c 'printf "  user_access_enabled: false\n  user_access_listen_port: 51822\n" >> /etc/plexd/config.yaml' \
     || fail "could not append the opt-out to the bridge block of /etc/plexd/config.yaml"
 echo "  bridge.user_access_enabled: false and bridge.user_access_listen_port: 51822 appended to /etc/plexd/config.yaml"
-docker exec "${SYSTEMD_CONTAINER}" systemctl restart plexd
-UA_OPTOUT_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd)
+docker exec "${SYSTEMD_CONTAINER}" systemctl kill --kill-whom=main -s KILL plexd
+UA_OPTOUT_KILLED_LINE="plexd.service: Sent signal SIGKILL to main process ${UA_KILL_PID} (plexd) on client request."
+UA_START=${SECONDS}
+while :; do
+    UA_OPTOUT_PID=$(docker exec "${SYSTEMD_CONTAINER}" systemctl show -p MainPID --value plexd)
+    if [ -n "${UA_OPTOUT_PID}" ] && [ "${UA_OPTOUT_PID}" != "0" ] && [ "${UA_OPTOUT_PID}" != "${UA_KILL_PID}" ]; then
+        break
+    fi
+    if [ $((SECONDS - UA_START)) -ge 30 ]; then
+        fail "[opt-out] the unit started no plexd within 30s of the kill (MainPID ${UA_OPTOUT_PID})"
+    fi
+    sleep 1
+done
 UA_START=${SECONDS}
 while :; do
     UA_REPORT=$(curl -sf "http://localhost:18080/test/last-request/user-access-status" 2>/dev/null | jq -c . 2>/dev/null || true)
@@ -5623,6 +5867,10 @@ while :; do
     sleep 2
 done
 echo "  PASS: [opt-out] the last report reads {\"state\":\"opted_out\"} and plexd[${UA_OPTOUT_PID}] warned that the control plane enables user access (providers=3)"
+if [ "$(journal_count "${UA_JOURNAL}" "${UA_OPTOUT_KILLED_LINE}")" != "1" ]; then
+    fail "[opt-out] the journal holds $(journal_count "${UA_JOURNAL}" "${UA_OPTOUT_KILLED_LINE}") lines '${UA_OPTOUT_KILLED_LINE}', want 1"
+fi
+echo "  PASS: [opt-out] systemd recorded the kill of plexd[${UA_KILL_PID}] once"
 if journal_has "${UA_JOURNAL}" "plexd[${UA_OPTOUT_PID}]:" "level=INFO" 'msg="user access: opted out by bridge.user_access_enabled, no provider is served"'; then
     echo "  PASS: [opt-out] plexd[${UA_OPTOUT_PID}] logged 'user access: opted out by bridge.user_access_enabled, no provider is served' at Info"
 else
@@ -5644,6 +5892,7 @@ case "${UA_LINKS}" in
     *wg-ua-*) fail "[opt-out] interfaces starting with wg-ua- remain on the opted-out bridge: ${UA_LINKS}" ;;
 esac
 echo "  PASS: [opt-out] no interface starting with wg-ua- exists"
+ua_device_table opt-out absent
 if docker exec "${SYSTEMD_CONTAINER}" test -e "${UA_KEY_DIR}/${UA_KEPT_ID}.key"; then
     echo "  PASS: [opt-out] ${UA_KEY_DIR}/${UA_KEPT_ID}.key is kept"
 else
@@ -10586,10 +10835,10 @@ fi
 # Check journalctl for crash indicators.
 echo "=== Checking for crash indicators in journalctl ==="
 CRASH_OUTPUT=$(docker exec "${SYSTEMD_CONTAINER}" journalctl -u plexd --no-pager 2>/dev/null || true)
-# The user access and the site-to-site phases each kill plexd on purpose, and
-# systemd records each kill in one line naming SIGKILL. Those lines are no
-# crash; every other line is checked.
-for killed_line in "${UA_KILLED_LINE:-}" "${S2S_KILLED_LINE:-}"; do
+# The user access phase kills plexd twice and the site-to-site phase once, on
+# purpose, and systemd records each kill in one line naming SIGKILL. Those
+# lines are no crash; every other line is checked.
+for killed_line in "${UA_KILLED_LINE:-}" "${UA_OPTOUT_KILLED_LINE:-}" "${S2S_KILLED_LINE:-}"; do
     if [ -n "${killed_line}" ]; then
         CRASH_OUTPUT=$(printf '%s\n' "${CRASH_OUTPUT}" | grep -vF "${killed_line}" || true)
     fi

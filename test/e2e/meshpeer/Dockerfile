@@ -18,9 +18,11 @@
 # http-target.sh for each connection to two HTTP ports, and openssl, nc and
 # curl probe the bridge. The systemd suite's user access phase runs nft in
 # the bridge's network namespace to read the forwarded TCP MSS clamp, table
-# ip plexd-mss. Its time server phase asks plexd for the time with chronyd -Q,
-# which prints how wrong the clock is and never sets it, so it needs no
-# CAP_SYS_TIME, and holds UDP port 123 of 127.0.0.1 with socat.
+# ip plexd-mss, and the device rules, table inet plexd-devices, and listens
+# there on the bridge's mesh address with socat. Its time server phase asks
+# plexd for the time with chronyd -Q, which prints how wrong the clock is and
+# never sets it, so it needs no CAP_SYS_TIME, and holds UDP port 123 of
+# 127.0.0.1 with socat.
 FROM alpine:3.22
 
 RUN apk add --no-cache wireguard-tools iproute2 netcat-openbsd openssl socat curl nftables chrony
