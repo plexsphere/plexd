@@ -605,9 +605,10 @@ func newStateFixture() api.NodeStateSnapshot {
 				},
 			},
 			// The block in the shape the control plane delivers: one
-			// wireguard provider with one device and one tailscale provider.
-			// The pool differs from the contract's example, which takes
-			// 10.99.0.0/24, the fixture's mesh.
+			// wireguard provider with one device and two device rules, and
+			// one tailscale provider, whose empty list of rules allows its
+			// users nothing. The pool differs from the contract's example,
+			// which takes 10.99.0.0/24, the fixture's mesh.
 			UserAccess: &api.UserAccessConfig{
 				Enabled: true,
 				Providers: []api.UserAccessProvider{
@@ -626,12 +627,23 @@ func newStateFixture() api.NodeStateSnapshot {
 								Address:   "10.98.0.2",
 							},
 						},
+						Rules: []api.UserAccessRule{
+							{
+								DeviceID:        "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1",
+								Protocol:        "tcp",
+								DestinationCIDR: "10.99.0.2/32",
+								Ports:           &api.PortRange{From: 443, To: 443},
+								Log:             true,
+							},
+							{Protocol: "icmp", DestinationCIDR: "10.99.0.0/24"},
+						},
 					},
 					{
 						ID:             "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2",
 						Slug:           "tailnet",
 						Kind:           api.UserAccessKindTailscale,
 						AuthSecretName: "ts-join",
+						Rules:          []api.UserAccessRule{},
 					},
 				},
 			},

@@ -11723,16 +11723,24 @@ func TestState_ReturnsUserAccessChild(t *testing.T) {
 				PublicKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
 				Address:   "10.98.0.2",
 			}},
+			Rules: []api.UserAccessRule{
+				{
+					DeviceID: "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1", Protocol: "tcp", DestinationCIDR: "10.99.0.2/32",
+					Ports: &api.PortRange{From: 443, To: 443}, Log: true,
+				},
+				{Protocol: "icmp", DestinationCIDR: "10.99.0.0/24"},
+			},
 		},
 		{
 			ID:             "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2",
 			Slug:           "tailnet",
 			Kind:           api.UserAccessKindTailscale,
 			AuthSecretName: "ts-join",
+			Rules:          []api.UserAccessRule{},
 		},
 	}
 	if !reflect.DeepEqual(ua.Providers, want) {
-		t.Errorf("UserAccess.Providers =\n  %+v\nwant\n  %+v", ua.Providers, want)
+		t.Errorf("UserAccess.Providers =\n  %s\nwant\n  %s", settingsJSON(t, ua.Providers), settingsJSON(t, want))
 	}
 	for _, p := range ua.Providers {
 		if !api.ValidUserAccessProviderID(p.ID) {
@@ -11762,8 +11770,8 @@ func TestState_ReturnsUserAccessChild(t *testing.T) {
 		t.Fatalf("decode state: %v", err)
 	}
 	wantKeys := [][]string{
-		{"address_pool", "devices", "id", "kind", "listen_port", "max_devices", "slug"},
-		{"auth_secret_name", "id", "kind", "slug"},
+		{"address_pool", "devices", "id", "kind", "listen_port", "max_devices", "rules", "slug"},
+		{"auth_secret_name", "id", "kind", "rules", "slug"},
 	}
 	if len(raw.Bridge.UserAccess.Providers) != len(wantKeys) {
 		t.Fatalf("%d providers on the wire, want %d", len(raw.Bridge.UserAccess.Providers), len(wantKeys))
