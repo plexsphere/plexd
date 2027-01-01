@@ -165,6 +165,27 @@ func newMeshSourceRewriter(_ bridge.RouteController, fw policy.FirewallControlle
 	return nil
 }
 
+// newDeviceFirewall returns the firewall controller itself on macOS:
+// PFController judges what the devices of a user access provider send in the
+// anchor that holds the policy chains, the bridge NAT and the source rewrites,
+// and its pflog reader reports the connections of their logged rules. It
+// returns an untyped nil for any other firewall controller, a nil one included,
+// which leaves the bridge without device rules and without the
+// user_access_policy feature. The sink is unused: policy.NewEnforcer gave the
+// controller the same one. The in-process rewriter plays no part here.
+func newDeviceFirewall(fw policy.FirewallController, _ *wireguard.MeshRewriter, _ policy.ConnSink) policy.DeviceFirewall {
+	if c, ok := fw.(*policy.PFController); ok && c != nil {
+		return c
+	}
+	return nil
+}
+
+// vendorTrafficOnInterface is false on macOS: the vendor clients route subnet
+// traffic in user space there, so what their devices send never arrives on an
+// interface pf could judge it on. A tailscale or netbird provider with rules is
+// served only with policy enforcement off.
+const vendorTrafficOnInterface = false
+
 // newTunnelProviders returns no provider on macOS: the xfrm interface of an
 // ipsec tunnel and the persistent tun device of an openvpn tunnel are Linux
 // kernel features, so such a tunnel reads kind_not_served rather than

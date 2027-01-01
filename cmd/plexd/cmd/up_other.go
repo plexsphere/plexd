@@ -97,6 +97,14 @@ func newMeshSourceRewriter(_ bridge.RouteController, _ policy.FirewallController
 	return nil
 }
 
+// newDeviceFirewall returns nil on platforms without an implementation.
+func newDeviceFirewall(_ policy.FirewallController, _ *wireguard.MeshRewriter, _ policy.ConnSink) policy.DeviceFirewall {
+	return nil
+}
+
+// vendorTrafficOnInterface is false on platforms that serve no provider.
+const vendorTrafficOnInterface = false
+
 // newTunnelProviders returns the providers of the site-to-site kinds other
 // than wireguard: strongSwan for ipsec, with its connection files in
 // swanctlDir, and an openvpn process for openvpn.

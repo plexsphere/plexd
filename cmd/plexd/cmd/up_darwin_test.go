@@ -101,6 +101,34 @@ func TestNewMeshSourceRewriter_Darwin(t *testing.T) {
 	}
 }
 
+// TestNewDeviceFirewall_Darwin pins the pf controller itself as the device
+// firewall, and an untyped nil for every other firewall controller, a nil one
+// included, which leaves the bridge without device rules. The in-process
+// rewriter changes neither. What the devices behind a vendor client send
+// arrives on no interface of a macOS host.
+func TestNewDeviceFirewall_Darwin(t *testing.T) {
+	fw := newFirewallController(discardLogger(), "plexd0")
+	if got, ok := newDeviceFirewall(fw, nil, nil).(*policy.PFController); !ok || got != fw {
+		t.Errorf("newDeviceFirewall(fw, nil, nil) = %T %p, want the pf controller %p itself", got, got, fw)
+	}
+	if got, ok := newDeviceFirewall(fw, wireguard.NewMeshRewriter(discardLogger()), nil).(*policy.PFController); !ok || got != fw {
+		t.Errorf("newDeviceFirewall(fw, rewriter, nil) = %T %p, want the pf controller %p itself", got, got, fw)
+	}
+	if got := newDeviceFirewall(nil, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(nil, nil, nil) = %#v, want an untyped nil", got)
+	}
+	var typedNil *policy.PFController
+	if got := newDeviceFirewall(typedNil, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(typed nil, nil, nil) = %#v, want an untyped nil", got)
+	}
+	if got := newDeviceFirewall(&recordingFirewallController{}, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(another controller, nil, nil) = %#v, want an untyped nil", got)
+	}
+	if vendorTrafficOnInterface {
+		t.Error("vendorTrafficOnInterface = true, want false on macOS")
+	}
+}
+
 // TestNewMeshRewriter_Darwin pins that macOS builds no in-process rewriter,
 // even for a bridge that serves: pf rewrites in the kernel.
 func TestNewMeshRewriter_Darwin(t *testing.T) {

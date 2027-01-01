@@ -76,6 +76,12 @@ const meshDNSRegistrarTimeout = 5 * time.Second
 // drive the pre-flight path without depending on the host's netfilter state.
 var firewallController = newFirewallController
 
+// deviceFirewall indirects the platform-specific constructor so tests can hand
+// runUp a recording device firewall, or none, on every platform: whether a
+// bridge declares user_access_policy depends on it, and the real ones write the
+// host's nftables ruleset and pf anchor.
+var deviceFirewall = newDeviceFirewall
+
 // wgController indirects the platform-specific constructor so tests can pin a
 // failed WireGuard setup without depending on the host's privilege: the
 // Windows runner is elevated, and Wintun creates an adapter under any name a
@@ -916,6 +922,11 @@ func runAgent(ctx context.Context) error {
 		// and desktopRelayStatus holds the relay's state on every bridge.
 		desktopRelay       *bridge.DesktopRelay
 		desktopRelayStatus *bridge.DesktopRelayStatusTracker
+		// deviceRules applies the device rules of the user access providers.
+		// It is nil unless the bridge serves user access with policy
+		// enforcement on and the platform has a backend; the heartbeat
+		// declares user_access_policy exactly when it is set (step 8).
+		deviceRules bridge.DeviceRules
 		// vpnReaddress moves the site-to-site tunnels to a new mesh address
 		// where a tunnel carries it, and is nil everywhere else.
 		vpnReaddress func(context.Context, netip.Addr) error
@@ -1063,11 +1074,28 @@ func runAgent(ctx context.Context) error {
 		// is the kernel's name, utunN on macOS, which forwarding and the
 		// rewrite take, and macOS, whose host has one forwarding knob, gives
 		// back each pair it claims.
+		// With policy enforcement on, deviceRules judges what the devices of
+		// a provider with rules send into the mesh and to the bridge's mesh
+		// address: in nftables on Linux, in pf on macOS and in meshRewriter
+		// on Windows. The manager has the rules in force before the
+		// provider's interface forwards anything. The vendor clients route
+		// in user space on macOS and Windows, where no backend sees what
+		// their devices send, so a tailscale or netbird provider with rules
+		// is not served there. With policy.enabled: false the manager gets
+		// no deviceRules and serves every provider unfiltered.
 		// Setup first removes the interfaces and rewrites a killed process
 		// left behind. An opted-out bridge builds no manager and removes
 		// them all the same, so no interface of an earlier process keeps a
-		// port open.
+		// port open. The device rules an earlier run left go after them on a
+		// bridge that opts out or runs without policy enforcement; on every
+		// other one the manager's first Apply ends by removing those of each
+		// interface it judges no provider on.
+		deviceFW := deviceFirewall(fwCtrl, meshRewriter, enforcer.ConnLogger())
 		if !cfg.Bridge.UserAccessOptedOut() {
+			if cfg.Policy.IsEnabled() && deviceFW != nil {
+				deviceRules = policy.NewDeviceEnforcer(deviceFW, enforcer.ConnLogger(),
+					wgMgr.OSInterfaceName(), wgMgr.MeshPrefix(), logger)
+			}
 			userAccessMgr = bridge.NewUserAccessManager(bridge.UserAccessDeps{
 				Access:   accessController(logger, meshRewriter),
 				Routes:   routeCtrl,
@@ -1078,14 +1106,22 @@ func runAgent(ctx context.Context) error {
 					api.UserAccessKindTailscale: bridge.NewTailscaleProvider(bridge.NewStdCommandExecutor(), logger),
 					api.UserAccessKindNetbird:   bridge.NewNetbirdProvider(bridge.NewStdCommandExecutor(), logger),
 				},
-				MeshInterface:     wgMgr.OSInterfaceName(),
-				MeshCIDR:          userAccessMeshCIDR(wgMgr.MeshPrefix()),
-				ReleaseForwarding: forwardingKnobIsShared,
-				ForwardPaths:      guard,
-				Logger:            logger,
+				MeshInterface:            wgMgr.OSInterfaceName(),
+				MeshCIDR:                 userAccessMeshCIDR(wgMgr.MeshPrefix()),
+				ReleaseForwarding:        forwardingKnobIsShared,
+				ForwardPaths:             guard,
+				DeviceRules:              deviceRules,
+				VendorTrafficOnInterface: vendorTrafficOnInterface,
+				Logger:                   logger,
 			})
 			if err := userAccessMgr.Setup(); err != nil {
 				return fmt.Errorf("plexd up: user access setup: %w", err)
+			}
+			if !cfg.Policy.IsEnabled() {
+				removeDeviceRules(deviceFW, logger)
+				logger.Info("user access: policy enforcement is off, device traffic is forwarded unfiltered",
+					"component", "bridge",
+				)
 			}
 		} else {
 			if err := bridge.CleanupUserAccess(accessController(logger, meshRewriter), meshSourceRewriter(routeCtrl, fwCtrl, meshRewriter)); err != nil {
@@ -1093,6 +1129,10 @@ func runAgent(ctx context.Context) error {
 					"component", "bridge",
 					"error", err,
 				)
+			} else {
+				// After a failed clean-up an interface may still forward,
+				// and its device rules are what judges it.
+				removeDeviceRules(deviceFW, logger)
 			}
 			logger.Info("user access: opted out by bridge.user_access_enabled, no provider is served",
 				"component", "bridge",
@@ -1320,6 +1360,14 @@ func runAgent(ctx context.Context) error {
 	//     interface came up, so the node has the mesh address its relayed
 	//     path gathers on. The control plane issues a desktop session whose
 	//     direct path is disabled only to a node that declared it.
+	//   - user_access_policy when the node applies the device rules of its
+	//     user access providers: it is a bridge that serves user access,
+	//     policy.enabled is not false, and the platform has a backend
+	//     (newDeviceFirewall). It does not depend on the interface: without
+	//     one every provider with rules is down with policy_not_applied, so
+	//     no device sends anything unjudged. The control plane lets a policy
+	//     whose source is a provider or a device open a destination node only
+	//     while the bridge declared it.
 	//   - area_forwarding when the node also forwards as a border Node:
 	//     area_routes is declared, wireguard.area_forwarding is not false, the
 	//     platform has a forwarding switch (newAreaForwardingFlag, Linux
@@ -1382,6 +1430,9 @@ func runAgent(ctx context.Context) error {
 		}
 	}
 	heartbeatFeatures = append(heartbeatFeatures, desktopHeartbeatFeatures(cfg.Tunnel.DesktopSessionsAllowed(), wgReady)...)
+	if deviceRules != nil {
+		heartbeatFeatures = append(heartbeatFeatures, api.FeatureUserAccessPolicy)
+	}
 	heartbeat.SetBuildRequest(func() api.HeartbeatRequest {
 		// The shared slice is never appended to: each heartbeat that
 		// declares area_forwarding gets a list of its own.
@@ -2000,8 +2051,9 @@ func runAgent(ctx context.Context) error {
 
 	// 14. Create log forwarding sources and forwarder. Without a platform
 	// source nothing reads plexd's own output back, as on Linux without
-	// journalctl in a container. The policy connection lines then reach the
-	// forwarder through a queue, and plexd's other lines stay on stderr.
+	// journalctl in a container. The connection lines of logged policy and
+	// device rules, and their minute summary, then reach the forwarder
+	// through a queue, and plexd's other lines stay on stderr.
 	hostname, _ := os.Hostname()
 	var logSources []logfwd.LogSource
 	if src := newSystemLogSource(hostname, logger); src != nil {
@@ -2655,9 +2707,17 @@ func runAgent(ctx context.Context) error {
 	// WireGuard last — other subsystems depend on the interface being up.
 	// Without a controller there is no interface to delete, and Teardown would
 	// dereference the nil newWGController returns off Linux (see up_other.go).
+	// The device rules go once the mesh interface is gone. Until then devices
+	// may still send into the mesh, behind a vendor client the user access
+	// manager did not stop or an interface it could not remove, so a mesh
+	// interface that could not be deleted keeps the rules.
 	if wgCtrl != nil {
 		if err := wgMgr.Teardown(); err != nil {
 			logger.Error("wireguard teardown error", "error", err)
+		} else if deviceRules != nil {
+			if err := deviceRules.Keep(nil); err != nil {
+				logger.Error("device rules teardown error", "error", err)
+			}
 		}
 	}
 
@@ -2743,6 +2803,22 @@ func userAccessMeshCIDR(prefix netip.Prefix) string {
 		return ""
 	}
 	return prefix.Masked().String()
+}
+
+// removeDeviceRules removes every device rule set an earlier run left, for a
+// bridge that applies none. A failure is logged and the start goes on, because
+// a rule set that stays opens nothing. A nil fw holds none: the platform has no
+// backend, or a Windows bridge serves neither user access nor tunnels.
+func removeDeviceRules(fw policy.DeviceFirewall, logger *slog.Logger) {
+	if fw == nil {
+		return
+	}
+	if err := fw.KeepDeviceRules(nil); err != nil {
+		logger.Error("bridge: user access: remove device rules failed",
+			"component", "bridge",
+			"error", err,
+		)
+	}
 }
 
 // logPublicIngressOptOut says at start, in one Info line, what a bridge that

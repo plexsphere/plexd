@@ -17,6 +17,7 @@ import (
 	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/logfwd"
 	"github.com/plexsphere/plexd/internal/metrics"
+	"github.com/plexsphere/plexd/internal/policy"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/wireguard"
 )
@@ -147,6 +148,34 @@ func TestNewMeshSourceRewriter_Linux(t *testing.T) {
 	var typedNil *bridge.NetlinkRouteController
 	if got := newMeshSourceRewriter(typedNil, nil, nil); got != nil {
 		t.Errorf("newMeshSourceRewriter(typed nil, nil, nil) = %#v, want an untyped nil", got)
+	}
+}
+
+// TestNewDeviceFirewall_Linux pins the nftables controller itself as the device
+// firewall, and an untyped nil for every other firewall controller, a nil one
+// included, which leaves the bridge without device rules. The in-process
+// rewriter changes neither. What the devices behind a vendor client send
+// arrives on the client's interface on Linux alone.
+func TestNewDeviceFirewall_Linux(t *testing.T) {
+	fw := newFirewallController(discardLogger(), "plexd0")
+	if got, ok := newDeviceFirewall(fw, nil, nil).(*policy.NftablesController); !ok || got != fw {
+		t.Errorf("newDeviceFirewall(fw, nil, nil) = %T %p, want the nftables controller %p itself", got, got, fw)
+	}
+	if got, ok := newDeviceFirewall(fw, wireguard.NewMeshRewriter(discardLogger()), nil).(*policy.NftablesController); !ok || got != fw {
+		t.Errorf("newDeviceFirewall(fw, rewriter, nil) = %T %p, want the nftables controller %p itself", got, got, fw)
+	}
+	if got := newDeviceFirewall(nil, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(nil, nil, nil) = %#v, want an untyped nil", got)
+	}
+	var typedNil *policy.NftablesController
+	if got := newDeviceFirewall(typedNil, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(typed nil, nil, nil) = %#v, want an untyped nil", got)
+	}
+	if got := newDeviceFirewall(&recordingFirewallController{}, nil, nil); got != nil {
+		t.Errorf("newDeviceFirewall(another controller, nil, nil) = %#v, want an untyped nil", got)
+	}
+	if !vendorTrafficOnInterface {
+		t.Error("vendorTrafficOnInterface = false, want true on Linux")
 	}
 }
 

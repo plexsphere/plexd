@@ -59,15 +59,17 @@ import (
 // client of the host may use, or asks an NTP server. A test that exercises
 // the wiring replaces it with useTimeServer.
 //
-// It gives a bridge no access controller, no source rewriter, no VPN controller
-// and no tunnel provider. Every start of a bridge removes, through them, the
-// interfaces, the source rewrites and the tunnel files an earlier run left, so
-// a test run as root on a developer machine that is a live bridge would take
-// down what that node serves. A test that exercises the wiring replaces
-// accessController, meshSourceRewriter, vpnController or buildTunnelProviders
-// with a fake and restores it when it ends. The vendor clients of user access
-// are no seam: a test whose pull lists a tailscale or netbird provider points
-// the PATH at an empty directory, or plexd up would run the host's own client.
+// It gives a bridge no access controller, no source rewriter, no device
+// firewall, no VPN controller and no tunnel provider. The start of a bridge
+// removes, through them, the interfaces, the source rewrites, the device rules
+// and the tunnel files an earlier run left, so a test run as root on a
+// developer machine that is a live bridge would take down what that node
+// serves, or let its devices into the mesh unjudged. A test that exercises the
+// wiring replaces accessController, meshSourceRewriter, deviceFirewall,
+// vpnController or buildTunnelProviders with a fake and restores it when it
+// ends. The vendor clients of user access are no seam: a test whose pull lists
+// a tailscale or netbird provider points the PATH at an empty directory, or
+// plexd up would run the host's own client.
 func TestMain(m *testing.M) {
 	meshDNSRegistrar = func(*slog.Logger) meshdns.Registrar { return nil }
 	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return nil }
@@ -82,6 +84,9 @@ func TestMain(m *testing.M) {
 	}
 	accessController = func(*slog.Logger, *wireguard.MeshRewriter) bridge.AccessController { return nil }
 	meshSourceRewriter = func(bridge.RouteController, policy.FirewallController, *wireguard.MeshRewriter) bridge.MeshSourceRewriter {
+		return nil
+	}
+	deviceFirewall = func(policy.FirewallController, *wireguard.MeshRewriter, policy.ConnSink) policy.DeviceFirewall {
 		return nil
 	}
 	vpnController = func(*slog.Logger, string, *wireguard.MeshRewriter) bridge.VPNController { return nil }
@@ -167,11 +172,11 @@ func TestMain_KeepsTestsOffKeptDesktops(t *testing.T) {
 }
 
 // TestMain_KeepsTestsOffTheHostBridge pins the bridge seams TestMain installs:
-// arguments for which the real constructors build a controller, a rewriter or
-// a provider give none, so a test that starts a bridge without fakes of its
-// own removes no interface, no rewrite and no tunnel file of the host. On macOS
-// and Windows newTunnelProviders builds none either, so its check cannot fail
-// there.
+// arguments for which the real constructors build a controller, a rewriter, a
+// device firewall or a provider give none, so a test that starts a bridge
+// without fakes of its own removes no interface, no rewrite, no device rule and
+// no tunnel file of the host. On macOS and Windows newTunnelProviders builds
+// none either, so its check cannot fail there.
 func TestMain_KeepsTestsOffTheHostBridge(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	fw := newFirewallController(logger, "plexd0")
@@ -181,6 +186,9 @@ func TestMain_KeepsTestsOffTheHostBridge(t *testing.T) {
 	}
 	if r := meshSourceRewriter(newRouteController(logger, fw), fw, rewriter); r != nil {
 		t.Errorf("meshSourceRewriter() = %T, want nil: a test without a fake must not remove the host's source rewrites", r)
+	}
+	if d := deviceFirewall(fw, rewriter, nil); d != nil {
+		t.Errorf("deviceFirewall() = %T, want nil: a test without a fake must not remove the host's device rules", d)
 	}
 	if c := vpnController(logger, "100.64.0.1", rewriter); c != nil {
 		t.Errorf("vpnController() = %T, want nil: a test without a fake must not remove the host's tunnel interfaces", c)

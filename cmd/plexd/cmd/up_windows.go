@@ -153,7 +153,9 @@ var (
 // since WinNAT translates nothing into the mesh beside the bridge NAT's object
 // for the mesh prefix, and what it translates passes no WFP forward filter.
 // Every device the rewriter knows runs over its wrapper, which copies each
-// packet, so no other Windows node is given one.
+// packet, so no other Windows node is given one. The rewriter also judges what
+// the devices of a wireguard provider send by the provider's device rules
+// (newDeviceFirewall).
 func newMeshRewriter(serves bool, logger *slog.Logger) *wireguard.MeshRewriter {
 	if !serves {
 		return nil
@@ -196,14 +198,37 @@ func newAccessController(logger *slog.Logger, rewriter *wireguard.MeshRewriter) 
 // between their device and the mesh device. A tailscale or netbird provider
 // gets no rewrite, because its vendor client's adapter is no device of this
 // process, and both vendors document that what their Windows client forwards
-// leaves with the host's address. A nil rewriter yields an untyped nil, never
-// a typed nil in the interface, which serves no provider and no tunnel.
+// leaves with the host's address; under device rules it is not served at all
+// (vendorTrafficOnInterface). A nil rewriter yields an untyped nil, never a
+// typed nil in the interface, which serves no provider and no tunnel.
 func newMeshSourceRewriter(_ bridge.RouteController, _ policy.FirewallController, rewriter *wireguard.MeshRewriter) bridge.MeshSourceRewriter {
 	if rewriter == nil {
 		return nil
 	}
 	return rewriter
 }
+
+// newDeviceFirewall returns the in-process rewriter newMeshRewriter built: what
+// the devices of a wireguard provider send reaches the mesh device inside the
+// process, so the rewriter judges it before it rewrites the source, and the
+// firewall controller, which filters what Windows sees, plays no part here. The
+// sink gets the connections of the logged device rules; policy.NewEnforcer gave
+// it to the firewall controller alone. A nil rewriter, on a bridge that opts
+// out of user access and site-to-site, yields an untyped nil: no rule set
+// outlives the process that held it, so there is none to remove.
+func newDeviceFirewall(_ policy.FirewallController, rewriter *wireguard.MeshRewriter, sink policy.ConnSink) policy.DeviceFirewall {
+	if rewriter == nil {
+		return nil
+	}
+	rewriter.SetConnSink(sink)
+	return rewriter
+}
+
+// vendorTrafficOnInterface is false on Windows: the vendor clients route subnet
+// traffic in user space there, and their adapter is no device of this process,
+// so the rewriter never sees what their devices send. A tailscale or netbird
+// provider with rules is served only with policy enforcement off.
+const vendorTrafficOnInterface = false
 
 // newNATExempter returns the firewall controller as the exempter of each
 // site-to-site tunnel's adapter from the bridge NAT: while the NetNat object
