@@ -4,13 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/plexsphere/plexd/internal/api"
 	"github.com/plexsphere/plexd/internal/hostfw"
 )
 
 // Manager manages bridge mode routing between the mesh and access-side interfaces.
-// Manager is not concurrent-safe; it relies on serial invocation from the reconcile loop.
+// SetForwardPaths comes before every other call. Setup, Teardown, UpdateRoutes
+// and BridgeStatus may run at the same time.
 type Manager struct {
 	ctrl   RouteController
 	cfg    Config
@@ -25,7 +27,10 @@ type Manager struct {
 	// where no guard runs. See SetForwardPaths.
 	forwardPaths hostfw.Paths
 
-	// tracked state
+	// mu protects the fields below from concurrent access by Setup, Teardown
+	// and the status readers: plexd up tears the manager down while the status
+	// report publisher may still sample it.
+	mu            sync.Mutex
 	active        bool
 	meshIface     string
 	activeRoutes  map[string]struct{}
@@ -84,6 +89,8 @@ func (m *Manager) Setup(meshIface string) error {
 	if !m.cfg.Enabled {
 		return nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	m.meshIface = meshIface
 
@@ -182,6 +189,8 @@ func subnetsFromSet(set map[string]struct{}) []string {
 // guard. Idempotent: calling Teardown when inactive returns nil.
 // Errors are aggregated via errors.Join; cleanup continues even on failure.
 func (m *Manager) Teardown() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.active {
 		return nil
 	}
@@ -275,6 +284,8 @@ func (m *Manager) RelayStatusTracker() *RelayStatusTracker {
 // UpdateRoutes computes the diff between current active routes and the desired
 // subnets, adding new and removing stale routes.
 func (m *Manager) UpdateRoutes(subnets []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	desired := make(map[string]struct{}, len(subnets))
 	for _, s := range subnets {
 		desired[s] = struct{}{}
@@ -320,6 +331,8 @@ func (m *Manager) UpdateRoutes(subnets []string) error {
 // BridgeStatus returns bridge status for heartbeat reporting.
 // Returns nil when bridge mode is not active.
 func (m *Manager) BridgeStatus() *api.BridgeInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.active {
 		return nil
 	}
