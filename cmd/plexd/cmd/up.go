@@ -88,6 +88,19 @@ var wgController = newWGController
 // host's routing table.
 var routeController = newRouteController
 
+// accessController, meshSourceRewriter, vpnController and buildTunnelProviders
+// indirect the platform-specific constructors of what a bridge serves user
+// access and site-to-site tunnels with, so tests can hand runUp a recording
+// double, or none, on every platform: every start of a bridge removes, through
+// them, the interfaces, the source rewrites and the tunnel files an earlier
+// run left, and on a host that is a live bridge those are that node's.
+var (
+	accessController     = newAccessController
+	meshSourceRewriter   = newMeshSourceRewriter
+	vpnController        = newVPNController
+	buildTunnelProviders = newTunnelProviders
+)
+
 // areaForwardingFlag indirects the platform-specific constructor so tests can
 // hand runUp a forwarding switch, or none, on every platform: whether the
 // node declares area_forwarding and runs an area forwarder depends on it, and
@@ -1056,9 +1069,9 @@ func runAgent(ctx context.Context) error {
 		// port open.
 		if !cfg.Bridge.UserAccessOptedOut() {
 			userAccessMgr = bridge.NewUserAccessManager(bridge.UserAccessDeps{
-				Access:   newAccessController(logger, meshRewriter),
+				Access:   accessController(logger, meshRewriter),
 				Routes:   routeCtrl,
-				Rewriter: newMeshSourceRewriter(routeCtrl, fwCtrl, meshRewriter),
+				Rewriter: meshSourceRewriter(routeCtrl, fwCtrl, meshRewriter),
 				Keys:     bridge.NewInterfaceKeyStore(filepath.Join(cfg.DataDir, "user-access")),
 				Secrets:  secrets,
 				Clients: map[string]bridge.UserAccessClient{
@@ -1075,7 +1088,7 @@ func runAgent(ctx context.Context) error {
 				return fmt.Errorf("plexd up: user access setup: %w", err)
 			}
 		} else {
-			if err := bridge.CleanupUserAccess(newAccessController(logger, meshRewriter), newMeshSourceRewriter(routeCtrl, fwCtrl, meshRewriter)); err != nil {
+			if err := bridge.CleanupUserAccess(accessController(logger, meshRewriter), meshSourceRewriter(routeCtrl, fwCtrl, meshRewriter)); err != nil {
 				logger.Error("bridge: user access: clean up failed",
 					"component", "bridge",
 					"error", err,
@@ -1112,14 +1125,14 @@ func runAgent(ctx context.Context) error {
 		if swanctlDir == "" {
 			swanctlDir = filepath.Join(paths.RunDir(), "swanctl")
 		}
-		vpnCtrl := newVPNController(logger, identity.MeshIP, meshRewriter)
-		tunnelProviders := newTunnelProviders(swanctlDir, logger)
+		vpnCtrl := vpnController(logger, identity.MeshIP, meshRewriter)
+		tunnelProviders := buildTunnelProviders(swanctlDir, logger)
 		natExempter := newNATExempter(fwCtrl)
 		if !cfg.Bridge.SiteToSiteOptedOut() {
 			s2sMgr = bridge.NewSiteToSiteManager(bridge.SiteToSiteDeps{
 				VPN:               vpnCtrl,
 				Routes:            routeCtrl,
-				Rewriter:          newMeshSourceRewriter(routeCtrl, fwCtrl, meshRewriter),
+				Rewriter:          meshSourceRewriter(routeCtrl, fwCtrl, meshRewriter),
 				NATExempter:       natExempter,
 				Keys:              bridge.NewInterfaceKeyStore(filepath.Join(cfg.DataDir, "site-to-site")),
 				Secrets:           secrets,

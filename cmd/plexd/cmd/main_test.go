@@ -13,10 +13,13 @@ import (
 
 	"github.com/plexsphere/plexd/internal/agent"
 	"github.com/plexsphere/plexd/internal/api"
+	"github.com/plexsphere/plexd/internal/bridge"
 	"github.com/plexsphere/plexd/internal/meshdns"
+	"github.com/plexsphere/plexd/internal/policy"
 	"github.com/plexsphere/plexd/internal/timeserver"
 	"github.com/plexsphere/plexd/internal/tunnel"
 	"github.com/plexsphere/plexd/internal/uplink"
+	"github.com/plexsphere/plexd/internal/wireguard"
 )
 
 // TestMain turns the mesh DNS subsystem off for every test of the package
@@ -55,6 +58,16 @@ import (
 // socket to a server, so no test takes the host's UDP port 123, which a time
 // client of the host may use, or asks an NTP server. A test that exercises
 // the wiring replaces it with useTimeServer.
+//
+// It gives a bridge no access controller, no source rewriter, no VPN controller
+// and no tunnel provider. Every start of a bridge removes, through them, the
+// interfaces, the source rewrites and the tunnel files an earlier run left, so
+// a test run as root on a developer machine that is a live bridge would take
+// down what that node serves. A test that exercises the wiring replaces
+// accessController, meshSourceRewriter, vpnController or buildTunnelProviders
+// with a fake and restores it when it ends. The vendor clients of user access
+// are no seam: a test whose pull lists a tailscale or netbird provider points
+// the PATH at an empty directory, or plexd up would run the host's own client.
 func TestMain(m *testing.M) {
 	meshDNSRegistrar = func(*slog.Logger) meshdns.Registrar { return nil }
 	buildHostFirewallGuard = func(*agent.AgentConfig, *slog.Logger) hostFirewallGuard { return nil }
@@ -67,6 +80,12 @@ func TestMain(m *testing.M) {
 		}
 		return timeserver.New(o)
 	}
+	accessController = func(*slog.Logger, *wireguard.MeshRewriter) bridge.AccessController { return nil }
+	meshSourceRewriter = func(bridge.RouteController, policy.FirewallController, *wireguard.MeshRewriter) bridge.MeshSourceRewriter {
+		return nil
+	}
+	vpnController = func(*slog.Logger, string, *wireguard.MeshRewriter) bridge.VPNController { return nil }
+	buildTunnelProviders = func(string, *slog.Logger) map[string]bridge.TunnelProvider { return nil }
 	keeperDir, err := os.MkdirTemp("", "plexd-cmd-desktops")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain:", err)
@@ -144,5 +163,29 @@ func TestMain_KeepsTestsOffKeptDesktops(t *testing.T) {
 	entries, err := os.ReadDir(desktopKeeperDir)
 	if err != nil || len(entries) != 0 {
 		t.Errorf("desktopKeeperDir holds %d entries (%v), want an empty directory", len(entries), err)
+	}
+}
+
+// TestMain_KeepsTestsOffTheHostBridge pins the bridge seams TestMain installs:
+// arguments for which the real constructors build a controller, a rewriter or
+// a provider give none, so a test that starts a bridge without fakes of its
+// own removes no interface, no rewrite and no tunnel file of the host. On macOS
+// and Windows newTunnelProviders builds none either, so its check cannot fail
+// there.
+func TestMain_KeepsTestsOffTheHostBridge(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	fw := newFirewallController(logger, "plexd0")
+	rewriter := wireguard.NewMeshRewriter(logger)
+	if c := accessController(logger, rewriter); c != nil {
+		t.Errorf("accessController() = %T, want nil: a test without a fake must not remove the host's user access interfaces", c)
+	}
+	if r := meshSourceRewriter(newRouteController(logger, fw), fw, rewriter); r != nil {
+		t.Errorf("meshSourceRewriter() = %T, want nil: a test without a fake must not remove the host's source rewrites", r)
+	}
+	if c := vpnController(logger, "100.64.0.1", rewriter); c != nil {
+		t.Errorf("vpnController() = %T, want nil: a test without a fake must not remove the host's tunnel interfaces", c)
+	}
+	if p := buildTunnelProviders(t.TempDir(), logger); len(p) != 0 {
+		t.Errorf("buildTunnelProviders() = %v, want none: a test without a fake must not remove the host's tunnel files", p)
 	}
 }
