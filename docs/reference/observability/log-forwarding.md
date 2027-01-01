@@ -29,7 +29,7 @@ Each log line is serialized as:
 
 - **Filtering:** Severity-level filters (`min_severity`), unit inclusion lists (`include_units`), and unit exclusion lists (`exclude_units`) are applied before batching.
 - **File patterns:** Glob patterns in `file_patterns` specify additional log files to monitor beyond journald.
-- **Platform sources:** Every platform registers one source for the daemon's own output, and `file_patterns` adds file sources on top of it on every platform. The journald source is only registered on a Linux host that actually has `journalctl`. On a host without it, such as the Docker image, the Kubernetes DaemonSet and OpenWRT, `plexd up` logs `journald not available, journald log source disabled` once at startup and registers a [`QueueSource`](#queuesource) in its place. From plexd's own output only the [connection lines](../networking/network-policy.md#connection-logging) of logged policy rules, and their minute summary, are forwarded there. plexd's other lines stay on stderr, and the configured `file_patterns` are forwarded as on any host.
+- **Platform sources:** Every platform registers one source for the daemon's own output, and `file_patterns` adds file sources on top of it on every platform. The journald source is only registered on a Linux host that actually has `journalctl`. On a host without it, such as the Docker image, the Kubernetes DaemonSet and OpenWRT, `plexd up` logs `journald not available, journald log source disabled` once at startup and registers a [`QueueSource`](#queuesource) in its place. From plexd's own output only the [connection lines](../networking/network-policy.md#connection-logging) of logged policy and device rules, and their minute summary, are forwarded there. plexd's other lines stay on stderr, and the configured `file_patterns` are forwarded as on any host.
 - **Offline buffering:** When the control plane is unreachable, log entries are buffered internally. Buffered entries are drained on reconnection.
 
 | Platform | Source            | Reads                                    | `Unit`                                            |
@@ -563,7 +563,7 @@ Running `plexd up` from a console sends the daemon's own lines to stderr rather 
 
 ## QueueSource
 
-Holds the entries plexd hands it in memory until the next collection. `plexd up` uses it where no platform source reads plexd's own output, on Linux without `journalctl`. There, with `log_fwd.enabled`, it registers a `QueueSource` and passes its `Add` to the policy `ConnLogger` through `ForwardTo`, so the [connection lines](../networking/network-policy.md#connection-logging) of logged policy rules and their minute summary, `policy connection lines dropped`, reach the control plane. Nothing else writes into the queue, so plexd's other lines are not forwarded on such a host.
+Holds the entries plexd hands it in memory until the next collection. `plexd up` uses it where no platform source reads plexd's own output, on Linux without `journalctl`. There, with `log_fwd.enabled`, it registers a `QueueSource` and passes its `Add` to the policy `ConnLogger` through `ForwardTo`, so the [connection lines](../networking/network-policy.md#connection-logging) of logged policy rules and of the logged device rules of a [user access provider](../bridge/user-access-integration.md#policy-and-device-traffic), and their minute summary, `policy connection lines dropped`, reach the control plane. Nothing else writes into the queue, so plexd's other lines are not forwarded on such a host.
 
 ### Constructor
 

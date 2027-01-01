@@ -1457,7 +1457,7 @@ address.
 | `reachability` | `{"state":"never_reported", ...}` — the mock accepts heartbeats but never evaluates them into a projection |
 | `policy` | merged block: 3 allow rules without `action`, the second with `log: true` and the third IPv6, `fingerprint` from `policyFingerprint`, and one `revisions` pair (`policy_id` `0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1`, the block's `revision_id`) |
 | `bridge.relay` | `enabled: true`, `listen_port` 51820, 1 assignment for peer `...a0b1` at its fallback `203.0.113.1` port 51820, and `relay_peers` `[]`. `GET /v1/nodes/{id}/state` serves a relay block that holds no relay peer, a configured one included, with `"relay_peers": []`, never `null` |
-| `bridge.user_access` | `enabled: true`, 2 providers in the delivered shape: `field-team` (`...a0e1`), `wireguard` on port 51821 with the pool `10.98.0.0/24`, at most 64 devices and one device `alice-laptop` at `10.98.0.2`; and `tailnet` (`...a0e2`), `tailscale` with the Secret `ts-join`. No suite serves this block to a bridge: the systemd suite's bridge phases replace it |
+| `bridge.user_access` | `enabled: true`, 2 providers in the delivered shape: `field-team` (`...a0e1`), `wireguard` on port 51821 with the pool `10.98.0.0/24`, at most 64 devices, one device `alice-laptop` (`...a0d1`) at `10.98.0.2` and two `rules`, a logged one that lets that device reach `10.99.0.2/32` on tcp port 443 and one that lets every device send ICMP to `10.99.0.0/24`; and `tailnet` (`...a0e2`), `tailscale` with the Secret `ts-join` and an empty list of `rules`. No suite serves this block to a bridge: the systemd suite's bridge phases replace it |
 | `bridge.ingress` | `enabled: true`, 1 rule, `web`: `protocol` `tcp`, port 443, `passthrough`, `sni_host` `web.e2e.internal`, target peer `...a0b1` at its mesh IP `10.99.0.2` port 8443. The rule carries `protocol` and `targets`, as the control plane sends them on every rule: its one target and the deprecated `target_node_id`, `target_address` and `target_port` name the same target. The Docker and Kubernetes suites run node mode and ignore it; the systemd suite's ingress phase serves a block of its own |
 | `bridge.site_to_site` | `enabled: true`, 2 tunnels in the delivered shape: `branch-berlin` (`...a0e1`), `wireguard` on port 51830 to `vpn.branch.example.com:51820` for `10.20.0.0/16` with the Secret `branch-berlin-psk`; and `dc-east` (`...a0e2`), `ipsec` to `203.0.113.10:500` for `10.30.0.0/16` and `10.31.0.0/16` with the Secret `dc-east-ike`. No suite serves this block to a bridge: the systemd suite sets it to `null` before its node becomes one |
 | `bridge.desktop_relay` | `null`, what a control plane serves for a bridge Resource without a desktop relay host: no relay over TLS is asked for, and the relay over UDP needs no block. `GET /v1/nodes/{id}/state` serves the member always, as `null` when the configured bridge block has none. `POST /test/configure-state` stores a block as configured, the contract's `{"host", "acme"}`, a `host` alone, or `null`. The systemd suite's phase 16 keeps the member of the live state when it serves its ingress block, and its phase 17 splices `{"host": "relay.ingress.e2e.test", "acme": …}` with Pebble's directory and later `null`. See [The Relay over TLS](../bridge/desktop-relay.md#the-relay-over-tls) |
@@ -1513,7 +1513,9 @@ section in the shape the control plane delivers since
 plexsphere/plexsphere#1108, with one `wireguard` and one `tailscale`
 provider. Its pool, `10.98.0.0/24`, differs from the contract's
 `10.99.0.0/24`, which is the fixture's mesh. The device's `public_key` is a
-valid 44-character key. See
+valid 44-character key. Both providers carry the `rules` of the contract's
+example, with addresses of the fixture's mesh, as the control plane delivers
+them since plexsphere/plexsphere#1174. See
 [User Access Integration](../bridge/user-access-integration.md#the-bridge-user-access-block).
 
 The site-to-site block holds the two tunnels of the example of the contract's
@@ -1546,10 +1548,9 @@ canonicalization is mock-internal: plexd treats the fingerprint as an opaque
 comparison key and never re-derives it from the rules.
 
 The block merges one compiled row, so `revisions` names one pair: the policy id
-`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1`, which no other fixture uses, and the
-block's own `revision_id`, as the contract has it for the first pair. plexd
-echoes the fingerprint and the pair in its
-[policy status report](#put-v1-nodes-id-policy-status), which the mock then
+`0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1` and the block's own `revision_id`, as the
+contract has it for the first pair. plexd echoes the fingerprint and the pair in
+its [policy status report](#put-v1-nodes-id-policy-status), which the mock then
 answers `applied`.
 
 **Response:** `200 OK`
@@ -1631,13 +1632,27 @@ answers `applied`.
               "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
               "address": "10.98.0.2"
             }
+          ],
+          "rules": [
+            {
+              "device_id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0d1",
+              "protocol": "tcp",
+              "destination_cidr": "10.99.0.2/32",
+              "ports": {"from": 443, "to": 443},
+              "log": true
+            },
+            {
+              "protocol": "icmp",
+              "destination_cidr": "10.99.0.0/24"
+            }
           ]
         },
         {
           "id": "0190a8b8-a0c0-7a0a-8a0a-a0a0a0a0a0e2",
           "slug": "tailnet",
           "kind": "tailscale",
-          "auth_secret_name": "ts-join"
+          "auth_secret_name": "ts-join",
+          "rules": []
         }
       ]
     },
@@ -2432,6 +2447,14 @@ route it holds. The decode is strict, so an `area` block with a member
 `splice_state`. `TestState_CarriesTheAreaBlock` checks the `null` default, a
 configured block served unchanged and the refused member, and
 `TestState_ReturnsRelayChild` the relay block with `"relay_peers": []`.
+
+The `rules` of a user access provider are served as configured, an empty list
+as `[]`, which lets its devices reach nothing in the mesh. A provider without
+the member, or with `"rules": null`, is served without it, as a control plane
+that predates device rules sends it, and the bridge forwards its traffic
+unfiltered. The systemd suite's
+[phase 18](systemd-e2e-test.md#_18-user-access-through-a-bridge) serves
+`field-team` without the member, with an empty list and with rules.
 
 The `time_server` member is served as configured. A body without the key serves
 `{"serve":false}`, a node without the mark, while `"time_server": null` is
@@ -3382,7 +3405,7 @@ All responses use the same JSON field names as the types in `internal/api`:
 - `Envelope` — `internal/api.Envelope`
 - `Peer` — `internal/api.Peer`
 - `RelayConfig` / `RelayAssignment` — `internal/api.RelayConfig` / `internal/api.RelayAssignment`
-- `UserAccessConfig` / `UserAccessProvider` / `UserAccessDevice` — `internal/api.UserAccessConfig` / `internal/api.UserAccessProvider` / `internal/api.UserAccessDevice`
+- `UserAccessConfig` / `UserAccessProvider` / `UserAccessDevice` / `UserAccessRule` — `internal/api.UserAccessConfig` / `internal/api.UserAccessProvider` / `internal/api.UserAccessDevice` / `internal/api.UserAccessRule`
 - `IngressConfig` / `IngressRule` — `internal/api.IngressConfig` / `internal/api.IngressRule`
 - `SiteToSiteConfig` / `SiteToSiteTunnel` — `internal/api.SiteToSiteConfig` / `internal/api.SiteToSiteTunnel`
 - `DesktopStatusResponse` matches `internal/api.DesktopStatusResponse`. The desktop status report and the `desktop` member of a session activity row decode into mock-local structs with the members of `internal/api.DesktopStatusRequest` and `internal/api.DesktopActivity`, `relay_node_id` among them.

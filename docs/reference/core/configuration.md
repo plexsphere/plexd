@@ -623,7 +623,7 @@ Network policy enforcement and firewall rules. See [Network Policy Enforcement](
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable policy enforcement. An omitted key means enabled; an explicit `false` is preserved. Also settable as [`PLEXD_POLICY_ENABLED`](environment-variables.md#plexd-up-variables), which is how a deployment without a config file reaches the opt-out below. |
+| `enabled` | bool | `true` | Enable policy enforcement. An omitted key means enabled; an explicit `false` is preserved. Also settable as [`PLEXD_POLICY_ENABLED`](environment-variables.md#plexd-up-variables), which is how a deployment without a config file reaches the opt-out below. On a bridge the key also governs the device rules of user access: with `false` plexd applies none, forwards into the mesh unfiltered what the devices of every provider send, sends no `user_access_policy` in its heartbeat, and serves `tailscale` and `netbird` providers that carry `rules` on macOS and Windows as well. See [Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic) |
 | `chain_name` | string | `plexd-mesh` | On Linux the prefix of the three nftables base chains in table `inet plexd`, `<chain_name>-input` on the input hook, `<chain_name>-forward` on the forward hook and `<chain_name>-output` on the output hook; on macOS the chain's comment line in the pf anchor, on Windows the prefix of the WFP filter names |
 | `open_host_firewall` | bool | `true` | On Linux, let plexd open the paths it forwards in a forward chain of the host firewall that drops them, such as Docker's `ip filter FORWARD`: the [host firewall guard](../networking/host-firewall.md) inserts an accept for each blocked direction where that firewall takes its operator's rules. An omitted key means on; an explicit `false` is preserved and makes the guard only log and report the blocked directions, with reason `opening_disabled`. With `enabled: false` plexd opens nothing whatever this says. macOS and Windows build no guard, so there the key only logs the Info line below |
 
@@ -690,9 +690,10 @@ Grant the capability (see [Kubernetes Deployment](../../how-to/kubernetes-deploy
 > liveness probe, passes without a rule on every platform; any local process can send to
 > that port over the mesh, and the receiving node's inbound rules still apply. UDP to port
 > 7911, plexd's round-trip probe, passes without a rule in both directions. Traffic the
-> node forwards into the mesh, from a user-access client, a site-to-site peer or a host
-> behind a bridge, and on Linux a container or Pod masqueraded onto the node's mesh address,
-> is not filtered on its way out. On Linux `chain_name` now names three chains:
+> node forwards into the mesh, from a site-to-site peer or a host behind a bridge, and on
+> Linux a container or Pod masqueraded onto the node's mesh address, is not filtered on its
+> way out. For what a user access device sends, the note on device rules below applies.
+> On Linux `chain_name` now names three chains:
 > `<chain_name>-output` on the output hook joins the input and forward chains. There is no
 > separate switch for the outbound filtering: `policy.enabled: false`, set before rolling
 > the binary forward, is the way out, and it turns the inbound filtering off with it. A rollback to an earlier
@@ -753,6 +754,72 @@ A node with `open_host_firewall: false` logs `host firewall opening disabled by 
 > and an earlier binary does not know them; see
 > [Downgrade](../networking/host-firewall.md#downgrade).
 
+> **Migration:** On Linux, macOS and Windows a bridge now judges what the devices of its user
+> access providers send into the mesh. Their traffic leaves with the bridge's mesh address as
+> its source, so the destination cannot tell a device from the bridge, and until now a Policy
+> that allowed the bridge allowed every device behind it. Now a device reaches in the mesh only
+> what a Policy of the bridge's Project with the source `*`, its provider or the device itself
+> allows. A Project's allow-all policy has the source `*` and covers every device. A Policy
+> whose source matches the bridge by a label, here called the Policy that allows the bridge,
+> covers none. This takes effect without a change of the configuration, as soon as the bridge
+> runs this release and the control plane sends the `rules` of its providers, as it does since
+> plexsphere/plexsphere#1174. There is no transition mode, so take each bridge that serves user
+> access through these steps:
+>
+> 1. Upgrade the control plane. Once its rollout has finished, write the Policies the devices
+>    need. Its
+>    [upgrade guide](https://github.com/plexsphere/plexsphere/blob/27d679ef70d027731a76f3057214316f794bcbda/docs/how-to/platform/install-with-helm.md#upgrading-onto-policies-for-user-access-devices)
+>    shows how to find what they would lose. A device that uses a service on the bridge's own
+>    mesh address needs a Policy whose destination matches the bridge's Node. On a Windows
+>    bridge with `policy.enabled` on, no device of a `wireguard` provider reaches such a
+>    service whatever the Policies say, as before this release (see
+>    [The mesh address on a Windows bridge](../networking/wireguard.md#the-mesh-address-on-a-windows-bridge)).
+> 2. Move a `tailscale` or `netbird` provider of a macOS or Windows bridge to a Linux bridge,
+>    or admit its devices to a `wireguard` provider instead. On macOS and Windows the vendor's
+>    client routes the devices' traffic in user space, where plexd cannot judge it. The control
+>    plane sends `rules` for every provider, an empty list when no Policy covers it, so after
+>    the upgrade such a provider reads `down` with `policy_not_applied`. plexd then runs
+>    `tailscale down` or `netbird down`, which disconnects the client also when plexd did not
+>    start it, and an administrator's own session over that client ends with it (see
+>    [Device rules on macOS and Windows](../bridge/vpn-providers.md#device-rules-on-macos-and-windows)).
+> 3. Upgrade the bridge while it reaches the control plane. The state an earlier plexd stored
+>    holds no `rules`, so a bridge that starts from it drops what its devices send into the
+>    mesh until its first successful pull.
+> 4. Keep the Policy that allows the bridge until `plexctl bridge user-access status` prints
+>    `true` under `APPLIES_POLICIES`, and for 30 seconds more. Only then has the control plane
+>    opened the destinations of the Policies whose source is a provider or a device. After
+>    that, delete it only when nothing else needs it. The bridge needs it for its own
+>    connections into the mesh, such as those to the targets of its ingress rules on other
+>    Nodes, and so do the hosts behind its site-to-site tunnels.
+>
+> To keep the old behaviour, `tailscale` and `netbird` providers on macOS and Windows included,
+> set `policy.enabled: false` before rolling the binary forward. On a bridge that runs this
+> release already, set it and restart plexd. The key turns off all policy filtering of the
+> node, not only the device rules. On Linux plexd then opens no path in the host firewall
+> either: where that firewall drops forwarded traffic, as on a Docker host, the devices reach
+> no other Node until you add the rules plexd logs (see
+> [A bridge or border Node forwards nothing through the host firewall](../../guide/troubleshooting.md#a-bridge-or-border-node-forwards-nothing-through-the-host-firewall)).
+> While the key is `false`, the control plane opens no destination for a Policy whose source is
+> a provider or a device, so keep the Policy that allows the bridge, or create it again. To
+> keep enforcement on and still give a provider's devices every Node of the Project, write a
+> Policy with the provider as its source, `*` as its destination and the protocol `any`.
+>
+> Before a rollback to an earlier binary, create the Policy that allows the bridge again if you
+> deleted it. An earlier plexd applies no device rule, so every device has the reach of the
+> bridge again, and within 30 seconds of its first heartbeat the control plane closes the
+> destinations of the Policies whose source is a provider or a device. A clean stop removes the
+> device rules. On Linux a plexd that was killed leaves them in the table `inet plexd-devices`.
+> An earlier binary neither updates nor removes that table, which goes on judging the
+> providers' interfaces by the rules it last held. If `sudo nft list table inet plexd-devices`
+> still prints the table after the stop, remove it with
+> `sudo nft delete table inet plexd-devices`. macOS and Windows need no such step: an earlier
+> binary writes plexd's pf anchor anew at its start, and on Windows the device rules end with
+> the process.
+>
+> See [Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic),
+> [A user access device reaches no Node](../../guide/troubleshooting.md#a-user-access-device-reaches-no-node)
+> and [Downgrade](../networking/nftables-firewall.md#downgrade).
+
 Source: `internal/policy/config.go`
 
 ---
@@ -795,7 +862,7 @@ Gateway bridge mode operation. Active when `mode: bridge` and `bridge.enabled: t
 | `max_ingress_rules` | int | `20` | The most ingress rules the bridge holds, `tcp` and `udp` rules together; a rule past the bound is not served, with the reason `max_rules` |
 | `max_ingress_udp_flows` | int | `1024` | The most flows one `udp` ingress rule holds, a flow being the datagrams of one client address and port and the target's answers to them. At the bound, a datagram of a new client closes the flow whose client sent least recently. `0` means the default. A negative value fails the start of a bridge that serves ingress with `bridge: config: MaxIngressUDPFlows must be positive when ingress is enabled`, and is ignored with `ingress_enabled: false`. See [Forwarding Datagrams](../bridge/public-ingress.md#forwarding-datagrams) |
 | `ingress_dial_timeout` | duration | `10s` | Timeout for dialing one target of an ingress rule. It bounds each dial, not the connection, request or client flow the bridge dials for, which moves on to the next target after a failed dial: one of a rule with n targets waits at most n times this timeout (see [Several Targets](../bridge/public-ingress.md#several-targets)). A dial that the node's policy blocks gets no answer and ends when the timeout does; the [ingress status report](../bridge/public-ingress.md#rule-entries) then names it `policy_denied` |
-| `user_access_enabled` | bool | `true` | Local switch for user access. Absent or `true`, a bridge serves the user access providers of the state pull's `bridge.user_access` block when the block carries `enabled: true`. `false` opts the host out: plexd builds no user access manager, creates no provider interface and starts no vendor client whatever the pull says, and on Linux removes the `wg-ua-` interfaces an earlier process left behind. A bridge reports which of the two applies with the [user access status report](../bridge/user-access-integration.md#user-access-status-report) (`PUT /v1/nodes/{node_id}/user-access-status`), and the control plane refuses provider creates and updates and device admissions for a bridge that reported `opted_out`. A bridge that upgrades without the key starts serving the providers the control plane delivers; set `false` before the upgrade to keep a host closed. An explicit `true` requires `enabled: true`. plexd reads the key at start, so a change takes effect with a restart. See [Activation](../bridge/user-access-integration.md#activation) |
+| `user_access_enabled` | bool | `true` | Local switch for user access. Absent or `true`, a bridge serves the user access providers of the state pull's `bridge.user_access` block when the block carries `enabled: true`. `false` opts the host out: plexd builds no user access manager, creates no provider interface and starts no vendor client whatever the pull says, and on Linux removes the `wg-ua-` interfaces an earlier process left behind, and after them its device rules, the table `inet plexd-devices`. A bridge reports which of the two applies with the [user access status report](../bridge/user-access-integration.md#user-access-status-report) (`PUT /v1/nodes/{node_id}/user-access-status`), and the control plane refuses provider creates and updates and device admissions for a bridge that reported `opted_out`. A bridge that upgrades without the key starts serving the providers the control plane delivers; set `false` before the upgrade to keep a host closed. An explicit `true` requires `enabled: true`. plexd reads the key at start, so a change takes effect with a restart. See [Activation](../bridge/user-access-integration.md#activation) |
 | `user_access_interface_name` | string | — | Ignored. Each `wireguard` user access provider's interface is named after its id, `wg-ua-` and the last 8 hex digits. See [The Replaced Keys](../bridge/user-access-integration.md#the-replaced-keys) |
 | `user_access_listen_port` | int | — | Ignored. Each `wireguard` provider listens on the `listen_port` the state pull delivers |
 | `max_access_peers` | int | — | Ignored. The control plane holds each provider's `max_devices` |

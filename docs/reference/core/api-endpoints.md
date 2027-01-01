@@ -163,7 +163,7 @@ Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_second
   "binary_checksum": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "binary_version": "1.2.3",
   "nat_summary": { "endpoint": "203.0.113.7:51820", "nat_type": "full_cone" },
-  "features": ["mesh_readdress", "area_routes", "desktop_relay", "area_forwarding"],
+  "features": ["mesh_readdress", "area_routes", "desktop_relay", "user_access_policy", "area_forwarding"],
   "forwarding_blocked": [
     {
       "path": "area_transit",
@@ -189,7 +189,7 @@ Sent at `heartbeat.interval` (default 30s), or at the `heartbeat_interval_second
 - `binary_checksum` — SHA-256 of the running binary, computed once at startup. Accepted as 64-char lowercase hex or 44-char standard base64 of 32 bytes.
 - `binary_version` — build version (`dev` when unset); never empty.
 - `nat_summary` — **always** a JSON object: `{}` before NAT discovery has produced a result, otherwise `{ "endpoint": <public endpoint>, "nat_type": <wire enum> }`. A `null` value is rejected.
-- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written or already reads `1`. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` alone. plexd declares `desktop_relay` on Linux on amd64 and arm64 when `tunnel.enabled` and `tunnel.desktop_sessions_enabled` allow desktop sessions and the WireGuard interface came up, so the relayed path has a mesh address to gather on; it lists it after `area_routes` and before `area_forwarding`. In a Domain whose `desktop_direct_path_disabled` setting is on, the control plane issues a `desktop` session only on a node whose latest heartbeat declared `desktop_relay`, and answers the request for one on any other node with `409 desktop_relay_not_served` (see [the relay offer](#get-v1-nodes-node-id-sessions-session-id-desktop-relays)). The list is fixed for the run, except `area_forwarding`, which plexd checks again for every heartbeat, so a switch it cannot write withdraws the feature from the next heartbeat once it reads `0`. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
+- `features`: the features the node declares, absent when it declares none. plexd declares `mesh_readdress` when the WireGuard interface came up and can replace its address in place, and the control plane moves a node to another mesh address only while its latest heartbeat declared it (see [Mesh address changes](../networking/wireguard.md#mesh-address-changes)). It declares `area_routes` when the WireGuard interface came up with an IPv4 mesh IP and a route controller, so it can keep the prefixes of an Area route on one peer and route those outside the mesh through the mesh interface, and `area_forwarding` on Linux when it declares `area_routes`, `wireguard.area_forwarding` is not `false`, and the forwarding switch of the mesh interface can be written or already reads `1`. The control plane shapes a node's peers by its Area only while its latest heartbeat declared `area_routes`, and counts a marked border Node active only while it also declared `area_forwarding` (see [Declaring the features](../networking/wireguard.md#declaring-the-features)). macOS and Windows declare `area_routes` and never `area_forwarding`. plexd declares `desktop_relay` on Linux on amd64 and arm64 when `tunnel.enabled` and `tunnel.desktop_sessions_enabled` allow desktop sessions and the WireGuard interface came up, so the relayed path has a mesh address to gather on; it lists it after `area_routes` and before `area_forwarding`. In a Domain whose `desktop_direct_path_disabled` setting is on, the control plane issues a `desktop` session only on a node whose latest heartbeat declared `desktop_relay`, and answers the request for one on any other node with `409 desktop_relay_not_served` (see [the relay offer](#get-v1-nodes-node-id-sessions-session-id-desktop-relays)). plexd declares `user_access_policy`, between `desktop_relay` and `area_forwarding`, on a bridge that serves user access with `policy.enabled` on, and the control plane opens the destinations of a Policy whose source is a user access provider or a device only while the bridge's latest heartbeat declared it (see [Request Payload](heartbeat-service.md#request-payload)). The list is fixed for the run, except `area_forwarding`, which plexd checks again for every heartbeat, so a switch it cannot write withdraws the feature from the next heartbeat once it reads `0`. No plexd release through v0.39.0 sends the member, and a control plane that predates it refuses every heartbeat that carries it with `400 malformed_heartbeat_request`; plexd has no fallback, so the control plane is upgraded first (see [Upgrade order](heartbeat-service.md#upgrade-order)).
 - `forwarding_blocked`: each direction of a path the node forwards that a forward chain outside plexd drops and plexd did not open, absent while nothing is blocked (`omitempty`). Only Linux sends it, from the last check of the [host firewall guard](../networking/host-firewall.md); macOS and Windows never do. An entry names the first blocker plexd did not open, with these members:
   - `path`: `area_transit`, `bridge_access`, `user_access` or `site_to_site`.
   - `id`: the provider ID of a `user_access` path and the tunnel ID of a `site_to_site` path, absent for the other two.
@@ -1084,7 +1084,10 @@ for how plexd derives the state and each entry.
   44 characters of standard base64, and `connected_devices`, the provider's
   devices whose latest WireGuard handshake is at most 180 seconds old, from 0
   to 1024. plexd sends both for a `wireguard` provider that is up and neither
-  for a `tailscale` or `netbird` one. A reason is a token matching
+  for a `tailscale` or `netbird` one. A bridge that declares
+  `user_access_policy` reports a provider `up` only while it applies the
+  provider's current `rules`, and `down` with `policy_not_applied` when it
+  cannot apply them. A reason is a token matching
   `^[a-z][a-z0-9_]{0,62}$`; the tokens plexd sends are listed in
   [Reasons](../bridge/user-access-integration.md#reasons).
 
@@ -1370,8 +1373,10 @@ fingerprint, and a node with enforcement off sends `enforcement` alone:
 - `drops`: `packets` and `bytes`, both required integers of at least 0, that
   the node's default deny dropped since plexd last installed the ruleset. A
   counter below its previous value tells the control plane that the count
-  restarted. Linux and macOS send it; Windows does not, because WFP keeps no
-  per-filter counters. Absent too while nothing is installed.
+  restarted. It covers the `policy` block alone, not what a bridge drops under
+  the `rules` of a user access provider. Linux and macOS send it; Windows does
+  not, because WFP keeps no per-filter counters. Absent too while nothing is
+  installed.
 
 Each pair of `revisions` is `{policy_id, revision_id}`, in strictly ascending
 `policy_id`, as the pull lists them. plexd echoes the ids as strings and never
@@ -2356,20 +2361,40 @@ is true and its local configuration does not opt out with
 [`bridge.user_access_enabled: false`](configuration.md#bridge), and reports
 each provider's state with the
 [user access status report](#user-access-status). Each provider carries `id`,
-`slug` and `kind` (`wireguard`, `tailscale` or `netbird`). A `wireguard`
-provider also carries `listen_port`, `address_pool`, `max_devices` and
-`devices`, each device with `id`, `slug`, `public_key` and `address`; the
+`slug`, `kind` (`wireguard`, `tailscale` or `netbird`) and `rules`. A
+`wireguard` provider also carries `listen_port`, `address_pool`, `max_devices`
+and `devices`, each device with `id`, `slug`, `public_key` and `address`; the
 bridge serves it on a WireGuard interface of its own with each device as a
 peer. A `tailscale` or `netbird` provider carries `auth_secret_name`, the
 Secret of the bridge's Project that holds its join key, which the bridge
 fetches in the version the `secrets` block lists. For every kind the bridge
-forwards into the mesh with the source rewritten to its mesh address. The
-block is whole, so a provider missing from a later pull is torn down, and a
-`null` block serves no provider. The control plane delivers the block in this
-shape since
-[plexsphere/plexsphere#1108](https://github.com/plexsphere/plexsphere/pull/1108).
+forwards into the mesh what the provider's `rules` allow, with the source
+rewritten to its mesh address. The block is whole, so a provider missing from a
+later pull is torn down, and a `null` block serves no provider. The control
+plane delivers the block in this shape since
+[plexsphere/plexsphere#1108](https://github.com/plexsphere/plexsphere/pull/1108),
+and `rules` since
+[plexsphere/plexsphere#1174](https://github.com/plexsphere/plexsphere/issues/1174).
 A node outside bridge mode ignores the block. See
 [User Access Integration](../bridge/user-access-integration.md).
+
+A provider's `rules` says what its devices may send into the mesh and to the
+bridge's own mesh address. Every rule allows the traffic to `destination_cidr`
+that its `protocol` (`tcp`, `udp`, `icmp` or `any`) and, for `tcp` and `udp`,
+its `ports` range match, from the device `device_id` names or, without that
+member, from every device of the provider. Rule order carries no meaning, and
+replies pass without a rule. The bridge judges a packet before it rewrites the
+source and drops what no rule allows. `[]` allows nothing. An absent `rules`
+comes from a control plane that predates the member, and the bridge forwards
+that provider's traffic unfiltered, as a bridge with `policy.enabled: false`
+does for every provider. `log: true` asks for the line
+`device rule allowed connection` for each connection the rule allows. One rule
+plexd cannot translate takes the provider down with `policy_not_applied`,
+whereas a rejected `policy` block leaves the ruleset before it in force. A macOS
+or Windows bridge with `policy.enabled` on serves no `tailscale` or `netbird`
+provider that carries `rules`, an empty list included, and reports it `down`
+with the same reason. See
+[Policy and Device Traffic](../bridge/user-access-integration.md#policy-and-device-traffic).
 
 `bridge.ingress` lists the public ingress rules of the bridge Resource, by
 `slug` ascending, and carries `enabled`, the control plane's switch, which it

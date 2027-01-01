@@ -152,8 +152,9 @@ func accReconcile(f *Figure, l *accLayout, handler string) *node {
 // bridgeUserAccessDataFlow draws the data flow of a wireguard user
 // access provider for docs/reference/bridge/user-access-integration.md
 // (Data Flow): the devices reach plexd0 through the provider's
-// interface and the source rewrite, the manager serves the pulled
-// block, and the reporter sends the state of each provider.
+// interface, its device rules and the source rewrite, the manager
+// serves the pulled block, and the reporter sends the state of each
+// provider.
 func bridgeUserAccessDataFlow() *Figure {
 	f := &Figure{Name: "bridge-user-access-data-flow", Title: "Data flow of user access through a bridge node"}
 	l := accDataFlow(f, accSpec{
@@ -161,7 +162,7 @@ func bridgeUserAccessDataFlow() *Figure {
 		source:    []Line{name("Devices"), body("of a wireguard provider")},
 		transport: []Line{body("WireGuard, UDP listen_port")},
 		entry:     []Line{name("Provider WireGuard"), name("interface"), code("wg-ua-a0a0a0e1"), body("10.99.0.1/24")},
-		link:      []Line{body("forwarding,"), body("source rewrite")},
+		link:      []Line{body("device rules,"), body("source rewrite")},
 		stack: [][]Line{
 			{codeName("AccessController"), body("interface and devices")},
 			{codeName("UserAccessManager"), body("one entry per provider")},
@@ -275,9 +276,9 @@ func bridgeSiteToSiteDataFlow() *Figure {
 // bridgeVpnProvidersDataFlow draws the data flow of a tailscale or
 // netbird user access provider for
 // docs/reference/bridge/vpn-providers.md (Data Flow): the vendor's
-// users reach plexd0 through the client's interface and the source
-// rewrite, and the manager starts the client with the key the Secret
-// fetch returns.
+// users reach plexd0 through the client's interface, the provider's
+// device rules and the source rewrite, and the manager starts the
+// client with the key the Secret fetch returns.
 func bridgeVpnProvidersDataFlow() *Figure {
 	f := &Figure{Name: "bridge-vpn-providers-data-flow", Title: "Data flow of user access through a VPN provider"}
 	l := accDataFlow(f, accSpec{
@@ -285,7 +286,7 @@ func bridgeVpnProvidersDataFlow() *Figure {
 		source:    []Line{name("Tailscale or NetBird users"), body("of the vendor's network")},
 		transport: []Line{body("vendor overlay network")},
 		entry:     []Line{name("Client interface"), code("tailscale0, wt0, …")},
-		link:      []Line{body("forwarding,"), body("source rewrite")},
+		link:      []Line{body("device rules,"), body("source rewrite")},
 		stack: [][]Line{
 			{codeName("UserAccessClient"), body("Tailscale, NetBird")},
 			{codeName("CommandExecutor"), body("tailscale, netbird CLI")},
